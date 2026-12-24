@@ -38,13 +38,15 @@ jobs:
       - run: Copy-Item target/release/fastedit.exe target/fastedit-bench.exe
       - run: cargo build --locked --release -p fastedit
       - run: python tools/check_exe.py target/release/fastedit.exe
+      - run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/fastedit.exe, target/fastedit-bench.exe, docs/*.txt dist
+          Get-FileHash dist/*.exe | Format-List Path, Hash
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fastedit
           if-no-files-found: error
-          path: |
-            target/release/fastedit.exe
-            target/fastedit-bench.exe
+          path: dist/
 
   measure:
     needs: build

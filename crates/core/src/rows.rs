@@ -6,7 +6,7 @@
 use crate::source::Access;
 use crate::tree::Snapshot;
 
-pub const CUT: u64 = 4096;
+pub const CUT: u64 = 2048;
 
 impl Snapshot {
     /// Start of the row containing `p`. Positions past the end, left over from before an

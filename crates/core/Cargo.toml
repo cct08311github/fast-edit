@@ -3,6 +3,7 @@ name = "fastedit-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 encoding_rs = "0.8"

@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force out | Out-Null
 $dir = (Resolve-Path out).Path
-$exe = (Resolve-Path exe/release/fastedit.exe).Path
+$exe = (Resolve-Path exe/fastedit.exe).Path
 $bench = (Resolve-Path exe/fastedit-bench.exe).Path
 choco install notepadplusplus -y --no-progress | Select-Object -Last 3
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -11,6 +11,11 @@ function Shot($name) {
     $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height
     [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)
     $b.Save("$dir/$name.png")
+    # A small copy in the log, so the picture can be checked without a download.
+    $small = New-Object System.Drawing.Bitmap $b, ([int]($s.Width * 0.8)), ([int]($s.Height * 0.8))
+    $m = New-Object System.IO.MemoryStream
+    $small.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+    "picture $name " + [Convert]::ToBase64String($m.ToArray())
 }
 function Opens($path, $what) {
     $p = Start-Process $path "`"$PWD/README.md`"" -PassThru

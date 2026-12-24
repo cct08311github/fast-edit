@@ -261,3 +261,20 @@ fn every_state_can_be_told_apart_in_high_contrast() {
     let at = [Event::Move(6.0, 10.0), Event::Down(6.0, 10.0)];
     all_differ("scrollbar", &[("rest", bar(&[])), ("hover", bar(&at[..1])), ("dragged", bar(&at))]);
 }
+
+#[test]
+fn a_held_row_has_an_edge_that_a_hovered_one_lacks() {
+    use crate::widgets::List;
+    for theme in [LIGHT, DARK] {
+        let edged = |event: Event| {
+            let items = scene::people();
+            let mut list = List::new("");
+            list.set_rect(Rect::new(0.0, 0.0, 200.0, 84.0));
+            list.update(&items);
+            list.select(2, &items);
+            list.event(&event, &items);
+            shapes(theme, |p| list.paint(p, &items)).iter().filter(|s| matches!(s, Shape::Frame { .. })).count()
+        };
+        assert_eq!((edged(Event::Move(40.0, 14.0)), edged(Event::Down(40.0, 14.0))), (0, 1));
+    }
+}

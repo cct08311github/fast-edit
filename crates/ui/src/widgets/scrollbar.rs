@@ -232,4 +232,19 @@ mod tests {
             assert!(!bar(axis, 100.0).needed() && bar(axis, 100.0).thumb().is_none());
         }
     }
+
+    #[test]
+    fn what_is_no_number_changes_nothing() {
+        let mut b = bar(Axis::Vertical, 1000.0);
+        b.scroll_to(100.0);
+        let was = (b.content(), b.view(), b.offset());
+        for n in [f64::NAN, f64::INFINITY] {
+            b.set_range(n, 10.0);
+            b.set_range(10.0, n);
+            b.scroll_to(n);
+            b.event(&Event::Wheel(n as f32));
+            b.event(&Event::Down(n as f32, 1.0));
+        }
+        assert_eq!((b.content(), b.view(), b.offset()), was);
+    }
 }

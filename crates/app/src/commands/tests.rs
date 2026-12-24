@@ -94,7 +94,7 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
         .filter(|m| !m.is_invalid())
         .flat_map(entries)
         .collect();
-    assert_eq!(recent.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["全部開啟", "清空清單", "停用最近開啟清單"]);
+    assert_eq!(recent.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["全部開啟", "清除最近開啟與復原紀錄（含未存檔內容）", "停用最近開啟清單"]);
     for (id, text) in got.iter().flat_map(|m| &m.1).chain(&recent).filter(|e| !e.1.is_empty() && e.1 != RECENT_MENU) {
         let c = by_id(*id as usize).expect(text);
         assert!(*text == label(c) && c.group != Group::Keys);

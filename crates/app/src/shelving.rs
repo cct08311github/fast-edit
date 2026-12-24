@@ -1,14 +1,16 @@
 //! Closed tabs that can be brought back, and the files opened lately.
-use crate::app::App;
+use crate::app::{App, Ask};
 use crate::files::Stamp;
 use crate::opening::Load;
 use crate::tab::{State, Tab};
+use crate::text::plain;
 use crate::view::UI;
 use crate::watch;
-use fastedit_core::shelf::{Content, Shelf, KEPT_BYTES};
+use fastedit_core::shelf::{fits, Content, Shelf, KEPT_DOC};
 use fastedit_core::tabs::{zone, Mark};
-use fastedit_core::{Document, Enc, Snapshot, Source};
-use std::path::PathBuf;
+use fastedit_core::{watchplan, Document, Enc, Snapshot, Source};
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// What is remembered of a closed tab, besides its content.
 pub struct Gone {
@@ -39,45 +41,73 @@ pub struct Back {
     lost: bool,
 }
 
-/// Remembers the tab about to be closed. Unsaved content is copied from memory; the
-/// disk is not asked for any of it.
-pub fn shelve(closed: &mut Shelf<Gone>, index: usize, t: &Tab) {
-    let snap = t.buf.doc.snapshot();
-    let (path, content) = if t.buf.doc.dirty() {
-        // Nothing to bring back of a document that never had a name or a byte.
-        if t.buf.path.is_none() && snap.is_empty() {
-            return;
+impl Gone {
+    fn back(&self, lost: bool) -> Back {
+        Back { top: self.top, caret: self.caret, anchor: self.anchor, stamp: self.stamp, enc: self.enc, lost }
+    }
+    /// What it was called.
+    fn name(&self) -> String {
+        match self.path.as_deref().and_then(Path::file_name) {
+            Some(n) => plain(&n.to_string_lossy()),
+            None => format!("未命名 {}", self.untitled),
         }
-        let bytes = (snap.len() <= KEPT_BYTES as u64).then(|| snap.read(0, snap.len(), UI)).flatten();
-        (t.buf.path.clone(), bytes.map_or(Content::Lost, Content::Kept))
-    } else {
-        match t.file() {
-            Some(p) => (Some(p.clone()), Content::Disk),
-            None => return,
-        }
-    };
-    let gone = Gone {
-        index,
-        mark: t.mark,
-        path,
-        stamp: t.buf.stamp,
-        enc: snap.enc,
-        crlf: t.buf.crlf,
-        start: t.buf.start,
-        locked: t.buf.locked,
-        untitled: t.buf.untitled,
-        caret: t.view.caret,
-        anchor: t.view.anchor,
-        top: t.view.top,
-    };
-    let has_file = gone.path.is_some();
-    closed.push(gone, content, has_file);
+    }
+}
+
+/// Whether closing the tab gives up something that would have to be kept: unsaved
+/// changes, unless it is a document that never had a name or a byte.
+fn gives_up(t: &Tab) -> bool {
+    t.buf.doc.dirty() && (t.buf.path.is_some() || !t.buf.doc.snapshot().is_empty())
+}
+
+/// Remembers the tabs about to be closed, the last one first, so that bringing them back
+/// one by one finds their places. Unsaved content is copied from memory, only if it will
+/// be kept; the disk is not asked for any of it.
+pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
+    let going = || tabs.iter().enumerate().filter(|(_, t)| gone.contains(&t.id));
+    // The first in the row is remembered last, and so is kept first.
+    let mut keep = fits(going().filter(|(_, t)| gives_up(t)).map(|(_, t)| t.buf.doc.snapshot().len()));
+    for (index, t) in going().rev() {
+        let snap = t.buf.doc.snapshot();
+        let (path, content) = if t.buf.doc.dirty() {
+            if !gives_up(t) {
+                continue;
+            }
+            let bytes = keep.pop().filter(|&k| k).and_then(|_| snap.read(0, snap.len(), UI));
+            (t.buf.path.clone(), bytes.map_or(Content::Lost, Content::Kept))
+        } else {
+            match t.file() {
+                Some(p) => (Some(p.clone()), Content::Disk),
+                None => continue,
+            }
+        };
+        let gone = Gone {
+            index,
+            mark: t.mark,
+            path,
+            stamp: t.buf.stamp,
+            enc: snap.enc,
+            crlf: t.buf.crlf,
+            start: t.buf.start,
+            locked: t.buf.locked,
+            untitled: t.buf.untitled,
+            caret: t.view.caret,
+            anchor: t.view.anchor,
+            top: t.view.top,
+        };
+        closed.push(gone, content);
+    }
 }
 
 impl App {
     /// Brings back the tab closed last, where it was.
     pub fn reopen(&mut self) {
         let Some((g, content)) = self.closed.pop() else { return };
+        if content == Content::Lost && g.path.is_none() {
+            // Said, rather than passed over for one closed earlier.
+            let why = format!("「{}」沒有檔名，關閉時的內容超過保留上限，沒有保留，無法復原。", g.name());
+            return self.ask(self.id(), Ask::Error(why));
+        }
         let holder = g.path.as_ref().and_then(|p| self.holder(&p.to_string_lossy()));
         if let (Some(tab), false) = (holder, matches!(content, Content::Kept(_))) {
             return self.activate(tab);
@@ -106,8 +136,8 @@ impl App {
         match content {
             Content::Kept(bytes) => self.restore(n, g, bytes, holder.is_some()),
             content => {
+                let back = g.back(content == Content::Lost);
                 let Some(path) = g.path else { return };
-                let back = Back { top: g.top, caret: g.caret, anchor: g.anchor, stamp: g.stamp, enc: g.enc, lost: content == Content::Lost };
                 self.load(id, path, false, Load::Back(back));
             }
         }
@@ -132,6 +162,44 @@ impl App {
                 t.buf.message = "已還原未存檔的內容；系統資源不足，暫時無法監看原檔".into();
             }
         }
+    }
+
+    /// Why this tab's content might not come back if given up now, to say so before the
+    /// person decides.
+    pub fn unrecoverable(&self, tab: u64) -> Option<&'static str> {
+        let i = self.at(tab)?;
+        let round = self.round.as_ref().map(|r| &r.plan);
+        // At the end of the program nothing closed is kept, as everyone knows.
+        if !gives_up(&self.tabs[i]) || round.is_some_and(|r| r.is_quit()) {
+            return None;
+        }
+        let len = |t: &Tab| t.buf.doc.snapshot().len();
+        if len(&self.tabs[i]) > KEPT_DOC as u64 {
+            return Some("這份內容超過 16 MB，選「否」之後無法用「復原關閉的頁籤」找回。");
+        }
+        // Those before it that close in the same round are kept in preference to it.
+        let with = self.tabs[..=i].iter().filter(|t| t.id == tab || (gives_up(t) && round.is_some_and(|r| r.covers(t.id))));
+        let room = fits(with.map(len)).pop() == Some(true);
+        (!room).then_some("這次關閉的未存檔內容超過保留上限，選「否」之後這一份可能無法復原。")
+    }
+
+    /// Reading a brought back tab's file failed: what is remembered of it stays, to be
+    /// tried again. A file that is certainly gone is given up, or it would stand in the
+    /// way of all closed before it.
+    pub(crate) fn not_brought_back(&mut self, i: usize, path: &Path, back: Back, e: &io::Error) {
+        if e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable) {
+            return;
+        }
+        let t = &self.tabs[i];
+        let Back { top, caret, anchor, stamp, enc, lost } = back;
+        let gone = Gone { index: i, mark: t.mark, path: Some(path.to_path_buf()), stamp, enc, crlf: true, start: 0, locked: false, untitled: t.buf.untitled, caret, anchor, top };
+        self.closed.push(gone, if lost { Content::Lost } else { Content::Disk });
+    }
+
+    /// Empties the recent list and forgets the closed tabs, with any content kept.
+    pub fn forget(&mut self) {
+        self.recent_files.files.clear();
+        self.closed.clear();
     }
 
     /// The file of a brought back tab has been read.

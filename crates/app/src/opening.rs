@@ -123,6 +123,9 @@ impl App {
         let o = match r {
             Ok(o) => o,
             Err(e) => {
+                if let Load::Back(back) = how {
+                    self.not_brought_back(i, &path, back, &e);
+                }
                 let shown = self.active == i;
                 // A background result never takes the screen from someone who is composing.
                 let composing = self.tab().view.comp.is_some();

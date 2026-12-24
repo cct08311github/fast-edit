@@ -346,3 +346,16 @@ fn a_refused_save_as_says_why_and_what_to_do() {
     assert!(silent.contains("沒有回應") && silent.contains("連線"), "{silent}");
     assert_ne!(cannot, silent);
 }
+
+#[test]
+fn a_batch_close_of_only_pinned_tabs_says_why_nothing_happened() {
+    let (mut a, ids) = five(&[]);
+    a.close(Which::Left);
+    assert!(a.tab().buf.message.is_empty(), "nothing was chosen at all");
+    for &t in &ids {
+        a.toggle_pin(t);
+    }
+    a.close(Which::Others);
+    assert_eq!(a.tabs.len(), 5);
+    assert!(a.tab().buf.message.contains("釘選"), "{}", a.tab().buf.message);
+}

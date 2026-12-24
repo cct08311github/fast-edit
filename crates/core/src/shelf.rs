@@ -3,8 +3,10 @@
 use crate::filelist::same_path;
 use std::path::{Path, PathBuf};
 
-/// Documents whose unsaved content is kept after closing, and the bytes of all of them.
+/// Documents whose unsaved content is kept after closing, the bytes of each at most, and
+/// the bytes of all of them.
 pub const KEPT_DOCS: usize = 10;
+pub const KEPT_DOC: usize = 16 << 20;
 pub const KEPT_BYTES: usize = 64 << 20;
 /// Closed tabs remembered at all.
 pub const CLOSED: usize = 100;
@@ -31,10 +33,28 @@ impl Content {
     }
 }
 
+/// Which documents would keep their content, given the size of each, the one closed last
+/// first: each small enough, until one is more than there is room for; all older than
+/// that would be pushed out. So that nothing is copied only to be thrown away.
+pub fn fits(sizes: impl IntoIterator<Item = u64>) -> Vec<bool> {
+    let (mut docs, mut bytes, mut full) = (0, 0, false);
+    let each = |n: u64| {
+        if n > KEPT_DOC as u64 {
+            return false;
+        }
+        full |= docs == KEPT_DOCS || bytes + n > KEPT_BYTES as u64;
+        if !full {
+            (docs, bytes) = (docs + 1, bytes + n);
+        }
+        !full
+    };
+    sizes.into_iter().map(each).collect()
+}
+
 /// Closed tabs, the last one first out. `T` is what the caller knows about each.
 pub struct Shelf<T> {
-    /// Oldest first; the flag says there is a file to go back to.
-    items: Vec<(T, Content, bool)>,
+    /// Oldest first.
+    items: Vec<(T, Content)>,
 }
 
 impl<T> Default for Shelf<T> {
@@ -47,25 +67,21 @@ impl<T> Shelf<T> {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
-    /// The oldest content goes first when there is too much of it. A tab with neither
-    /// content nor file is not remembered.
-    pub fn push(&mut self, tab: T, content: Content, has_file: bool) {
-        let content = if content.kept().is_some_and(|n| n > KEPT_BYTES) { Content::Lost } else { content };
-        if content == Content::Lost && !has_file {
-            return;
-        }
-        self.items.push((tab, content, has_file));
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+    /// The oldest content goes first when there is too much of it. The tab is remembered
+    /// all the same, so that bringing it back can say what became of it.
+    pub fn push(&mut self, tab: T, content: Content) {
+        let content = if content.kept().is_some_and(|n| n > KEPT_DOC) { Content::Lost } else { content };
+        self.items.push((tab, content));
         loop {
             let kept = self.items.iter().filter_map(|i| i.1.kept());
             if kept.clone().count() <= KEPT_DOCS && kept.sum::<usize>() <= KEPT_BYTES {
                 break;
             }
             let Some(i) = self.items.iter().position(|i| i.1.kept().is_some()) else { break };
-            if self.items[i].2 {
-                self.items[i].1 = Content::Lost;
-            } else {
-                self.items.remove(i);
-            }
+            self.items[i].1 = Content::Lost;
         }
         while self.items.len() > CLOSED {
             let i = self.items.iter().position(|i| i.1.kept().is_none()).unwrap_or(0);
@@ -73,7 +89,7 @@ impl<T> Shelf<T> {
         }
     }
     pub fn pop(&mut self) -> Option<(T, Content)> {
-        self.items.pop().map(|(tab, content, _)| (tab, content))
+        self.items.pop()
     }
 }
 

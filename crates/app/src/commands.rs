@@ -162,7 +162,7 @@ pub const COMMANDS: &[Command] = &[
     command(66, "file.close_unpinned", Group::File, "關閉釘選以外的頁籤", |h| close(h, Which::Unpinned)),
     first(when(|a| !a.closed.is_empty(), command(7, "file.reopen", Group::File, "復原關閉的頁籤", |h| act(h, |a| a.reopen())))),
     when(|a| !a.recent_files.files.is_empty(), command(120, "recent.open_all", Group::Recent, "全部開啟", |h| act(h, |a| a.open_all_recent()))),
-    when(|a| !a.recent_files.files.is_empty(), command(121, "recent.clear", Group::Recent, "清空清單", |h| act(h, |a| a.recent_files.files.clear()))),
+    when(|a| !a.recent_files.files.is_empty() || !a.closed.is_empty(), command(121, "recent.clear", Group::Recent, "清除最近開啟與復原紀錄（含未存檔內容）", |h| act(h, |a| a.forget()))),
     checked(|a| !a.recent_files.on, command(122, "recent.toggle", Group::Recent, "停用最近開啟清單", |h| act(h, |a| a.recent_files.set_on(!a.recent_files.on)))),
     recent(1001, "recent.1", |h| act(h, |a| a.open_recent(0))),
     recent(1002, "recent.2", |h| act(h, |a| a.open_recent(1))),

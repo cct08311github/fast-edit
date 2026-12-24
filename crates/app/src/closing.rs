@@ -27,7 +27,11 @@ impl App {
         let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
         let tabs = &self.tabs;
         let mut gone = chosen(which, &ids, self.active, |t| tabs.iter().any(|x| x.id == t && !x.buf.doc.dirty()));
+        let chosen = gone.len();
         spare_pinned(which, &mut gone, |t| tabs.iter().any(|x| x.id == t && x.mark.pinned));
+        if gone.is_empty() && chosen > 0 {
+            self.tab_mut().buf.message = "這些頁籤都已釘選，沒有關閉任何頁籤".into();
+        }
         self.close_these(gone);
     }
 
@@ -179,13 +183,10 @@ impl App {
         if next != Some(was) && !gone.contains(&was) {
             self.put_away();
         }
-        // From the last one, so that bringing them back one by one finds their places.
-        for (i, t) in self.tabs.iter().enumerate().rev() {
-            if gone.contains(&t.id) {
-                shelving::shelve(&mut self.closed, i, t);
-                if let Some(p) = &t.buf.path {
-                    self.recent_files.add(p);
-                }
+        shelving::shelve(&mut self.closed, &self.tabs, gone);
+        for t in self.tabs.iter().rev().filter(|t| gone.contains(&t.id)) {
+            if let Some(p) = &t.buf.path {
+                self.recent_files.add(p);
             }
         }
         let mut bin = vec![];

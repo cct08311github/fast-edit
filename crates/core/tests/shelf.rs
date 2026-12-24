@@ -1,4 +1,4 @@
-use fastedit_core::shelf::{Content, RecentFiles, Shelf, CLOSED, KEPT_BYTES, KEPT_DOCS, RECENT};
+use fastedit_core::shelf::{fits, Content, RecentFiles, Shelf, CLOSED, KEPT_BYTES, KEPT_DOC, KEPT_DOCS, RECENT};
 use std::path::{Path, PathBuf};
 
 fn drain<T>(mut s: Shelf<T>) -> Vec<(T, Content)> {
@@ -12,51 +12,61 @@ fn kept(n: usize) -> Content {
 fn closed_tabs_come_back_last_first() {
     let mut s = Shelf::default();
     assert!(s.is_empty() && s.pop().is_none());
-    s.push(1, Content::Disk, true);
-    s.push(2, kept(3), false);
+    s.push(1, Content::Disk);
+    s.push(2, kept(3));
     assert_eq!(drain(s), [(2, kept(3)), (1, Content::Disk)]);
+    let mut s = Shelf::default();
+    s.push(1, kept(3));
+    s.clear();
+    assert!(s.is_empty());
 }
 
 #[test]
 fn only_so_many_documents_keep_their_content() {
     let mut s = Shelf::default();
-    s.push(0, Content::Disk, true);
-    // The oldest has a file behind it, the next one does not.
-    s.push(1, kept(1), true);
-    s.push(2, kept(1), false);
-    for i in 3..=KEPT_DOCS + 2 {
-        s.push(i, kept(1), false);
+    s.push(0, Content::Disk);
+    for i in 1..=KEPT_DOCS + 2 {
+        s.push(i, kept(1));
     }
     let all = drain(s);
+    assert_eq!(all.len(), KEPT_DOCS + 3);
     assert_eq!(all.iter().filter(|(_, c)| *c == kept(1)).count(), KEPT_DOCS);
-    assert_eq!(all.iter().rev().take(2).map(|(t, c)| (*t, c)).collect::<Vec<_>>(), [(0, &Content::Disk), (1, &Content::Lost)]);
-    // Without a file there is nothing left of it to remember.
-    assert!(all.iter().all(|(t, _)| *t != 2));
+    // The oldest are still remembered, so that nothing older answers for them.
+    assert_eq!(all.iter().rev().take(3).map(|(t, c)| (*t, c)).collect::<Vec<_>>(), [(0, &Content::Disk), (1, &Content::Lost), (2, &Content::Lost)]);
 }
 
 #[test]
-fn the_bytes_kept_have_a_limit() {
+fn the_bytes_kept_have_a_limit_for_each_and_for_all() {
     let mut s = Shelf::default();
-    s.push(1, kept(KEPT_BYTES / 2), false);
-    s.push(2, kept(KEPT_BYTES / 2), false);
-    s.push(3, kept(1), false);
-    assert_eq!(drain(s).iter().map(|t| t.0).collect::<Vec<_>>(), [3, 2]);
-    // Exactly the limit is kept; more than it is not, and pushes nothing else out.
-    let mut s = Shelf::default();
-    s.push(1, kept(KEPT_BYTES), false);
-    s.push(2, kept(KEPT_BYTES + 1), false);
-    s.push(3, kept(KEPT_BYTES + 1), true);
+    for i in 1..=5 {
+        s.push(i, kept(KEPT_DOC));
+    }
+    assert_eq!(KEPT_BYTES, 4 * KEPT_DOC);
     let all = drain(s);
-    assert_eq!(all.iter().map(|t| t.0).collect::<Vec<_>>(), [3, 1]);
-    assert!(all[0].1 == Content::Lost && all[1].1.eq(&kept(KEPT_BYTES)));
+    assert_eq!(all.iter().map(|t| t.1 == Content::Lost).collect::<Vec<_>>(), [false, false, false, false, true]);
+    // More than one may be is not kept, and pushes nothing else out.
+    let mut s = Shelf::default();
+    s.push(1, kept(KEPT_DOC));
+    s.push(2, kept(KEPT_DOC + 1));
+    let all = drain(s);
+    assert!(all[0] == (2, Content::Lost) && all[1].1 == kept(KEPT_DOC));
+}
+
+#[test]
+fn what_would_be_kept_is_known_before_copying() {
+    let max = KEPT_DOC as u64;
+    assert_eq!(fits([max + 1, 1, max]), [false, true, true]);
+    // Once one does not fit, older ones would be pushed out by it in turn.
+    assert_eq!(fits([max, max, max, max - 1, 2, 1]), [true, true, true, true, false, false]);
+    assert_eq!(fits([0; 12]).iter().filter(|k| **k).count(), KEPT_DOCS);
 }
 
 #[test]
 fn the_number_of_closed_tabs_has_a_limit_which_spares_content() {
     let mut s = Shelf::default();
-    s.push(0, kept(1), false);
+    s.push(0, kept(1));
     for i in 1..=CLOSED {
-        s.push(i, Content::Disk, true);
+        s.push(i, Content::Disk);
     }
     let all = drain(s);
     assert_eq!(all.len(), CLOSED);

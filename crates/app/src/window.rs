@@ -6,6 +6,7 @@ use crate::card::Card;
 use crate::edit::{editing_key, Cmd};
 use crate::files::wide;
 use crate::mouse::{self, point, TIP_TIMER};
+use crate::tab::After;
 use crate::text::plain;
 use crate::view::STATUS_H;
 use fastedit_core::keys::{Chord, Mods};
@@ -190,6 +191,7 @@ fn modals(h: HWND) {
         invalidate(h);
         let _ = unsafe { UpdateWindow(h) };
         let name = with(|a| a.at(tab).map(|i| a.tabs[i].full_name())).flatten();
+        let note = with(|a| a.unrecoverable(tab)).flatten();
         match m.ask {
             Ask::Error(t) => {
                 message(h, &t, MB_ICONERROR);
@@ -200,7 +202,7 @@ fn modals(h: HWND) {
                     answer(|a| a.make_copy(tab));
                 }
             }
-            Ask::Dirty(after) => match message(h, &format!("{}\n\n內容還沒有存檔，要先存檔嗎？", name.unwrap_or_default()), MB_YESNOCANCEL | MB_ICONWARNING) {
+            Ask::Dirty(after) => match message(h, &dirty_question(name, note.filter(|_| matches!(after, After::Close))), MB_YESNOCANCEL | MB_ICONWARNING) {
                 IDYES => {
                     answer(|a| a.save_then(tab, after));
                 }
@@ -250,6 +252,10 @@ fn modals(h: HWND) {
     if with(|a| a.may_quit()) == Some(true) {
         let _ = unsafe { DestroyWindow(h) };
     }
+}
+fn dirty_question(name: Option<String>, note: Option<&str>) -> String {
+    let note = note.map(|n| format!("\n\n{n}")).unwrap_or_default();
+    format!("{}\n\n內容還沒有存檔，要先存檔嗎？{note}", name.unwrap_or_default())
 }
 /// Applies the answer to a question.
 fn answer(f: impl FnOnce(&mut App)) {

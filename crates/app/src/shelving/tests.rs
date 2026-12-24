@@ -1,6 +1,8 @@
 use crate::app::{App, Ask};
 use crate::files::SaveError;
+use crate::opening::Load;
 use crate::tab::{After, State};
+use fastedit_core::shelf::{KEPT_DOC, KEPT_DOCS};
 use fastedit_core::tabs::Which;
 use fastedit_core::EditKind;
 use windows::Win32::Foundation::HWND;
@@ -169,4 +171,108 @@ fn the_recent_list_opens_what_was_shown() {
     a.open_recent(0);
     crate::background::FAIL.set(false);
     assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(e) if e.contains("one.txt"))));
+}
+
+/// A tab with `n` bytes typed into it.
+fn filled(a: &mut App, n: usize) -> u64 {
+    if !a.tab().buf.is_blank() {
+        a.new_tab();
+    }
+    typed(a, &"x".repeat(n));
+    a.id()
+}
+
+#[test]
+fn text_too_large_to_keep_is_said_not_passed_over() {
+    let mut a = app();
+    filled(&mut a, 3);
+    let big = filled(&mut a, KEPT_DOC + 1);
+    a.new_tab();
+    typed(&mut a, "last");
+    assert!(a.unrecoverable(big).unwrap().contains("16 MB"));
+    assert_eq!(a.unrecoverable(a.id()), None);
+    a.activate_at(0);
+    discard(&mut a);
+    a.activate(big);
+    discard(&mut a);
+    let tabs = a.tabs.len();
+    a.reopen();
+    assert_eq!(a.tabs.len(), tabs, "the older one must not take its place");
+    assert!(matches!(a.modals.pop_back().map(|m| m.ask), Some(Ask::Error(t)) if t.contains("未命名 2")));
+    a.reopen();
+    assert_eq!(text(&a), b"xxx");
+}
+
+#[test]
+fn a_tab_that_closing_many_would_push_out_is_told_beforehand() {
+    let mut a = app();
+    let ids: Vec<u64> = (0..KEPT_DOCS + 2).map(|_| filled(&mut a, 1)).collect();
+    a.close(Which::All);
+    let may: Vec<bool> = ids.iter().map(|&t| a.unrecoverable(t).is_some()).collect();
+    assert_eq!(may, (0..ids.len()).map(|i| i >= KEPT_DOCS).collect::<Vec<_>>());
+    a.call_off();
+    a.quit_asked();
+    assert_eq!(a.unrecoverable(ids[KEPT_DOCS]), None);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_again_stays_to_be_tried() {
+    let mut a = app();
+    a.tab_mut().buf.path = Some(r"X:\dir\a.txt".into());
+    a.set_color(2);
+    let tab = a.id();
+    a.close_tab(tab);
+    for _ in 0..2 {
+        crate::background::FAIL.set(true);
+        a.reopen();
+        crate::background::FAIL.set(false);
+        assert!(a.tabs.len() == 1 && !a.closed.is_empty());
+    }
+    // Certainly gone: kept, it would stand in the way of everything closed earlier.
+    let (g, _) = a.closed.pop().unwrap();
+    assert_eq!(g.mark.color, 2);
+    let back = g.back(false);
+    a.open_file(r"X:\dir\a.txt".into());
+    let i = a.at(a.id()).unwrap();
+    a.open_ended(i, Err(std::io::ErrorKind::NotFound.into()), r"X:\dir\a.txt".into(), 0, (0, 0), Load::Back(back));
+    assert!(a.closed.is_empty());
+}
+
+#[test]
+fn a_file_brought_back_gets_its_caret_and_scroll_again() {
+    let dir = std::env::temp_dir().join(format!("fastedit-back-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    let read = || crate::files::open(&file, std::sync::Arc::new(|| {}));
+    let mut a = app();
+    let was = read().unwrap();
+    (a.tab_mut().buf.path, a.tab_mut().buf.stamp) = (Some(file.clone()), Some(was.stamp));
+    a.tab_mut().buf.doc = fastedit_core::Document::new(fastedit_core::Snapshot::from_source(was.source.clone(), was.enc));
+    let v = &mut a.tab_mut().view;
+    (v.top, v.caret, v.anchor) = (4, 9, 5);
+    let tab = a.id();
+    a.close_tab(tab);
+    let (g, content) = a.closed.pop().unwrap();
+    let back = g.back(false);
+    a.closed.push(g, content);
+    a.reopen();
+    let id = a.id();
+    assert_eq!(a.tab().buf.wanted.as_ref(), Some(&file));
+    let i = a.at(id).unwrap();
+    a.open_ended(i, read(), file.clone(), 0, (0, 0), Load::Back(back));
+    let v = &a.tab().view;
+    assert_eq!((a.id(), v.top, v.caret, v.anchor), (id, 4, 9, 5));
+    crate::watch::unwatch(id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clearing_the_lists_forgets_the_content_too() {
+    let mut a = app();
+    filled(&mut a, 3);
+    discard(&mut a);
+    a.recent_files.add(std::path::Path::new(r"X:\one.txt"));
+    a.forget();
+    assert!(a.closed.is_empty() && a.recent_files.files.is_empty());
 }

@@ -745,3 +745,36 @@ mod output {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
     }
 }
+
+mod hostile {
+    use super::common::*;
+    use fastedit_core::table::*;
+    use fastedit_core::Enc;
+
+    #[test]
+    fn damaged_text_does_not_panic() {
+        let alphabet = [0x00, 0x0A, 0x0D, 0x22, 0x27, 0x2C, 0x2D, 0x3D, 0x7C, 0x81, 0x40, 0xA4, 0xD8, 0xDC, 0xE4, 0xFE, 0xFF, 0x30, 0x61];
+        let mut r = Random(99);
+        for round in 0..1500 {
+            let bytes: Vec<u8> = (0..r.below(200)).map(|_| alphabet[r.below(alphabet.len())]).collect();
+            let enc = Enc::ALL[round % 5];
+            let delimiter = [',', '|', '功'][round / 5 % 3];
+            let limits = Limits { chunk: 16 + r.below(16), max_quoted: 1 + r.below(40), ..Limits::default() };
+            let t = build(&bytes, enc, delimiter, round % 2 == 0, limits);
+            let n = t.rows();
+            with_job(|job| {
+                let f = Filter::Cell(0, Test::Contains("a".into()));
+                filter(&t, Rows::Range(0..n), &f, job).unwrap().unwrap();
+                let keys = [SortKey { column: 0, descending: true, as_text: false }];
+                sort(&t, Rows::Range(0..n), &keys, 1 << 20, job).unwrap().unwrap();
+                column_stats(&t, Rows::Range(0..n), &[0, 1], 10, job).unwrap().unwrap();
+                duplicates(&t, Rows::Range(0..n), &[0], 1 << 20, job).unwrap().unwrap();
+                let header = t.header_cells(None).unwrap();
+                let options = Export { cols: None, header: header.as_ref(), delimiter: ';', guard_formulas: true, bom: false };
+                export(&t, Rows::Range(0..n), &options, &mut Vec::new(), job).unwrap().unwrap();
+                let _ = sql_lists(&t, Rows::Range(0..n), 0, "NULL", 3, &mut Vec::new(), job);
+            });
+            detect(&snap(&bytes, enc)).unwrap();
+        }
+    }
+}

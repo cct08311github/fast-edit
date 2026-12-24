@@ -59,13 +59,8 @@ fn light_and_dark() {
 
 #[test]
 fn high_contrast_schemes() {
-    let white = SystemColors {
-        window: 0xFFFFFF,
-        text: 0,
-        highlight: 0x37006E,
-        highlight_text: 0xFFFFFF,
-        gray_text: 0x600000,
-    };
+    let white =
+        SystemColors { window: 0xFFFFFF, text: 0, highlight: 0x37006E, highlight_text: 0xFFFFFF, gray_text: 0x600000 };
     for colors in [scene::CONTRAST, white] {
         check(Theme::high_contrast(colors), 1.0);
     }
@@ -166,8 +161,18 @@ fn every_state_can_be_told_apart_in_high_contrast() {
         };
         let states = [
             ("rest", button(&|_| {})),
-            ("hover", button(&|b| { b.event(&over); })),
-            ("pressed", button(&|b| { b.event(&down); })),
+            (
+                "hover",
+                button(&|b| {
+                    b.event(&over);
+                }),
+            ),
+            (
+                "pressed",
+                button(&|b| {
+                    b.event(&down);
+                }),
+            ),
             ("focus", button(&|b| b.focus = Focus::Keyboard)),
             ("disabled", button(&|b| b.disabled = true)),
         ];
@@ -186,13 +191,26 @@ fn every_state_can_be_told_apart_in_high_contrast() {
     };
     let states = [
         ("rest", row(&|_, _| {})),
-        ("hover", row(&|l, i| { l.event(&over, i); })),
-        ("pressed", row(&|l, i| { l.event(&down, i); })),
+        (
+            "hover",
+            row(&|l, i| {
+                l.event(&over, i);
+            }),
+        ),
+        (
+            "pressed",
+            row(&|l, i| {
+                l.event(&down, i);
+            }),
+        ),
         ("selected", row(&|l, i| l.select(0, i))),
-        ("focused", row(&|l, i| {
-            l.select(0, i);
-            l.focus = Focus::Keyboard;
-        })),
+        (
+            "focused",
+            row(&|l, i| {
+                l.select(0, i);
+                l.focus = Focus::Keyboard;
+            }),
+        ),
         ("disabled", row(&|_, i| i.0[0].2 = false)),
     ];
     all_differ("row", &states);

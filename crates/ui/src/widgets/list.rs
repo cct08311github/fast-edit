@@ -222,9 +222,7 @@ impl List {
         let top = (self.bar.offset() / f64::from(self.row_height)) as usize;
         self.count = items.count();
         self.layout();
-        let kept = was
-            .and_then(|(_, id)| items.position(id))
-            .filter(|&i| i < self.count && items.enabled(i));
+        let kept = was.and_then(|(_, id)| items.position(id)).filter(|&i| i < self.count && items.enabled(i));
         let found = kept.or_else(|| self.nearest(items, was.map_or(top, |s| s.0)));
         self.selected = found.map(|i| (i, items.id(i)));
         if let Some(i) = found.filter(|_| shown) {

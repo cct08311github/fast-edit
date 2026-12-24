@@ -73,11 +73,7 @@ pub fn notes() -> Sample {
 
 pub fn people() -> Sample {
     let person = |id, name: &str, role: &str| entry(id, Icon::Person, name, role, "", "王");
-    Sample(vec![
-        person(1, "王小明", "產品企劃"),
-        person(2, "王雅婷", "介面設計"),
-        person(3, "王志豪", "系統維運"),
-    ])
+    Sample(vec![person(1, "王小明", "產品企劃"), person(2, "王雅婷", "介面設計"), person(3, "王志豪", "系統維運")])
 }
 
 fn label(p: &mut Painter, x: f32, y: f32, w: f32, text: &str) {
@@ -170,7 +166,8 @@ fn messages(p: &mut Painter, y: &mut f32, now: Instant) {
     let mut tip = Tooltip::default();
     tip.over(Some((anchor.rect, "萬用搜尋（Ctrl+Shift+P）")), now - Duration::from_secs(1));
     tip.paint(p, Rect::new(0.0, 0.0, WIDTH, *y + 200.0), now);
-    for (i, (words, action)) in [("已儲存「工作日誌」", None), ("已刪除 3 個項目", Some("復原"))].iter().enumerate() {
+    for (i, (words, action)) in [("已儲存「工作日誌」", None), ("已刪除 3 個項目", Some("復原"))].iter().enumerate()
+    {
         let mut toast = Toast::default();
         toast.show(words, *action, now);
         toast.place(Rect::new(240.0 + i as f32 * 340.0, *y - 24.0, 340.0, 96.0), &Measurer(p));

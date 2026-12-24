@@ -4,10 +4,10 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
-#[cfg(windows)]
-pub mod d2d;
 #[cfg(test)]
 mod contrast_tests;
+#[cfg(windows)]
+pub mod d2d;
 #[cfg(test)]
 mod fake;
 // The gallery sheet, which the contrast test reads, names the crate from outside.

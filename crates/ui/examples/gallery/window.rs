@@ -104,7 +104,6 @@ impl App {
         Rect::new(0.0, 0.0, r.right as f32 / self.scale, r.bottom as f32 / self.scale)
     }
 
-
     fn show(&self, edit: HWND, r: Rect) {
         let px = |v: f32| (v * self.scale).round() as i32;
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -330,11 +329,8 @@ impl App {
             self.closed_by_click = !matches!(event, Event::Down(..));
         }
         // The list is on top: what happens over it goes to nothing below.
-        let list = if self.palette_open {
-            Some(self.palette.rect())
-        } else {
-            self.mention_open.then(|| self.mention.rect())
-        };
+        let list =
+            if self.palette_open { Some(self.palette.rect()) } else { self.mention_open.then(|| self.mention.rect()) };
         if let Some(r) = list {
             self.to_list(&event);
             if matches!(event, Event::Up(..)) && !self.palette_open && !self.mention_open {
@@ -698,9 +694,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 app.retheme();
             });
             // SAFETY: a window of this thread.
-            let _ = unsafe {
-                SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER)
-            };
+            let _ =
+                unsafe { SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER) };
         }
         WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => update(App::retheme),
         WM_DESTROY => {
@@ -752,7 +747,8 @@ pub fn run(theme: Theme) -> Result<()> {
         let renderer = Renderer::new()?;
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         let style = renderer.edit_style(&theme, scale, Font::Body);
-        let buttons = vec![Button::new("重新載入", ButtonKind::Primary), Button::new("保留我的版本", ButtonKind::Normal)];
+        let buttons =
+            vec![Button::new("重新載入", ButtonKind::Primary), Button::new("保留我的版本", ButtonKind::Normal)];
         let card = Card::new(
             CardKind::Warning,
             "檔案在別處被修改",

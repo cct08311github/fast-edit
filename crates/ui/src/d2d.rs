@@ -86,9 +86,11 @@ fn ink_middle(fonts: &IDWriteFontCollection, family: PCWSTR, weight: DWRITE_FONT
     // SAFETY: every pointer is to a local that outlives its call, and the counts are one.
     unsafe {
         fonts.FindFamilyName(family, &mut index, &mut found)?;
-        let font = fonts
-            .GetFontFamily(if found.as_bool() { index } else { 0 })?
-            .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?;
+        let font = fonts.GetFontFamily(if found.as_bool() { index } else { 0 })?.GetFirstMatchingFont(
+            weight,
+            DWRITE_FONT_STRETCH_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+        )?;
         let face = font.CreateFontFace()?;
         let mut font_metrics = DWRITE_FONT_METRICS::default();
         face.GetMetrics(&mut font_metrics);

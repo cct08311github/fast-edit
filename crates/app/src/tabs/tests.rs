@@ -80,3 +80,19 @@ fn a_short_window_shows_fewer_rows_and_keeps_room_for_text() {
     a.lay_strip();
     assert_eq!(a.strip.height(), ROW);
 }
+
+#[test]
+fn a_name_that_cannot_be_laid_out_keeps_its_place_in_the_row() {
+    let mut a = app(3);
+    UNLAID.set(Some("b.txt".into()));
+    for (i, name) in ["a.txt", "b.txt", "c.txt"].into_iter().enumerate() {
+        a.tabs[i].buf.path = Some(name.into());
+    }
+    a.lay_strip();
+    let ids: Vec<u64> = a.strip.items.iter().map(|i| i.id).collect();
+    assert_eq!(ids, a.tabs.iter().map(|t| t.id).collect::<Vec<_>>());
+    assert!(a.strip.items[1].text.is_none() && a.strip.items[2].text.is_some());
+    let (x, y, _) = a.strip.rect_of(ids[2]).expect("in sight");
+    assert_eq!(a.strip.hit(x + 10.0, y + 14.0), Some(Hit::Tab(ids[2])));
+    UNLAID.set(None);
+}

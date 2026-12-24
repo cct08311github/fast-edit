@@ -8,6 +8,7 @@ use crate::tab::{After, State, Tab, Version};
 use crate::text::plain;
 use crate::view::UI;
 use crate::watch;
+use fastedit_core::filelist::same_path;
 use fastedit_core::tabs::ASK_ABOVE;
 use fastedit_core::{Document, Snapshot, SMALL_FILE};
 use std::io;
@@ -44,7 +45,8 @@ impl App {
     pub fn open_file(&mut self, path: PathBuf) {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
-        let has = |t: &&Tab| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to].into_iter().any(|p| p.as_ref() == Some(&path));
+        let name = path.to_string_lossy();
+        let has = |t: &&Tab| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to].into_iter().flatten().any(|p| same_path(&p.to_string_lossy(), &name));
         if let Some(tab) = self.tabs.iter().find(has).map(|t| t.id) {
             self.activate(tab);
             return;

@@ -131,3 +131,12 @@ fn a_result_for_a_closed_tab_is_dropped() {
     a.receive(gone, of, |_, _| ran = true);
     assert!(!ran && a.tabs.len() == 1);
 }
+
+#[test]
+fn another_spelling_of_a_path_goes_to_its_tab_without_asking_the_disk() {
+    let mut a = app();
+    a.open_file(r"C:\dir\a.txt".into());
+    a.open_file(r"C:\dir\b.txt".into());
+    a.open_file(r"c:/DIR/A.TXT".into());
+    assert_eq!((a.tabs.len(), a.active, a.tabs[0].buf.opening), (2, 0, 1));
+}

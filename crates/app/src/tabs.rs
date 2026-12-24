@@ -39,7 +39,8 @@ impl Hit {
 struct Item {
     id: u64,
     place: Place,
-    text: IDWriteTextLayout,
+    /// `None` if the name could not be laid out; the tab keeps its place all the same.
+    text: Option<IDWriteTextLayout>,
 }
 /// The full path of the tab the pointer rests on.
 struct Tip {
@@ -47,6 +48,20 @@ struct Tip {
     room: f32,
     layout: IDWriteTextLayout,
     size: (f32, f32),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for a name DirectWrite cannot lay out.
+    static UNLAID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn lay(gfx: &Gfx, label: &str) -> Option<IDWriteTextLayout> {
+    #[cfg(test)]
+    if UNLAID.with_borrow(|u| u.as_deref() == Some(label)) {
+        return None;
+    }
+    gfx.ui_layout(label)
 }
 
 #[derive(Default)]
@@ -127,14 +142,16 @@ impl Strip {
             let key = (t.name(), folder.map(|f| plain(&f)));
             if !self.cache.contains_key(&key) {
                 let label = tabstrip::label(&key.0, key.1.as_deref(), WIDEST - AROUND, &measure);
-                // DirectWrite lays out any short text; without one there is nothing to show.
-                let Some(layout) = gfx.ui_layout(&label) else { continue };
-                let w = gfx::width(&layout);
-                self.cache.insert(key.clone(), (layout, w));
+                // A failure is not kept, so that the next layout tries again.
+                if let Some(layout) = lay(gfx, &label) {
+                    let w = gfx::width(&layout);
+                    self.cache.insert(key.clone(), (layout, w));
+                }
             }
-            let (layout, w) = &self.cache[&key];
+            // One entry for every tab: drawing and hitting go by position.
+            let (layout, w) = self.cache.get(&key).map_or((None, 0.0), |(l, w)| (Some(l.clone()), *w));
             let wide = (((w + AROUND) / 4.0).ceil() * 4.0).clamp(NARROWEST, WIDEST);
-            texts.push((t.id, layout.clone(), wide));
+            texts.push((t.id, layout, wide));
         }
         let widths: Vec<f32> = texts.iter().map(|t| t.2).collect();
         let places = tabstrip::layout(&widths, width - MORE);
@@ -211,7 +228,9 @@ impl Strip {
                 c.rect(x, y + ROW - 1.0, w, 1.0, rgb(COLOR.border));
             }
             let ink = rgb(if shown { COLOR.tab_ink_shown } else { COLOR.tab_ink });
-            c.clip(x + PAD, y, (w - AROUND).max(0.0), ROW, || c.layout(x + PAD, y, &item.text, ink));
+            if let Some(text) = &item.text {
+                c.clip(x + PAD, y, (w - AROUND).max(0.0), ROW, || c.layout(x + PAD, y, text, ink));
+            }
             let right = x + w - 4.0 - CLOSE;
             let (mx, my) = (right - 2.0 * SLOT + 2.0, y + 10.0);
             if tab.buf.external.is_some() {

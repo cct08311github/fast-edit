@@ -29,6 +29,32 @@ function Opens($path, $what) {
     if (-not $ok) { throw "$what : did not open" }
 }
 Opens $exe 'window'
+# A window with many tabs, for looking at: long names in traditional and simplified
+# Chinese, the same name in different folders, and a read-only file.
+$demo = New-Item -ItemType Directory -Force tabs-demo
+$made = @()
+foreach ($i in 1..10) {
+    $made += "$demo\$('{0:D2}' -f $i)-自造的很長繁體中文檔名用來看頁籤列如何省略中間部分-第$i版.txt"
+    $made += "$demo\$('{0:D2}' -f $i)-自造的很长简体中文文件名用来看页签栏如何省略中间部分-第$i版.log"
+}
+foreach ($folder in 'alpha', 'beta', 'gamma') {
+    New-Item -ItemType Directory -Force "$demo\$folder" | Out-Null
+    foreach ($n in 'app.log', 'notes.txt', 'ＦＵＬＬ全形名稱.csv') { $made += "$demo\$folder\$n" }
+}
+$made += "$demo\short.sql"
+foreach ($f in $made) { Set-Content -Encoding utf8 $f "line one`r`n第二行`r`n" }
+Set-ItemProperty $made[-1] IsReadOnly $true
+$p = Start-Process $exe (($made | ForEach-Object { "`"$_`"" }) -join ' ') -PassThru
+Start-Sleep 6
+$p.Refresh()
+$title = $p.MainWindowTitle
+"tabs : $($made.Count) files, window title '$title'"
+Shot 'tabs'
+if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
+$closed = $p.HasExited
+if (-not $closed) { $p.Kill() }
+if (-not $title.EndsWith(' - FastEdit')) { throw 'tabs : did not open' }
+if (-not $closed) { throw 'tabs : did not close' }
 # Broken libraries beside the program must not be picked up: if one were, it could not start.
 New-Item -ItemType Directory planted | Out-Null
 Copy-Item $exe planted/fastedit.exe

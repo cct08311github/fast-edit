@@ -52,6 +52,8 @@ pub struct Buffer {
     pub start: u64,
     pub crlf: bool,
     pub external: Option<&'static str>,
+    /// The file was marked read-only when opened.
+    pub locked: bool,
     pub message: String,
     pub saving: bool,
     /// The person chose to drop unsaved changes.
@@ -117,6 +119,7 @@ impl Tab {
             start: 0,
             crlf: true,
             external: None,
+            locked: false,
             message: String::new(),
             saving: false,
             abandon: false,
@@ -164,6 +167,7 @@ impl Tab {
         std::thread::spawn(move || drop(old));
         b.start = 0;
         b.external = None;
+        b.locked = false;
         b.message.clear();
         self.view.reset();
     }
@@ -300,6 +304,7 @@ impl App {
                 buf.path = Some(path.clone());
                 buf.stamp = Some(stamp);
                 buf.external = None;
+                buf.locked = false;
                 buf.message = "已存檔".into();
                 watch::watch(tab, buf.token, path, stamp);
                 // Typing during the save leaves changes that are not on disk, which

@@ -24,11 +24,15 @@ mod gfx;
 #[cfg(all(windows, feature = "bench"))]
 mod modules;
 #[cfg(windows)]
+mod mouse;
+#[cfg(windows)]
 mod opening;
 #[cfg(windows)]
 mod switching;
 #[cfg(windows)]
 mod tab;
+#[cfg(windows)]
+mod tabs;
 #[cfg(windows)]
 mod text;
 #[cfg(windows)]

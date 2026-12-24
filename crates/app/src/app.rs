@@ -5,6 +5,7 @@ use crate::card;
 use crate::closing::Round;
 use crate::edit::Cmd;
 use crate::gfx::Gfx;
+use crate::tabs::Strip;
 use crate::tab::{After, Tab, Version};
 use crate::view::{Pane, FIND_H};
 use crate::window::post;
@@ -63,6 +64,7 @@ pub struct App {
     pub tabs: Vec<Tab>,
     /// The tab on screen, which commands act on.
     pub active: usize,
+    pub strip: Strip,
     /// For Ctrl+Tab.
     pub recent: Recent,
     /// Tabs being closed, or the program being left.
@@ -95,6 +97,7 @@ impl App {
             size: (1, 1),
             tabs: vec![tab],
             active: 0,
+            strip: Strip::default(),
             recent,
             round: None,
             selecting: None,
@@ -147,9 +150,23 @@ impl App {
             f(self, i);
         }
     }
+    /// Height of what lies above the text: the tabs, and the find bar when open.
+    pub fn head(&self) -> f32 {
+        self.strip.height() + if self.find_open.is_some() { FIND_H } else { 0.0 }
+    }
+    /// Brings the row of tabs up to date; cheap when nothing in it has changed.
+    pub fn lay_strip(&mut self) {
+        // Minimised: nothing to lay out, and the rows are kept for coming back.
+        if self.size.0 == 0 && self.hwnd != Default::default() {
+            return;
+        }
+        let width = self.size.0 as f32 * 96.0 / self.dpi;
+        self.strip.update(&self.tabs, self.active, width, &self.gfx);
+        self.strip.update_tip(&self.tabs, &self.gfx);
+    }
     /// The view of tab `i`, ready to work.
     pub fn pane(&mut self, i: usize) -> Pane<'_> {
-        let head = if self.find_open.is_some() { FIND_H } else { 0.0 };
+        let head = self.head();
         let Tab { id, buf, view } = &mut self.tabs[i];
         let (gfx, blink, modals) = (&self.gfx, &mut self.blink, &mut self.modals);
         Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head, blink, modals }

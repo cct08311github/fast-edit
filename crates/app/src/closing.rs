@@ -28,7 +28,6 @@ impl App {
         self.close_these(gone);
     }
 
-    #[cfg(test)]
     pub fn close_tab(&mut self, tab: u64) {
         self.close_these(vec![tab]);
     }

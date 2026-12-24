@@ -12,6 +12,8 @@ pub mod rows;
 pub mod search;
 pub mod source;
 pub mod tabs;
+pub mod tabstrip;
+pub mod theme;
 pub mod tree;
 pub mod watchplan;
 

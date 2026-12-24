@@ -4,6 +4,7 @@
 use crate::gfx::{self, rgb};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+use fastedit_core::theme::LIGHT as COLOR;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -206,10 +207,10 @@ fn warm_up(t: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, font_size: f
         };
         let rows = [layout(w!("Consolas"), font_size)?, layout(w!("Microsoft JhengHei UI"), 12.0)?];
         off.BeginDraw();
-        off.Clear(Some(&rgb(0xFFFFFF)));
-        brush.SetColor(&rgb(0xB6D7FF));
+        off.Clear(Some(&rgb(COLOR.page)));
+        brush.SetColor(&rgb(COLOR.selection));
         off.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: 200.0, bottom: 20.0 }, brush);
-        brush.SetColor(&rgb(0x1F2328));
+        brush.SetColor(&rgb(COLOR.ink));
         for (i, row) in rows.iter().enumerate() {
             let at = Vector2 { X: 4.0, Y: i as f32 * font_size * 2.0 };
             off.DrawTextLayout(at, row, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);

@@ -196,7 +196,7 @@ pub fn invoke(h: HWND, c: &Command) {
     }
 }
 
-fn label(c: &Command) -> String {
+pub fn label(c: &Command) -> String {
     match c.shown.or_else(|| keys::shown(c.name)) {
         Some(k) if !k.is_empty() => format!("{}\t{k}", c.text),
         _ => c.text.into(),

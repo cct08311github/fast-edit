@@ -13,6 +13,9 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows_numerics::Vector2;
 
+/// Height of a line of interface text, which layouts centre it in.
+const UI_LINE: f32 = 28.0;
+
 pub struct Gfx {
     d2d: ID2D1Factory,
     shaper: Rc<Shaper>,
@@ -64,6 +67,26 @@ impl Gfx {
 
     pub fn layout(&self, text: &[u16]) -> Result<IDWriteTextLayout> {
         self.shaper.layout(text)
+    }
+
+    /// One line of interface text, as high as a tab.
+    pub fn ui_layout(&self, s: &str) -> Option<IDWriteTextLayout> {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        unsafe { self.shaper.dw.CreateTextLayout(&t, &self.ui, 1.0e6, UI_LINE) }.ok()
+    }
+
+    /// Interface text wrapped to `width`, with the size it takes.
+    pub fn wrapped(&self, s: &str, width: f32) -> Option<(IDWriteTextLayout, (f32, f32))> {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let l = self.shaper.dw.CreateTextLayout(&t, &self.ui, width, 1.0e4).ok()?;
+            // Paths have few places to break at.
+            l.SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER).ok()?;
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m).ok()?;
+            Some((l, (m.widthIncludingTrailingWhitespace, m.height)))
+        }
     }
 
     /// `None` if DirectWrite cannot lay out a row that stays whole.
@@ -432,6 +455,20 @@ impl Canvas<'_> {
         unsafe {
             self.brush.SetColor(&c);
             self.rt.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.brush);
+        }
+    }
+    pub fn stroke(&self, from: (f32, f32), to: (f32, f32), c: D2D1_COLOR_F, width: f32) {
+        let at = |p: (f32, f32)| Vector2 { X: p.0, Y: p.1 };
+        unsafe {
+            self.brush.SetColor(&c);
+            self.rt.DrawLine(at(from), at(to), self.brush, width, None);
+        }
+    }
+    pub fn dot(&self, x: f32, y: f32, radius: f32, c: D2D1_COLOR_F) {
+        let e = D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: radius, radiusY: radius };
+        unsafe {
+            self.brush.SetColor(&c);
+            self.rt.FillEllipse(&e, self.brush);
         }
     }
     pub fn layout(&self, x: f32, y: f32, l: &IDWriteTextLayout, c: D2D1_COLOR_F) {

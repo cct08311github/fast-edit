@@ -4,7 +4,9 @@ use crate::commands;
 use crate::card::Card;
 use crate::edit::{editing_key, Cmd};
 use crate::files::wide;
+use crate::mouse::{self, point, TIP_TIMER};
 use crate::text::plain;
+use crate::view::STATUS_H;
 use fastedit_core::keys::{Chord, Mods};
 use fastedit_core::EditKind;
 use std::cell::{Cell, RefCell};
@@ -22,6 +24,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::Dialogs::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -35,6 +38,8 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static FIND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// The height of the tabs when the find box was last placed.
+    static FIND_BELOW: Cell<i32> = const { Cell::new(0) };
     static HIGH: Cell<u16> = const { Cell::new(0) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     /// The latest keyboard, mouse or wheel message.
@@ -91,7 +96,7 @@ fn jobs() {
         with(job);
     }
 }
-fn invalidate(h: HWND) {
+pub fn invalidate(h: HWND) {
     let _ = unsafe { InvalidateRect(Some(h), None, false) };
 }
 pub fn act(h: HWND, f: impl FnOnce(&mut App)) {
@@ -320,9 +325,12 @@ pub fn show_find(h: HWND, goto: Option<bool>) {
         }
     }
 }
+/// The find box lies below the tabs, however many rows they take.
 fn place_find(h: HWND) {
+    let below = with(|a| a.strip.height() as i32).unwrap_or(0);
     let s = |v: i32| v * unsafe { GetDpiForWindow(h) } as i32 / 96;
-    let _ = unsafe { MoveWindow(FIND.get(), s(8), s(7), s(310), s(24), true) };
+    FIND_BELOW.set(below);
+    let _ = unsafe { MoveWindow(FIND.get(), s(8), s(below + 7), s(310), s(24), true) };
 }
 pub fn find(h: HWND, back: bool) {
     let t = find_text();
@@ -432,6 +440,9 @@ fn paint(h: HWND) {
     let mut ps = PAINTSTRUCT::default();
     unsafe { BeginPaint(h, &mut ps) };
     let r = with(|a| (a.paint(), a.tab().title(), a.tab().view.scroll));
+    if with(|a| a.find_open.is_some() && a.strip.height() as i32 != FIND_BELOW.get()) == Some(true) {
+        place_find(h);
+    }
     let _ = unsafe { EndPaint(h, &ps) };
     let Some((caret, title, (pos, page, range))) = r else { return };
     thread_local! {
@@ -465,10 +476,6 @@ fn paint(h: HWND) {
 }
 const SCROLL: i32 = 1_000_000;
 
-fn point(l: LPARAM) -> (i32, i32) {
-    (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
-}
-
 fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
     let shift = || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     match m {
@@ -491,6 +498,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             with(|a| {
                 a.size = (x, y);
                 a.gfx.resize(x, y);
+                a.lay_strip();
             })?;
             invalidate(h);
         }
@@ -503,6 +511,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             invalidate(h);
         }
         WM_TIMER if w.0 == CARD_TIMER => card(h),
+        WM_TIMER if w.0 == TIP_TIMER => mouse::tip_due(h),
         WM_TIMER => {
             jobs();
             with(|a| {
@@ -541,6 +550,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             return None;
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            mouse::hide_tip(h);
             let vk = VIRTUAL_KEY(w.0 as u16);
             // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.
             if !key(h, vk) || (m == WM_SYSKEYDOWN && vk == VK_BACK) {
@@ -574,6 +584,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 }
             }
         }
+        WM_MOUSEWHEEL if mouse::wheel(h, w.0 & 0xFFFF, (w.0 >> 16) as i16, l) => {}
         WM_MOUSEWHEEL => {
             let d = (w.0 >> 16) as i16;
             if w.0 & 8 != 0 {
@@ -604,12 +615,17 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 act(h, |a| a.push(c));
             }
         }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if mouse::down(h, l, m == WM_LBUTTONDBLCLK) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             finish_composition(h);
             let (x, y) = point(l);
             unsafe {
                 let _ = SetFocus(Some(h));
                 SetCapture(h);
+            }
+            // The find bar lies over no text.
+            if with(|a| (y as f32 * 96.0 / a.dpi) < a.head()) == Some(true) {
+                return Some(0);
             }
             act(h, |a| {
                 a.selecting = Some(a.id());
@@ -618,13 +634,15 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 }
             });
         }
-        WM_MOUSEMOVE if w.0 & 1 != 0 && unsafe { GetCapture() } == h => {
+        WM_MOUSEMOVE => {
+            // A tab may have been switched by key while the button is held.
+            let selecting = w.0 & 1 != 0 && unsafe { GetCapture() } == h && with(|a| a.selecting == Some(a.id())) == Some(true);
+            if !selecting {
+                mouse::moved(h, l);
+                return Some(0);
+            }
             let (x, y) = point(l);
             act(h, |a| {
-                // The tab may have been switched by key while the button is held.
-                if a.selecting != Some(a.id()) {
-                    return;
-                }
                 let d = a.here().beyond(y);
                 if d != 0 {
                     a.push(Cmd::Scroll(d));
@@ -634,12 +652,29 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 }
             });
         }
+        WM_MOUSELEAVE => mouse::left(h),
+        WM_MBUTTONDOWN => mouse::middle_down(h, l),
+        WM_MBUTTONUP => mouse::middle_up(h, l),
+        WM_CONTEXTMENU if mouse::context_menu(h, l) => {}
         WM_LBUTTONUP => {
             with(|a| a.selecting = None);
+            // Before the click acts: it may ask something.
             let _ = unsafe { ReleaseCapture() };
+            mouse::up(h, l);
         }
         WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && w.0 == h.0 as usize => {
-            unsafe { SetCursor(LoadCursorW(None, IDC_IBEAM).ok()) };
+            // The text beam over the text only.
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(h, &mut p);
+            }
+            let text = with(|a| {
+                let y = p.y as f32 * 96.0 / a.dpi;
+                y >= a.head() && y < a.size.1 as f32 * 96.0 / a.dpi - STATUS_H
+            });
+            let shape = if text == Some(false) { IDC_ARROW } else { IDC_IBEAM };
+            unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
             return Some(1);
         }
         WM_IME_SETCONTEXT => {
@@ -739,7 +774,7 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let r = handle(h, m, w, l).map_or_else(|| unsafe { DefWindowProcW(h, m, w, l) }, LRESULT);
     DEPTH.set(DEPTH.get() - 1);
     // Menus and window dragging run their own loop inside one message; they are not stalls.
-    if outer && !matches!(m, WM_SYSCOMMAND | WM_NCLBUTTONDOWN | WM_COMMAND) {
+    if outer && !matches!(m, WM_SYSCOMMAND | WM_NCLBUTTONDOWN | WM_COMMAND | WM_CONTEXTMENU) {
         let ms = t.elapsed().as_secs_f32() * 1e3;
         with(|a| {
             if ms > a.stats.stall {

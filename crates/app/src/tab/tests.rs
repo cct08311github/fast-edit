@@ -100,7 +100,7 @@ fn typing_while_opening_asks_in_that_tab() {
     let (mut a, first, other) = two();
     let path = PathBuf::from("late.txt");
     let source = Source::from_bytes(b"from disk".to_vec(), Enc::Utf8);
-    let o = Opened { path: path.clone(), stamp: STAMP, source, enc: Enc::Utf8, guess: false };
+    let o = Opened { path: path.clone(), stamp: STAMP, source, enc: Enc::Utf8, guess: false, readonly: false };
     // Revision 0 is what was there when the file was asked for.
     a.open_ended(0, Ok(o), path, 0, (0, 0), Load::Here);
     let m = asked(&mut a);

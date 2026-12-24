@@ -1,0 +1,142 @@
+//! Where the tabs go and what is written on them. Widths come from the caller, who knows
+//! the font.
+
+/// Rows shown at once; further ones are scrolled to.
+pub const MAX_ROWS: usize = 5;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Place {
+    pub row: usize,
+    pub x: f32,
+    pub width: f32,
+}
+
+/// Fills rows from left to right. A tab wider than a whole row is narrowed to it.
+pub fn layout(widths: &[f32], available: f32) -> Vec<Place> {
+    let available = available.max(1.0);
+    let (mut row, mut x) = (0, 0.0);
+    widths
+        .iter()
+        .map(|&w| {
+            let width = w.min(available);
+            if x > 0.0 && x + width > available {
+                (row, x) = (row + 1, 0.0);
+            }
+            let place = Place { row, x, width };
+            x += width;
+            place
+        })
+        .collect()
+}
+
+pub fn rows(places: &[Place]) -> usize {
+    places.last().map_or(0, |p| p.row + 1)
+}
+/// The first row shown, kept within what there is.
+pub fn clamp_scroll(first: usize, rows: usize) -> usize {
+    first.min(rows.saturating_sub(MAX_ROWS))
+}
+/// The first row to show so that `row` can be seen, moving as little as possible.
+pub fn reveal(first: usize, row: usize, rows: usize) -> usize {
+    let first = first.min(row).max((row + 1).saturating_sub(MAX_ROWS));
+    clamp_scroll(first, rows)
+}
+
+/// Whether a character belongs to the one before it, so that no cut may part them.
+fn joins(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0900..=0x0903 | 0x093A..=0x094F |
+        0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200C | 0x200D | 0x20D0..=0x20FF |
+        0x302A..=0x302F | 0x3099 | 0x309A | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+}
+/// What a person sees as single characters. Covers accents, variation selectors and the
+/// joined forms of emoji and flags.
+pub fn clusters(s: &str) -> Vec<&str> {
+    let flag = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let mut starts = vec![];
+    let (mut before, mut flags) = (None::<char>, 0);
+    for (i, c) in s.char_indices() {
+        let held = before.is_some_and(|p| joins(c) || p == '\u{200D}' || (flag(c) && flags % 2 == 1));
+        if !held {
+            starts.push(i);
+        }
+        flags = if flag(c) { flags + 1 } else { 0 };
+        before = Some(c);
+    }
+    starts.iter().enumerate().map(|(k, &i)| &s[i..*starts.get(k + 1).unwrap_or(&s.len())]).collect()
+}
+
+/// `name` if it fits, else its start and end around an ellipsis: files are told apart at
+/// both, by what they are and by their date or number and type.
+pub fn elide(name: &str, max: f32, measure: &impl Fn(&str) -> f32) -> String {
+    if measure(name) <= max {
+        return name.to_string();
+    }
+    let all = clusters(name);
+    let cut = |keep: usize| {
+        let (head, tail) = (keep / 2, keep - keep / 2);
+        format!("{}…{}", all[..head].concat(), all[all.len() - tail..].concat())
+    };
+    // The most that fits, found by halving.
+    let (mut fits, mut too_many) = (0, all.len());
+    while fits + 1 < too_many {
+        let middle = (fits + too_many) / 2;
+        if measure(&cut(middle)) <= max {
+            fits = middle;
+        } else {
+            too_many = middle;
+        }
+    }
+    cut(fits)
+}
+
+/// What stands between a name and the folder that tells it apart.
+const BETWEEN: &str = " · ";
+
+/// A tab's text: the name, then the folder if the name alone is not enough. The folder
+/// gets at most two fifths of the room unless the name leaves more.
+pub fn label(name: &str, folder: Option<&str>, max: f32, measure: &impl Fn(&str) -> f32) -> String {
+    let Some(folder) = folder else { return elide(name, max, measure) };
+    let spare = max - measure(name) - measure(BETWEEN);
+    let folder = elide(folder, spare.max(max * 0.4), measure);
+    let rest = max - measure(&folder) - measure(BETWEEN);
+    format!("{}{BETWEEN}{folder}", elide(name, rest, measure))
+}
+
+/// For each file that shares its name with another, the nearest part of its folder that
+/// tells it from those. Paths are Windows ones; `None` is an unnamed document.
+pub fn folders(paths: &[Option<&str>]) -> Vec<Option<String>> {
+    let split: Vec<Vec<&str>> = paths.iter().map(|p| p.map_or(vec![], |p| p.split(['\\', '/']).filter(|s| !s.is_empty()).collect())).collect();
+    let mut by_name: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    for (i, parts) in split.iter().enumerate() {
+        if let Some(name) = parts.last() {
+            by_name.entry(name.to_lowercase()).or_default().push(i);
+        }
+    }
+    let mut found = vec![None; paths.len()];
+    for same in by_name.values().filter(|v| v.len() > 1) {
+        let folder = |i: usize| &split[i][..split[i].len() - 1];
+        let tail = |i: usize, depth: usize| {
+            let f = folder(i);
+            f[f.len().saturating_sub(depth)..].join("\\")
+        };
+        let deepest = same.iter().map(|&i| folder(i).len()).max().unwrap_or(0);
+        // How many have each ending, one depth at a time, until each is alone.
+        let mut left = same.clone();
+        for depth in 1..=deepest {
+            let mut count: std::collections::HashMap<String, usize> = Default::default();
+            for &i in same {
+                *count.entry(tail(i, depth).to_lowercase()).or_default() += 1;
+            }
+            left.retain(|&i| {
+                let text = tail(i, depth);
+                let alone = count[&text.to_lowercase()] == 1;
+                if alone || depth == deepest {
+                    found[i] = Some(text).filter(|t| !t.is_empty());
+                }
+                !alone
+            });
+        }
+    }
+    found
+}

@@ -1,0 +1,139 @@
+use fastedit_core::tabstrip::*;
+use fastedit_core::theme::{contrast, LIGHT};
+
+#[test]
+fn tabs_fill_rows_without_overlapping() {
+    for n in 0..=200 {
+        let widths: Vec<f32> = (0..n).map(|i| 64.0 + (i * 37 % 180) as f32).collect();
+        for available in [1.0, 50.0, 64.0, 300.0, 1000.0, 5000.0] {
+            let places = layout(&widths, available);
+            assert_eq!(places.len(), n);
+            assert_eq!(rows(&places) == 0, n == 0);
+            for (i, p) in places.iter().enumerate() {
+                assert!(p.width > 0.0 && p.x >= 0.0 && p.x + p.width <= available, "{n} {available} {p:?}");
+                assert_eq!(p.width, widths[i].min(available));
+                if i > 0 {
+                    let q = places[i - 1];
+                    let same_row = p.row == q.row && p.x == q.x + q.width;
+                    // A new row only when the tab would not have fitted.
+                    let next_row = p.row == q.row + 1 && p.x == 0.0 && q.x + q.width + p.width > available;
+                    assert!(same_row || next_row, "{q:?} {p:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_shown_tab_is_scrolled_into_view() {
+    assert_eq!(MAX_ROWS, 5);
+    // All rows fit: never scrolled.
+    assert_eq!((reveal(0, 4, 5), clamp_scroll(3, 4)), (0, 0));
+    assert_eq!((reveal(0, 7, 20), reveal(10, 2, 20), reveal(5, 7, 20)), (3, 2, 5));
+    assert_eq!((reveal(0, 19, 20), clamp_scroll(99, 20)), (15, 15));
+}
+
+/// Wide for Chinese and full-width forms, narrow for the rest, nothing for accents.
+fn measure(s: &str) -> f32 {
+    s.chars()
+        .map(|c| match c as u32 {
+            0x0300..=0x036F | 0x200D | 0xFE0F => 0.0,
+            0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000.. => 12.0,
+            _ => 7.0,
+        })
+        .sum()
+}
+
+#[test]
+fn a_long_name_keeps_its_start_and_end() {
+    assert_eq!(elide("a.txt", 100.0, &measure), "a.txt");
+    for name in [
+        "quarterly-report-of-everything-that-happened-2026-12-24.log",
+        "這是一個很長很長的繁體中文檔案名稱紀錄第十二版.txt",
+        "这是一个很长很长的简体中文文件名称记录第十二版.txt",
+        "ＦＵＬＬＷＩＤＴＨ　全形字元混合半形ａｂｃ.csv",
+        "𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋𠀋.txt",
+    ] {
+        for max in [0.0, 12.0, 30.0, 80.0, 150.0, 220.0] {
+            let got = elide(name, max, &measure);
+            assert!(got == "…" || measure(&got) <= max, "{name} {max}: {got}");
+            let (head, tail) = got.split_once('…').unwrap_or((&got, ""));
+            assert!(name.starts_with(head) && name.ends_with(tail), "{got}");
+            if max >= 150.0 && got != name {
+                assert!(head.chars().count() >= 3 && tail.ends_with(&name[name.len() - 4..]), "{got}");
+                // Nothing more would have fitted.
+                assert!(measure(&got) > max - 24.0, "{got}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_never_parts_what_is_one_character() {
+    let family = "👨\u{200D}👩\u{200D}👧";
+    let accented = "e\u{301}";
+    let flag = "🇹🇼";
+    let kana = "か\u{3099}";
+    let variant = "葛\u{E0100}";
+    let thumb = "👍\u{1F3FD}";
+    let parts = [family, accented, flag, kana, variant, thumb];
+    let name = parts.concat().repeat(5);
+    assert_eq!(clusters(&name), parts.repeat(5));
+    for max in 0..400 {
+        let got = elide(&name, max as f32, &measure);
+        for side in got.split('…') {
+            assert!(clusters(side).iter().all(|c| parts.contains(c)), "{max}: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn the_same_name_gets_the_folder_that_tells_it_apart() {
+    let paths = [
+        Some(r"X:\one\logs\app.log"),
+        Some(r"X:\two\logs\app.log"),
+        Some(r"X:\two\other\APP.log"),
+        Some(r"X:\one\readme.txt"),
+        None,
+        Some(r"app.log"),
+    ];
+    let got = folders(&paths);
+    let got: Vec<Option<&str>> = got.iter().map(Option::as_deref).collect();
+    assert_eq!(got, [Some(r"one\logs"), Some(r"two\logs"), Some("other"), None, None, None]);
+    // The very same path twice still gets something.
+    let twice = folders(&[Some(r"X:\a\f"), Some(r"X:\a\f")]);
+    assert_eq!(twice, [Some(r"X:\a".to_string()), Some(r"X:\a".to_string())]);
+}
+
+#[test]
+fn the_folder_does_not_push_the_name_away() {
+    let name = "an-extremely-long-name-of-a-log-file-2026.log";
+    let folder = "an-equally-long-folder-name-somewhere";
+    let got = label(name, Some(folder), 220.0, &measure);
+    assert!(measure(&got) <= 220.0, "{got}");
+    let (n, f) = got.split_once(" · ").unwrap();
+    assert!(n.ends_with(".log") && n.starts_with("an-") && f.contains('…'), "{got}");
+    assert_eq!(label("a.log", Some("one"), 220.0, &measure), "a.log · one");
+}
+
+#[test]
+fn colours_keep_their_contrast() {
+    assert!((contrast(0x000000, 0xFFFFFF) - 21.0).abs() < 0.01 && contrast(0x777777, 0x777777) == 1.0);
+    let t = &LIGHT;
+    let tabs = [t.tab, t.tab_hover, t.tab_pressed];
+    let mut text = vec![
+        (t.ink, t.page), (t.ink, t.selection), (t.ink, t.bar), (t.faint, t.page), (t.faint, t.gutter),
+        (t.tab_ink_shown, t.tab_shown), (t.tip_ink, t.tip),
+    ];
+    text.extend(tabs.map(|bg| (t.tab_ink, bg)));
+    for (fg, bg) in text {
+        assert!(contrast(fg, bg) >= 4.5, "text {fg:06X} on {bg:06X}: {:.2}", contrast(fg, bg));
+    }
+    let mut marks = vec![(t.accent, t.tab_shown), (t.accent_idle, t.tab_shown), (t.mark, t.close_hover), (t.mark, t.close_pressed)];
+    for bg in [t.tab, t.tab_hover, t.tab_pressed, t.tab_shown] {
+        marks.extend([(t.unsaved, bg), (t.alert, bg), (t.mark, bg)]);
+    }
+    for (fg, bg) in marks {
+        assert!(contrast(fg, bg) >= 3.0, "mark {fg:06X} on {bg:06X}: {:.2}", contrast(fg, bg));
+    }
+}

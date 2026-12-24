@@ -1,0 +1,259 @@
+//! The row of tabs. Text is measured and laid out only when a name, the set of tabs or
+//! the width changes, never for typing; marks and states are read while drawing.
+use crate::gfx::{self, rgb, Canvas, Gfx};
+use crate::tab::{State, Tab};
+use crate::text::plain;
+use fastedit_core::tabstrip::{self, Place, MAX_ROWS};
+use fastedit_core::theme::LIGHT as COLOR;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
+
+pub const ROW: f32 = 28.0;
+const PAD: f32 = 8.0;
+/// Room for the unsaved dot, and before it for the lock or warning.
+const SLOT: f32 = 12.0;
+const CLOSE: f32 = 20.0;
+/// Everything in a tab that is not the name.
+const AROUND: f32 = PAD + 4.0 + 2.0 * SLOT + CLOSE + 4.0;
+const NARROWEST: f32 = 64.0;
+const WIDEST: f32 = 240.0;
+/// Kept free at the right for the mark that says there are more rows.
+const MORE: f32 = 8.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Tab(u64),
+    Close(u64),
+    Blank,
+}
+impl Hit {
+    pub fn tab(self) -> Option<u64> {
+        match self {
+            Hit::Tab(t) | Hit::Close(t) => Some(t),
+            Hit::Blank => None,
+        }
+    }
+}
+
+struct Item {
+    id: u64,
+    place: Place,
+    text: IDWriteTextLayout,
+}
+/// The full path of the tab the pointer rests on.
+struct Tip {
+    text: String,
+    room: f32,
+    layout: IDWriteTextLayout,
+    size: (f32, f32),
+}
+
+#[derive(Default)]
+pub struct Strip {
+    /// In the order of the tabs.
+    items: Vec<Item>,
+    width: f32,
+    /// What the items were laid out from.
+    names: Vec<(u64, Option<PathBuf>, u32)>,
+    /// Laid out labels by name and folder.
+    cache: HashMap<(String, Option<String>), (IDWriteTextLayout, f32)>,
+    first: usize,
+    /// Counts layouts, and with it the tab last scrolled to.
+    version: u64,
+    revealed: (u64, u64),
+    pub hover: Option<Hit>,
+    pub pressed: Option<Hit>,
+    /// The tab the middle button went down on.
+    pub middle: Option<u64>,
+    pub tip_for: Option<u64>,
+    tip: Option<Tip>,
+    /// What is left of a part step of the wheel.
+    pub wheel: i32,
+    #[cfg(feature = "bench")]
+    pub layouts_made: u64,
+}
+
+impl Strip {
+    /// In DIPs. One row before the first layout.
+    pub fn height(&self) -> f32 {
+        self.rows().clamp(1, MAX_ROWS) as f32 * ROW
+    }
+    fn rows(&self) -> usize {
+        self.items.last().map_or(0, |i| i.place.row + 1)
+    }
+
+    /// Lays out again if anything that decides places has changed, and keeps the tab on
+    /// screen in sight when it or the layout changes. Scrolling by wheel is left alone.
+    pub fn update(&mut self, tabs: &[Tab], active: usize, width: f32, gfx: &Gfx) {
+        let same = self.width == width
+            && self.names.len() == tabs.len()
+            && self.names.iter().zip(tabs).all(|(n, t)| n.0 == t.id && n.1.as_ref() == t.file() && n.2 == t.buf.untitled);
+        if !same {
+            self.relayout(tabs, width, gfx);
+        }
+        let shown = (tabs[active].id, self.version);
+        if self.revealed != shown {
+            self.revealed = shown;
+            if let Some(i) = self.items.get(active) {
+                self.first = tabstrip::reveal(self.first, i.place.row, self.rows());
+            }
+        }
+    }
+
+    fn relayout(&mut self, tabs: &[Tab], width: f32, gfx: &Gfx) {
+        self.width = width;
+        self.version += 1;
+        self.names = tabs.iter().map(|t| (t.id, t.file().cloned(), t.buf.untitled)).collect();
+        #[cfg(feature = "bench")]
+        {
+            self.layouts_made += 1;
+        }
+        let paths: Vec<Option<String>> = tabs.iter().map(|t| t.file().map(|p| p.to_string_lossy().into_owned())).collect();
+        let folders = tabstrip::folders(&paths.iter().map(Option::as_deref).collect::<Vec<_>>());
+        if self.cache.len() > 2 * tabs.len() + 64 {
+            self.cache.clear();
+        }
+        let measure = |s: &str| gfx.ui_layout(s).map_or(8.0 * s.len() as f32, |l| gfx::width(&l));
+        let mut texts = vec![];
+        for (t, folder) in tabs.iter().zip(folders) {
+            let key = (t.name(), folder.map(|f| plain(&f)));
+            if !self.cache.contains_key(&key) {
+                let label = tabstrip::label(&key.0, key.1.as_deref(), WIDEST - AROUND, &measure);
+                // DirectWrite lays out any short text; without one there is nothing to show.
+                let Some(layout) = gfx.ui_layout(&label) else { continue };
+                let w = gfx::width(&layout);
+                self.cache.insert(key.clone(), (layout, w));
+            }
+            let (layout, w) = &self.cache[&key];
+            let wide = (((w + AROUND) / 4.0).ceil() * 4.0).clamp(NARROWEST, WIDEST);
+            texts.push((t.id, layout.clone(), wide));
+        }
+        let widths: Vec<f32> = texts.iter().map(|t| t.2).collect();
+        let places = tabstrip::layout(&widths, width - MORE);
+        self.items = texts.into_iter().zip(places).map(|((id, text, _), place)| Item { id, place, text }).collect();
+        self.first = tabstrip::clamp_scroll(self.first, self.rows());
+    }
+
+    /// Scrolls the rows themselves.
+    pub fn scroll(&mut self, by: i64) {
+        self.first = tabstrip::clamp_scroll((self.first as i64 + by).max(0) as usize, self.rows());
+    }
+
+    /// Where a tab is on screen: x, y and width.
+    pub fn rect_of(&self, tab: u64) -> Option<(f32, f32, f32)> {
+        let p = self.items.iter().find(|i| i.id == tab)?.place;
+        let row = p.row.checked_sub(self.first).filter(|&r| r < MAX_ROWS)?;
+        Some((p.x, row as f32 * ROW, p.width))
+    }
+
+    /// What is at a point in DIPs; `None` below or beside the row of tabs.
+    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if x < 0.0 || y < 0.0 || y >= self.height() || x >= self.width {
+            return None;
+        }
+        let row = self.first + (y / ROW) as usize;
+        let Some(i) = self.items.iter().find(|i| i.place.row == row && x >= i.place.x && x < i.place.x + i.place.width) else {
+            return Some(Hit::Blank);
+        };
+        let right = i.place.x + i.place.width - 4.0;
+        let close = x >= right - CLOSE && x < right && (4.0..4.0 + CLOSE).contains(&(y % ROW));
+        Some(if close { Hit::Close(i.id) } else { Hit::Tab(i.id) })
+    }
+
+    /// Lays out the tip, if one is due and it has changed.
+    pub fn update_tip(&mut self, tabs: &[Tab], gfx: &Gfx) {
+        let Some(t) = self.tip_for.and_then(|id| tabs.iter().find(|t| t.id == id)) else {
+            self.tip = None;
+            return;
+        };
+        let mut text = t.full_name();
+        if let Some(e) = t.buf.external {
+            text = format!("{text}\n{e}");
+        }
+        if t.buf.locked || matches!(t.buf.state, State::ReadOnly) {
+            text += "\n唯讀";
+        }
+        let room = (self.width - 24.0).clamp(80.0, 640.0);
+        if self.tip.as_ref().is_some_and(|tip| tip.text == text && tip.room == room) {
+            return;
+        }
+        self.tip = gfx.wrapped(&text, room).map(|(layout, size)| Tip { text, room, layout, size });
+    }
+
+    pub fn draw(&self, c: &Canvas, tabs: &[Tab], active: usize, focused: bool) {
+        let (width, height) = (self.width.max(1.0), self.height());
+        c.rect(0.0, 0.0, width + MORE, height, rgb(COLOR.strip));
+        c.rect(0.0, height - 1.0, width + MORE, 1.0, rgb(COLOR.border));
+        for (i, (item, tab)) in self.items.iter().zip(tabs).enumerate() {
+            let Some(row) = item.place.row.checked_sub(self.first).filter(|&r| r < MAX_ROWS) else { continue };
+            let (x, y, w) = (item.place.x, row as f32 * ROW, item.place.width);
+            let shown = i == active;
+            let over = self.hover.and_then(Hit::tab) == Some(item.id);
+            let held = self.pressed == Some(Hit::Tab(item.id));
+            let back = match () {
+                _ if shown => COLOR.tab_shown,
+                _ if held => COLOR.tab_pressed,
+                _ if over => COLOR.tab_hover,
+                _ => COLOR.tab,
+            };
+            c.rect(x, y, w, ROW, rgb(back));
+            c.rect(x + w - 1.0, y, 1.0, ROW, rgb(COLOR.border));
+            if shown {
+                c.rect(x, y, w, 4.0, rgb(if focused { COLOR.accent } else { COLOR.accent_idle }));
+            } else {
+                c.rect(x, y + ROW - 1.0, w, 1.0, rgb(COLOR.border));
+            }
+            let ink = rgb(if shown { COLOR.tab_ink_shown } else { COLOR.tab_ink });
+            c.clip(x + PAD, y, (w - AROUND).max(0.0), ROW, || c.layout(x + PAD, y, &item.text, ink));
+            let right = x + w - 4.0 - CLOSE;
+            let (mx, my) = (right - 2.0 * SLOT + 2.0, y + 10.0);
+            if tab.buf.external.is_some() {
+                // A warning triangle.
+                let color = rgb(COLOR.alert);
+                c.stroke((mx + 4.0, my), (mx + 8.5, my + 8.0), color, 1.2);
+                c.stroke((mx + 8.5, my + 8.0), (mx - 0.5, my + 8.0), color, 1.2);
+                c.stroke((mx - 0.5, my + 8.0), (mx + 4.0, my), color, 1.2);
+                c.stroke((mx + 4.0, my + 3.0), (mx + 4.0, my + 5.5), color, 1.2);
+            } else if tab.buf.locked || matches!(tab.buf.state, State::ReadOnly) {
+                // A padlock: shackle, then body.
+                let color = rgb(COLOR.mark);
+                c.stroke((mx + 2.0, my + 4.0), (mx + 2.0, my), color, 1.2);
+                c.stroke((mx + 2.0, my), (mx + 6.0, my), color, 1.2);
+                c.stroke((mx + 6.0, my), (mx + 6.0, my + 4.0), color, 1.2);
+                c.rect(mx, my + 3.5, 8.0, 5.5, color);
+            }
+            if tab.buf.doc.dirty() {
+                c.dot(right - SLOT / 2.0, y + ROW / 2.0, 3.5, rgb(COLOR.unsaved));
+            }
+            if shown || over {
+                let close = Hit::Close(item.id);
+                if self.hover == Some(close) {
+                    let held = self.pressed == Some(close);
+                    c.rect(right, y + 4.0, CLOSE, CLOSE, rgb(if held { COLOR.close_pressed } else { COLOR.close_hover }));
+                }
+                let (cx, cy, r) = (right + CLOSE / 2.0, y + ROW / 2.0, 4.0);
+                c.stroke((cx - r, cy - r), (cx + r, cy + r), rgb(COLOR.mark), 1.4);
+                c.stroke((cx - r, cy + r), (cx + r, cy - r), rgb(COLOR.mark), 1.4);
+            }
+        }
+        let rows = self.rows();
+        if rows > MAX_ROWS {
+            let each = height / rows as f32;
+            c.rect(width - 6.0, self.first as f32 * each, 4.0, MAX_ROWS as f32 * each, rgb(COLOR.mark));
+        }
+    }
+
+    /// Drawn after everything else, as it lies over the text.
+    pub fn draw_tip(&self, c: &Canvas) {
+        let (Some(tip), Some((x, y, _))) = (&self.tip, self.tip_for.and_then(|t| self.rect_of(t))) else { return };
+        let (w, h) = (tip.size.0 + 16.0, tip.size.1 + 8.0);
+        let x = x.min(self.width - w - 4.0).max(4.0);
+        let y = y + ROW + 4.0;
+        c.rect(x, y, w, h, rgb(COLOR.tip));
+        c.layout(x + 8.0, y + 4.0, &tip.layout, rgb(COLOR.tip_ink));
+    }
+}
+
+#[cfg(test)]
+mod tests;

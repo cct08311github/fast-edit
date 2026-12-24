@@ -88,6 +88,8 @@ pub struct Opened {
     pub enc: Enc,
     /// The head was plain ASCII, so the encoding may still turn out differently.
     pub guess: bool,
+    /// Marked read-only on disk.
+    pub readonly: bool,
 }
 
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -136,6 +138,7 @@ pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Ope
     let path = full.as_path();
     let file = open_regular(path)?;
     let stamp = Stamp::of(&file)?;
+    let readonly = file.metadata()?.permissions().readonly();
     let mut head = vec![0; stamp.len.min(64 * 1024) as usize];
     read_full_at(&file, 0, &mut head)?;
     let found = detect(&head);
@@ -143,7 +146,7 @@ pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Ope
     if stamp.len > 0 {
         source.chunk(0, Access::Block);
     }
-    Ok(Opened { path: path.to_owned(), stamp, source, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none() })
+    Ok(Opened { path: path.to_owned(), stamp, source, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
 }
 
 pub enum Scan {

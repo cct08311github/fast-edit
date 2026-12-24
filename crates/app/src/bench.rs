@@ -26,6 +26,8 @@ use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod tabs;
+
 static RUNNING: AtomicBool = AtomicBool::new(false);
 const FOLDER: &str = "FastEdit-量測暫存";
 const LIMIT: Duration = Duration::from_secs(180);
@@ -339,6 +341,7 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
         }
     }
     sharing(r, dir)?;
+    tabs::run(r, dir)?;
     if !far {
         attributes(r, dir)?;
         fill(&f(5), text.as_bytes(), 0.5 * gb).map_err(io)?;
@@ -820,6 +823,11 @@ fn typing(r: &mut Report) -> Result<(), String> {
         a.hwnd.0 as isize
     });
     wait("跳到中間", LIMIT, |a| a.tab().view.pending() == 0 && a.stats.complete)?;
+    type_keys(r, hwnd, "檔案中段")
+}
+
+/// A thousand keys into the tab on screen, and what each took to appear.
+fn type_keys(r: &mut Report, hwnd: isize, place: &str) -> Result<(), String> {
     call(|a| {
         a.stats.latencies.clear();
         a.stats.stall = 0.0;
@@ -835,7 +843,7 @@ fn typing(r: &mut Report) -> Result<(), String> {
     if !typed || v.len() < 100 {
         return Err("輸入測試沒有完成".into());
     }
-    r.check(&format!("檔案中段輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", v.len()), v[v.len() * 99 / 100] as f64, "毫秒", 16.0);
+    r.check(&format!("{place}輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", v.len()), v[v.len() * 99 / 100] as f64, "毫秒", 16.0);
     r.line(&format!("參考  反應時間中位數 {:.1}，最長 {:.1} 毫秒", v[v.len() / 2], v[v.len() - 1]));
     r.check("輸入期間畫面最長停頓", stall as f64, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));

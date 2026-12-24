@@ -127,6 +127,7 @@ impl App {
         let tab = *tab;
         buf.path = Some(o.path.clone());
         buf.stamp = Some(o.stamp);
+        buf.locked = o.readonly;
         buf.state = State::Loading;
         let snap = buf.doc.snapshot();
         let head = snap.read(0, snap.len().min(65536), UI).unwrap_or_default();

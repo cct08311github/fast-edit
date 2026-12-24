@@ -4,6 +4,7 @@ use crate::gfx::{self, rgb};
 use crate::tab::State;
 use crate::text::{commas, composed, size};
 use crate::view::{Pane, Row, FIND_H, PAD, STATUS_H, UI};
+use fastedit_core::theme::LIGHT as COLOR;
 use crate::window::trace::mark;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -13,11 +14,13 @@ const PAGE: u64 = fastedit_core::source::PAGE as u64;
 
 impl App {
     /// Returns the caret rectangle in pixels, for the input method window.
-    /// Returns the caret rectangle in pixels, for the input method window.
     pub fn paint(&mut self) -> Option<(i32, i32, i32)> {
         mark("開始");
         self.pump();
         mark("指令");
+        // Before the view, whose place depends on how many rows the tabs take.
+        self.lay_strip();
+        let top = self.strip.height();
         let (focused, blink, find_open, match_case) = (self.focused, self.blink, self.find_open, self.match_case);
         let kept = self.kept.clone();
         let mut p = self.here();
@@ -95,14 +98,15 @@ impl App {
         });
         let ui = p.gfx.ui.clone();
         let (gutter, dpi) = (p.view.gutter, p.dpi);
-        let ink = rgb(0x1F2328);
+        let ink = rgb(COLOR.ink);
+        let (strip, tabs, active) = (&self.strip, &self.tabs, self.active);
         mark("排版");
         let ok = self.gfx.frame(self.size, dpi, |c| {
-            c.clear(rgb(0xFFFFFF));
-            c.rect(0.0, y0, gutter, body, rgb(0xF6F8FA));
+            c.clear(rgb(COLOR.page));
+            c.rect(0.0, y0, gutter, body, rgb(COLOR.gutter));
             for l in &out {
                 if let Some(n) = l.number {
-                    c.text(&n.to_string(), &ui, PAD, l.y, gutter - PAD, lh, rgb(0x8C959F));
+                    c.text(&n.to_string(), &ui, PAD, l.y, gutter - PAD, lh, rgb(COLOR.faint));
                 }
             }
             c.clip(gutter, y0, w - gutter, body, || {
@@ -111,7 +115,7 @@ impl App {
                     if a < b && a <= r.to && b > r.start && composing.is_none() {
                         let (x1, x2) = (r.x(a.max(r.from)), r.x(b.min(r.to)));
                         let eol = if r.next.is_some_and(|n| b >= n && n > r.to) { lh * 0.35 } else { 0.0 };
-                        c.rect(tx + x1, l.y, x2 - x1 + eol, lh, rgb(0xB6D7FF));
+                        c.rect(tx + x1, l.y, x2 - x1 + eol, lh, rgb(COLOR.selection));
                     }
                     match &composing {
                         Some((s, layout)) if *s == r.start => c.layout(tx, l.y, layout, ink),
@@ -119,19 +123,21 @@ impl App {
                     }
                 }
                 if let Some(y) = waiting {
-                    c.text(wait_text, &ui, gutter + PAD, y, w, lh, rgb(0x8C959F));
+                    c.text(wait_text, &ui, gutter + PAD, y, w, lh, rgb(COLOR.faint));
                 }
                 if let (Some((x, y)), true) = (caret, show_caret) {
                     c.rect(x.max(gutter), y, 1.5, lh, ink);
                 }
             });
             if let Some(t) = &find {
-                c.rect(0.0, 0.0, w, FIND_H, rgb(0xEAEEF2));
-                c.text(t, &ui, 330.0, 0.0, w - 330.0, FIND_H, ink);
+                c.rect(0.0, top, w, FIND_H, rgb(COLOR.bar));
+                c.text(t, &ui, 330.0, top, w - 330.0, FIND_H, ink);
             }
-            c.rect(0.0, h - STATUS_H, w, STATUS_H, rgb(0xEAEEF2));
+            c.rect(0.0, h - STATUS_H, w, STATUS_H, rgb(COLOR.bar));
             c.text(&left, &ui, PAD, h - STATUS_H, w - 380.0, STATUS_H, ink);
             c.text(&right, &ui, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
+            strip.draw(c, tabs, active, focused);
+            strip.draw_tip(c);
         });
         let now = Instant::now();
         mark("顯示");

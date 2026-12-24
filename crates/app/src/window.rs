@@ -1,5 +1,5 @@
 //! The Win32 window: messages, menus, dialogs, input method and clipboard.
-use crate::app::{After, App, Cmd, Modal, Move, State};
+use crate::app::{plain, After, App, Cmd, Modal, Move, State};
 use crate::files::{wide, Stamp};
 use fastedit_core::{EditKind, Enc};
 use std::cell::{Cell, RefCell};
@@ -12,7 +12,7 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::Dialogs::*;
@@ -46,8 +46,16 @@ pub fn watch(w: Watched) {
 
 /// `None` while the app is busy, which only happens for messages Windows sends us
 /// in the middle of our own calls.
-fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+}
+/// A job must never be lost: while the app is busy, it waits for the next message.
+fn jobs() {
+    while with(|_| ()).is_some() {
+        let job = JOBS.lock().unwrap().pop_front();
+        let Some(job) = job else { break };
+        with(job);
+    }
 }
 fn invalidate(h: HWND) {
     let _ = unsafe { InvalidateRect(Some(h), None, false) };
@@ -80,7 +88,7 @@ fn modals(h: HWND) {
                     with(|a| a.make_copy());
                 }
             }
-            Modal::AskDirty(after) => match message(h, "內容還沒有存檔，要先存檔嗎？", MB_YESNOCANCEL | MB_ICONWARNING) {
+            Modal::AskDirty(after) => match message(h, &format!("{}\n\n內容還沒有存檔，要先存檔嗎？", with(|a| a.full_name()).unwrap_or_default()), MB_YESNOCANCEL | MB_ICONWARNING) {
                 IDYES => {
                     with(|a| {
                         a.after = Some(after);
@@ -98,18 +106,18 @@ fn modals(h: HWND) {
                     with(|a| a.after = None);
                 }
             },
-            Modal::SaveChanged => {
-                let t = "這個檔案開啟之後，已被其他程式修改或移除。\n\n仍要用目前的內容覆蓋嗎？選「否」可以改用另存新檔。";
-                if message(h, t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    with(|a| a.save(None, true, false));
+            Modal::SaveChanged(path) => {
+                let t = format!("{}\n\n這個檔案開啟之後，已被其他程式修改或移除。\n\n仍要用目前的內容覆蓋嗎？選「否」可以改用另存新檔。", plain(&path.to_string_lossy()));
+                if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                    with(|a| a.save(Some(path), true, false));
                 } else {
                     with(|a| a.after = None);
                 }
             }
-            Modal::SaveInPlace(path, e) => {
-                let t = format!("這個資料夾不能建立新檔（{e}），無法用安全的方式存檔。\n\n要直接覆寫原檔嗎？覆寫中途若斷線，原檔可能不完整，但完整內容會保留在這台電腦。");
+            Modal::SaveInPlace { path, force, why } => {
+                let t = format!("{}\n\n無法用安全的方式存檔：{why}。\n\n要直接覆寫這個檔案嗎？覆寫中途若斷線，原檔可能不完整，但完整內容會保留在這台電腦。", plain(&path.to_string_lossy()));
                 if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    with(|a| a.save(Some(path), false, true));
+                    with(|a| a.save(Some(path), force, true));
                 } else {
                     with(|a| a.after = None);
                 }
@@ -148,6 +156,7 @@ pub fn pick_file(h: HWND, save: bool) -> Option<PathBuf> {
     ok.as_bool().then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])))
 }
 
+#[cfg(feature = "bench")]
 pub fn pick_folder(h: HWND) -> Option<PathBuf> {
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
     unsafe {
@@ -170,28 +179,39 @@ pub fn pick_folder(h: HWND) -> Option<PathBuf> {
     }
 }
 
-pub fn set_clipboard(h: HWND, text: &[u16]) {
+pub fn set_clipboard(h: HWND, text: &[u16]) -> bool {
     unsafe {
-        let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, (text.len() + 1) * 2) else { return };
+        let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, (text.len() + 1) * 2) else { return false };
         let p = GlobalLock(m) as *mut u16;
         if p.is_null() {
-            return;
+            let _ = GlobalFree(Some(m));
+            return false;
         }
         std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
         *p.add(text.len()) = 0;
         let _ = GlobalUnlock(m);
+        let mut ok = false;
         if OpenClipboard(Some(h)).is_ok() {
-            let _ = EmptyClipboard();
-            let _ = SetClipboardData(13, Some(HANDLE(m.0)));
+            // Windows owns the memory once it has taken it.
+            ok = EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(m.0))).is_ok();
             let _ = CloseClipboard();
         }
+        if !ok {
+            let _ = GlobalFree(Some(m));
+        }
+        ok
     }
 }
+const PASTE_MAX: usize = 200 * 1024 * 1024;
 fn clipboard(h: HWND) -> Option<String> {
     unsafe {
         OpenClipboard(Some(h)).ok()?;
         let s = GetClipboardData(13).ok().and_then(|d| {
             let m = HGLOBAL(d.0);
+            if GlobalSize(m) > PASTE_MAX {
+                with(|a| a.message = "剪貼簿內容超過 200 MB，無法貼上".into());
+                return None;
+            }
             let p = GlobalLock(m) as *const u16;
             if p.is_null() {
                 return None;
@@ -225,6 +245,7 @@ const PREV: usize = 22;
 const GOTO: usize = 23;
 const BIGGER: usize = 30;
 const SMALLER: usize = 31;
+#[cfg(feature = "bench")]
 const BENCH: usize = 40;
 const ABOUT: usize = 41;
 const ENC0: usize = 50;
@@ -237,7 +258,10 @@ fn menus() -> windows::core::Result<HMENU> {
         ("搜尋(&S)", &[(FIND_BAR, "尋找…\tCtrl+F"), (NEXT, "下一筆\tF3"), (PREV, "上一筆\tShift+F3"), (0, ""), (GOTO, "跳到行號…\tCtrl+G")]),
         ("檢視(&V)", &[(BIGGER, "放大\tCtrl+滾輪"), (SMALLER, "縮小")]),
         ("編碼(&N)", &enc),
+        #[cfg(feature = "bench")]
         ("量測(&T)", &[(BENCH, "執行速度量測…"), (0, ""), (ABOUT, "關於試作版")]),
+        #[cfg(not(feature = "bench"))]
+        ("說明(&H)", &[(ABOUT, "關於試作版")]),
     ];
     unsafe {
         let bar = CreateMenu()?;
@@ -328,6 +352,7 @@ fn command(h: HWND, id: usize) {
         GOTO => show_find(h, Some(true)),
         BIGGER => zoom(h, 1.0),
         SMALLER => zoom(h, -1.0),
+        #[cfg(feature = "bench")]
         BENCH => crate::bench::ask(h),
         ABOUT => {
             let t = format!(
@@ -421,7 +446,7 @@ fn ime_string(c: HIMC, what: IME_COMPOSITION_STRING) -> Vec<u16> {
     unsafe {
         let n = ImmGetCompositionStringW(c, what, None, 0).max(0) as usize;
         let mut v = vec![0u16; n / 2];
-        ImmGetCompositionStringW(c, what, Some(v.as_mut_ptr() as _), n as u32);
+        ImmGetCompositionStringW(c, what, Some(v.as_mut_ptr() as _), (v.len() * 2) as u32);
         v
     }
 }
@@ -528,12 +553,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
     let shift = || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     match m {
         WM_APP => {
-            // A job must never be lost: while the app is busy, it waits for the next message.
-            while with(|_| ()).is_some() {
-                let job = JOBS.lock().unwrap().pop_front();
-                let Some(job) = job else { break };
-                with(job);
-            }
+            jobs();
             with(|a| a.pump());
             invalidate(h);
             modals(h);
@@ -549,7 +569,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             invalidate(h);
         }
         WM_DPICHANGED => {
-            with(|a| a.dpi = (w.0 & 0xFFFF) as f32);
+            with(|a| a.dpi = (w.0 & 0xFFFF).clamp(48, 960) as f32);
             let r = unsafe { *(l.0 as *const RECT) };
             let f = SWP_NOZORDER | SWP_NOACTIVATE;
             let _ = unsafe { SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, f) };
@@ -557,6 +577,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             invalidate(h);
         }
         WM_TIMER => {
+            jobs();
             with(|a| {
                 a.blink = !a.blink || !a.focused;
                 a.pump()
@@ -739,12 +760,19 @@ fn watcher() {
 
 pub fn run() {
     std::panic::set_hook(Box::new(|i| {
-        let dir = crate::files::data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("crash.txt"), format!("FastEdit {}\n{i}\n", env!("CARGO_PKG_VERSION")));
-        let t = wide(format!("程式發生錯誤，必須關閉。\n\n錯誤紀錄：{}", dir.join("crash.txt").display()));
+        // Only where in the program it happened: never any content.
+        let at = i.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        if let Ok(dir) = crate::files::data_dir() {
+            let _ = std::fs::write(dir.join("crash.txt"), format!("FastEdit {}\n{at}\n", env!("CARGO_PKG_VERSION")));
+        }
+        let t = wide(format!("程式發生錯誤，必須關閉，沒有存檔的內容無法保留。磁碟上的檔案不受影響。\n\n錯誤位置：{at}"));
         unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
     }));
+    // Libraries loaded later also come from the Windows system folder only.
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if let Some(kept) = crate::files::tidy() {
+        post(move |a| a.message = format!("先前沒有存成的內容保留在 {}", kept.display()));
+    }
     if let Err(e) = start() {
         message(HWND::default(), &format!("無法啟動\n\n{e}"), MB_ICONERROR);
     }
@@ -782,8 +810,14 @@ fn start() -> windows::core::Result<()> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let _ = ShowWindow(h, SW_SHOWDEFAULT);
         let _ = SetFocus(Some(h));
-        if args.first().is_some_and(|a| a == "--bench") {
+        #[cfg(feature = "bench")]
+        let bench = args.first().is_some_and(|a| a == "--bench") && {
             crate::bench::from_args(&args[1..]);
+            true
+        };
+        #[cfg(not(feature = "bench"))]
+        let bench = false;
+        if bench {
         } else if let Some(p) = args.first() {
             with(|a| a.open(PathBuf::from(p), false));
         }

@@ -37,6 +37,13 @@ for bit, what in [(0x20, "64-bit ASLR"), (0x40, "ASLR"), (0x100, "DEP"), (0x4000
     ok = bool(flags & bit)
     print("ok     " if ok else "MISSING", what)
     bad += [] if ok else [what]
+# Load configuration: where linked libraries may come from (0x800 = Windows system folder only).
+load = u32(opt + 112 + 8 * 10)
+depends = u16(at(load) + 0x4E) if load else 0
+print("ok     " if depends == 0x800 else "MISSING", "system-folder-only libraries")
+bad += [] if depends == 0x800 else ["DependentLoadFlags"]
+for w in (b"--bench", b"icacls"):
+    bad += ["measuring code"] if w in b or w.decode().encode("utf-16le") in b else []
 found = sorted(set(imports(1, 20, 12)) | set(imports(13, 32, 4)))
 print("libraries:", ", ".join(found))
 bad += [n for n in found if n not in ALLOWED and not n.startswith("api-ms-win-")]

@@ -54,9 +54,17 @@ struct PageCache {
 
 struct Pager {
     path: PathBuf,
+    /// What the file looked like when it was opened.
+    was: Option<Identity>,
     file: RwLock<Option<Arc<File>>>,
     cache: Mutex<PageCache>,
     requests: Mutex<Option<Sender<u64>>>,
+}
+
+type Identity = (u64, std::time::SystemTime, Option<std::time::SystemTime>);
+fn identity(f: &File) -> Option<Identity> {
+    let m = f.metadata().ok()?;
+    Some((m.len(), m.modified().ok()?, m.created().ok()))
 }
 
 pub struct Source {
@@ -74,7 +82,8 @@ pub fn open_shared(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        return std::fs::OpenOptions::new().read(true).share_mode(1 | 2 | 4).open(path);
+        // SECURITY_IDENTIFICATION: whoever answers may learn who asks, but not act as them.
+        return std::fs::OpenOptions::new().read(true).share_mode(1 | 2 | 4).security_qos_flags(1 << 16).open(path);
     }
     #[cfg(not(windows))]
     File::open(path)
@@ -149,6 +158,7 @@ impl Source {
             mem: OnceLock::new(),
             pager: Some(Pager {
                 path: path.to_owned(),
+                was: identity(&file),
                 file: RwLock::new(Some(Arc::new(file))),
                 cache: Mutex::new(PageCache {
                     map: HashMap::new(),
@@ -198,12 +208,6 @@ impl Source {
     /// Where indexing as UTF-8 met bytes that are not UTF-8.
     pub fn not_utf8(&self) -> Option<u64> {
         Some(self.not_utf8.load(Ordering::Relaxed)).filter(|&o| o != u64::MAX)
-    }
-    /// Takes over the index of a byte-identical source.
-    pub fn copy_index(&self, from: &Source) {
-        if let Some(i) = from.index.get() {
-            let _ = self.index.set(LineIndex { before: i.before.clone(), total: i.total });
-        }
     }
     fn page_len(&self, page: u64) -> usize {
         (self.len - page * PAGE as u64).min(PAGE as u64) as usize
@@ -275,14 +279,10 @@ impl Source {
         let Err(e) = read_full_at(&file, off, buf) else { return Ok(()) };
         self.failures.fetch_add(1, Ordering::Relaxed);
         // A handle to a share is dead after a disconnect. Reopen only if it is
-        // plainly the same file: same size and same modification time.
+        // plainly the same file.
         if e.kind() != io::ErrorKind::UnexpectedEof {
             if let Ok(f) = open_shared(&p.path) {
-                let same = match (f.metadata(), file.metadata()) {
-                    (Ok(n), Ok(o)) => n.len() == o.len() && n.modified().ok() == o.modified().ok(),
-                    (Ok(n), Err(_)) => n.len() == self.len,
-                    _ => false,
-                };
+                let same = p.was.is_some() && identity(&f) == p.was;
                 if same && read_full_at(&f, off, buf).is_ok() {
                     *p.file.write().unwrap() = Some(Arc::new(f));
                     return Ok(());
@@ -389,7 +389,8 @@ impl Source {
         let start = (page * PAGE) as u64;
         let c = self.chunk(start, access)?;
         let c = &c[..c.len().min(PAGE)];
-        enc.after_nth_newline(c, n - ix.before[page]).map(|i| start + i as u64)
+        // A file that changed after it was counted may have fewer lines here; stay in bounds.
+        Some(start + enc.after_nth_newline(c, n - ix.before[page]).unwrap_or(c.len()) as u64)
     }
 }
 

@@ -9,17 +9,20 @@ use crate::tree::Snapshot;
 pub const CUT: u64 = 4096;
 
 impl Snapshot {
-    /// Start of the row containing `p`.
+    /// Start of the row containing `p`. Positions past the end, left over from before an
+    /// edit, count as the end.
     pub fn row_start(&self, p: u64, access: Access) -> Option<u64> {
+        let p = p.min(self.len());
         let e = self.enc;
-        let base = p.saturating_sub(2 * CUT) / 2 * 2;
+        let base = p.saturating_sub(3 * CUT) / 2 * 2;
         let b = self.read(base, (p + CUT + 8).min(self.len()), access)?;
         let mut best = e.after_last_newline(&b[..(p - base) as usize]).map(|i| base + i as u64);
         if best.is_none() && base == 0 {
             best = Some(0);
         }
         let k = p / CUT * CUT;
-        for k in [k, k + CUT] {
+        // At the very end of the file `k` itself is no cut, so the one before it counts too.
+        for k in [k.saturating_sub(CUT), k, k + CUT] {
             if k == 0 || k >= self.len() || k < base + CUT {
                 continue;
             }
@@ -36,6 +39,9 @@ impl Snapshot {
 
     /// Start of the row after the one starting at `row`. `Some(None)` at the end.
     pub fn next_row(&self, row: u64, access: Access) -> Option<Option<u64>> {
+        if row >= self.len() {
+            return Some(None);
+        }
         let e = self.enc;
         // The same left margin as row_start, so both compute the same cuts.
         let first = (row / CUT + 1) * CUT;
@@ -59,9 +65,10 @@ impl Snapshot {
     }
 
     pub fn prev_row(&self, row: u64, access: Access) -> Option<Option<u64>> {
+        let row = row.min(self.len());
         if row == 0 {
             return Some(None);
         }
-        self.row_start(row - self.enc.unit() as u64, access).map(Some)
+        self.row_start(row.saturating_sub(self.enc.unit() as u64), access).map(Some)
     }
 }

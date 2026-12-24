@@ -136,3 +136,70 @@ fn hostile_queries_are_plain_text() {
     assert_eq!(Query::new(&long, Enc::Utf8, false).unwrap().next(&s, 0, &no).unwrap(), None);
     assert!(t.elapsed() < Duration::from_secs(10));
 }
+
+/// Positions from before an edit must be harmless afterwards.
+#[test]
+fn stale_positions() {
+    let mut r = Rng(77);
+    for round in 0..200 {
+        let enc = Enc::ALL[round % Enc::ALL.len()];
+        let b = garbage(&mut r, 30_000);
+        let mut doc = Document::new(Snapshot::from_source(Source::from_bytes(b, enc), enc));
+        for _ in 0..6 {
+            let old = doc.snapshot().len();
+            let u = enc.unit() as u64;
+            let mut at = |n: u64| r.below(n / u + 1) * u;
+            let (a, b) = (at(old), at(old));
+            let new = vec![b'\n'; at(6000) as usize];
+            doc.edit(a.min(b), a.max(b), &new, 0, EditKind::Single);
+            let s = doc.snapshot();
+            for p in [old, old + 1, old / 2, a, b, u64::MAX / 2, s.len()] {
+                assert!(s.row_start(p, B).unwrap() <= s.len());
+                assert!(s.next_row(p, B).unwrap().is_none_or(|n| n <= s.len()));
+                assert!(s.prev_row(p, B).unwrap().is_none_or(|n| n <= s.len()));
+                s.line_of(p, B);
+                s.line_start(p, B);
+                s.read(p, p + 100, B);
+            }
+        }
+    }
+}
+
+/// Another program rewrites the file, same size, after its lines were counted.
+#[test]
+fn a_file_rewritten_after_indexing() {
+    let p = std::env::temp_dir().join(format!("fastedit-rewrite-{}", std::process::id()));
+    let mut r = Rng(5);
+    for (before, after) in [("a\n", "bb"), ("bb", "a\n"), ("a\n", "\n\n")] {
+        std::fs::write(&p, before.repeat(700_000)).unwrap();
+        let src = Source::from_file(&p, open_shared(&p).unwrap(), 1_400_000, Arc::new(|| {}));
+        assert!(src.build_index(Enc::Utf8, 2, &AtomicBool::new(false), &|_| {}));
+        std::fs::write(&p, after.repeat(700_000)).unwrap();
+        let mut doc = Document::new(Snapshot::from_source(src, Enc::Utf8));
+        for i in 0..300 {
+            let s = doc.snapshot().clone();
+            let at = r.below(s.len() + 1);
+            if let Some(n) = s.line_of(at, B) {
+                s.line_start(n, B).inspect(|&x| assert!(x <= s.len()));
+            }
+            s.line_start(r.below(700_000), B).inspect(|&x| assert!(x <= s.len()));
+            if i % 3 == 0 {
+                doc.edit(at, (at + r.below(3000)).min(s.len()), b"x\ny", at, EditKind::Single);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
+/// Text without any byte below 0x30 gives the double-byte encodings nothing to hold on to.
+#[test]
+fn searching_double_byte_noise_is_fast_and_can_stop() {
+    let t = Instant::now();
+    for enc in [Enc::Big5, Enc::Gb18030] {
+        let s = Snapshot::from_source(Source::from_bytes(vec![b'A'; 12 << 20], enc), enc);
+        let q = Query::new("a", enc, false).unwrap();
+        assert_eq!(q.count(&s, 1, &AtomicBool::new(false)).unwrap(), Some(12 << 20));
+        assert_eq!(q.count(&s, 1, &AtomicBool::new(true)).unwrap(), None);
+    }
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+}

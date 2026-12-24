@@ -6,7 +6,6 @@ use crate::window::{post, watch};
 use fastedit_core::encoding::Decoded;
 use fastedit_core::{search::Query, Access, Document, EditKind, Enc, Snapshot, Source, SMALL_FILE};
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +19,7 @@ pub const STATUS_H: f32 = 26.0;
 pub const FIND_H: f32 = 38.0;
 const PAD: f32 = 8.0;
 /// Clipboard limit; more would need several times this much memory.
-const COPY_MAX: u64 = 256 * 1024 * 1024;
+const COPY_MAX: u64 = 100 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Move {
@@ -60,8 +59,8 @@ pub enum Modal {
     Error(String),
     AskCopy,
     AskDirty(After),
-    SaveChanged,
-    SaveInPlace(PathBuf, String),
+    SaveChanged(PathBuf),
+    SaveInPlace { path: PathBuf, force: bool, why: String },
     SaveAs,
 }
 #[derive(Clone)]
@@ -148,7 +147,8 @@ pub struct App {
     goal_x: Option<f32>,
     reveal: bool,
     queue: VecDeque<Cmd>,
-    texts: HashMap<u64, (u64, Rc<Text>)>,
+    /// Laid out rows by their exact bytes, with the frame that last used them.
+    texts: HashMap<Vec<u8>, (u64, Rc<Text>)>,
     frame: u64,
     rows: Vec<(u64, f32)>,
     gutter: f32,
@@ -231,7 +231,10 @@ impl App {
 
     pub fn title(&self) -> String {
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-        format!("{}{} - FastEdit", if self.doc.dirty() { "*" } else { "" }, name.unwrap_or("未命名".into()))
+        format!("{}{} - FastEdit", if self.doc.dirty() { "*" } else { "" }, plain(&name.unwrap_or("未命名".into())))
+    }
+    pub fn full_name(&self) -> String {
+        self.path.as_ref().map_or("未命名".into(), |p| plain(&p.to_string_lossy()))
     }
     pub fn busy_saving(&self) -> bool {
         self.saving
@@ -271,6 +274,7 @@ impl App {
 
     /// `keep` restores the caret, for reloading.
     pub fn open(&mut self, path: PathBuf, keep: bool) {
+        let seen = self.doc.revision();
         let at = if keep { (self.top, self.caret) } else { (0, 0) };
         self.opening += 1;
         let opening = self.opening;
@@ -283,11 +287,11 @@ impl App {
                 }
                 match r {
                     // Something was typed while the file was being opened: ask again.
-                    Ok(_) if a.doc.dirty() && !keep => a.leave(After::Open(path)),
+                    Ok(_) if a.doc.dirty() && a.doc.revision() != seen => a.leave(After::Open(path)),
                     Ok(o) => a.opened(o, at),
                     Err(e) => {
                         a.message.clear();
-                        a.modals.push_back(Modal::Error(format!("無法開啟 {}\n\n{e}", path.display())));
+                        a.modals.push_back(Modal::Error(format!("無法開啟 {}\n\n{e}", plain(&path.to_string_lossy()))));
                     }
                 }
             });
@@ -368,9 +372,9 @@ impl App {
         self.state = State::Copying;
         self.progress = Default::default();
         let (token, cancel, progress) = (self.token, self.cancel.clone(), self.progress.clone());
-        let (src, path, stamp) = (self.source.clone(), self.path.clone(), self.stamp);
+        let (src, path, stamp, enc) = (self.source.clone(), self.path.clone(), self.stamp, self.enc());
         std::thread::spawn(move || {
-            let r = files::local_copy(&src, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later());
+            let r = files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later());
             let same = path.and_then(|p| Stamp::of_path(&p).ok()) == stamp;
             post(move |a| {
                 if a.token != token {
@@ -380,6 +384,10 @@ impl App {
                     Ok(copy) => {
                         a.doc = Document::new(Snapshot::from_source(copy.clone(), a.enc()));
                         a.source = copy;
+                        a.doc.index_ready();
+                        a.caret = a.caret.min(a.snap().len());
+                        a.anchor = a.anchor.min(a.snap().len());
+                        a.shrunk();
                         a.state = State::Ready;
                         a.message = if same {
                             "已建立本機副本，可以編輯".into()
@@ -439,8 +447,8 @@ impl App {
                             a.leave(next);
                         }
                     }
-                    Err(SaveError::Changed) => a.modals.push_back(Modal::SaveChanged),
-                    Err(SaveError::NoTemp(e)) => a.modals.push_back(Modal::SaveInPlace(path, e.to_string())),
+                    Err(SaveError::Changed) => a.modals.push_back(Modal::SaveChanged(path)),
+                    Err(SaveError::NoTemp(e)) => a.modals.push_back(Modal::SaveInPlace { path, force, why: e.to_string() }),
                     Err(SaveError::Io(e)) => {
                         a.after = None;
                         a.modals.push_back(Modal::Error(format!("存檔失敗，您的內容仍在編輯器中\n\n{e}")));
@@ -551,6 +559,10 @@ impl App {
             (Some(Cmd::Scroll(old)), Cmd::Scroll(new)) => return *old += new,
             _ => {}
         }
+        if self.queue.len() >= 64 && !matches!(self.state, State::Ready) {
+            // The part of the file these wait for may never come back.
+            self.queue.clear();
+        }
         self.queue.push_back(c);
         self.pump();
     }
@@ -568,6 +580,7 @@ impl App {
         self.texts.clear();
         self.reveal = true;
     }
+    #[cfg(feature = "bench")]
     pub fn pending(&self) -> usize {
         self.queue.len()
     }
@@ -603,6 +616,12 @@ impl App {
         self.goal_x = None;
         self.reveal = true;
         self.message.clear();
+        self.shrunk();
+    }
+    /// Positions on screen may lie past the end after an edit.
+    fn shrunk(&mut self) {
+        self.top = self.top.min(self.snap().len());
+        self.rows.clear();
     }
 
     fn run(&mut self, c: &Cmd) -> Option<()> {
@@ -648,6 +667,7 @@ impl App {
             Cmd::Undo | Cmd::Redo => {
                 let undo = matches!(c, Cmd::Undo);
                 let to = if undo { self.doc.undo(self.caret) } else { self.doc.redo(self.caret) };
+                self.shrunk();
                 match to {
                     Some(to) => self.go(to, false),
                     None => self.message = if undo { "沒有可復原的步驟" } else { "沒有可重做的步驟" }.into(),
@@ -658,7 +678,9 @@ impl App {
                 self.go(*b, true);
             }
             Cmd::SelectAll => {
-                (self.anchor, self.caret) = (self.start, self.snap().len());
+                let all = self.snap().len();
+                (self.anchor, self.caret) = (self.start.min(all), all);
+                self.doc.break_group();
             }
             Cmd::GotoLine(n) => {
                 let Some(total) = self.snap().newlines() else {
@@ -705,7 +727,7 @@ impl App {
                     return Some(());
                 }
                 if b - a > COPY_MAX {
-                    self.message = "選取範圍超過 256 MB，無法複製到剪貼簿".into();
+                    self.message = "選取範圍超過 100 MB，無法複製到剪貼簿".into();
                     return Some(());
                 }
                 if *cut && !self.may_edit()? {
@@ -714,25 +736,33 @@ impl App {
                 let (snap, enc) = (self.snap().clone(), self.enc());
                 let put = move |bytes: Vec<u8>| enc.decode(&bytes).text;
                 if b - a < 1 << 20 {
-                    crate::window::set_clipboard(self.hwnd, &put(snap.read(a, b, UI)?));
+                    let t = put(snap.read(a, b, UI)?);
+                    self.copied(&t, a, b, *cut);
                 } else {
-                    let hwnd = self.hwnd.0 as isize;
+                    let (cut, id, token) = (*cut, self.doc.revision(), self.token);
                     std::thread::spawn(move || {
                         let mut v = vec![];
-                        if snap.read_into(a, b, &mut v).is_ok() {
-                            let t = put(v);
-                            post(move |_| crate::window::set_clipboard(HWND(hwnd as _), &t));
-                        }
+                        let t = snap.read_into(a, b, &mut v).is_ok().then(|| put(v));
+                        post(move |app| match t {
+                            // Only cut what is still there.
+                            Some(t) => app.copied(&t, a, b, cut && (app.doc.revision(), app.token) == (id, token)),
+                            None => app.message = "讀取失敗，沒有複製".into(),
+                        });
                     });
-                }
-                if *cut {
-                    self.edit(a, b, b"", EditKind::Single);
                 }
             }
         }
         Some(())
     }
 
+    /// Puts text on the clipboard; what is cut goes away only after that worked.
+    fn copied(&mut self, t: &[u16], a: u64, b: u64, cut: bool) {
+        if !crate::window::set_clipboard(self.hwnd, t) {
+            self.message = "剪貼簿正被其他程式使用，沒有複製".into();
+        } else if cut {
+            self.edit(a, b, b"", EditKind::Single);
+        }
+    }
     fn left(&mut self, p: u64) -> Option<u64> {
         let r = self.row(self.snap().row_start(p, UI)?)?;
         if p > r.from {
@@ -854,34 +884,19 @@ impl App {
             }
         }
         let to = from + b.len() as u64;
-        let mut h = std::hash::DefaultHasher::new();
-        b.hash(&mut h);
-        let key = h.finish();
-        if let Some((used, t)) = self.texts.get_mut(&key) {
+        if let Some((used, t)) = self.texts.get_mut(&b) {
             *used = self.frame;
             return Some(Row { start, from, to, next, text: t.clone() });
         }
         let dec = e.decode(&b);
         // Control characters get visible stand-ins of the same length.
-        let shown: Vec<u16> = dec
-            .text
-            .iter()
-            .map(|&c| match c {
-                9 => 9,
-                0..=31 => 0x2400 + c,
-                127 => 0x2421,
-                0x2028 | 0x2029 | 0x85 => 0x2424,
-                // Direction overrides can make text read differently from what it is.
-                0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C => 0x21C4,
-                c => c,
-            })
-            .collect();
+        let shown: Vec<u16> = dec.text.iter().map(|&c| stand_in(c)).collect();
         let text = Rc::new(Text { layout: self.gfx.layout(&shown).ok()?, dec });
         if self.texts.len() > 1500 {
             let old = self.frame.saturating_sub(2);
             self.texts.retain(|_, v| v.0 >= old);
         }
-        self.texts.insert(key, (self.frame, text.clone()));
+        self.texts.insert(b, (self.frame, text.clone()));
         Some(Row { start, from, to, next, text })
     }
 
@@ -1109,7 +1124,7 @@ impl App {
             left.push(self.message.clone());
         }
         let line = self.snap().line_of(self.caret, UI);
-        let col = line.and_then(|n| self.snap().line_start(n, UI)).map(|s| (self.caret - s) / self.enc().unit() as u64);
+        let col = line.and_then(|n| self.snap().line_start(n, UI)).map(|s| self.caret.saturating_sub(s) / self.enc().unit() as u64);
         let col = match (line, col) {
             // Columns count characters; far into a huge line only the byte position is cheap.
             (Some(n), Some(c)) if c < 1 << 16 => {
@@ -1124,6 +1139,28 @@ impl App {
         let eol = if self.crlf { "CRLF" } else { "LF" };
         (left.join("　"), format!("{col}{sel}　{}　{}　{eol}", size(self.snap().len()), self.enc().name()))
     }
+}
+
+/// Characters that are invisible, or that make text read differently from what it is,
+/// are shown as a visible mark.
+pub fn stand_in(c: u16) -> u16 {
+    match c {
+        9 => 9,
+        0..=31 => 0x2400 + c,
+        127 => 0x2421,
+        0x2028 | 0x2029 | 0x85 => 0x2424,
+        0x80..=0x9F => 0x2426,
+        0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C => 0x21C4,
+        0x200B..=0x200D | 0x2060..=0x2065 | 0xFEFF | 0xAD | 0x034F | 0x115F | 0x1160 | 0x180E | 0x3164 | 0xFFA0 => 0x237D,
+        // Half of an invisible tag character.
+        0xDB40 => 0x237D,
+        c => c,
+    }
+}
+/// For file names in titles and questions.
+pub fn plain(s: &str) -> String {
+    let t: Vec<u16> = s.encode_utf16().map(|c| if c == 9 { 0x2409 } else { stand_in(c) }).collect();
+    String::from_utf16_lossy(&t)
 }
 
 /// 0 blank, 1 word, 2 punctuation, 3 other scripts such as Chinese.

@@ -2,7 +2,8 @@
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force out | Out-Null
 $dir = (Resolve-Path out).Path
-$exe = (Resolve-Path target/release/fastedit.exe).Path
+$exe = (Resolve-Path exe/release/fastedit.exe).Path
+$bench = (Resolve-Path exe/fastedit-bench.exe).Path
 choco install notepadplusplus -y --no-progress | Select-Object -Last 3
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 function Shot($name) {
@@ -11,17 +12,31 @@ function Shot($name) {
     [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)
     $b.Save("$dir/$name.png")
 }
-$p = Start-Process $exe 'README.md' -PassThru
-Start-Sleep 4
-Shot 'window'
-$p.CloseMainWindow() | Out-Null
-$p.WaitForExit(5000) | Out-Null
-$p = Start-Process $exe "--bench `"$dir`" 1" -PassThru
+function Opens($path, $what) {
+    $p = Start-Process $path "`"$PWD/README.md`"" -PassThru
+    Start-Sleep 4
+    $p.Refresh()
+    $ok = -not $p.HasExited -and $p.MainWindowTitle -like 'README.md*'
+    "$what : window title '$($p.MainWindowTitle)'"
+    Shot $what
+    if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
+    if (-not $p.HasExited) { $p.Kill() }
+    if (-not $ok) { throw "$what : did not open" }
+}
+Opens $exe 'window'
+# Broken libraries beside the program must not be picked up: if one were, it could not start.
+New-Item -ItemType Directory planted | Out-Null
+Copy-Item $exe planted/fastedit.exe
+foreach ($n in 'version', 'dwrite', 'd2d1', 'psapi', 'imm32', 'comdlg32', 'uxtheme', 'dwmapi', 'textinputframework', 'cryptbase', 'propsys', 'profapi', 'd3d11', 'dxgi', 'd3d10warp', 'windowscodecs', 'vcruntime140', 'comctl32') {
+    Set-Content "planted/$n.dll" 'not a library'
+}
+Opens (Resolve-Path planted/fastedit.exe).Path 'planted'
+$p = Start-Process $bench "--bench `"$dir`" 1" -PassThru
 $done = $p.WaitForExit(900000)
 Shot 'after-bench'
 if (-not $done) { $p.Kill() }
 Get-ChildItem "$env:LOCALAPPDATA/FastEdit" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { "left behind: $($_.FullName)" }
-$t = Get-Content -Raw -Encoding UTF8 "$dir/FastEdit-量測結果.txt"
+$t = Get-Content -Raw -Encoding UTF8 (Get-Item "$dir/FastEdit-*.txt").FullName
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $t
 $t | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY

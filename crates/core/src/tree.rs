@@ -81,14 +81,15 @@ impl Piece {
     fn split(&self, k: u64, enc: Enc) -> (Piece, Piece) {
         let left = self.newlines.and_then(|_| self.newlines_in(k, enc, Access::Block));
         let mk = |off, len, newlines| Piece { text: self.text.clone(), off, len, newlines };
-        let right = left.and_then(|l| Some(self.newlines? - l));
+        let right = left.and_then(|l| self.newlines?.checked_sub(l));
         (mk(self.off, k, left), mk(self.off + k, self.len - k, right))
     }
     /// Newlines in the first `k` bytes.
     fn newlines_in(&self, k: u64, enc: Enc, access: Access) -> Option<u64> {
         match &self.text {
             Text::File(s) => {
-                Some(s.newlines_before(self.off + k, enc, access)? - s.newlines_before(self.off, enc, access)?)
+                // Not a number when the file was changed under us after it was counted.
+                s.newlines_before(self.off + k, enc, access)?.checked_sub(s.newlines_before(self.off, enc, access)?)
             }
             Text::Added(b) => Some(enc.count_newlines(&b[self.off as usize..(self.off + k) as usize])),
         }
@@ -97,7 +98,7 @@ impl Piece {
         match &self.text {
             Text::File(s) => {
                 let base = s.newlines_before(self.off, enc, access)?;
-                Some(s.after_newline(base + n, enc, access)? - self.off)
+                Some(s.after_newline(base + n, enc, access)?.checked_sub(self.off)?.min(self.len))
             }
             Text::Added(b) => {
                 enc.after_nth_newline(&b[self.off as usize..(self.off + self.len) as usize], n).map(|i| i as u64)

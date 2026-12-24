@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 //! Editor engine with no UI or Win32 dependency, so it can be tested anywhere.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("offsets are 64-bit; only 64-bit systems are supported");
+
 pub mod document;
 pub mod encoding;
 pub mod rows;

@@ -15,6 +15,8 @@ use windows::Win32::Foundation::{LocalFree, FILETIME, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 /// What tells one version of a file from another.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,9 +56,40 @@ pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8)
 }
 
+/// The full path, if it can only be a file on a disk or a share: no devices, pipes or streams.
+pub fn disk_path(p: &Path) -> io::Result<PathBuf> {
+    use std::path::{Component, Prefix};
+    let no = || io::Error::new(io::ErrorKind::InvalidInput, "只能開啟磁碟或網路資料夾裡的一般檔案");
+    let full = std::path::absolute(p)?;
+    let mut parts = full.components();
+    let Some(Component::Prefix(x)) = parts.next() else { return Err(no()) };
+    match x.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+        Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
+            if ["pipe", "mailslot"].iter().any(|s| share.eq_ignore_ascii_case(s)) {
+                return Err(no());
+            }
+        }
+        _ => return Err(no()),
+    }
+    if parts.any(|c| c.as_os_str().encode_wide().any(|u| u == b':' as u16)) {
+        return Err(no());
+    }
+    Ok(full)
+}
+fn open_regular(p: &Path) -> io::Result<File> {
+    let f = open_shared(p)?;
+    if unsafe { GetFileType(HANDLE(f.as_raw_handle())) } != FILE_TYPE_DISK || !f.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "這不是一般檔案"));
+    }
+    Ok(f)
+}
+
 /// Reads just enough to show the first screen.
 pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Opened> {
-    let file = open_shared(path)?;
+    let full = disk_path(path)?;
+    let path = full.as_path();
+    let file = open_regular(path)?;
     let stamp = Stamp::of(&file)?;
     let mut head = vec![0; stamp.len.min(64 * 1024) as usize];
     read_full_at(&file, 0, &mut head)?;
@@ -98,22 +131,47 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
     Scan::Done { enc, stray: enc == Enc::Utf8 }
 }
 
-pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    base.join("FastEdit")
+/// The person's own folder; Windows lets nobody else but administrators read it.
+pub fn data_dir() -> io::Result<PathBuf> {
+    let dir = unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)?;
+        let s = p.to_string();
+        CoTaskMemFree(Some(p.0 as _));
+        PathBuf::from(s.map_err(io::Error::other)?).join("FastEdit")
+    };
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+/// Removes private copies left by a crash or power loss. Returns where content is kept
+/// that an earlier save could not write.
+pub fn tidy() -> Option<PathBuf> {
+    let dir = data_dir().ok()?;
+    for f in std::fs::read_dir(dir.join("copies")).into_iter().flatten().flatten() {
+        // A copy in use by another window cannot be opened exclusively.
+        if OpenOptions::new().read(true).share_mode(0).open(f.path()).is_ok() {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    let kept = dir.join("saves");
+    std::fs::read_dir(&kept).ok()?.next().map(|_| kept)
+}
+fn unique() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    format!("{:x}-{:x}-{:x}", std::process::id(), t, N.fetch_add(1, Ordering::Relaxed))
 }
 
 /// A private local copy, deleted by Windows when the last handle closes.
 pub fn local_copy(
     src: &Source,
+    enc: Enc,
     cancel: &AtomicBool,
     progress: &dyn Fn(u64),
     on_page: Arc<dyn Fn() + Send + Sync>,
 ) -> io::Result<Arc<Source>> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let dir = data_dir().join("copies");
+    let dir = data_dir()?.join("copies");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let path = dir.join(format!("{}.tmp", unique()));
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -136,7 +194,10 @@ pub fn local_copy(
         progress(at);
     }
     let copy = Source::from_file(&path, f, src.len(), on_page);
-    copy.copy_index(src);
+    // Counted from the copy itself: the original may have changed while it was read.
+    if !copy.build_index(enc, threads(), cancel, &|_| {}) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     Ok(copy)
 }
 
@@ -238,13 +299,14 @@ fn copy_streams(from: &Path, to: &Path) -> io::Result<()> {
 /// (ReplaceFile keeps those by itself, but for a moment there is no file under the name.)
 /// `expect` is the version that was opened.
 pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) -> Result<Stamp, SaveError> {
+    let path = &disk_path(path)?;
     // Write through a link to the real file instead of replacing the link.
     let real = match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?,
-        _ => path.to_owned(),
+        _ => path.clone(),
     };
     let path = real.as_path();
-    let old = match open_shared(path) {
+    let old = match open_regular(path) {
         Ok(f) => Some(f),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
@@ -257,16 +319,13 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
         };
         if expect.is_some() && now != expect { Err(SaveError::Changed) } else { Ok(()) }
     };
-    unchanged()?;
-    if in_place {
-        return overwrite(s, path);
-    }
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
-    if meta.as_ref().is_some_and(|m| !m.is_file()) {
-        return Err(SaveError::Io("這不是一般檔案".into()));
-    }
     if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(SaveError::Io("這個檔案設為唯讀".into()));
+    }
+    unchanged()?;
+    if in_place {
+        return overwrite(s, path, &unchanged);
     }
     if let Some(f) = &old {
         let mut i = BY_HANDLE_FILE_INFORMATION::default();
@@ -276,7 +335,7 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
     }
     drop(old);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!("~{name}.{}.fastedit-tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("~{name}.{}.fastedit-tmp", unique()));
     let attributes = meta.as_ref().map_or(0, |m| m.file_attributes());
     // Nobody else can open the new file while it is written.
     let mut f = match OpenOptions::new()
@@ -288,7 +347,7 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
         .open(&tmp)
     {
         Ok(f) => f,
-        Err(e) if meta.is_some() => return Err(SaveError::NoTemp(e)),
+        Err(e) if meta.is_some() && e.kind() == io::ErrorKind::PermissionDenied => return Err(SaveError::NoTemp(e)),
         Err(e) => return Err(e.into()),
     };
     let fail = |f: Option<File>, e: SaveError| {
@@ -301,7 +360,7 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
         if let Err(e) = copy_access(path, &tmp) {
             return fail(Some(f), SaveError::NoTemp(e));
         }
-        if attributes & FILE_ATTRIBUTE_ENCRYPTED.0 & !f.metadata()?.file_attributes() != 0 {
+        if attributes & FILE_ATTRIBUTE_ENCRYPTED.0 & !f.metadata().map_or(0, |m| m.file_attributes()) != 0 {
             return fail(Some(f), SaveError::Io("無法維持這個檔案的加密".into()));
         }
     }
@@ -341,13 +400,18 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
 
 /// For folders where no new file may be created. Goes through a local copy, so the
 /// target is only touched once the complete content is known to be readable.
-fn overwrite(s: &Snapshot, path: &Path) -> Result<Stamp, SaveError> {
-    let dir = data_dir().join("saves");
+fn overwrite(s: &Snapshot, path: &Path, unchanged: &dyn Fn() -> Result<(), SaveError>) -> Result<Stamp, SaveError> {
+    let dir = data_dir()?.join("saves");
     std::fs::create_dir_all(&dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let local = dir.join(format!("{}-{name}", std::process::id()));
-    let mut l = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local)?;
-    write_all(s, &mut l)?;
+    let local = dir.join(format!("{}-{name}", unique()));
+    let mut l = OpenOptions::new().read(true).write(true).create_new(true).open(&local)?;
+    // The copy may have taken minutes; look again before touching the target.
+    if let Err(e) = write_all(s, &mut l).map_err(SaveError::from).and_then(|_| unchanged()) {
+        drop(l);
+        let _ = std::fs::remove_file(&local);
+        return Err(e);
+    }
     l.seek(SeekFrom::Start(0))?;
     let mut go = || -> io::Result<()> {
         let mut t = OpenOptions::new().write(true).open(path)?;
@@ -365,6 +429,7 @@ fn overwrite(s: &Snapshot, path: &Path) -> Result<Stamp, SaveError> {
     if let Err(e) = go() {
         return Err(SaveError::Io(format!("{e}\n\n完整內容已保留在：{}", local.display())));
     }
+    drop(l);
     let _ = std::fs::remove_file(&local);
     Ok(Stamp::of_path(path)?)
 }
@@ -466,6 +531,31 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         println!("checked with real permissions and streams: {real}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_files_on_disks_and_shares() {
+        for bad in [r"\\.\pipe\x", r"\\localhost\pipe\x", r"\\.\C:", r"\\?\GLOBALROOT\Device\Null", "COM1", "NUL", r"C:\a.txt:hidden"] {
+            assert!(disk_path(Path::new(bad)).is_err(), "{bad}");
+            assert!(open(Path::new(bad), Arc::new(|| {})).is_err(), "{bad}");
+            assert!(save(&snap(b"x".to_vec()), Path::new(bad), None, false).is_err(), "{bad}");
+        }
+        for good in ["a.txt", r"C:\a b\c.txt", r"\\server\share\x.log", r"\\?\C:\x"] {
+            assert!(disk_path(Path::new(good)).is_ok(), "{good}");
+        }
+        assert!(open(&std::env::temp_dir(), Arc::new(|| {})).is_err());
+    }
+
+    #[test]
+    fn overwriting_in_place() {
+        let d = folder("place");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "a longer old content").unwrap();
+        let was = Stamp::of_path(&p).unwrap();
+        save(&snap(b"new".to_vec()), &p, Some(was), true).ok().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert_eq!(Stamp::of_path(&p).unwrap().id, was.id);
         let _ = std::fs::remove_dir_all(&d);
     }
 

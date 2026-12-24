@@ -8,7 +8,12 @@ pub enum EditKind {
     Single,
 }
 
+/// Text kept only for undo. Past this, the oldest steps are forgotten.
+const UNDO_BYTES: u64 = 512 * 1024 * 1024;
+
 struct State {
+    /// Bytes added by the edit that followed.
+    added: u64,
     snap: Snapshot,
     caret: u64,
     id: u64,
@@ -54,7 +59,14 @@ impl Document {
             _ => false,
         };
         if !joins {
-            self.undo.push(State { snap: self.cur.clone(), caret, id: self.id });
+            self.undo.push(State { snap: self.cur.clone(), caret, id: self.id, added: 0 });
+        }
+        if let Some(s) = self.undo.last_mut() {
+            s.added += text.len() as u64;
+        }
+        let mut held: u64 = self.undo.iter().map(|s| s.added).sum();
+        while held > UNDO_BYTES && self.undo.len() > 1 {
+            held -= self.undo.remove(0).added;
         }
         self.redo.clear();
         self.cur = self.cur.replace(start, end, text);
@@ -73,7 +85,7 @@ impl Document {
         Some(self.swap(s, caret, true))
     }
     fn swap(&mut self, s: State, caret: u64, redo: bool) -> u64 {
-        let old = State { snap: std::mem::replace(&mut self.cur, s.snap), caret, id: self.id };
+        let old = State { snap: std::mem::replace(&mut self.cur, s.snap), caret, id: self.id, added: s.added };
         if redo { self.undo.push(old) } else { self.redo.push(old) }
         self.id = s.id;
         self.group = None;

@@ -59,9 +59,17 @@ fn known() -> Vec<(String, Option<PathBuf>, Vec<&'static str>)> {
     ]
 }
 
+fn with_dirty() -> bool {
+    crate::window::with(|a| a.doc.dirty()) != Some(false)
+}
+
 /// Menu entry: explains, asks where, and starts.
 pub fn ask(h: HWND) {
     if RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    if with_dirty() {
+        message(h, "請先存檔，再執行量測。", MB_ICONWARNING);
         return;
     }
     let t = "量測會建立測試檔、自動操作這個視窗，並把結果寫成一個文字檔，最後刪除測試檔。\n\n\
@@ -96,7 +104,8 @@ pub fn ask(h: HWND) {
 /// `--bench <folder> [scale]`, for automated runs.
 pub fn from_args(args: &[std::ffi::OsString]) {
     let Some(dir) = args.first() else { return };
-    let scale = args.get(1).and_then(|s| s.to_str()?.parse().ok()).unwrap_or(1.0);
+    let scale = args.get(1).and_then(|s| s.to_str()?.parse().ok()).unwrap_or(1.0f64);
+    let scale = if scale.is_finite() { scale.clamp(0.01, 1.0) } else { 1.0 };
     let editors = known().into_iter().filter_map(|(n, p, a)| Some((n, p?, a))).collect();
     start(Plan { dir: dir.into(), scale, editors, quit: true });
 }
@@ -108,19 +117,24 @@ fn start(p: Plan) {
     std::thread::spawn(move || {
         let dir = p.dir.join(FOLDER);
         let mut r = Report { text: String::new(), bad: 0 };
-        let out = p.dir.join("FastEdit-量測結果.txt");
-        if let Err(e) = std::fs::create_dir(&dir).map_err(|e| e.to_string()).and_then(|_| run(&p, &dir, &mut r)) {
+        let out = p.dir.join(format!("FastEdit-量測結果-{}.txt", std::process::id()));
+        // An existing folder is left alone: only files made here are ever deleted.
+        let made = std::fs::create_dir(&dir).map_err(|e| e.to_string());
+        let ours = made.is_ok();
+        if let Err(e) = made.and_then(|_| run(&p, &dir, &mut r)) {
             r.line(&format!("\r\n量測中斷：{e}"));
             r.bad += 1;
         }
         call(|a| a.new_file());
         std::thread::sleep(Duration::from_millis(300));
-        for f in FILES {
-            let _ = std::fs::remove_file(dir.join(f));
+        if ours {
+            for f in FILES {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            let _ = std::fs::remove_dir(&dir);
         }
-        let _ = std::fs::remove_dir(&dir);
         r.line(&format!("\r\n未達標或未完成的項目：{}", r.bad));
-        let _ = std::fs::write(&out, format!("\u{FEFF}{}", r.text));
+        let _ = File::create_new(&out).and_then(|mut f| f.write_all(format!("\u{FEFF}{}", r.text).as_bytes()));
         RUNNING.store(false, Ordering::Relaxed);
         let quit = p.quit;
         post(move |a| if quit { a.quit = true } else { a.open(out, false) });
@@ -364,13 +378,18 @@ fn sharing(r: &mut Report, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn system() -> PathBuf {
+    let mut b = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
+    PathBuf::from(String::from_utf16_lossy(&b[..n]))
+}
 fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     r.head("存檔");
     let e = |e: std::io::Error| e.to_string();
     let p = dir.join(FILES[6]);
     std::fs::write(&p, "原始內容\r\n").map_err(e)?;
     // A permission of its own, so a save that lost it would show.
-    let _ = Command::new("icacls").arg(&p).args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
+    let _ = Command::new(system().join("icacls.exe")).arg(&p).args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
     std::thread::sleep(Duration::from_millis(50));
     let look = |p: &Path| std::fs::metadata(p).map(|m| (m.creation_time(), m.file_attributes())).map_err(e);
     let (before, acl) = (look(&p)?, files::access_list(&p).ok());
@@ -456,6 +475,7 @@ fn version(p: &Path) -> String {
         if n == 0
             || GetFileVersionInfoW(PCWSTR(w.as_ptr()), None, n, b.as_mut_ptr() as _).is_err()
             || !VerQueryValueW(b.as_ptr() as _, windows::core::w!("\\"), &mut v, &mut len).as_bool()
+            || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
         {
             return "版本不明".into();
         }

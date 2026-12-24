@@ -57,19 +57,30 @@ impl Query {
         start: u64,
         end: u64,
         buf: &mut Vec<u8>,
+        cancel: &AtomicBool,
         hit: &mut dyn FnMut(u64) -> bool,
     ) -> io::Result<()> {
         let base = start.saturating_sub(LEAD) / 2 * 2;
         snap.read_into(base, (end + self.len() - 1).min(snap.len()), buf)?;
         let mut at = (start - base) as usize;
         let last = (end - base) as usize;
+        // The latest known character start, moved forward only, so any content takes linear time.
+        let mut start = if self.enc.mbcs() { self.enc.snap(buf, at) } else { 0 };
+        let mut tries = 0u32;
         while at < last {
             let found = match &self.fold {
                 Some(r) => r.find_at(buf, at).map(|m| m.start()),
                 None => self.finder.find(&buf[at..]).map(|i| at + i),
             };
             let Some(i) = found.filter(|&i| i < last) else { break };
-            if self.enc.is_boundary(buf, i) {
+            tries += 1;
+            if tries % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if self.enc.mbcs() && start < i {
+                start = self.enc.step_to(buf, start, i);
+            }
+            if if self.enc.mbcs() { start == i } else { self.enc.is_boundary(buf, i) } {
                 if !hit(base + i as u64) {
                     break;
                 }
@@ -88,7 +99,7 @@ impl Query {
         let mut step = 64 * 1024;
         while at < snap.len() && !self.is_empty() && !cancel.load(Ordering::Relaxed) {
             let end = (at + step).min(snap.len());
-            self.scan(snap, at, end, &mut buf, &mut |i| {
+            self.scan(snap, at, end, &mut buf, cancel, &mut |i| {
                 found = Some(i);
                 false
             })?;
@@ -107,7 +118,7 @@ impl Query {
         let mut step = 64 * 1024;
         while end > 0 && !self.is_empty() && !cancel.load(Ordering::Relaxed) {
             let start = end.saturating_sub(step) / 2 * 2;
-            self.scan(snap, start, end, &mut buf, &mut |i| {
+            self.scan(snap, start, end, &mut buf, cancel, &mut |i| {
                 found = Some(i);
                 true
             })?;
@@ -134,7 +145,7 @@ impl Query {
                     return Ok(());
                 }
                 let mut n = 0;
-                self.scan(snap, start, (start + STEP).min(snap.len()), &mut buf, &mut |_| {
+                self.scan(snap, start, (start + STEP).min(snap.len()), &mut buf, cancel, &mut |_| {
                     n += 1;
                     true
                 })?;

@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "bench"))]
 mod bench;
 #[cfg(windows)]
 mod files;

@@ -39,7 +39,7 @@ impl Enc {
     pub fn unit(self) -> usize {
         if matches!(self, Enc::Utf16Le | Enc::Utf16Be) { 2 } else { 1 }
     }
-    fn mbcs(self) -> bool {
+    pub(crate) fn mbcs(self) -> bool {
         matches!(self, Enc::Big5 | Enc::Gb18030)
     }
     fn rs(self) -> &'static encoding_rs::Encoding {
@@ -185,6 +185,16 @@ impl Enc {
                 at
             }
         }
+    }
+
+    /// From the character start `from`, the first character start at or after `to`.
+    pub(crate) fn step_to(self, b: &[u8], from: usize, to: usize) -> usize {
+        // A byte below 0x30 always ends a character.
+        let mut i = b[from..to].iter().rposition(|&c| c < 0x30).map_or(from, |k| from + k + 1);
+        while i < to {
+            i += self.char_len(&b[i..]).0;
+        }
+        i
     }
 
     pub fn decode(self, b: &[u8]) -> Decoded {

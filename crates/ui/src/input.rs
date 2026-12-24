@@ -3,6 +3,7 @@
 
 /// Something the person did.
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[non_exhaustive]
 pub enum Event {
     /// The pointer moved to x, y.
     Move(f32, f32),
@@ -28,6 +29,7 @@ pub enum Event {
 /// The keys widgets react to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum Key {
     Up,
     Down,

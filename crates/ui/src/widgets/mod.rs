@@ -38,7 +38,7 @@ pub enum Focus {
 
 /// How a control looks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Visual {
+pub(crate) enum Visual {
     /// At rest.
     Normal,
     /// Under the pointer.
@@ -52,7 +52,7 @@ pub enum Visual {
 /// Which part of a widget the pointer is on and which one is held. A part is activated
 /// only if the button is released on the part it went down on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Press<T> {
+pub(crate) struct Press<T> {
     /// The part under the pointer.
     pub hover: Option<T>,
     /// The part the button went down on.

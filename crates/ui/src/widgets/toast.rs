@@ -12,7 +12,7 @@ const WIDEST: f32 = 480.0;
 /// A short status message at the bottom of the window, with at most one action such as
 /// undo. It never takes the focus, and stays while the pointer is on it. It keeps no
 /// timer: the caller says what time it is, and wakes when [`Toast::wake`] says.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Toast {
     message: String,
     action: Option<Button>,
@@ -21,6 +21,15 @@ pub struct Toast {
     rect: Rect,
     words: Rect,
     hover: bool,
+    /// The caller's times in place of [`SHORT`] and [`LONG`].
+    stay: Option<(Duration, Duration)>,
+}
+
+/// The words stay out: they may be someone's.
+impl std::fmt::Debug for Toast {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Toast").field("open", &self.until.is_some()).field("rect", &self.rect).finish_non_exhaustive()
+    }
 }
 
 impl Toast {
@@ -29,15 +38,32 @@ impl Toast {
         self.message = message.into();
         self.action = action.map(|a| Button::new(a, ButtonKind::Normal));
         self.hover = false;
-        self.until = Some(now + self.stay());
+        self.until = now.checked_add(self.stay());
+    }
+
+    /// Sets how long a message stays, and how long one with an action, from the next
+    /// message on. Four and eight seconds if never set.
+    pub fn set_stay(&mut self, plain: Duration, with_action: Duration) {
+        self.stay = Some((plain, with_action));
     }
 
     fn stay(&self) -> Duration {
+        let (plain, with_action) = self.stay.unwrap_or((SHORT, LONG));
         if self.action.is_some() {
-            LONG
+            with_action
         } else {
-            SHORT
+            plain
         }
+    }
+
+    /// Takes the action from the keyboard, as for the shortcut that offers it: true if
+    /// there was one, which also closes the message. [`Toast::hide`] closes it without.
+    pub fn take_action(&mut self) -> bool {
+        let taken = self.action.is_some();
+        if taken {
+            self.hide();
+        }
+        taken
     }
 
     /// Whether a message shows.
@@ -45,9 +71,10 @@ impl Toast {
         self.until.is_some()
     }
 
-    /// Takes it away.
+    /// Takes it away and lets go of its words.
     pub fn hide(&mut self) {
         (self.until, self.action, self.hover) = (None, None, false);
+        self.message = String::new();
     }
 
     /// Puts it at the bottom middle of `bounds`.
@@ -74,9 +101,9 @@ impl Toast {
     }
 
     /// Follows the mouse. Returns true when the action is clicked, which also closes
-    /// the message. Keys are not taken: offer the action's shortcut yourself.
+    /// the message. Keys are not taken: see [`Toast::take_action`].
     pub fn event(&mut self, event: &Event, now: Instant) -> bool {
-        if !self.is_open() || matches!(event, Event::Key(_)) {
+        if !self.is_open() || matches!(event, Event::Key(_)) || !event.is_finite() {
             return false;
         }
         let was = self.hover;
@@ -87,7 +114,7 @@ impl Toast {
         }
         // Time starts again once the pointer has gone.
         if was && !self.hover {
-            self.until = Some(now + self.stay());
+            self.until = now.checked_add(self.stay());
         }
         let picked = self.action.as_mut().is_some_and(|b| b.event(event));
         if picked {
@@ -105,9 +132,9 @@ impl Toast {
         due
     }
 
-    /// When to call [`Toast::tick`] next.
-    pub fn wake(&self) -> Option<Instant> {
-        self.until.filter(|_| !self.hover)
+    /// When to call [`Toast::tick`] next: `now` if its time is already up.
+    pub fn wake(&self, now: Instant) -> Option<Instant> {
+        self.until.filter(|_| !self.hover).map(|at| at.max(now))
     }
 
     /// Draws it.
@@ -128,13 +155,8 @@ impl Toast {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::Fake;
 
-    struct Fixed;
-    impl Measure for Fixed {
-        fn measure(&self, s: &str, f: Font, _: Option<f32>) -> (f32, f32) {
-            (s.chars().count() as f32 * f.size(), f.line())
-        }
-    }
     const BOUNDS: Rect = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
 
     #[test]
@@ -144,13 +166,13 @@ mod tests {
         let mut t = Toast::default();
         assert!(!t.is_open() && !t.tick(at(9)) && !t.event(&Event::Move(0.0, 0.0), at(0)));
         t.show("已儲存", None, at(0));
-        assert_eq!(t.wake(), Some(at(4)));
+        assert_eq!((t.wake(at(0)), t.wake(at(9))), (Some(at(4)), Some(at(9))));
         assert!(!t.tick(at(3)) && t.tick(at(4)) && !t.is_open());
         t.show("已刪除", Some("復原"), at(0));
-        t.place(BOUNDS, &Fixed);
+        t.place(BOUNDS, &Fake);
         let r = t.rect();
         t.event(&Event::Move(r.x + 1.0, r.y + 1.0), at(7));
-        assert!(!t.tick(at(100)) && t.wake().is_none());
+        assert!(!t.tick(at(100)) && t.wake(at(100)).is_none());
         t.event(&Event::Leave, at(100));
         assert!(!t.tick(at(107)) && t.tick(at(108)));
     }
@@ -160,7 +182,7 @@ mod tests {
         let now = Instant::now();
         let mut t = Toast::default();
         t.show("已刪除", Some("復原"), now);
-        t.place(BOUNDS, &Fixed);
+        t.place(BOUNDS, &Fake);
         let r = t.action.as_ref().unwrap().rect;
         assert!(t.rect().contains(r.x, r.y) && t.rect().bottom() <= 600.0);
         assert!(!t.event(&Event::Key(crate::input::Key::Enter), now));
@@ -170,8 +192,27 @@ mod tests {
         assert!(!t.event(&Event::Up(r.x + 1.0, r.y + 1.0), now));
         t.show(&"很長".repeat(500), Some("復原"), now);
         for w in [0.0, 10.0, 100.0] {
-            t.place(Rect::new(0.0, 0.0, w, 10.0), &Fixed);
+            t.place(Rect::new(0.0, 0.0, w, 10.0), &Fake);
             assert!(t.rect().w <= w);
         }
+    }
+
+    #[test]
+    fn times_keys_and_letting_go() {
+        let now = Instant::now();
+        let mut t = Toast::default();
+        t.set_stay(Duration::from_secs(20), Duration::from_secs(40));
+        t.show("已儲存", None, now);
+        assert_eq!(t.wake(now), Some(now + Duration::from_secs(20)));
+        assert!(!t.take_action() && t.is_open());
+        t.show("已刪除", Some("復原"), now);
+        assert_eq!(t.wake(now), Some(now + Duration::from_secs(40)));
+        assert!(t.take_action() && !t.is_open() && !t.take_action());
+        t.show("帳號已複製", None, now);
+        t.hide();
+        assert!(t.message.is_empty() && t.message.capacity() == 0);
+        // Forever is not a panic.
+        t.set_stay(Duration::MAX, Duration::MAX);
+        t.show("一直", None, now);
     }
 }

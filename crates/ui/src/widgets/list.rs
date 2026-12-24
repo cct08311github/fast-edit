@@ -11,7 +11,7 @@ const TALL: f32 = 44.0;
 const ACTION: f32 = 160.0;
 
 /// What a row shows. The list asks only for rows on screen.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Row {
     /// The main text.
     pub text: String,
@@ -23,6 +23,20 @@ pub struct Row {
     pub matched: Vec<Range<usize>>,
     /// Before the text.
     pub icon: Option<Icon>,
+    /// Shorten a text too long in its middle, so that its end, such as the extension
+    /// of a file name, stays in sight.
+    pub middle: bool,
+    /// Draw the text with every character as wide as the next.
+    pub mono: bool,
+    /// Keep the renderer from remembering anything of this row.
+    pub sensitive: bool,
+}
+
+/// The words stay out: they may be someone's.
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Row").field("icon", &self.icon).finish_non_exhaustive()
+    }
 }
 
 /// The data a list shows, held by the caller and asked for by index only as needed.
@@ -59,7 +73,7 @@ pub enum ListAction {
 /// The selection belongs to an item, not to a place. Call [`List::update`] when the data
 /// change. A count or a selected item that no longer matches is noticed by itself at the
 /// next event or painting, so no order of calls reaches past the data.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct List {
     /// Keyboard focus, set by the caller. A floating list is left without.
     pub focus: Focus,
@@ -79,6 +93,14 @@ pub struct List {
     /// Where the mouse was last seen over the window.
     pointer: Option<(f32, f32)>,
     bar: Scrollbar,
+}
+
+impl std::fmt::Debug for List {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mut s = f.debug_struct("List");
+        s.field("rect", &self.rect).field("count", &self.count).field("selected", &self.selected());
+        s.finish_non_exhaustive()
+    }
 }
 
 impl List {
@@ -479,11 +501,20 @@ impl List {
             let fill = match visual {
                 Visual::Hover => Some(t.hover),
                 Visual::Pressed => Some(t.pressed),
-                Visual::Normal | Visual::Disabled => None,
+                Visual::Disabled => Some(t.disabled),
+                Visual::Normal => None,
             };
             if let Some(fill) = fill {
                 p.fill(r, RADIUS, fill);
                 outline_if_alike(p, r, visual, fill, t.surface, t.accent);
+                // The fills of hover and press are close: an edge says it is held.
+                if visual == Visual::Pressed && fill != t.surface {
+                    p.frame(r, RADIUS, 1.0, t.accent);
+                }
+                // Where the fill cannot say disabled, a dash does.
+                if visual == Visual::Disabled && fill == t.surface {
+                    p.mark(Rect::new(r.x + 2.0, r.y + r.h / 2.0 - 1.0, 6.0, 2.0), 0.0, t.text_disabled);
+                }
             }
         }
         let (ink, dim) = match () {
@@ -500,23 +531,86 @@ impl List {
             x += icons::SIZE + 2.0 * SPACE;
         }
         let mut end = r.right() - 2.0 * SPACE;
+        let keep = |t: Text| if row.sensitive { t.sensitive() } else { t };
+        let measure = |p: &Painter, s: &str, font| match row.sensitive {
+            true => p.measure_sensitive(s, font, None).0.ceil(),
+            false => p.measure(s, font, None).0.ceil(),
+        };
         if !row.trailing.is_empty() {
-            let w = p.measure(&row.trailing, Font::Small, None).0.ceil().min((end - x).max(0.0) * 0.5);
-            p.text(Text::new(Rect::new(end - w, top.y, w, top.h), &row.trailing, Font::Small, dim).end());
+            let w = measure(p, &row.trailing, Font::Small).min((end - x).max(0.0) * 0.5);
+            p.text(keep(Text::new(Rect::new(end - w, top.y, w, top.h), &row.trailing, Font::Small, dim).end()));
             end -= w + 3.0 * SPACE;
         }
-        p.text(Text::new(Rect::new(x, top.y, end - x, top.h), &row.text, Font::Body, ink).marked(&row.matched));
+        let font = if row.mono { Font::Mono } else { Font::Body };
+        let (words, matched) = if row.middle {
+            elide_middle(&row.text, &row.matched, end - x, |s| measure(p, s, font))
+        } else {
+            (row.text.clone(), row.matched.clone())
+        };
+        p.text(keep(Text::new(Rect::new(x, top.y, end - x, top.h), &words, font, ink).marked(&matched)));
         if tall {
             let under = Rect::new(x, top.bottom(), r.right() - 2.0 * SPACE - x, Font::Small.line());
-            p.text(Text::new(under, &row.detail, Font::Small, dim));
+            p.text(keep(Text::new(under, &row.detail, Font::Small, dim)));
         } else {
-            let after = x + p.measure(&row.text, Font::Body, None).0.ceil() + 3.0 * SPACE;
+            let after = x + measure(p, &words, font) + 3.0 * SPACE;
             // A detail cut to a few letters says nothing.
             if end - after >= 6.0 * SPACE {
-                p.text(Text::new(Rect::new(after, r.y, end - after, r.h), &row.detail, Font::Small, dim));
+                p.text(keep(Text::new(Rect::new(after, r.y, end - after, r.h), &row.detail, Font::Small, dim)));
             }
         }
     }
+}
+
+/// The longest ending kept of a shortened name, and the longest extension looked for.
+const TAIL: usize = 24;
+/// The most characters of the start that are tried; no row is wider.
+const HEAD: usize = 512;
+
+/// Shortens `text` in its middle to fit `width`, keeping its extension and a few
+/// characters before it, and moves the matched ranges along.
+fn elide_middle(
+    text: &str,
+    matched: &[Range<usize>],
+    width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> (String, Vec<Range<usize>>) {
+    let starts: Vec<usize> = text.char_indices().map(|c| c.0).take(HEAD).collect();
+    if starts.len() < HEAD && measure(text) <= width {
+        return (text.to_string(), matched.to_vec());
+    }
+    let back: Vec<usize> = text.char_indices().rev().map(|c| c.0).take(TAIL).collect();
+    let extension = back.iter().position(|&at| text[at..].starts_with('.')).map_or(0, |n| n + 1);
+    let mut tail = (extension + 4).max(8).min(back.len());
+    let join = |head: usize, tail: usize| {
+        let from = if tail == 0 { text.len() } else { back[tail - 1] };
+        // The head stops where the tail starts.
+        let to = starts.get(head).copied().unwrap_or(text.len()).min(from);
+        (to, from, format!("{}\u{2026}{}", &text[..to], &text[from..]))
+    };
+    while tail > 0 && measure(&join(0, tail).2) > width {
+        tail -= 1;
+    }
+    let (mut low, mut high) = (0, starts.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if measure(&join(mid, tail).2) <= width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let (to, from, out) = join(low, tail);
+    let gap = '\u{2026}'.len_utf8();
+    let mut moved = vec![];
+    for r in matched.iter().filter(|r| r.start < r.end && r.end <= text.len()) {
+        if r.start < to {
+            moved.push(r.start..r.end.min(to));
+        }
+        if r.end > from {
+            moved.push(r.start.max(from) - from + to + gap..r.end - from + to + gap);
+        }
+    }
+    (out, moved)
 }
 
 #[cfg(test)]

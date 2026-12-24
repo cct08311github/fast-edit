@@ -8,6 +8,7 @@ const PAD: f32 = 4.0 * SPACE;
 
 /// What a message card reports.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum CardKind {
     /// Something worth knowing.
     Info,
@@ -18,7 +19,7 @@ pub enum CardKind {
 }
 
 /// A message: what happened, why, what to do next, and buttons to do it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Card {
     /// How serious it is.
     pub kind: CardKind,
@@ -34,6 +35,13 @@ pub struct Card {
     title_rect: Rect,
     reason_rect: Rect,
     next_rect: Rect,
+}
+
+/// The words stay out: they may be someone's.
+impl std::fmt::Debug for Card {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Card").field("kind", &self.kind).field("rect", &self.rect).finish_non_exhaustive()
+    }
 }
 
 impl Card {
@@ -111,9 +119,9 @@ impl Card {
         };
         let line = Font::Title.line();
         p.icon(Rect::new(self.rect.x + PAD, self.rect.y + PAD, icons::SIZE, line), icon, color);
-        p.text(Text::new(self.title_rect, &self.title, Font::Title, t.text).wrapped());
-        p.text(Text::new(self.reason_rect, &self.reason, Font::Body, t.text_dim).wrapped());
-        p.text(Text::new(self.next_rect, &self.next, Font::Body, t.text).wrapped());
+        p.text(Text::wrapped(self.title_rect, &self.title, Font::Title, t.text));
+        p.text(Text::wrapped(self.reason_rect, &self.reason, Font::Body, t.text_dim));
+        p.text(Text::wrapped(self.next_rect, &self.next, Font::Body, t.text));
         for b in &self.buttons {
             b.paint(p);
         }
@@ -123,24 +131,16 @@ impl Card {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::Fake;
     use crate::widgets::ButtonKind;
-
-    struct Fixed;
-    impl Measure for Fixed {
-        fn measure(&self, s: &str, f: Font, wrap: Option<f32>) -> (f32, f32) {
-            let w = s.chars().count() as f32 * f.size();
-            let lines = wrap.map_or(1.0, |room| (w / room).ceil().max(1.0));
-            (wrap.map_or(w, |room| w.min(room)), lines * f.line())
-        }
-    }
 
     #[test]
     fn layout_wraps_text_and_buttons_and_clicks_reach_them() {
         let buttons = vec![Button::new("重試", ButtonKind::Primary), Button::new("取消", ButtonKind::Normal)];
         let mut c = Card::new(CardKind::Error, "無法儲存", &"原因".repeat(50), "", buttons);
-        let wide = c.place(0.0, 0.0, 600.0, &Fixed);
+        let wide = c.place(0.0, 0.0, 600.0, &Fake);
         assert_eq!(c.buttons[0].rect.y, c.buttons[1].rect.y);
-        let narrow = c.place(0.0, 0.0, 150.0, &Fixed);
+        let narrow = c.place(0.0, 0.0, 150.0, &Fake);
         assert!(narrow > wide && c.buttons[1].rect.y > c.buttons[0].rect.bottom());
         assert!(c.buttons.iter().all(|b| b.rect.bottom() <= c.rect().bottom() && b.rect.right() <= 150.0));
         let r = c.buttons[1].rect;
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(c.event(&Event::Up(r.x + 1.0, r.y + 1.0)), Some(1));
         assert_eq!(c.event(&Event::Key(crate::input::Key::Enter)), None);
         for width in [0.0, 1.0, 40.0] {
-            assert!(c.place(0.0, 0.0, width, &Fixed).is_finite());
+            assert!(c.place(0.0, 0.0, width, &Fake).is_finite());
         }
     }
 }

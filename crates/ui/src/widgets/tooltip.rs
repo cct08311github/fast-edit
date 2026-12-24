@@ -9,10 +9,17 @@ const WIDEST: f32 = 320.0;
 
 /// A note that shows by what the pointer rests on. It keeps no timer: the caller says
 /// what time it is, and wakes when [`Tooltip::wake`] says.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Tooltip {
     /// Anchor, words and when to show.
     target: Option<(Rect, String, Instant)>,
+}
+
+/// The words stay out: they may be someone's.
+impl std::fmt::Debug for Tooltip {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Tooltip").field("open", &self.target.is_some()).finish_non_exhaustive()
+    }
 }
 
 impl Tooltip {
@@ -29,7 +36,7 @@ impl Tooltip {
         }
     }
 
-    /// Takes it away, as on a click or a key.
+    /// Takes it away, as on a click or a key, and lets go of its words.
     pub fn hide(&mut self) {
         self.target = None;
     }
@@ -50,24 +57,31 @@ impl Tooltip {
         let t = p.theme;
         let room = (bounds.w - 4.0 * SPACE).clamp(1.0, WIDEST);
         let (tw, th) = p.measure(text, Font::Small, Some(room));
-        let (w, h) = (tw.ceil().min(room) + 4.0 * SPACE, th.ceil() + 2.0 * SPACE);
+        // Never larger than what it has to stay inside.
+        let (w, h) = (tw.ceil().min(room) + 4.0 * SPACE, (th.ceil() + 2.0 * SPACE).min(bounds.h));
         let x = anchor.x.min(bounds.right() - w).max(bounds.x);
         let below = anchor.bottom() + SPACE;
         let y = if below + h <= bounds.bottom() { below } else { (anchor.y - SPACE - h).max(bounds.y) };
         let r = Rect::new(x, y, w, h);
+        if r.h <= 0.0 {
+            return;
+        }
         p.fill(r, RADIUS, t.tip);
         // In high contrast the fill is the window's own.
         if t.tip == t.bg {
             p.frame(r, RADIUS, 1.0, t.on_tip);
         }
         let words = Rect::new(r.x + 2.0 * SPACE, r.y + SPACE, w - 4.0 * SPACE, th.ceil());
-        p.text(Text::new(words, text, Font::Small, t.on_tip).wrapped());
+        p.clip(r, |p| p.text(Text::wrapped(words, text, Font::Small, t.on_tip)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::Fake;
+    use crate::paint::Shape;
+    use crate::theme::LIGHT;
 
     #[test]
     fn waits_then_shows_until_the_target_changes() {
@@ -85,5 +99,22 @@ mod tests {
         assert!(!t.visible(at(5000)) && t.wake(at(0)).is_none());
         t.over(Some((a, "")), at(0));
         assert!(!t.visible(at(5000)));
+    }
+
+    #[test]
+    fn never_taller_than_what_holds_it() {
+        let now = Instant::now();
+        let mut t = Tooltip::default();
+        t.over(Some((Rect::new(0.0, 0.0, 10.0, 10.0), &"很長的說明".repeat(200))), now);
+        for h in [0.0, 5.0, 40.0, 600.0] {
+            let bounds = Rect::new(0.0, 0.0, 200.0, h);
+            let mut p = Painter::new(LIGHT, 1.0, &Fake);
+            t.paint(&mut p, bounds, now + DELAY);
+            for shape in p.finish() {
+                if let Shape::Fill { rect, .. } = shape {
+                    assert!(rect.y >= bounds.y && rect.bottom() <= bounds.bottom(), "{rect:?} in {h}");
+                }
+            }
+        }
     }
 }

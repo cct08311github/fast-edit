@@ -6,19 +6,21 @@ use crate::theme::{HEIGHT, RADIUS, SPACE};
 
 /// What a button is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum ButtonKind {
     /// The one main action of a view.
     Primary,
     /// Any other action.
     Normal,
-    /// An action that destroys something.
+    /// An action that destroys something. It always carries an icon: the one given,
+    /// such as [`Icon::Trash`], or else a warning.
     Danger,
     /// Only an icon, without a box until the pointer is on it.
     Icon,
 }
 
 /// A push button.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Button {
     /// The words on it; for an icon button, its name for a tooltip.
     pub label: String,
@@ -32,8 +34,16 @@ pub struct Button {
     pub disabled: bool,
     /// Keyboard focus, set by the caller.
     pub focus: Focus,
-    /// Pointer state.
-    pub press: Press<()>,
+    press: Press<()>,
+}
+
+/// The words stay out: they may be someone's.
+impl std::fmt::Debug for Button {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mut s = f.debug_struct("Button");
+        s.field("kind", &self.kind).field("rect", &self.rect).field("disabled", &self.disabled);
+        s.field("focus", &self.focus).finish_non_exhaustive()
+    }
 }
 
 impl Button {
@@ -55,12 +65,23 @@ impl Button {
         Button { icon: Some(icon), ..Button::new(name, ButtonKind::Icon) }
     }
 
+    /// Shows an icon before the words.
+    pub fn with_icon(mut self, icon: Icon) -> Button {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// The icon drawn: a destroying action is not told by colour alone.
+    fn mark(&self) -> Option<Icon> {
+        self.icon.or((self.kind == ButtonKind::Danger).then_some(Icon::Warning))
+    }
+
     /// The width its content asks for, on the spacing grid.
     pub fn width(&self, m: &dyn Measure) -> f32 {
         if self.kind == ButtonKind::Icon {
             return HEIGHT;
         }
-        let icon = self.icon.map_or(0.0, |_| icons::SIZE + SPACE);
+        let icon = self.mark().map_or(0.0, |_| icons::SIZE + SPACE);
         let w = m.measure(&self.label, Font::Body, None).0 + icon + 6.0 * SPACE;
         ((w / SPACE).ceil() * SPACE).max(18.0 * SPACE)
     }
@@ -105,18 +126,22 @@ impl Button {
             Visual::Disabled => (t.disabled, t.text_disabled),
         };
         let r = self.rect;
-        let ghost = self.kind == ButtonKind::Icon && matches!(visual, Visual::Normal | Visual::Disabled);
+        // An icon button has no box at rest, except where fills cannot tell that it is
+        // disabled: there the box it loses does.
+        let flat = t.disabled == t.control;
+        let ghost = self.kind == ButtonKind::Icon && visual == Visual::Normal;
         if !ghost {
             p.fill(r, RADIUS, fill);
         }
         let hot = matches!(visual, Visual::Hover | Visual::Pressed);
+        // What is disabled loses its border, so that colour is not all that says it.
         match self.kind {
-            ButtonKind::Normal => p.frame(r, RADIUS, 1.0, if hot { t.accent } else { t.border }),
-            ButtonKind::Primary | ButtonKind::Danger if self.disabled => p.frame(r, RADIUS, 1.0, t.border),
+            ButtonKind::Normal if !self.disabled => p.frame(r, RADIUS, 1.0, if hot { t.accent } else { t.border }),
+            ButtonKind::Icon if ghost && flat => p.frame(r, RADIUS, 1.0, t.border),
             _ => {}
         }
         outline_if_alike(p, r, visual, fill, rest, ink);
-        match self.icon {
+        match self.mark() {
             Some(icon) if self.kind == ButtonKind::Icon => p.icon(r, icon, ink),
             Some(icon) => {
                 let words = p.measure(&self.label, Font::Body, None).0;
@@ -142,6 +167,9 @@ impl Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::Fake;
+    use crate::paint::Shape;
+    use crate::theme::LIGHT;
 
     fn button() -> Button {
         let mut b = Button::new("儲存", ButtonKind::Primary);
@@ -173,5 +201,39 @@ mod tests {
         b.event(&Event::Down(5.0, 5.0));
         b.event(&Event::CaptureLost);
         assert!(!b.event(&Event::Up(5.0, 5.0)));
+    }
+
+    #[test]
+    fn a_danger_button_has_an_icon() {
+        let drawn = |b: Button| {
+            let mut p = Painter::new(LIGHT, 1.0, &Fake);
+            b.paint(&mut p);
+            let icon = |s: &Shape| match s {
+                Shape::Icon { icon, .. } => Some(*icon),
+                _ => None,
+            };
+            p.finish().iter().find_map(icon)
+        };
+        let mut b = button();
+        b.kind = ButtonKind::Danger;
+        assert_eq!(drawn(b.clone()), Some(Icon::Warning));
+        assert_eq!(drawn(b.clone().with_icon(Icon::Trash)), Some(Icon::Trash));
+        assert!(b.width(&Fake) >= Button::new("儲存", ButtonKind::Normal).width(&Fake));
+        b.kind = ButtonKind::Primary;
+        assert_eq!(drawn(b), None);
+    }
+
+    #[test]
+    fn disabled_differs_in_shape_not_only_colour() {
+        let framed = |b: &Button| {
+            let mut p = Painter::new(LIGHT, 1.0, &Fake);
+            b.paint(&mut p);
+            p.finish().iter().any(|s| matches!(s, Shape::Frame { .. }))
+        };
+        let mut b = button();
+        b.kind = ButtonKind::Normal;
+        assert!(framed(&b));
+        b.disabled = true;
+        assert!(!framed(&b));
     }
 }

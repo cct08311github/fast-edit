@@ -4,13 +4,16 @@
 //! Nothing held here belongs to a device, so losing one needs no care: brushes are
 //! made for each frame, and text layouts come from DirectWrite alone.
 use crate::icons;
-use crate::paint::{Align, Font, Measure, Shape, Text};
+use crate::input::WheelStep;
+use crate::paint::{Align, Font, Measure, Rect, Shape, Text};
 use crate::theme::{SystemColors, Theme};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 use windows::core::{w, Result, BOOL, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, WPARAM};
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -38,10 +41,20 @@ struct Key {
 /// target, also one made again after its device was lost.
 pub struct Renderer {
     dw: IDWriteFactory,
-    family: PCWSTR,
-    /// Small, body and title, each with its ellipsis.
-    formats: [(IDWriteTextFormat, IDWriteInlineObject); 3],
+    /// The family of everything but [`Font::Mono`], and that of it.
+    families: [PCWSTR; 2],
+    /// Small, body, title and monospaced, each with its ellipsis.
+    formats: [(IDWriteTextFormat, IDWriteInlineObject); 4],
     cache: RefCell<HashMap<Key, IDWriteTextLayout>>,
+}
+
+fn slot(font: Font) -> usize {
+    match font {
+        Font::Small => 0,
+        Font::Body => 1,
+        Font::Title => 2,
+        Font::Mono => 3,
+    }
 }
 
 fn color(c: u32) -> D2D1_COLOR_F {
@@ -49,73 +62,131 @@ fn color(c: u32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: 1.0 }
 }
 
-fn rect(r: crate::paint::Rect) -> D2D_RECT_F {
+fn rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
 }
 
-fn rounded(r: crate::paint::Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     let radius = radius.clamp(0.0, r.w.min(r.h) / 2.0);
     D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }
 }
 
-/// Microsoft JhengHei UI, or Segoe UI where it is not installed.
-fn family(dw: &IDWriteFactory) -> Result<PCWSTR> {
-    let wanted = w!("Microsoft JhengHei UI");
-    let mut fonts = None;
+/// The first of two families that is installed, with its collection.
+fn family(fonts: &IDWriteFontCollection, wanted: PCWSTR, fallback: PCWSTR) -> Result<PCWSTR> {
     let (mut index, mut found) = (0, BOOL::default());
-    // SAFETY: every pointer is to a local that outlives the call.
+    // SAFETY: the pointers are to locals that outlive the call.
+    unsafe { fonts.FindFamilyName(wanted, &mut index, &mut found)? };
+    Ok(if found.as_bool() { wanted } else { fallback })
+}
+
+/// How far above the baseline the middle of a line's ink lies, in ems: of a Chinese
+/// character where the family has one, of a capital letter otherwise.
+fn ink_middle(fonts: &IDWriteFontCollection, family: PCWSTR, weight: DWRITE_FONT_WEIGHT) -> Result<f32> {
+    let (mut index, mut found) = (0, BOOL::default());
+    // SAFETY: every pointer is to a local that outlives its call, and the counts are one.
     unsafe {
-        dw.GetSystemFontCollection(&mut fonts, false)?;
-        if let Some(fonts) = fonts {
-            fonts.FindFamilyName(wanted, &mut index, &mut found)?;
+        fonts.FindFamilyName(family, &mut index, &mut found)?;
+        let font = fonts
+            .GetFontFamily(if found.as_bool() { index } else { 0 })?
+            .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?;
+        let face = font.CreateFontFace()?;
+        let mut font_metrics = DWRITE_FONT_METRICS::default();
+        face.GetMetrics(&mut font_metrics);
+        let em = f32::from(font_metrics.designUnitsPerEm).max(1.0);
+        let (character, mut glyph) = ('\u{4E2D}' as u32, 0u16);
+        face.GetGlyphIndices(&character, 1, &mut glyph)?;
+        if glyph == 0 {
+            return Ok(f32::from(font_metrics.capHeight) / em / 2.0);
         }
+        let mut g = DWRITE_GLYPH_METRICS::default();
+        face.GetDesignGlyphMetrics(&glyph, 1, &mut g, false)?;
+        let top = g.verticalOriginY - g.topSideBearing;
+        let bottom = g.verticalOriginY - g.advanceHeight as i32 + g.bottomSideBearing;
+        Ok((top + bottom) as f32 / 2.0 / em)
     }
-    Ok(if found.as_bool() { wanted } else { w!("Segoe UI") })
+}
+
+/// The user's locale name, null-terminated; Traditional Chinese if there is none.
+fn system_locale() -> String {
+    let mut name = [0u16; 85];
+    // SAFETY: the buffer is as long as it says.
+    let n = unsafe { GetUserDefaultLocaleName(&mut name) };
+    match usize::try_from(n) {
+        Ok(n) if n > 1 => String::from_utf16_lossy(&name[..n - 1]),
+        _ => "zh-TW".into(),
+    }
 }
 
 impl Renderer {
-    /// Fails only if DirectWrite is not to be had.
+    /// Text is shaped for the user's locale. Fails only if DirectWrite is not to be had.
     pub fn new() -> Result<Renderer> {
-        // SAFETY: plain COM calls with valid arguments.
+        Renderer::with_locale(&system_locale())
+    }
+
+    /// The same for a locale such as `zh-TW` or `en-US`.
+    pub fn with_locale(locale: &str) -> Result<Renderer> {
+        let locale: Vec<u16> = locale.encode_utf16().chain([0]).collect();
+        // SAFETY: plain COM calls; the names are null-terminated and outlive them.
         unsafe {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let family = family(&dw)?;
+            let mut fonts = None;
+            dw.GetSystemFontCollection(&mut fonts, false)?;
+            let fonts = fonts.ok_or(E_FAIL)?;
+            let families = [
+                family(&fonts, w!("Microsoft JhengHei UI"), w!("Segoe UI"))?,
+                family(&fonts, w!("Cascadia Mono"), w!("Consolas"))?,
+            ];
             let format = |font: Font| -> Result<(IDWriteTextFormat, IDWriteInlineObject)> {
                 let weight = if font == Font::Title { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+                let family = families[usize::from(font == Font::Mono)];
                 let (style, stretch) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
-                let f = dw.CreateTextFormat(family, None, weight, style, stretch, font.size(), w!("zh-TW"))?;
-                // One fixed line height, so that rows with and without Chinese agree.
-                f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, font.line(), font.line() * 0.78)?;
+                let name = PCWSTR(locale.as_ptr());
+                let f = dw.CreateTextFormat(family, None, weight, style, stretch, font.size(), name)?;
+                // One fixed line height, so that rows with and without Chinese agree, and
+                // a baseline that puts the ink, not the font's box, in its middle.
+                let middle = ink_middle(&fonts, family, weight)?;
+                let baseline = (font.line() / 2.0 + middle * font.size()).round();
+                f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, font.line(), baseline)?;
                 let ellipsis = dw.CreateEllipsisTrimmingSign(&f)?;
                 Ok((f, ellipsis))
             };
-            let formats = [format(Font::Small)?, format(Font::Body)?, format(Font::Title)?];
-            Ok(Renderer { dw, family, formats, cache: RefCell::default() })
+            let formats = [format(Font::Small)?, format(Font::Body)?, format(Font::Title)?, format(Font::Mono)?];
+            Ok(Renderer { dw, families, formats, cache: RefCell::default() })
         }
     }
 
+    /// Forgets every text laid out, as when what was shown is locked away. This drops
+    /// the references; it does not wipe memory.
+    pub fn clear_cache(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
     fn layout(&self, t: &Text) -> Result<IDWriteTextLayout> {
-        let size = (t.rect.w.to_bits(), t.rect.h.to_bits());
-        let key =
-            Key { text: t.text.clone(), font: t.font, align: t.align, wrap: t.wrap, size, marked: t.marked.clone() };
-        if let Some(l) = self.cache.borrow().get(&key) {
-            return Ok(l.clone());
+        let r = t.rect();
+        // Text that must not be remembered never gets near the cache.
+        let key = (!t.is_sensitive()).then(|| Key {
+            text: t.text().into(),
+            font: t.font(),
+            align: t.align(),
+            wrap: t.wraps(),
+            size: (r.w.to_bits(), r.h.to_bits()),
+            marked: t.marks().to_vec(),
+        });
+        if let Some(l) = key.as_ref().and_then(|k| self.cache.borrow().get(k).cloned()) {
+            return Ok(l);
         }
-        let (format, ellipsis) = &self.formats[match t.font {
-            Font::Small => 0,
-            Font::Body => 1,
-            Font::Title => 2,
-        }];
-        let units: Vec<u16> = t.text.encode_utf16().collect();
+        let (format, ellipsis) = &self.formats[slot(t.font())];
+        let text = t.text();
+        let units: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: plain COM calls with valid arguments.
         let layout = unsafe {
-            let l = self.dw.CreateTextLayout(&units, format, t.rect.w, t.rect.h)?;
-            l.SetTextAlignment(match t.align {
+            let l = self.dw.CreateTextLayout(&units, format, r.w, r.h)?;
+            l.SetTextAlignment(match t.align() {
                 Align::Start => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::End => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            if t.wrap {
+            if t.wraps() {
                 l.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
             } else {
                 l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -123,27 +194,35 @@ impl Renderer {
                 let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
                 l.SetTrimming(&trim, ellipsis)?;
             }
-            for r in &t.marked {
-                let start = t.text[..r.start].encode_utf16().count() as u32;
-                let length = t.text[r.clone()].encode_utf16().count() as u32;
+            for m in t.marks() {
+                let start = text[..m.start].encode_utf16().count() as u32;
+                let length = text[m.clone()].encode_utf16().count() as u32;
                 let range = DWRITE_TEXT_RANGE { startPosition: start, length };
                 l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
                 l.SetUnderline(true, range)?;
             }
             l
         };
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() >= CACHE {
-            cache.clear();
+        if let Some(key) = key {
+            let mut cache = self.cache.borrow_mut();
+            if cache.len() >= CACHE {
+                cache.clear();
+            }
+            cache.insert(key, layout.clone());
         }
-        cache.insert(key, layout.clone());
         Ok(layout)
     }
 
     /// Draws one frame's shapes. Call it between `BeginDraw` and `EndDraw`, with the
     /// target's DPI set to match the painter's scale.
+    ///
+    /// A text that cannot be laid out is left out and the rest is drawn; the first such
+    /// error is returned. Every clip is popped again in any case.
     pub fn draw(&self, target: &ID2D1RenderTarget, shapes: &[Shape]) -> Result<()> {
-        // SAFETY: the target is valid, and every clip pushed is popped before return.
+        let mut first = None;
+        // SAFETY: the target, brush and stroke style are valid COM objects and every
+        // pointer is to a value that outlives its call. Nothing returns between the first
+        // clip pushed and the last popped.
         unsafe {
             let brush = target.CreateSolidColorBrush(&color(0), None)?;
             let round = D2D1_STROKE_STYLE_PROPERTIES {
@@ -157,7 +236,7 @@ impl Renderer {
             let mut clips = 0;
             for shape in shapes {
                 match shape {
-                    Shape::Fill { rect: r, radius, color: c, .. } => {
+                    Shape::Fill { rect: r, radius, color: c } => {
                         brush.SetColor(&color(*c));
                         if *radius > 0.0 {
                             target.FillRoundedRectangle(&rounded(*r, *radius), &brush);
@@ -174,6 +253,10 @@ impl Renderer {
                     Shape::Icon { x, y, icon, color: c } => {
                         brush.SetColor(&color(*c));
                         let at = |p: (f32, f32)| Vector2 { X: x + p.0, Y: y + p.1 };
+                        for &(cx, cy, radius) in icon.circles() {
+                            let ellipse = D2D1_ELLIPSE { point: at((cx, cy)), radiusX: radius, radiusY: radius };
+                            target.DrawEllipse(&ellipse, &brush, icons::STROKE, &round);
+                        }
                         for stroke in icon.strokes() {
                             for pair in stroke.windows(2) {
                                 target.DrawLine(at(pair[0]), at(pair[1]), &brush, icons::STROKE, &round);
@@ -181,10 +264,13 @@ impl Renderer {
                         }
                     }
                     Shape::Text(t) => {
-                        brush.SetColor(&color(t.color));
-                        let origin = Vector2 { X: t.rect.x, Y: t.rect.y };
+                        brush.SetColor(&color(t.color()));
+                        let origin = Vector2 { X: t.rect().x, Y: t.rect().y };
                         let options = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-                        target.DrawTextLayout(origin, &self.layout(t)?, &brush, options);
+                        match self.layout(t) {
+                            Ok(layout) => target.DrawTextLayout(origin, &layout, &brush, options),
+                            Err(e) => drop(first.get_or_insert(e)),
+                        }
                     }
                     Shape::Clip(r) => {
                         target.PushAxisAlignedClip(&rect(*r), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -201,16 +287,19 @@ impl Renderer {
                 target.PopAxisAlignedClip();
             }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 
     /// Font and colours for the edit controls placed on input boxes. `scale` is the
-    /// window's DPI divided by 96.
-    pub fn edit_style(&self, theme: &Theme, scale: f32) -> EditStyle {
+    /// window's DPI divided by 96; `font` is [`Font::Body`], or [`Font::Mono`] for a
+    /// field that draws in it.
+    pub fn edit_style(&self, theme: &Theme, scale: f32, font: Font) -> EditStyle {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         // COLORREF is 0x00BBGGRR.
         let text = COLORREF(theme.text.swap_bytes() >> 8);
         let back = COLORREF(theme.control.swap_bytes() >> 8);
-        let height = -(Font::Body.size() * scale).round() as i32;
+        let height = -(font.size() * scale).round() as i32;
+        let family = self.families[usize::from(font == Font::Mono)];
         // SAFETY: the family name is a static, null-terminated string.
         let (font, brush) = unsafe {
             let font = CreateFontW(
@@ -227,7 +316,7 @@ impl Renderer {
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
                 0,
-                self.family,
+                family,
             );
             (font, CreateSolidBrush(back))
         };
@@ -235,21 +324,34 @@ impl Renderer {
     }
 }
 
-impl Measure for Renderer {
-    fn measure(&self, text: &str, font: Font, wrap: Option<f32>) -> (f32, f32) {
-        let width = wrap.unwrap_or(1.0e6).max(1.0);
-        let mut t = Text::new(crate::paint::Rect::new(0.0, 0.0, width, 1.0e6), text, font, 0);
-        t.wrap = wrap.is_some();
-        // One line is centred down its box, so measure it in a box of one line.
-        if wrap.is_none() {
-            t.rect.h = font.line();
-        }
+impl Renderer {
+    fn size_of(&self, t: Text) -> (f32, f32) {
         let mut m = DWRITE_TEXT_METRICS::default();
         // SAFETY: `m` outlives the call.
         match self.layout(&t).and_then(|l| unsafe { l.GetMetrics(&mut m) }) {
             Ok(()) => (m.widthIncludingTrailingWhitespace, m.height),
-            Err(_) => (0.0, font.line()),
+            Err(_) => (0.0, t.font().line()),
         }
+    }
+}
+
+/// The text a measurement lays out: in a box of one line, which one line is centred
+/// down, or of the width it wraps to.
+fn measured(text: &str, font: Font, wrap: Option<f32>) -> Text {
+    let width = wrap.unwrap_or(1.0e6).max(1.0);
+    match wrap {
+        Some(_) => Text::wrapped(Rect::new(0.0, 0.0, width, 1.0e6), text, font, 0),
+        None => Text::new(Rect::new(0.0, 0.0, width, font.line()), text, font, 0),
+    }
+}
+
+impl Measure for Renderer {
+    fn measure(&self, text: &str, font: Font, wrap: Option<f32>) -> (f32, f32) {
+        self.size_of(measured(text, font, wrap))
+    }
+
+    fn measure_sensitive(&self, text: &str, font: Font, wrap: Option<f32>) -> (f32, f32) {
+        self.size_of(measured(text, font, wrap).sensitive())
     }
 }
 
@@ -316,4 +418,28 @@ pub fn system_theme() -> Option<Theme> {
         highlight_text: get(COLOR_HIGHLIGHTTEXT),
         gray_text: get(COLOR_GRAYTEXT),
     }))
+}
+
+/// How far a notch of the wheel is to scroll, as the person set it. Ask again on
+/// `WM_SETTINGCHANGE`.
+pub fn wheel_step() -> WheelStep {
+    let mut lines = 0u32;
+    let at = Some((&mut lines as *mut u32).cast());
+    // SAFETY: the setting is one 32 bit number, written to a local.
+    let read = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, at, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    match (read, lines) {
+        (Err(_), _) => WheelStep::default(),
+        // WHEEL_PAGESCROLL.
+        (Ok(()), u32::MAX) => WheelStep::Page,
+        (Ok(()), n) => WheelStep::Rows(n),
+    }
+}
+
+/// How long the person wants messages to stay, for [`crate::widgets::Toast::set_stay`].
+pub fn notification_time() -> Option<Duration> {
+    let mut seconds = 0u32;
+    let at = Some((&mut seconds as *mut u32).cast());
+    // SAFETY: as above.
+    unsafe { SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, at, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.ok()?;
+    (seconds > 0).then(|| Duration::from_secs(seconds.into()))
 }

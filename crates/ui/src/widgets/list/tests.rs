@@ -1,5 +1,6 @@
 use super::*;
 use crate::fake::Fake;
+use crate::paint::Measure;
 use crate::paint::{Painter, Shape};
 use crate::theme::LIGHT;
 
@@ -301,8 +302,6 @@ fn rows_points_and_offset_are_open_to_the_caller() {
     assert_eq!(l.row_at(row(0).0, row(0).1), Some(2));
     assert_eq!(l.row_rect(2).map(|r| (r.y, r.h)), Some((20.0, HEIGHT)));
     assert_eq!((l.row_rect(100), l.row_at(0.0, 0.0)), (None, None));
-    l.set_empty("讀取中", None);
-    l.set_empty("沒有結果", Some("清除搜尋"));
 }
 
 /// Any event, any change of the data with or without saying so, any size, any order.
@@ -351,4 +350,74 @@ fn random_use_never_reaches_past_the_data() {
             }
         }
     }
+}
+
+#[test]
+fn a_long_name_keeps_its_end() {
+    let width = |s: &str| Fake.measure(s, Font::Body, None).0;
+    let name = "二〇二六年第四季度跨部門工作會議紀錄與後續追蹤事項彙整.docx";
+    let at = |s: &str| name.find(s).map(|a| a..a + s.len()).unwrap();
+    let (short, marked) = elide_middle(name, &[at("二〇"), at("docx"), at("部門")], 200.0, width);
+    assert!(short.starts_with("二〇") && short.ends_with("彙整.docx") && short.contains('…'), "{short}");
+    assert!(width(&short) <= 200.0);
+    let shown: Vec<&str> = marked.iter().map(|m| &short[m.clone()]).collect();
+    assert_eq!(shown, ["二〇", "docx"]);
+    assert_eq!(elide_middle("短.txt", &[], 200.0, width).0, "短.txt");
+    for w in [0.0, 5.0, 40.0] {
+        let (s, m) = elide_middle(name, &[0..name.len()], w, width);
+        assert!(s.contains('…') && m.iter().all(|m| s.get(m.clone()).is_some()), "{s}");
+    }
+    assert!(elide_middle(&"a".repeat(100_000), &[], 100.0, width).0.len() < 40);
+}
+
+fn texts(l: &mut List, items: &dyn Items) -> Vec<(String, bool)> {
+    let mut p = Painter::new(LIGHT, 1.0, &Fake);
+    l.paint(&mut p, items);
+    let text = |s| match s {
+        Shape::Text(t) => Some((t.text().to_string(), t.is_sensitive())),
+        _ => None,
+    };
+    p.finish().into_iter().filter_map(text).collect()
+}
+
+#[test]
+fn what_an_empty_list_says_can_change() {
+    let none = ids(0);
+    let mut l = list(&none);
+    l.set_empty("讀取中", None);
+    assert_eq!(texts(&mut l, &none), [("讀取中".to_string(), false)]);
+    l.set_empty("沒有結果", Some("清除搜尋"));
+    assert_eq!(texts(&mut l, &none).len(), 2);
+    assert_eq!(click(&mut l, &none, (160.0, 20.0 + 8.0 + HEIGHT + 4.0)), Some(ListAction::EmptyAction));
+}
+
+struct Secret;
+impl Items for Secret {
+    fn count(&self) -> usize {
+        1
+    }
+    fn id(&self, _: usize) -> u64 {
+        1
+    }
+    fn row(&self, _: usize) -> Row {
+        let word = String::from("秘密");
+        Row { text: word.clone(), detail: word.clone(), trailing: word, sensitive: true, ..Row::default() }
+    }
+}
+
+#[test]
+fn a_sensitive_row_is_marked_so_and_stays_out_of_debug() {
+    let mut l = List::new("");
+    l.set_rect(Rect::new(0.0, 0.0, 300.0, 100.0));
+    let drawn = texts(&mut l, &Secret);
+    assert!(drawn.len() == 3 && drawn.iter().all(|t| t.1), "{drawn:?}");
+    let mut card = crate::widgets::Card::new(crate::widgets::CardKind::Info, "秘密", "秘密", "秘密", vec![]);
+    card.place(0.0, 0.0, 300.0, &Fake);
+    let mut toast = crate::widgets::Toast::default();
+    toast.show("秘密", Some("秘密"), std::time::Instant::now());
+    let mut tip = crate::widgets::Tooltip::default();
+    tip.over(Some((Rect::default(), "秘密")), std::time::Instant::now());
+    let button = Button::new("秘密", ButtonKind::Normal);
+    let all = format!("{:?}{card:?}{toast:?}{tip:?}{button:?}{l:?}", Secret.row(0));
+    assert!(!all.contains('秘'), "{all}");
 }

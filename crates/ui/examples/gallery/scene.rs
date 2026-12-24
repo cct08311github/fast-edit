@@ -3,12 +3,17 @@
 use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
-use fast_ui::theme::{HEIGHT, RADIUS};
+use fast_ui::theme::{SystemColors, HEIGHT, RADIUS};
 use fast_ui::widgets::*;
 use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 960.0;
 const LEFT: f32 = 24.0;
+
+/// A high contrast scheme made up to stand in for the system's, so that the picture of
+/// it is the same on every machine.
+pub const CONTRAST: SystemColors =
+    SystemColors { window: 0, text: 0xFFFFFF, highlight: 0x1AEBFF, highlight_text: 0, gray_text: 0x3FF23F };
 
 /// Results made up for the gallery.
 pub struct Sample(pub Vec<(u64, Row, bool)>);
@@ -36,6 +41,7 @@ fn entry(id: u64, icon: Icon, text: &str, detail: &str, trailing: &str, matched:
         trailing: trailing.into(),
         matched: found.into_iter().collect(),
         icon: Some(icon),
+        ..Row::default()
     };
     (id, row, true)
 }
@@ -109,7 +115,7 @@ fn buttons(p: &mut Painter, y: &mut f32) {
     let kinds = [
         ("主要", Button::new("儲存變更", ButtonKind::Primary)),
         ("一般", Button::new("取消", ButtonKind::Normal)),
-        ("危險", Button { icon: Some(Icon::Close), ..Button::new("刪除檔案", ButtonKind::Danger) }),
+        ("危險", Button::new("刪除檔案", ButtonKind::Danger).with_icon(Icon::Trash)),
         ("只有圖示", Button::icon_only(Icon::Plus, "新增")),
         ("緊湊", Button::new("套用", ButtonKind::Normal)),
     ];
@@ -162,7 +168,7 @@ fn messages(p: &mut Painter, y: &mut f32, now: Instant) {
     anchor.rect = Rect::new(LEFT, *y, HEIGHT, HEIGHT);
     in_state(anchor.clone(), 1).paint(p);
     let mut tip = Tooltip::default();
-    tip.over(Some((anchor.rect, "萬用搜尋（Ctrl+P）")), now - Duration::from_secs(1));
+    tip.over(Some((anchor.rect, "萬用搜尋（Ctrl+Shift+P）")), now - Duration::from_secs(1));
     tip.paint(p, Rect::new(0.0, 0.0, WIDTH, *y + 200.0), now);
     for (i, (words, action)) in [("已儲存「工作日誌」", None), ("已刪除 3 個項目", Some("復原"))].iter().enumerate() {
         let mut toast = Toast::default();
@@ -213,7 +219,10 @@ fn fields(p: &mut Painter, y: &mut f32) {
         f.label = (*state).into();
         match i {
             3 => f.disabled = true,
-            4 => (f.value, f.error) = ("a/b".into(), Some("名稱不能含有「/」，請改用其他符號。".into())),
+            4 => {
+                (f.filled, f.shown) = (true, Some("a/b".into()));
+                f.error = Some("名稱不能含有「/」，請改用其他符號。".into());
+            }
             _ => {}
         }
         f.focused = i == 2;
@@ -232,7 +241,7 @@ fn fields(p: &mut Painter, y: &mut f32) {
         let x = LEFT + i as f32 * 184.0;
         let mut f = Field::new("");
         (f.icon, f.button) = (Some(Icon::Search), Some(clear_button()));
-        f.value = "季度報告".into();
+        (f.filled, f.shown) = (true, Some("季度報告".into()));
         if i == 4 {
             f.focused = true;
             f.error = Some("找不到符合的檔案。".into());
@@ -280,6 +289,40 @@ fn general(p: &mut Painter, y: &mut f32) {
     *y += 3.0 * two.row_height() + 24.0;
 }
 
+/// Names that are long or not what they seem, a secret, and focus with nothing chosen.
+fn care(p: &mut Painter, y: &mut f32) {
+    heading(p, y, "長檔名、方向控制字元、遮蔽欄位、沒有選取的焦點");
+    let file = |id, name: &str, kind: &str| {
+        let mut e = entry(id, Icon::File, name, "", kind, "");
+        e.1.middle = true;
+        e
+    };
+    let files = Sample(vec![
+        file(1, "二〇二六年第四季度跨部門工作會議紀錄與後續追蹤事項彙整（定稿）.docx", "文件"),
+        file(2, "帳單\u{202E}fdp.exe", "程式"),
+        file(3, "換行\n與定位\t字元.txt", "文字"),
+    ]);
+    let mut list = List::new("");
+    list.set_rect(Rect::new(LEFT, *y, 360.0, 3.0 * HEIGHT));
+    list.update(&files);
+    list.paint(p, &files);
+
+    let mut secret = Field::new("");
+    (secret.label, secret.filled, secret.masked) = ("密碼".into(), true, true);
+    secret.button = Some(clear_button());
+    secret.place(LEFT + 384.0, *y, 220.0, &Measurer(p));
+    secret.paint(p);
+
+    let mut off = notes();
+    off.0.iter_mut().for_each(|n| n.2 = false);
+    let mut none = List::new("");
+    none.set_rect(Rect::new(LEFT + 628.0, *y, WIDTH - 2.0 * LEFT - 628.0, 3.0 * HEIGHT));
+    none.update(&off);
+    none.focus = Focus::Keyboard;
+    none.paint(p, &off);
+    *y += 3.0 * HEIGHT + 24.0;
+}
+
 fn lists(p: &mut Painter, y: &mut f32) {
     heading(p, y, "指令清單：選取、停留、停用、比對加強、空結果");
     let items = commands();
@@ -294,7 +337,7 @@ fn lists(p: &mut Painter, y: &mut f32) {
     let none = Sample(vec![]);
     let mut empty = CommandList::with_input("沒有符合的項目", "");
     if let Some(input) = &mut empty.input {
-        input.value = "很長的搜尋字串".repeat(8);
+        (input.filled, input.shown) = (true, Some("很長的搜尋字串".repeat(8)));
     }
     empty.set_rect(Rect::new(608.0, *y, WIDTH - LEFT - 608.0, empty.height(0, 8)));
     empty.update(&none);
@@ -334,7 +377,7 @@ fn at_work(p: &mut Painter, y: &mut f32, now: Instant) {
     let items = commands();
     let mut bar = CommandList::with_input("沒有符合的項目", "");
     if let Some(input) = &mut bar.input {
-        input.value = "會議".into();
+        (input.filled, input.shown) = (true, Some("會議".into()));
     }
     bar.set_rect(place_center(r, 560.0, bar.height(items.count(), 7)));
     bar.update(&items);
@@ -386,6 +429,7 @@ pub fn sheet(p: &mut Painter) -> (f32, f32) {
     messages(p, &mut y, now);
     fields(p, &mut y);
     general(p, &mut y);
+    care(p, &mut y);
     lists(p, &mut y);
     at_work(p, &mut y, now);
     (WIDTH, y + 24.0)

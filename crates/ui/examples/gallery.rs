@@ -1,5 +1,5 @@
 //! Every widget on screen, or written to a PNG:
-//! `gallery [--theme light|dark] [--scale 1.5] [--png out.png]`
+//! `gallery [--theme light|dark|contrast] [--scale 1.5] [--png out.png]`
 #[cfg(windows)]
 #[path = "gallery/offscreen.rs"]
 mod offscreen;
@@ -13,7 +13,7 @@ mod window;
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {
     use fast_ui::paint::{Painter, Shape};
-    use fast_ui::theme::{DARK, LIGHT};
+    use fast_ui::theme::{Theme, DARK, LIGHT};
     use std::path::PathBuf;
 
     let mut args = std::env::args_os().skip(1);
@@ -24,8 +24,9 @@ fn main() -> windows::core::Result<()> {
             (Some("--png"), _) => png = Some(PathBuf::from(&value)),
             (Some("--theme"), Some("dark")) => theme = DARK,
             (Some("--theme"), Some("light")) => theme = LIGHT,
+            (Some("--theme"), Some("contrast")) => theme = Theme::high_contrast(scene::CONTRAST),
             (Some("--scale"), Some(s)) => scale = s.parse().ok().filter(|s| (0.5..=4.0).contains(s)).unwrap_or(1.0),
-            _ => panic!("usage: gallery [--theme light|dark] [--scale 1.5] [--png out.png]"),
+            _ => panic!("usage: gallery [--theme light|dark|contrast] [--scale 1.5] [--png out.png]"),
         }
     }
     let Some(path) = png else { return window::run(theme) };

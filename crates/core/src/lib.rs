@@ -4,6 +4,7 @@
 compile_error!("offsets are 64-bit; only 64-bit systems are supported");
 
 pub mod document;
+pub mod drag;
 pub mod encoding;
 pub mod filelist;
 pub mod keys;

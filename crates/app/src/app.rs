@@ -231,6 +231,7 @@ impl App {
         let find = if self.find_open.is_some() { FIND_H } else { 0.0 };
         let most = tabstrip::rows_for(dip(self.size.1) - find - STATUS_H, tabs::ROW);
         self.strip.update(&self.tabs, self.active, dip(self.size.0), most, &self.gfx);
+        self.strip.follow(&self.tabs, 96.0 / self.dpi);
         self.strip.update_tip(&self.tabs, &self.gfx);
     }
     /// The view of tab `i`, ready to work.

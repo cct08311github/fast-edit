@@ -49,6 +49,8 @@ thread_local! {
     static KEY: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The tab the menu bar was opened over.
     static MENU_ON: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The right button cancelled a drag: its release must not open a menu.
+    static QUIET_RIGHT: Cell<bool> = const { Cell::new(false) };
     /// Whether the timer that waits for the graphics card runs.
     static CARD_WAIT: Cell<bool> = const { Cell::new(false) };
 }
@@ -174,6 +176,8 @@ fn modals(h: HWND) {
         if !matches!(m.ask, Ask::Error(_)) {
             finish_composition(h);
         }
+        // A question takes the pointer: nothing stays in the air behind it.
+        mouse::cancel_drag(h);
         // Brings the tab asked about to the screen, unless the question no longer stands.
         if with(|a| a.present(tab, &m.ask)) != Some(true) {
             with(|a| a.answer(|_| {}));
@@ -579,6 +583,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_TIMER if w.0 == CARD_TIMER => card(h),
         WM_TIMER if w.0 == TIP_TIMER => mouse::tip_due(h),
+        WM_TIMER if w.0 == mouse::DRAG_TIMER => mouse::drag_due(h),
         WM_TIMER if w.0 == ASK_TIMER => {
             let _ = unsafe { KillTimer(Some(h), ASK_TIMER) };
             modals(h);
@@ -605,6 +610,9 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 } else {
                     let _ = DestroyCaret();
                 }
+            }
+            if !on {
+                mouse::cancel_drag(h);
             }
             with(|a| {
                 a.focused = on;
@@ -638,6 +646,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             mouse::hide_tip(h);
             let vk = VIRTUAL_KEY(w.0 as u16);
+            // Any key ends a drag; Escape does nothing else.
+            if mouse::cancel_drag(h) && vk == VK_ESCAPE {
+                return Some(0);
+            }
             // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.
             if !key(h, vk) || (m == WM_SYSKEYDOWN && vk == VK_BACK) {
                 return None;
@@ -724,7 +736,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             // A tab may have been switched by key while the button is held.
             let selecting = w.0 & 1 != 0 && unsafe { GetCapture() } == h && with(|a| a.selecting == Some(a.id())) == Some(true);
             if !selecting {
-                mouse::moved(h, l);
+                mouse::moved(h, w.0, l);
                 return Some(0);
             }
             let (x, y) = point(l);
@@ -739,7 +751,15 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             });
         }
         WM_MOUSELEAVE => mouse::left(h),
-        WM_CAPTURECHANGED => mouse::lost(),
+        WM_CAPTURECHANGED => mouse::lost(h),
+        // Another button ends a drag, and does nothing else.
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN if mouse::cancel_drag(h) => QUIET_RIGHT.set(m == WM_RBUTTONDOWN),
+        WM_RBUTTONDOWN => {
+            QUIET_RIGHT.set(false);
+            return None;
+        }
+        // Unheard by Windows, the release brings no menu.
+        WM_RBUTTONUP if QUIET_RIGHT.replace(false) => {}
         WM_MBUTTONDOWN => mouse::middle_down(h, l),
         WM_MBUTTONUP => mouse::middle_up(h, l),
         WM_CONTEXTMENU if mouse::context_menu(h, l) => {}
@@ -748,8 +768,9 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             // Read before the release, which counts as losing the hold; released before
             // the click acts, which may ask something.
             let done = mouse::let_go(l);
+            let drop = mouse::take_drop(h, l);
             let _ = unsafe { ReleaseCapture() };
-            mouse::up(h, l, done);
+            mouse::up(h, l, done, drop);
         }
         WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && w.0 == h.0 as usize => {
             // The text beam over the text only.

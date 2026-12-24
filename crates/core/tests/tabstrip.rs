@@ -182,3 +182,57 @@ fn tag_colours_stand_out_and_differ_from_one_another() {
         }
     }
 }
+
+/// Rows of three tabs each, 100 wide.
+fn three_to_a_row(n: usize) -> Vec<Place> {
+    layout(&vec![100.0; n], 300.0)
+}
+
+#[test]
+fn a_dragged_tab_goes_between_the_tabs_nearest_the_pointer() {
+    let places = three_to_a_row(7);
+    let at = |row, x| {
+        let g = gap(&places, row, x, 0..7);
+        (g.index, g.row, g.x)
+    };
+    assert_eq!(at(0, -20.0), (0, 0, 0.0));
+    assert_eq!(at(0, 49.0), (0, 0, 0.0));
+    assert_eq!(at(0, 50.0), (1, 0, 100.0));
+    // The end of one row and the start of the next: the same gap, shown where the pointer is.
+    assert_eq!(at(0, 299.0), (3, 0, 300.0));
+    assert_eq!(at(1, 10.0), (3, 1, 0.0));
+    // Past the last tab, and below the last row.
+    assert_eq!(at(2, 250.0), (7, 2, 100.0));
+    assert_eq!(at(9, 250.0), (7, 2, 100.0));
+    assert_eq!(gap(&[], 0, 5.0, 0..0).index, 0);
+}
+
+#[test]
+fn a_dragged_tab_stays_among_its_own_kind() {
+    let places = three_to_a_row(7);
+    // Pinned are the first two; the rest may not come before them, nor they after.
+    for (row, x) in [(0, 0.0), (0, 140.0), (1, 140.0), (2, 90.0)] {
+        assert!(gap(&places, row, x, 0..2).index <= 2);
+        assert!(gap(&places, row, x, 2..7).index >= 2);
+    }
+    let held = gap(&places, 2, 90.0, 0..2);
+    assert_eq!((held.index, held.row, held.x), (2, 0, 200.0));
+    let held = gap(&places, 0, 0.0, 2..7);
+    assert_eq!((held.index, held.row, held.x), (2, 0, 200.0));
+    let held = gap(&places, 0, 0.0, 4..7);
+    assert_eq!((held.index, held.row, held.x), (4, 1, 100.0));
+}
+
+#[test]
+fn dropping_counts_the_place_the_tab_left() {
+    // Either side of where it was, nothing moves.
+    assert_eq!((dropped(2, 2), dropped(2, 3)), (2, 2));
+    assert_eq!((dropped(2, 0), dropped(2, 5), dropped(0, 1), dropped(0, 7)), (0, 4, 0, 6));
+}
+
+#[test]
+fn the_edges_of_the_tabs_scroll_them() {
+    assert_eq!([-5.0, 0.0, 7.0, 8.0, 71.0, 72.0, 200.0].map(|y| edge(y, 80.0, 8.0)), [-1, -1, -1, 0, 0, 1, 1]);
+    // A band too short for both edges is split between them.
+    assert_eq!([2.0, 6.0].map(|y| edge(y, 10.0, 8.0)), [-1, 1]);
+}

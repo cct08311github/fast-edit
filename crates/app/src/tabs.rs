@@ -3,7 +3,9 @@
 use crate::gfx::{self, rgb, Canvas, Gfx};
 use crate::tab::{State, Tab};
 use crate::text::plain;
-use fastedit_core::tabstrip::{self, Place, Press};
+use fastedit_core::drag::Drag;
+use fastedit_core::tabs::zone;
+use fastedit_core::tabstrip::{self, Gap, Place, Press};
 use fastedit_core::theme::LIGHT as COLOR;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,6 +22,8 @@ const NARROWEST: f32 = 64.0;
 const WIDEST: f32 = 240.0;
 /// Kept free at the right for the mark that says there are more rows.
 const MORE: f32 = 8.0;
+/// This near its top or bottom, a dragged tab scrolls the row of tabs.
+const EDGE: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
@@ -87,6 +91,11 @@ pub struct Strip {
     tip: Option<Tip>,
     /// What is left of a part step of the wheel.
     pub wheel: i32,
+    pub drag: Drag,
+    /// Where the dragged tab would go if let go now.
+    drop: Option<Gap>,
+    /// Which way the pointer of a drag asks the rows to scroll.
+    pub edge: i64,
     #[cfg(feature = "bench")]
     pub layouts_made: u64,
 }
@@ -156,6 +165,45 @@ impl Strip {
         let widths: Vec<f32> = texts.iter().map(|t| t.2).collect();
         let places = tabstrip::layout(&widths, width - MORE);
         self.items = texts.into_iter().zip(places).map(|((id, text, _), place)| Item { id, place, text }).collect();
+    }
+
+    /// Brings a drag up to date with the tabs and the layout as they now are. `scale`
+    /// turns its pixels into DIPs.
+    pub fn follow(&mut self, tabs: &[Tab], scale: f32) {
+        self.drag.check(|id| tabs.iter().any(|t| t.id == id));
+        (self.drop, self.edge) = (None, 0);
+        let Some((id, at)) = self.drag.dragging() else { return };
+        let Some(tab) = tabs.iter().find(|t| t.id == id) else { return };
+        let (x, y) = (at.0 as f32 * scale, at.1 as f32 * scale);
+        let height = self.height();
+        // A little below the tabs still counts, so that the edge there can be reached.
+        if x < 0.0 || x >= self.width || y < 0.0 || y >= height + EDGE {
+            return;
+        }
+        self.edge = match tabstrip::edge(y, height, EDGE) {
+            -1 if self.first > 0 => -1,
+            1 if self.first + self.shown() < self.rows() => 1,
+            _ => 0,
+        };
+        let places: Vec<Place> = self.items.iter().map(|i| i.place).collect();
+        let pinned = tabs.iter().filter(|t| t.mark.pinned).count();
+        let row = self.first + (y.min(height - 1.0) / ROW) as usize;
+        self.drop = Some(tabstrip::gap(&places, row, x, zone(tab.mark.pinned, pinned, places.len())));
+    }
+    /// The button was let go: the tab and the gap to put it in, if it was dragged to one.
+    pub fn take_drop(&mut self) -> Option<(u64, usize)> {
+        let gap = self.drop.take();
+        self.edge = 0;
+        Some(self.drag.release()?).zip(gap.map(|g| g.index))
+    }
+    /// Whether a dragged tab has somewhere to go.
+    pub fn has_drop(&self) -> bool {
+        self.drop.is_some()
+    }
+    /// Gives a drag up. True if a tab was being dragged.
+    pub fn cancel_drag(&mut self) -> bool {
+        (self.drop, self.edge) = (None, 0);
+        self.drag.cancel()
     }
 
     /// Scrolls the rows themselves.
@@ -274,6 +322,16 @@ impl Strip {
                     c.stroke((cx - r, cy - r), (cx + r, cy + r), rgb(COLOR.mark), 1.4);
                     c.stroke((cx - r, cy + r), (cx + r, cy - r), rgb(COLOR.mark), 1.4);
                 }
+            }
+        }
+        if let Some(g) = self.drop {
+            if let Some(row) = g.row.checked_sub(self.first).filter(|&r| r < self.shown()) {
+                // A line between the two tabs, with a head at each end.
+                let (x, y) = (g.x.clamp(2.0, width - 2.0), row as f32 * ROW);
+                let color = rgb(COLOR.ink);
+                c.rect(x - 1.0, y, 2.0, ROW, color);
+                c.rect(x - 4.0, y, 8.0, 3.0, color);
+                c.rect(x - 4.0, y + ROW - 3.0, 8.0, 3.0, color);
             }
         }
         let rows = self.rows();

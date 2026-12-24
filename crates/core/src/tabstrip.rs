@@ -1,5 +1,6 @@
 //! Where the tabs go and what is written on them. Widths come from the caller, who knows
 //! the font.
+use std::ops::Range;
 
 /// Rows shown at once; further ones are scrolled to.
 pub const MAX_ROWS: usize = 5;
@@ -169,4 +170,49 @@ pub fn folders(paths: &[Option<&str>]) -> Vec<Option<String>> {
         }
     }
     found
+}
+
+/// A place between tabs where a dragged one can be put.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Gap {
+    /// Before the tab now at this place; one past the last is the end.
+    pub index: usize,
+    /// Where its mark is drawn.
+    pub row: usize,
+    pub x: f32,
+}
+
+/// The gap nearest to `x` in `row`, among those from before the first tab of `zone` to
+/// after its last. The end of a row and the start of the next are one place, shown in
+/// the row the pointer is in.
+pub fn gap(places: &[Place], row: usize, x: f32, zone: Range<usize>) -> Gap {
+    let row = row.min(rows(places).saturating_sub(1));
+    let first = places.partition_point(|p| p.row < row);
+    let past = places.partition_point(|p| p.row <= row);
+    let near = first + places[first..past].iter().take_while(|p| p.x + p.width / 2.0 <= x).count();
+    let index = near.clamp(zone.start, zone.end);
+    let start = |p: &Place| Gap { index, row: p.row, x: p.x };
+    let end = |p: &Place| Gap { index, row: p.row, x: p.x + p.width };
+    match places.get(index) {
+        Some(p) if (first..past).contains(&index) => start(p),
+        _ if index == past && index > first => end(&places[index - 1]),
+        // Held back by the zone to another row.
+        Some(p) if index == zone.start => start(p),
+        _ => index.checked_sub(1).map_or(Gap { index, row: 0, x: 0.0 }, |i| end(&places[i])),
+    }
+}
+
+/// Where the tab at `from` ends up when put into the gap at `gap`.
+pub fn dropped(from: usize, gap: usize) -> usize {
+    gap - (gap > from) as usize
+}
+
+/// Which way to scroll for a pointer at `at` along an edge of a band `length` long:
+/// -1 near or before its start, 1 near or past its end.
+pub fn edge(at: f32, length: f32, near: f32) -> i64 {
+    if at < near.min(length / 2.0) {
+        -1
+    } else {
+        (at >= length - near.min(length / 2.0)) as i64
+    }
 }

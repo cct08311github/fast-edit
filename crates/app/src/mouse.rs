@@ -3,13 +3,19 @@ use crate::commands;
 use crate::tabs::Hit;
 use crate::window::{act, finish_composition, invalidate, with};
 use fastedit_core::tabs::Shift;
+use std::cell::Cell;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const TIP_TIMER: usize = 3;
+/// Runs while a dragged tab is held at an edge of the tabs.
+pub const DRAG_TIMER: usize = 5;
+const DRAG_EVERY_MS: u32 = 120;
+/// The left button, in the mouse messages.
+const LEFT: usize = 1;
 /// The pointer rests this long before the path is shown.
 const TIP_AFTER_MS: u32 = 500;
 /// Held keys in the mouse messages.
@@ -51,11 +57,93 @@ fn hover(h: HWND, p: Option<(i32, i32)>) {
         }
     }
 }
-pub fn moved(h: HWND, l: LPARAM) {
+pub fn moved(h: HWND, keys: usize, l: LPARAM) {
+    if drag_to(h, keys, point(l)) {
+        return;
+    }
     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
     let _ = unsafe { TrackMouseEvent(&mut t) };
     hover(h, Some(point(l)));
 }
+thread_local!(static SCROLLING: Cell<bool> = const { Cell::new(false) });
+/// Starts or stops the timer that scrolls under a drag. It is not restarted while it
+/// runs, or a moving pointer would never let it ring.
+fn scroll_while(h: HWND, on: bool) {
+    if SCROLLING.replace(on) != on {
+        if on {
+            unsafe { SetTimer(Some(h), DRAG_TIMER, DRAG_EVERY_MS, None) };
+        } else {
+            let _ = unsafe { KillTimer(Some(h), DRAG_TIMER) };
+        }
+    }
+}
+/// Moves a drag along. False if no tab is being dragged.
+fn drag_to(h: HWND, keys: usize, p: (i32, i32)) -> bool {
+    // The button was let go, or the pointer taken away, without this window being told.
+    if keys & LEFT == 0 || unsafe { GetCapture() } != h {
+        cancel_drag(h);
+        return false;
+    }
+    let slack = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+    let Some((dragging, target, edge)) = with(|a| {
+        let dragging = a.strip.drag.motion(p, slack);
+        a.lay_strip();
+        (dragging, a.strip.has_drop(), a.strip.edge)
+    }) else {
+        return false;
+    };
+    if !dragging {
+        return false;
+    }
+    hide_tip(h);
+    with(|a| a.strip.hover = None);
+    scroll_while(h, edge != 0);
+    // No cursor messages come while the pointer is captured.
+    unsafe { SetCursor(LoadCursorW(None, if target { IDC_ARROW } else { IDC_NO }).ok()) };
+    invalidate(h);
+    true
+}
+/// The timer of a drag held at an edge.
+pub fn drag_due(h: HWND) {
+    let edge = with(|a| {
+        let edge = a.strip.edge;
+        a.strip.scroll(edge);
+        a.lay_strip();
+        edge
+    });
+    if edge.unwrap_or(0) == 0 {
+        scroll_while(h, false);
+    }
+    invalidate(h);
+}
+/// Gives a drag up and lets go of the pointer; the tabs stay as they were. True if a
+/// tab was being dragged.
+pub fn cancel_drag(h: HWND) -> bool {
+    let dragged = with(|a| a.strip.cancel_drag()) == Some(true);
+    scroll_while(h, false);
+    if dragged {
+        if unsafe { GetCapture() } == h {
+            let _ = unsafe { ReleaseCapture() };
+        }
+        invalidate(h);
+    }
+    dragged
+}
+/// What the button was let go of, and the drop of a drag. Like `let_go`, to be called
+/// before the capture is released.
+pub fn take_drop(h: HWND, l: LPARAM) -> Option<(u64, usize)> {
+    scroll_while(h, false);
+    let dropped = with(|a| {
+        let p = point(l);
+        a.strip.drag.motion(p, (i32::MAX, i32::MAX));
+        a.lay_strip();
+        a.strip.take_drop()
+    })
+    .flatten();
+    invalidate(h);
+    dropped
+}
+
 pub fn left(h: HWND) {
     hover(h, None);
 }
@@ -69,7 +157,7 @@ pub fn tip_due(h: HWND) {
 pub fn down(h: HWND, l: LPARAM, double: bool) -> bool {
     let Some(on) = hit(point(l)) else {
         // Pressed somewhere else: nothing on the tabs is held any more.
-        lost();
+        lost(h);
         return false;
     };
     hide_tip(h);
@@ -78,11 +166,18 @@ pub fn down(h: HWND, l: LPARAM, double: bool) -> bool {
         let _ = SetFocus(Some(h));
         SetCapture(h);
     }
+    let p = point(l);
     act(h, |a| {
         a.strip.pressed.down(Some(on));
         a.strip.hover = Some(on);
+        a.strip.cancel_drag();
+        // A selection whose end was never heard of must not follow this press.
+        a.selecting = None;
         match on {
-            Hit::Tab(t) => a.activate(t),
+            Hit::Tab(t) => {
+                a.activate(t);
+                a.strip.drag.press(t, p);
+            }
             Hit::Blank if double => a.new_tab(),
             _ => {}
         }
@@ -96,13 +191,18 @@ pub fn let_go(l: LPARAM) -> Option<Hit> {
     with(|a| a.strip.pressed.up(on)).flatten()
 }
 /// The pointer was taken away while a button was held.
-pub fn lost() {
+pub fn lost(h: HWND) {
     with(|a| {
         a.strip.pressed.lost();
         a.strip.middle.lost();
     });
+    cancel_drag(h);
 }
-pub fn up(h: HWND, l: LPARAM, done: Option<Hit>) {
+pub fn up(h: HWND, l: LPARAM, done: Option<Hit>, drop: Option<(u64, usize)>) {
+    if let Some((tab, gap)) = drop {
+        act(h, |a| a.drop_tab(tab, gap));
+        return rest(h, point(l));
+    }
     let Some(done) = done else { return };
     act(h, |a| {
         if let Hit::Close(t) = done {
@@ -154,6 +254,9 @@ pub fn wheel(h: HWND, keys: usize, turned: i16, l: LPARAM) -> bool {
     }
     hide_tip(h);
     finish_composition(h);
+    if keys & (CONTROL | SHIFT) != 0 {
+        cancel_drag(h);
+    }
     let back = steps > 0;
     act(h, |a| match (keys & CONTROL != 0, keys & SHIFT != 0) {
         (true, true) => a.activate_end(!back),
@@ -161,7 +264,14 @@ pub fn wheel(h: HWND, keys: usize, turned: i16, l: LPARAM) -> bool {
         (false, true) => a.move_tab(if back { Shift::Prev } else { Shift::Next }),
         (false, false) => a.strip.scroll(-steps as i64),
     });
-    hover(h, Some(p));
+    // Under a drag the rows may scroll; the drop follows and nothing is hovered.
+    if with(|a| {
+        a.lay_strip();
+        a.strip.drag.dragging().is_some()
+    }) != Some(true)
+    {
+        hover(h, Some(p));
+    }
     true
 }
 

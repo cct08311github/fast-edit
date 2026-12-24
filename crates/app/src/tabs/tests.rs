@@ -96,3 +96,111 @@ fn a_name_that_cannot_be_laid_out_keeps_its_place_in_the_row() {
     assert_eq!(a.strip.hit(x + 10.0, y + 14.0), Some(Hit::Tab(ids[2])));
     UNLAID.set(None);
 }
+
+/// Where the button goes down on a tab, and where its middle is, in pixels.
+fn middle(a: &App, i: usize) -> (i32, i32) {
+    let (x, y, w) = a.strip.rect_of(a.tabs[i].id).expect("in sight");
+    ((x + w / 2.0) as i32, (y + ROW / 2.0) as i32)
+}
+fn drag(a: &mut App, i: usize, to: (i32, i32)) -> Option<(u64, usize)> {
+    let tab = a.tabs[i].id;
+    let from = middle(a, i);
+    a.activate(tab);
+    a.strip.drag.press(tab, from);
+    a.strip.drag.motion(to, (4, 4));
+    a.lay_strip();
+    a.strip.take_drop()
+}
+fn put(a: &mut App, tab: u64, gap: usize) {
+    a.drop_tab(tab, gap);
+    a.lay_strip();
+}
+fn ids(a: &App) -> Vec<u64> {
+    a.tabs.iter().map(|t| t.id).collect()
+}
+
+#[test]
+fn a_tab_is_dragged_between_others_and_stays_on_screen() {
+    let mut a = app(4);
+    let t = ids(&a);
+    let (x, y, w) = a.strip.rect_of(t[2]).unwrap();
+    let (tab, gap) = drag(&mut a, 0, ((x + w) as i32 - 2, y as i32 + 14)).expect("a place to drop");
+    assert_eq!((tab, gap), (t[0], 3));
+    put(&mut a, tab, gap);
+    assert_eq!((ids(&a), a.id()), (vec![t[1], t[2], t[0], t[3]], t[0]));
+    // Let go where it was: nothing moves.
+    let here = middle(&a, 1);
+    let (tab, gap) = drag(&mut a, 1, (here.0 + 8, here.1)).unwrap();
+    put(&mut a, tab, gap);
+    assert_eq!(ids(&a), [t[1], t[2], t[0], t[3]]);
+}
+
+#[test]
+fn letting_go_outside_the_tabs_moves_nothing() {
+    let mut a = app(3);
+    let t = ids(&a);
+    for to in [(-10, 14), (900, 14), (100, -5), (100, 300)] {
+        assert_eq!(drag(&mut a, 0, to), None, "{to:?}");
+        assert!(a.strip.drag.dragging().is_none() && !a.strip.has_drop());
+    }
+    assert_eq!(ids(&a), t);
+}
+
+#[test]
+fn a_pinned_tab_and_the_others_do_not_pass_each_other() {
+    let mut a = app(4);
+    let t = ids(&a);
+    a.toggle_pin(t[0]);
+    a.toggle_pin(t[1]);
+    a.lay_strip();
+    let far = middle(&a, 3);
+    let (tab, gap) = drag(&mut a, 0, (far.0 + 20, far.1)).unwrap();
+    assert_eq!(gap, 2);
+    put(&mut a, tab, gap);
+    assert_eq!(ids(&a), [t[1], t[0], t[2], t[3]]);
+    a.lay_strip();
+    let (tab, gap) = drag(&mut a, 3, (1, 14)).unwrap();
+    assert_eq!(gap, 2);
+    put(&mut a, tab, gap);
+    assert_eq!(ids(&a), [t[1], t[0], t[3], t[2]]);
+    // A gap from outside the zone is held to it all the same.
+    put(&mut a, t[2], 0);
+    assert_eq!(ids(&a), [t[1], t[0], t[2], t[3]]);
+}
+
+#[test]
+fn a_drag_whose_tab_is_closed_behind_its_back_ends() {
+    let mut a = app(3);
+    let gone = a.tabs[1].id;
+    let from = middle(&a, 1);
+    a.strip.drag.press(gone, from);
+    a.strip.drag.motion((from.0 + 60, from.1), (4, 4));
+    a.lay_strip();
+    assert!(a.strip.has_drop());
+    a.remove_tabs(&[gone], a.id());
+    a.lay_strip();
+    assert!(a.strip.drag.dragging().is_none() && !a.strip.has_drop());
+    assert_eq!(a.strip.take_drop(), None);
+}
+
+#[test]
+fn an_edge_of_the_rows_scrolls_only_when_there_is_more() {
+    let mut a = app(200);
+    let bottom = 5.0 * ROW;
+    let id = a.tabs[0].id;
+    a.activate(id);
+    a.lay_strip();
+    a.strip.drag.press(id, middle(&a, 0));
+    a.strip.drag.motion((300, 2), (4, 4));
+    a.lay_strip();
+    assert_eq!(a.strip.edge, 0);
+    a.strip.drag.motion((300, bottom as i32 - 2), (4, 4));
+    a.lay_strip();
+    assert_eq!(a.strip.edge, 1);
+    a.strip.scroll(1);
+    a.lay_strip();
+    a.strip.drag.motion((300, 2), (4, 4));
+    a.lay_strip();
+    assert_eq!(a.strip.edge, -1);
+    assert!(a.strip.cancel_drag() && a.strip.edge == 0);
+}

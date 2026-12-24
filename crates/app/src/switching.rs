@@ -3,6 +3,7 @@ use crate::app::App;
 use crate::background;
 use crate::watch;
 use fastedit_core::tabs::{moved, neighbour, zone, Shift, COLORS};
+use fastedit_core::tabstrip::dropped;
 use std::sync::atomic::Ordering;
 
 impl App {
@@ -79,6 +80,14 @@ impl App {
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
         self.active = self.at(shown).unwrap_or(0);
+    }
+
+    /// Puts a dragged tab into the gap before the tab at `gap`, without letting it pass
+    /// between the pinned and the others.
+    pub fn drop_tab(&mut self, tab: u64, gap: usize) {
+        let Some(from) = self.at(tab) else { return };
+        let zone = zone(self.tabs[from].mark.pinned, self.pinned(), self.tabs.len());
+        self.move_to(from, dropped(from, gap.clamp(zone.start, zone.end)));
     }
 
     /// Pins a tab after the pinned ones, or lets it go before all the others.

@@ -1071,8 +1071,7 @@ impl App {
         if let Some((comp, cur)) = &self.comp {
             if let Some(l) = out.iter().find(|l| l.row.start <= a && a <= l.row.to && l.row.next.is_none_or(|n| a < n)) {
                 let u = l.row.unit(a);
-                let mut t = l.row.text.dec.text.clone();
-                t.splice(u..u, comp.iter().copied());
+                let t = composed(&l.row.text.dec.text, u, comp);
                 if let Ok(layout) = self.gfx.layout(&t) {
                     let r = DWRITE_TEXT_RANGE { startPosition: u as u32, length: comp.len() as u32 };
                     let _ = unsafe { layout.SetUnderline(true, r) };
@@ -1214,6 +1213,12 @@ pub fn stand_in(c: u16) -> u16 {
         c => c,
     }
 }
+/// A row's text while composing at `at`: stand-ins around the composed text.
+fn composed(text: &[u16], at: usize, comp: &[u16]) -> Vec<u16> {
+    let mut t: Vec<u16> = text.iter().map(|&c| stand_in(c)).collect();
+    t.splice(at..at, comp.iter().copied());
+    t
+}
 /// For file names in titles and questions.
 pub fn plain(s: &str) -> String {
     let t: Vec<u16> = s.encode_utf16().map(|c| if c == 9 { 0x2409 } else { stand_in(c) }).collect();
@@ -1287,5 +1292,16 @@ mod tests {
             shown.push(text);
         }
         assert_ne!(shown[0], shown[1]);
+    }
+
+    #[test]
+    fn composing_keeps_marks_for_invisible_characters() {
+        let text: Vec<u16> = "a\u{202E}b\u{200B}c".encode_utf16().collect();
+        let comp: Vec<u16> = "中\u{200B}".encode_utf16().collect();
+        let t = composed(&text, 2, &comp);
+        assert_eq!(t.len(), text.len() + comp.len());
+        assert_eq!(t[2..4], comp[..]);
+        let around = [&t[..2], &t[4..]].concat();
+        assert_eq!(around, "a\u{21C4}b\u{237D}c".encode_utf16().collect::<Vec<u16>>());
     }
 }

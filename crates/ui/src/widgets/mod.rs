@@ -3,6 +3,7 @@
 //! the mouse between `Down` and `Up`, and supplies the time to what comes and goes.
 mod button;
 mod card;
+mod command;
 mod field;
 mod list;
 mod place;
@@ -12,8 +13,9 @@ mod tooltip;
 
 pub use button::{Button, ButtonKind};
 pub use card::{Card, CardKind};
+pub use command::{CommandAction, CommandList};
 pub use field::{Field, FieldAction};
-pub use list::{CommandList, Items, ListAction, Row, SearchInput};
+pub use list::{Items, List, ListAction, Row};
 pub use place::{place_at_caret, place_center};
 pub use scrollbar::{Axis, Scrollbar};
 pub use toast::Toast;

@@ -28,12 +28,12 @@ impl Items for Sample {
     }
 }
 
-fn entry(id: u64, icon: Icon, text: &str, detail: &str, shortcut: &str, matched: &str) -> (u64, Row, bool) {
+fn entry(id: u64, icon: Icon, text: &str, detail: &str, trailing: &str, matched: &str) -> (u64, Row, bool) {
     let found = text.find(matched).filter(|_| !matched.is_empty()).map(|at| at..at + matched.len());
     let row = Row {
         text: text.into(),
         detail: detail.into(),
-        shortcut: shortcut.into(),
+        trailing: trailing.into(),
         matched: found.into_iter().collect(),
         icon: Some(icon),
     };
@@ -50,6 +50,18 @@ pub fn commands() -> Sample {
         entry(6, Icon::Close, "關閉目前的會議頁籤", "目前沒有開啟", "Ctrl+W", "會議"),
     ];
     list[5].2 = false;
+    Sample(list)
+}
+
+pub fn notes() -> Sample {
+    let note = |id, title: &str, first: &str, date: &str| entry(id, Icon::File, title, first, date, "");
+    let mut list = vec![
+        note(1, "工作日誌", "今天整理了下一季的會議安排。", "12/24"),
+        note(2, "採購清單", "筆記本、白板筆、延長線。", "12/22"),
+        note(3, "讀書摘記", "先寫結論，再寫理由。", "12/18"),
+        note(4, "鎖定的筆記", "內容暫時無法開啟。", "12/02"),
+    ];
+    list[3].2 = false;
     Sample(list)
 }
 
@@ -186,11 +198,91 @@ impl fast_ui::paint::Measure for Measurer<'_, '_> {
     }
 }
 
+fn clear_button() -> Button {
+    Button::icon_only(Icon::Close, "清除")
+}
+
+fn fields(p: &mut Painter, y: &mut f32) {
+    heading(p, y, "輸入框外框");
+    let states = ["一般", "停留", "焦點", "停用", "錯誤"];
+    let mut tallest = 0.0f32;
+    for (i, state) in states.iter().enumerate() {
+        let x = LEFT + i as f32 * 184.0;
+        let mut f = Field::new("例如：工作日誌");
+        f.label = (*state).into();
+        match i {
+            3 => f.disabled = true,
+            4 => (f.value, f.error) = ("a/b".into(), Some("名稱不能含有「/」，請改用其他符號。".into())),
+            _ => {}
+        }
+        f.focused = i == 2;
+        let h = f.place(x, *y, 168.0, &Measurer(p));
+        if i == 1 {
+            let r = f.box_rect();
+            f.event(&Event::Move(r.x + 4.0, r.y + 4.0));
+        }
+        f.paint(p);
+        tallest = tallest.max(h);
+    }
+    *y += tallest + 16.0;
+    // Without a label: an icon before and a button after, at rest, pointed at, held,
+    // focused by keyboard, and in a focused field with an error.
+    for i in 0..5 {
+        let x = LEFT + i as f32 * 184.0;
+        let mut f = Field::new("");
+        (f.icon, f.button) = (Some(Icon::Search), Some(clear_button()));
+        f.value = "季度報告".into();
+        if i == 4 {
+            f.focused = true;
+            f.error = Some("找不到符合的檔案。".into());
+        }
+        f.place(x, *y, 168.0, &Measurer(p));
+        let at = f.button.as_ref().map_or_else(Rect::default, |b| b.rect);
+        match i {
+            1 => drop(f.event(&Event::Move(at.x + 4.0, at.y + 4.0))),
+            2 => drop(f.event(&Event::Down(at.x + 4.0, at.y + 4.0))),
+            3 => {
+                if let Some(b) = &mut f.button {
+                    b.focus = Focus::Keyboard;
+                }
+            }
+            _ => {}
+        }
+        f.paint(p);
+    }
+    *y += 72.0;
+}
+
+fn general(p: &mut Painter, y: &mut f32) {
+    heading(p, y, "一般清單：單行、兩行、空清單");
+    let items = notes();
+
+    let mut one = List::new("");
+    one.set_rect(Rect::new(LEFT, *y, 280.0, 4.0 * HEIGHT));
+    one.update(&items);
+    one.focus = Focus::Keyboard;
+    one.event(&Event::Move(LEFT + 40.0, *y + 1.5 * HEIGHT), &items);
+    one.paint(p, &items);
+
+    let mut two = List::two_line("");
+    two.set_rect(Rect::new(LEFT + 304.0, *y, 320.0, 3.0 * two.row_height()));
+    two.update(&items);
+    two.event(&Event::Down(LEFT + 340.0, *y + 1.5 * two.row_height()), &items);
+    two.paint(p, &items);
+
+    let none = Sample(vec![]);
+    let mut empty = List::new("還沒有任何筆記").with_action("新增筆記");
+    empty.set_rect(Rect::new(LEFT + 648.0, *y, WIDTH - 2.0 * LEFT - 648.0, 4.0 * HEIGHT));
+    empty.update(&none);
+    empty.focus = Focus::Keyboard;
+    empty.paint(p, &none);
+    *y += 3.0 * two.row_height() + 24.0;
+}
+
 fn lists(p: &mut Painter, y: &mut f32) {
     heading(p, y, "指令清單：選取、停留、停用、比對加強、空結果");
     let items = commands();
-    let mut list = CommandList::new("沒有符合的項目");
-    list.input = Some(SearchInput { placeholder: "輸入檔名或指令".into(), ..SearchInput::default() });
+    let mut list = CommandList::with_input("沒有符合的項目", "輸入檔名或指令");
     list.set_rect(Rect::new(LEFT, *y, 560.0, list.height(items.count(), 8)));
     list.update(&items);
     let r = list.rect();
@@ -199,9 +291,10 @@ fn lists(p: &mut Painter, y: &mut f32) {
     list.paint(p, &items);
 
     let none = Sample(vec![]);
-    let mut empty = CommandList::new("沒有符合的項目");
-    empty.input =
-        Some(SearchInput { placeholder: String::new(), value: "很長的搜尋字串".repeat(8), focused: false });
+    let mut empty = CommandList::with_input("沒有符合的項目", "");
+    if let Some(input) = &mut empty.input {
+        input.value = "很長的搜尋字串".repeat(8);
+    }
     empty.set_rect(Rect::new(608.0, *y, WIDTH - LEFT - 608.0, empty.height(0, 8)));
     empty.update(&none);
     empty.paint(p, &none);
@@ -238,8 +331,10 @@ fn at_work(p: &mut Painter, y: &mut f32, now: Instant) {
     let r = window(p, *y, 320.0);
     text_lines(p, r.x + 24.0, r.y + 16.0, &["工作日誌", "今天整理了下一季的會議安排。"]);
     let items = commands();
-    let mut bar = CommandList::new("沒有符合的項目");
-    bar.input = Some(SearchInput { value: "會議".into(), ..SearchInput::default() });
+    let mut bar = CommandList::with_input("沒有符合的項目", "");
+    if let Some(input) = &mut bar.input {
+        input.value = "會議".into();
+    }
     bar.set_rect(place_center(r, 560.0, bar.height(items.count(), 7)));
     bar.update(&items);
     bar.paint(p, &items);
@@ -288,6 +383,8 @@ pub fn sheet(p: &mut Painter) -> (f32, f32) {
     buttons(p, &mut y);
     scrollbars(p, &mut y);
     messages(p, &mut y, now);
+    fields(p, &mut y);
+    general(p, &mut y);
     lists(p, &mut y);
     at_work(p, &mut y, now);
     (WIDTH, y + 24.0)

@@ -105,13 +105,25 @@ fn tiny_and_overlong_do_not_panic() {
 
         let mut items = scene::people();
         items.0[0].1.text = long.clone();
-        items.0[0].1.shortcut = long.clone();
-        let mut list = CommandList::new(&long);
-        list.input = Some(SearchInput::default());
+        items.0[0].1.trailing = long.clone();
+        let mut list = CommandList::with_input(&long, &long);
         list.set_rect(bounds);
         list.update(&items);
         list.event(&Event::Key(Key::PageDown), &items);
         list.paint(&mut p, &items);
+
+        for mut plain in [List::new(&long), List::two_line(&long).with_action(&long)] {
+            plain.set_rect(bounds);
+            plain.paint(&mut p, &items);
+            plain.update(&items);
+            plain.paint(&mut p, &items);
+        }
+
+        let mut field = Field::new(&long);
+        (field.error, field.button) = (Some(long.clone()), Some(button.clone()));
+        field.label = long.clone();
+        field.place(0.0, 0.0, size, &Fake);
+        field.paint(&mut p);
 
         let mut card = Card::new(CardKind::Info, &long, "", "", vec![button.clone()]);
         card.place(0.0, 0.0, size, &Fake);

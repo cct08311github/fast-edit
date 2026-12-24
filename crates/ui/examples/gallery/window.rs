@@ -1,11 +1,12 @@
 //! The widgets in a window, to try them: buttons with Tab, a command bar (Ctrl+P), a
-//! mention list that opens on typing `@`, both scrollbars, tooltips and messages.
-use crate::scene::{commands, people, Sample};
+//! text field where typing `@` opens a mention list, a list whose selected note the
+//! delete button removes, both scrollbars, tooltips and messages.
+use crate::scene::{commands, notes, people, Sample};
 use fast_ui::d2d::{system_theme, EditStyle, Renderer};
 use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
-use fast_ui::theme::{Theme, DARK, HEIGHT, LIGHT, RADIUS};
+use fast_ui::theme::{Theme, DARK, HEIGHT, LIGHT};
 use fast_ui::widgets::*;
 use std::cell::RefCell;
 use std::time::Instant;
@@ -34,7 +35,8 @@ struct App {
     dark: bool,
     scale: f32,
     style: EditStyle,
-    /// The line one can type `@` in, and the command bar's input.
+    /// The field one can type `@` in, its edit control and the command bar's.
+    field: Field,
     note: HWND,
     query: HWND,
     toolbar: Vec<Button>,
@@ -47,6 +49,10 @@ struct App {
     mention: CommandList,
     mention_open: bool,
     bars: [Scrollbar; 2],
+    list: List,
+    notes: Sample,
+    /// What was deleted last, and where it was.
+    deleted: Option<(usize, (u64, Row, bool))>,
     all: Sample,
     found: Sample,
 }
@@ -94,10 +100,6 @@ impl App {
         Rect::new(0.0, 0.0, r.right as f32 / self.scale, r.bottom as f32 / self.scale)
     }
 
-    /// Where the note's edit control is.
-    fn note_box(&self) -> Rect {
-        Rect::new(24.0, 72.0, 420.0, HEIGHT)
-    }
 
     fn show(&self, edit: HWND, r: Rect) {
         let px = |v: f32| (v * self.scale).round() as i32;
@@ -114,14 +116,19 @@ impl App {
             b.rect = Rect::new(x, 24.0, w, HEIGHT);
             x += w + 8.0;
         }
-        self.card.place(24.0, 128.0, 460.0, &self.renderer);
+        self.field.place(24.0, 72.0, 420.0, &self.renderer);
+        self.card.place(24.0, 176.0, 460.0, &self.renderer);
+        self.list.set_rect(Rect::new(520.0, 320.0, 240.0, 3.0 * self.list.row_height()));
         self.toast.place(bounds, &self.renderer);
         let (bx, by) = (520.0, 128.0);
         self.bars[0].rect = Rect::new(bx + 228.0, by, Scrollbar::WIDTH, 160.0);
         self.bars[1].rect = Rect::new(bx, by + 160.0, 228.0, Scrollbar::WIDTH);
-        let inner = self.note_box().inset(1.0);
-        let h = Font::Body.line();
-        self.show(self.note, Rect::new(inner.x + 7.0, inner.y + (inner.h - h) / 2.0, inner.w - 14.0, h));
+        if self.field.editing() {
+            self.show(self.note, self.field.edit_rect());
+        } else {
+            // SAFETY: a window of this thread.
+            let _ = unsafe { ShowWindow(self.note, SW_HIDE) };
+        }
         if self.palette_open {
             let height = self.palette.height(self.found.0.len(), 8);
             self.palette.set_rect(place_center(bounds, 560.0, height));
@@ -133,8 +140,8 @@ impl App {
             let mut at = POINT::default();
             // SAFETY: `at` outlives the call. The caret is the focused note's.
             let _ = unsafe { GetCaretPos(&mut at) };
-            let note = self.note_box();
-            let caret = Rect::new(note.x + 8.0 + at.x as f32 / self.scale, note.y + 4.0, 1.0, 20.0);
+            let edit = self.field.edit_rect();
+            let caret = Rect::new(edit.x + at.x as f32 / self.scale, edit.y, 1.0, edit.h);
             let height = self.mention.height(self.mention_results().0.len(), 8);
             self.mention.set_rect(place_at_caret(caret, bounds, 260.0, height));
         }
@@ -153,6 +160,7 @@ impl App {
         if let Some(i) = &mut self.palette.input {
             i.focused = true;
         }
+        self.field.focused = false;
         // SAFETY: a window of this thread.
         let _ = unsafe { SetWindowTextW(self.query, w!("")) };
         self.layout();
@@ -178,6 +186,8 @@ impl App {
             self.palette.update(&self.found);
         } else if edit == self.note {
             let text = text_of(self.note);
+            self.field.error = text.contains('/').then(|| "不能含有「/」，請改用其他符號。".into());
+            self.field.value.clone_from(&text);
             let asking = text.rsplit_once('@').is_some_and(|t| !t.1.contains(' '));
             if asking && !self.mention_open {
                 self.mention.reset();
@@ -203,15 +213,54 @@ impl App {
                 self.dark = !self.dark;
                 self.retheme();
             }
-            DELETE => self.done("已移到資源回收筒", true),
+            DELETE => self.delete(),
             _ => self.done("已新增", false),
         }
+    }
+
+    fn delete(&mut self) {
+        if let Some(i) = self.list.selected() {
+            self.deleted = Some((i, self.notes.0.remove(i)));
+            self.list.update(&self.notes);
+            self.done("已移到資源回收筒", true);
+        }
+    }
+
+    fn restore(&mut self) {
+        if let Some((at, note)) = self.deleted.take() {
+            self.notes.0.insert(at.min(self.notes.0.len()), note);
+            self.list.update(&self.notes);
+            self.list.select(at, &self.notes);
+        }
+        self.done("已復原", false);
+    }
+
+    fn listed(&mut self, action: Option<ListAction>) {
+        match action {
+            Some(ListAction::Activated(i)) => {
+                let name = self.notes.0.get(i).map_or(String::new(), |r| r.1.text.clone());
+                self.done(&format!("開啟「{name}」"), false);
+            }
+            Some(ListAction::EmptyAction) => {
+                self.notes = notes();
+                self.list.update(&self.notes);
+            }
+            Some(ListAction::Selected(_)) | None => {}
+        }
+    }
+
+    /// Gives the note field the keyboard.
+    fn edit_note(&mut self) {
+        self.field.focused = true;
+        self.layout();
+        // SAFETY: a window of this thread.
+        let _ = unsafe { SetFocus(Some(self.note)) };
     }
 
     fn retheme(&mut self) {
         self.theme = system_theme().unwrap_or(if self.dark { DARK } else { LIGHT });
         self.style = self.renderer.edit_style(&self.theme, self.scale);
-        self.style.apply(self.note, "輸入 @ 提及某人");
+        self.style.apply(self.note, "");
         self.style.apply(self.query, "輸入檔名或指令");
     }
 
@@ -231,6 +280,8 @@ impl App {
                     let _ = SetWindowTextW(self.note, PCWSTR(text.as_ptr()));
                     SendMessageW(self.note, 0x00B1, Some(WPARAM(text.len() - 1)), Some(LPARAM(-1)));
                 }
+                // The notice of the change finds the window busy here.
+                self.typed(self.note);
             }
         }
     }
@@ -252,9 +303,9 @@ impl App {
             return false;
         };
         match action {
-            Some(ListAction::Picked(i)) => self.picked(palette, i),
-            Some(ListAction::Dismissed) => self.close_lists(),
-            None => {}
+            Some(CommandAction::Picked(i)) => self.picked(palette, i),
+            Some(CommandAction::Dismissed) => self.close_lists(),
+            Some(CommandAction::InputButton) | None => {}
         }
         true
     }
@@ -275,7 +326,18 @@ impl App {
             }
         }
         if self.toast.event(&event, now) {
-            self.done("已復原", false);
+            self.restore();
+        }
+        let action = self.list.event(&event, &self.notes);
+        self.listed(action);
+        match self.field.event(&event) {
+            Some(FieldAction::Focus) => self.edit_note(),
+            Some(FieldAction::Button) => {
+                // SAFETY: a window of this thread.
+                let _ = unsafe { SetWindowTextW(self.note, w!("")) };
+                self.typed(self.note);
+            }
+            None => {}
         }
         let mut clicked = None;
         for (i, b) in self.toolbar.iter_mut().enumerate() {
@@ -286,7 +348,14 @@ impl App {
         match event {
             Event::Down(x, y) => {
                 self.tip.hide();
-                self.focus = self.toolbar.iter().position(|b| b.rect.contains(x, y));
+                // A clicked list takes the arrow keys from then on.
+                let listed = self.list.rect().contains(x, y);
+                self.list.focus = if listed { Focus::Pointer } else { Focus::None };
+                self.focus = if listed {
+                    Some(self.toolbar.len() + self.card.buttons.len())
+                } else {
+                    self.toolbar.iter().position(|b| b.rect.contains(x, y))
+                };
             }
             Event::Move(x, y) => {
                 let over = self.toolbar.iter().find(|b| b.rect.contains(x, y));
@@ -313,17 +382,25 @@ impl App {
         }
     }
 
-    /// Tab goes round the toolbar and the card's buttons; other keys go to the one there.
+    /// Tab goes round the toolbar, the card's buttons and the list; other keys go to
+    /// the one there.
     fn key(&mut self, key: Key, shift: bool) {
         let n = self.toolbar.len();
+        let buttons = n + self.card.buttons.len();
         if key == Key::Tab {
-            self.focus = next_focus(self.focus, n + self.card.buttons.len(), shift, |_| true);
+            self.focus = next_focus(self.focus, buttons + 1, shift, |_| true);
             for (i, b) in self.toolbar.iter_mut().chain(&mut self.card.buttons).enumerate() {
                 b.focus = if self.focus == Some(i) { Focus::Keyboard } else { Focus::None };
             }
+            self.list.focus = if self.focus == Some(buttons) { Focus::Keyboard } else { Focus::None };
             return;
         }
         let Some(at) = self.focus else { return };
+        if at == buttons {
+            let action = self.list.event(&Event::Key(key), &self.notes);
+            self.listed(action);
+            return;
+        }
         let there = self.toolbar.iter_mut().chain(&mut self.card.buttons).nth(at);
         let pressed = there.is_some_and(|b| b.event(&Event::Key(key)));
         if pressed && at < n {
@@ -369,10 +446,9 @@ impl App {
         for b in &self.toolbar {
             b.paint(&mut p);
         }
-        let note = self.note_box();
-        p.fill(note, RADIUS, t.control);
-        p.frame(note, RADIUS, 1.0, t.border);
+        self.field.paint(&mut p);
         self.card.paint(&mut p);
+        self.list.paint(&mut p, &self.notes);
         let view = Rect::new(520.0, 128.0, 228.0, 160.0);
         p.fill(view, 0.0, t.surface);
         p.clip(view, |p| {
@@ -508,7 +584,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     let _ = SetFocus(Some(hwnd));
                 }
             }
-            mouse(Event::Down);
+            mouse(if message == WM_LBUTTONDBLCLK { Event::DoubleClick } else { Event::Down });
         }
         WM_LBUTTONUP => {
             mouse(Event::Up);
@@ -529,6 +605,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             app.toast.tick(Instant::now());
         }),
         WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => update(|app| app.typed(HWND(lparam.0 as *mut _))),
+        WM_COMMAND if matches!((wparam.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => update(|app| {
+            if lparam.0 == app.note.0 as isize {
+                app.field.focused = (wparam.0 >> 16) as u32 == EN_SETFOCUS;
+                app.layout();
+            }
+        }),
         WM_CTLCOLOREDIT => {
             if let Some(brush) = with(|app| app.style.colors(HDC(wparam.0 as *mut _))) {
                 return LRESULT(brush.0 as isize);
@@ -564,6 +646,7 @@ pub fn run(theme: Theme) -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE::from(GetModuleHandleW(None)?);
         let class = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -591,7 +674,7 @@ pub fn run(theme: Theme) -> Result<()> {
             let (class, parent) = (w!("EDIT"), Some(hwnd));
             CreateWindowExW(Default::default(), class, None, style, 0, 0, 0, 0, parent, None, Some(instance), None)
         };
-        let (note, query) = (edit(WS_VISIBLE.0)?, edit(0)?);
+        let (note, query) = (edit(0)?, edit(0)?);
         let renderer = Renderer::new()?;
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         let style = renderer.edit_style(&theme, scale);
@@ -603,8 +686,12 @@ pub fn run(theme: Theme) -> Result<()> {
             "重新載入會放棄尚未儲存的修改。",
             buttons,
         );
-        let mut palette = CommandList::new("沒有符合的項目");
-        palette.input = Some(SearchInput::default());
+        let palette = CommandList::with_input("沒有符合的項目", "輸入檔名或指令");
+        let mut field = Field::new("例如：請 @王小明 確認");
+        field.label = "備註（輸入 @ 提及某人）".into();
+        field.button = Some(Button::icon_only(Icon::Close, "清除"));
+        let mut list = List::two_line("還沒有任何筆記").with_action("新增筆記");
+        list.update(&notes());
         let mut bars = [Scrollbar::new(Axis::Vertical), Scrollbar::new(Axis::Horizontal)];
         (bars[0].content, bars[0].view) = (800.0, 160.0);
         (bars[1].content, bars[1].view) = (576.0, 228.0);
@@ -634,6 +721,10 @@ pub fn run(theme: Theme) -> Result<()> {
             mention: CommandList::new("找不到人"),
             mention_open: false,
             bars,
+            field,
+            list,
+            notes: notes(),
+            deleted: None,
             all: commands(),
             found: Sample(vec![]),
         };

@@ -231,3 +231,49 @@ fn pinned_and_other_tabs_keep_to_their_own_places() {
     assert_eq!((zone(true, 2, 5), zone(false, 2, 5)), (0..2, 2..5));
     assert_eq!((zone(true, 0, 0), zone(false, 0, 3)), (0..0, 0..3));
 }
+
+#[test]
+fn a_server_named_in_short_and_in_full_is_one_and_no_other_alias_is() {
+    use fastedit_core::filelist::one_file;
+    let at = |server: &str| format!(r"\Device\Mup\{server}\share\Dir\f.txt");
+    let same = |a: &str, b: &str| one_file(Some(true), &at(a), &at(b));
+    assert_eq!(same("files", "FILES.example.test"), Some(true));
+    assert_eq!(same("Files.example.test", "files"), Some(true));
+    for (a, b) in [
+        ("files", "other.example.test"),
+        ("files", "filesx.example.test"),
+        ("files.example.test", "files.other.test"),
+        ("files", "archive"),
+        ("10", "10.0.0.1"),
+        ("files", "10.0.0.1"),
+        ("fe80--1", "fe80--1.ipv6-literal.net"),
+        ("localhost", "files"),
+        ("example", "files.example.test"),
+    ] {
+        assert_eq!(same(a, b), None, "{a} {b}");
+    }
+    // Only with share and path the same as well.
+    let short = at("files");
+    assert_eq!(one_file(Some(true), &short, r"\Device\Mup\files.example.test\other\Dir\f.txt"), None);
+    assert_eq!(one_file(Some(true), &short, r"\Device\Mup\files.example.test\share\f.txt"), None);
+    assert_eq!(one_file(Some(false), &short, &at("files.example.test")), Some(false));
+}
+
+#[test]
+fn a_mapped_drive_spelled_with_its_redirector_is_the_share() {
+    use fastedit_core::filelist::one_file;
+    let plain = r"\Device\Mup\server\share\a\f.txt";
+    let link = r"\Device\Mup\server\share\b\link.txt";
+    for mapped in [
+        r"\Device\Mup\;LanmanRedirector\;X:000000000004ae1b\server\share\a\f.txt",
+        r"\Device\Mup\;X:000000000004ae1b\SERVER\Share\a\f.txt",
+        r"\Device\LanmanRedirector\;X:000000000004ae1b\server\share\a\f.txt",
+        r"\Device\Mup\LanmanRedirector\server\share\a\f.txt",
+    ] {
+        // One path, so one file, whether or not there are identities.
+        assert_eq!(one_file(None, mapped, plain), Some(true), "{mapped}");
+        assert_eq!(one_file(Some(true), mapped, link), Some(true), "{mapped}");
+        assert_eq!(one_file(Some(true), mapped, r"\Device\Mup\other\share\a\f.txt"), None);
+        assert_eq!(one_file(Some(true), mapped, r"\Device\HarddiskVolume1\a\f.txt"), None);
+    }
+}

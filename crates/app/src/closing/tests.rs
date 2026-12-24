@@ -327,3 +327,22 @@ fn the_pin_lets_go_and_the_middle_button_passes_a_pinned_tab_by() {
     a.middle_close(ids[3]);
     assert_eq!(open_ids(&a), [ids[0], ids[1], ids[4]]);
 }
+
+#[test]
+fn a_refused_save_as_says_why_and_what_to_do() {
+    use crate::files::SaveError;
+    let refused = |why: SaveError| {
+        let (mut a, ids) = five(&[0]);
+        let i = a.at(ids[0]).unwrap();
+        let token = a.tabs[i].buf.token;
+        a.save_ended(i, Err(why), "new.txt".into(), false, 0, token);
+        match a.modals.pop_back().map(|m| m.ask) {
+            Some(Ask::Error(t)) => t,
+            _ => panic!("no message"),
+        }
+    };
+    let (cannot, silent) = (refused(SaveError::MaybeElsewhere), refused(SaveError::NoAnswer));
+    assert!(cannot.contains("無法判斷") && cannot.contains("關閉那個頁籤"), "{cannot}");
+    assert!(silent.contains("沒有回應") && silent.contains("連線"), "{silent}");
+    assert_ne!(cannot, silent);
+}

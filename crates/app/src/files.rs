@@ -351,8 +351,10 @@ pub enum SaveError {
     Changed,
     /// The target is open in another tab under this or another name.
     OpenElsewhere,
-    /// It may be, and that could not be told.
+    /// It may be, and that cannot be told.
     MaybeElsewhere,
+    /// It may be, and where the other one is did not answer in time.
+    NoAnswer,
     /// No temporary file can be made next to the target; it could be overwritten directly.
     NoTemp(io::Error),
     Io(String),
@@ -400,7 +402,13 @@ pub fn same_file(a: &Path, b: &Path) -> Option<bool> {
 }
 /// `same_file` of `path` and each of `others`, in order, as far as it can be told within
 /// `IDENTIFY`. Ends early at the first that is the same.
+#[cfg(not(test))] // Tests answer for the disk themselves.
 pub fn which_are(path: &Path, others: Vec<PathBuf>) -> Vec<Option<bool>> {
+    ask_each(path, others).into_iter().map(Option::flatten).collect()
+}
+/// `which_are`, telling apart what was never answered (`None`) from what was answered
+/// with "cannot be told" (`Some(None)`).
+fn ask_each(path: &Path, others: Vec<PathBuf>) -> Vec<Option<Option<bool>>> {
     let mut found = vec![None; others.len()];
     // On a thread of their own: one of them may be on a share that does not answer.
     let (tx, rx) = std::sync::mpsc::channel();
@@ -417,7 +425,7 @@ pub fn which_are(path: &Path, others: Vec<PathBuf>) -> Vec<Option<bool>> {
     }
     let end = Instant::now() + IDENTIFY;
     while let Ok((i, same)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-        found[i] = same;
+        found[i] = Some(same);
         if same == Some(true) {
             break;
         }
@@ -429,8 +437,10 @@ pub fn which_are(path: &Path, others: Vec<PathBuf>) -> Vec<Option<bool>> {
 pub enum Elsewhere {
     No,
     Yes,
-    /// Another tab's file looks like it, and whether it is could not be told.
+    /// Another tab's file looks like it, and whether it is cannot be told.
     Unsure,
+    /// Another tab's file looks like it, and where that one is did not answer.
+    NoAnswer,
 }
 
 /// Whether `path` leads to a file that another tab has: `open` are those loaded, `loading`
@@ -446,10 +456,12 @@ pub fn open_elsewhere(path: &Path, open: &[(Stamp, PathBuf)], loading: Vec<PathB
     if others.is_empty() {
         return Elsewhere::No;
     }
-    let found = which_are(path, others);
-    if found.contains(&Some(true)) {
+    let found = ask_each(path, others);
+    if found.contains(&Some(Some(true))) {
         Elsewhere::Yes
     } else if found[..hinted].contains(&None) {
+        Elsewhere::NoAnswer
+    } else if found[..hinted].contains(&Some(None)) {
         Elsewhere::Unsure
     } else {
         Elsewhere::No
@@ -1192,5 +1204,45 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false, false), Err(SaveError::Changed)));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Gives a drive letter back when the test ends, however it ends.
+    struct Subst(String);
+    impl Drop for Subst {
+        fn drop(&mut self) {
+            let _ = Command::new("subst").args([&self.0, "/d"]).status();
+        }
+    }
+
+    /// A folder given a letter of its own is the folder.
+    #[test]
+    fn a_substituted_drive_is_the_same_disk() {
+        let d = folder("subst");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "x").unwrap();
+        let drive = ('H'..='Z').rev().map(|c| format!("{c}:")).find(|l| !Path::new(&format!("{l}\\")).exists()).expect("a free letter");
+        assert!(Command::new("subst").arg(&drive).arg(&d).status().unwrap().success());
+        let drive = Subst(drive);
+        assert_eq!(same_file(&p, Path::new(&format!("{}\\a.txt", drive.0))), Some(true));
+        drop(drive);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A mapped drive and the share's own name lead to one file. The share and the drive
+    /// are made by tools/test-with-share.ps1, which names them in the environment.
+    #[test]
+    fn a_mapped_drive_and_its_share_are_one_file() {
+        let (Ok(share), Ok(drive)) = (std::env::var("FASTEDIT_TEST_SHARE"), std::env::var("FASTEDIT_TEST_DRIVE")) else {
+            // Written past the harness, which keeps what `println!` says to itself.
+            let _ = writeln!(io::stderr(), "SKIPPED a_mapped_drive_and_its_share_are_one_file: no FASTEDIT_TEST_SHARE and FASTEDIT_TEST_DRIVE");
+            return;
+        };
+        let name = format!("same-{}.txt", std::process::id());
+        let (mapped, direct) = (Path::new(&drive).join(&name), Path::new(&share).join(&name));
+        std::fs::write(&mapped, "x").unwrap();
+        assert_eq!(same_file(&mapped, &direct), Some(true));
+        let was = Stamp::of_path(&mapped).unwrap();
+        assert_eq!(open_elsewhere(&direct, &[(was, mapped.clone())], vec![]), Elsewhere::Yes);
+        let _ = std::fs::remove_file(&mapped);
     }
 }

@@ -28,26 +28,68 @@ pub fn same_path(a: &str, b: &str) -> bool {
 /// none) and where each really is, as NT device paths such as
 /// `\Device\HarddiskVolume2\a\b` or `\Device\Mup\server\share\b`. A copied disk may
 /// repeat both the volume serial and the file identity, so matching identities count
-/// only on one volume. A share may be another road to a local disk or to the very same
-/// server, which the paths cannot tell; then neither answer is given.
+/// only on one volume, or on one share of one server. A share may be another road to a
+/// local disk, and a server known by another name may be a copy of this one with every
+/// identity, share and path the same; then neither answer is given. The one exception
+/// is a server named once in short and once in full.
 pub fn one_file(by_id: Option<bool>, a: &str, b: &str) -> Option<bool> {
+    let (a, b) = (Place::of(a), Place::of(b));
     if a == b {
         return Some(true);
     }
     if by_id != Some(true) {
         return by_id;
     }
-    // The volume, and whether it is reached over the network.
-    let volume = |p: &str| {
-        let mut parts = p.split('\\').skip(2);
-        let device = parts.next().unwrap_or_default().to_lowercase();
-        let remote = device == "mup" || device.ends_with("redirector");
-        let share: Vec<&str> = if remote { parts.take(2).collect() } else { vec![] };
-        (remote, format!("{device}\\{}", share.join("\\").to_lowercase()))
-    };
-    match (volume(a), volume(b)) {
-        (x, y) if x == y => Some(true),
-        ((false, _), (false, _)) => Some(false),
+    match (a.remote, b.remote) {
+        (false, false) => Some(a.host == b.host),
+        (true, true) if a.share != b.share => None,
+        (true, true) if a.host == b.host => Some(true),
+        (true, true) if short_and_full(&a.host, &b.host) && a.rest.to_lowercase() == b.rest.to_lowercase() => Some(true),
         _ => None,
     }
+}
+
+/// An NT device path taken apart.
+#[derive(PartialEq)]
+struct Place<'a> {
+    remote: bool,
+    /// The server, or the device of a local volume; both in lower case, as is the share.
+    host: String,
+    share: String,
+    rest: &'a str,
+}
+
+impl<'a> Place<'a> {
+    fn of(path: &'a str) -> Place<'a> {
+        let mut rest = path.strip_prefix(r"\Device\").unwrap_or(path);
+        let mut next = || {
+            let (part, left) = rest.split_once('\\').unwrap_or((rest, ""));
+            rest = left;
+            part.to_lowercase()
+        };
+        let device = next();
+        let remote = device == "mup" || device.ends_with("redirector");
+        if !remote {
+            return Place { remote, host: device, share: String::new(), rest };
+        }
+        // A mapped drive may be spelled with the redirector and the drive's logon
+        // session ahead of the server, each starting with a semicolon.
+        let mut host = next();
+        while host.starts_with(';') || host.ends_with("redirector") {
+            host = next();
+        }
+        let share = next();
+        Place { remote, host, share, rest }
+    }
+}
+
+/// Whether one name is the other's first label: `files` and `files.example.test`. An
+/// address is not a name.
+fn short_and_full(a: &str, b: &str) -> bool {
+    let (short, full) = if a.contains('.') { (b, a) } else { (a, b) };
+    !short.contains('.')
+        && !short.bytes().all(|c| c.is_ascii_digit())
+        && full.parse::<std::net::IpAddr>().is_err()
+        && !full.ends_with(".ipv6-literal.net")
+        && full.split_once('.').is_some_and(|(first, _)| first == short)
 }

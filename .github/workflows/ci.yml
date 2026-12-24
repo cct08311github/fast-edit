@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
-      - run: cargo test --locked --release -p fastedit -- --test-threads=1
+      - run: tools/test-with-share.ps1
       - run: cargo build --locked --release -p fastedit --features bench
       - run: Copy-Item target/release/fastedit.exe target/fastedit-bench.exe
       - run: cargo build --locked --release -p fastedit

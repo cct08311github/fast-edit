@@ -309,6 +309,7 @@ impl App {
                 Elsewhere::No => None,
                 Elsewhere::Yes => Some(SaveError::OpenElsewhere),
                 Elsewhere::Unsure => Some(SaveError::MaybeElsewhere),
+                Elsewhere::NoAnswer => Some(SaveError::NoAnswer),
             };
             if let Some(why) = refused {
                 deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(why), path, force, id, token));
@@ -401,7 +402,11 @@ impl App {
             Err(SaveError::OpenElsewhere) => self.refuse_save(tab, &path),
             Err(SaveError::MaybeElsewhere) => {
                 let name = plain(&path.to_string_lossy());
-                self.give_up_saving(tab, format!("無法存到 {name}\n無法確認它是不是另一個頁籤裡的同一個檔案（對方沒有回應），為免蓋掉它，沒有寫入。請換一個名稱，或稍後再試。\n您的內容仍在編輯器中。"));
+                self.give_up_saving(tab, format!("無法存到 {name}\n它和另一個頁籤裡的檔案看起來可能是同一個，但無法判斷（例如同一台伺服器用了不同的名稱或位址）。為免蓋掉它，沒有寫入。\n請關閉那個頁籤再存一次，或換一個名稱存檔。\n您的內容仍在編輯器中。"));
+            }
+            Err(SaveError::NoAnswer) => {
+                let name = plain(&path.to_string_lossy());
+                self.give_up_saving(tab, format!("無法存到 {name}\n另一個頁籤的檔案所在位置沒有回應，無法確認是不是同一個檔案。為免蓋掉它，沒有寫入。\n請確認網路或磁碟的連線後再存一次，或換一個名稱存檔。\n您的內容仍在編輯器中。"));
             }
             Err(SaveError::Io(e)) => {
                 let name = plain(&path.to_string_lossy());
@@ -470,7 +475,7 @@ fn save_failed(path: &Path, e: SaveError) -> String {
     let why = match e {
         SaveError::Changed => "這個檔案已被其他程式修改或移除".into(),
         SaveError::NoTemp(e) => format!("無法用安全的方式存檔：{e}"),
-        SaveError::OpenElsewhere | SaveError::MaybeElsewhere => "它可能已在另一個頁籤開啟".into(),
+        SaveError::OpenElsewhere | SaveError::MaybeElsewhere | SaveError::NoAnswer => "它可能已在另一個頁籤開啟".into(),
         SaveError::Io(e) => e,
     };
     format!("存檔失敗：{}\n\n{why}", plain(&path.to_string_lossy()))

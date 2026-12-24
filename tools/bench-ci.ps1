@@ -29,6 +29,38 @@ function Opens($path, $what) {
     if (-not $ok) { throw "$what : did not open" }
 }
 Opens $exe 'window'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Win {
+    delegate bool Each(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint what);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, IntPtr extra);
+    // The first visible window of this class that the process has, with this owner.
+    public static IntPtr Find(int process, string name, IntPtr owner) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            var s = new StringBuilder(256);
+            GetClassName(h, s, s.Capacity);
+            if (pid == process && s.ToString() == name && IsWindowVisible(h) && GetWindow(h, 4) == owner) found = h;
+            return found == IntPtr.Zero;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
 # A window with many tabs, for looking at: long names in traditional and simplified
 # Chinese, the same name in different folders, and a read-only file.
 $demo = New-Item -ItemType Directory -Force tabs-demo
@@ -49,7 +81,26 @@ Start-Sleep 6
 $p.Refresh()
 $title = $p.MainWindowTitle
 "tabs : $($made.Count) files, window title '$title'"
+$main = $p.MainWindowHandle
+function Run($id) { [Win]::PostMessage($main, 0x111, [IntPtr]$id, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 200 }
+# Two pinned tabs and five marked with a colour: the numbers are those of the command
+# table, 81 up choosing a tab by its place, 100 pinning and 101 up colouring.
+foreach ($i in 0, 1) { Run (81 + $i); Run 100 }
+foreach ($i in 1..5) { Run (82 + $i); Run (100 + $i) }
+# A tab held in the second row and taken along it, to show where it would go.
+[Win]::SetForegroundWindow($main) | Out-Null
+$at = New-Object Win+Point
+[Win]::ClientToScreen($main, [ref]$at) | Out-Null
+[Win]::SetCursorPos($at.X + 40, $at.Y + 42) | Out-Null
+Start-Sleep -Milliseconds 200
+[Win]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+foreach ($x in 100, 250, 400) { Start-Sleep -Milliseconds 100; [Win]::SetCursorPos($at.X + $x, $at.Y + 42) | Out-Null }
+Start-Sleep 1
 Shot 'tabs'
+# Escape gives the drag up, so letting go moves nothing.
+[Win]::PostMessage($main, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
+Start-Sleep -Milliseconds 200
+[Win]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
 if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
 $closed = $p.HasExited
 if (-not $closed) { $p.Kill() }
@@ -70,33 +121,6 @@ Opens (Resolve-Path planted/fastedit.exe).Path 'planted'
 # load, so a dialog that appears proves little. What the program holds with the dialog
 # open is therefore compared with a run from a folder that has nothing planted: a listed
 # library that is loaded there but not beside the planted files was tried there and refused.
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class Win {
-    delegate bool Each(IntPtr h, IntPtr l);
-    [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr l);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint what);
-    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
-    // The first visible window of this class that the process has, with this owner.
-    public static IntPtr Find(int process, string name, IntPtr owner) {
-        IntPtr found = IntPtr.Zero;
-        EnumWindows((h, l) => {
-            uint pid;
-            GetWindowThreadProcessId(h, out pid);
-            var s = new StringBuilder(256);
-            GetClassName(h, s, s.Capacity);
-            if (pid == process && s.ToString() == name && IsWindowVisible(h) && GetWindow(h, 4) == owner) found = h;
-            return found == IntPtr.Zero;
-        }, IntPtr.Zero);
-        return found;
-    }
-}
-'@
 function Appears($p, $class, $owner) {
     $end = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $end -and -not $p.HasExited) {

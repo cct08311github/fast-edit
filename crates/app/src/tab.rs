@@ -46,6 +46,8 @@ pub struct Buffer {
     pub opening: u64,
     /// The file that request is for, until it has been answered.
     pub wanted: Option<PathBuf>,
+    /// The latest request is to read this document's file again.
+    pub reloading: bool,
     /// The number an unnamed document is called by.
     pub untitled: u32,
     pub cancel: Arc<AtomicBool>,
@@ -117,6 +119,7 @@ impl Tab {
             token: 0,
             opening: 0,
             wanted: None,
+            reloading: false,
             untitled: 1,
             cancel: Default::default(),
             progress: Default::default(),
@@ -352,10 +355,20 @@ impl App {
         (buf.saving, buf.saving_to) = (false, None);
         buf.message.clear();
         if buf.abandon {
+            // The changes are given up, but not the news that a save went wrong.
+            if let Err(e) = r {
+                let why = save_failed(&path, e);
+                self.ask(tab, Ask::Error(why));
+            }
             self.finish(tab);
             return self.advance();
         }
         if buf.token != token {
+            // Another document has taken this one's place; there is nothing to mark.
+            if let Err(e) = r {
+                let why = save_failed(&path, e);
+                self.give_up_saving(tab, format!("{why}\n\n這個頁籤的內容在存檔期間已經換過，請確認檔案的內容。"));
+            }
             return self.advance();
         }
         match r {
@@ -366,6 +379,11 @@ impl App {
                 buf.external = None;
                 buf.locked = false;
                 buf.message = "已存檔".into();
+                // What a reload read before this save must not be put back over it.
+                if buf.reloading && buf.wanted.take().is_some() {
+                    buf.opening += 1;
+                    buf.message = "已存檔；先前要求的重新載入已取消".into();
+                }
                 watch::watch(tab, buf.token, path, stamp);
                 // Typing during the save leaves changes that are not on disk, which
                 // whatever waits for the save asks about again.
@@ -441,6 +459,17 @@ impl App {
             None => {}
         }
     }
+}
+
+/// For a save whose document is no longer there to ask about.
+fn save_failed(path: &Path, e: SaveError) -> String {
+    let why = match e {
+        SaveError::Changed => "這個檔案已被其他程式修改或移除".into(),
+        SaveError::NoTemp(e) => format!("無法用安全的方式存檔：{e}"),
+        SaveError::OpenElsewhere | SaveError::MaybeElsewhere => "它可能已在另一個頁籤開啟".into(),
+        SaveError::Io(e) => e,
+    };
+    format!("存檔失敗：{}\n\n{why}", plain(&path.to_string_lossy()))
 }
 
 #[cfg(test)]

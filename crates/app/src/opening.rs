@@ -4,7 +4,7 @@ use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
 use crate::edit::Cmd;
 use crate::files::{self, Opened, Scan};
-use crate::tab::{After, State, Tab, Version};
+use crate::tab::{State, Tab, Version};
 use crate::text::plain;
 use crate::view::UI;
 use crate::watch;
@@ -85,6 +85,7 @@ impl App {
         buf.opening += 1;
         let of = Version::Opening(buf.opening);
         buf.wanted = Some(path.clone());
+        buf.reloading = how == Load::Here;
         buf.message = "正在開啟…".into();
         let (cancel, asked) = (buf.cancel.clone(), path.clone());
         let queued = background::open_job(&asked, tab, move || {
@@ -122,10 +123,15 @@ impl App {
             }
         };
         if how == Load::Here {
-            let doc = &self.tabs[i].buf.doc;
-            // Something was typed while the file was being opened: ask again.
-            if doc.dirty() && doc.revision() != seen {
-                self.leave(tab, After::Open(path));
+            let Tab { buf, view, .. } = &mut self.tabs[i];
+            // Whatever was done since it was asked for wins over the file, without a
+            // question: it can be asked for again.
+            if buf.doc.revision() != seen || view.comp.is_some() {
+                buf.message = "重新載入期間有新的修改，沒有重新載入".into();
+                background::release(o);
+            } else if buf.saving {
+                buf.message = "正在存檔，沒有重新載入".into();
+                background::release(o);
             } else {
                 self.opened(i, o, at);
             }

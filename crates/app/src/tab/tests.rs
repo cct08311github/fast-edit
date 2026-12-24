@@ -96,18 +96,54 @@ fn a_result_reaches_its_tab_when_another_is_on_screen() {
     untouched(&a, other);
 }
 
-#[test]
-fn typing_while_opening_asks_in_that_tab() {
-    let (mut a, first, other) = two();
-    let path = PathBuf::from("late.txt");
+/// A file as a background thread would bring it for a reload of `first`.
+fn reloaded() -> Opened {
     let source = Source::from_bytes(b"from disk".to_vec(), Enc::Utf8);
-    let o = Opened { path: path.clone(), stamp: STAMP, source, enc: Enc::Utf8, guess: false, readonly: false };
+    Opened { path: "late.txt".into(), stamp: STAMP, source, enc: Enc::Utf8, guess: false, readonly: false }
+}
+
+#[test]
+fn typing_while_reloading_keeps_what_was_typed_without_a_question() {
+    let (mut a, first, other) = two();
     // Revision 0 is what was there when the file was asked for.
-    a.open_ended(0, Ok(o), path, 0, (0, 0), Load::Here);
-    let m = asked(&mut a);
-    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Open(_))));
+    a.open_ended(0, Ok(reloaded()), "late.txt".into(), 0, (0, 0), Load::Here);
+    assert!(a.modals.is_empty());
+    assert!(a.tabs[0].buf.message.contains("沒有重新載入"));
+    assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
     assert_eq!(content(&a, first), b"first");
     untouched(&a, other);
+}
+
+#[test]
+fn a_reload_older_than_a_save_is_not_put_back_over_it() {
+    let (mut a, first, _) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.tabs[0].buf.path = Some("late.txt".into());
+    a.open(first, "late.txt".into(), true);
+    let of = Version::Opening(a.tabs[0].buf.opening);
+    // While the save is still under way the result is refused too.
+    a.tabs[0].buf.saving = true;
+    a.open_ended(0, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here);
+    assert_eq!(content(&a, first), b"first");
+    a.tabs[0].buf.wanted = Some("late.txt".into());
+    a.save_ended(0, Ok(STAMP), "late.txt".into(), false, id, token);
+    assert!(a.tabs[0].buf.wanted.is_none());
+    a.receive(first, of, move |a, i| a.open_ended(i, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here));
+    assert_eq!(content(&a, first), b"first");
+    assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.token == token);
+}
+
+#[test]
+fn a_save_of_a_document_since_replaced_still_reports_its_failure() {
+    let (mut a, first, _) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.save_ended(0, Err(SaveError::Io("full".into())), "a.txt".into(), false, id, token + 1);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::Error(t) if t.contains("full")));
+    // Nor does giving up the changes hide one.
+    a.tabs[0].buf.abandon = true;
+    a.save_ended(0, Err(SaveError::Io("gone".into())), "a.txt".into(), false, id, token);
+    assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(t) if t.contains("gone"))));
 }
 
 #[test]

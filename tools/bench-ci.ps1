@@ -129,8 +129,8 @@ $system = "$env:SystemRoot\System32\", "$env:SystemRoot\WinSxS\"
 $expected = $null
 $seen = @()
 foreach ($run in 1, 2) {
-    $names1 = @(Dialog $clean | ForEach-Object { Split-Path $_ -Leaf })
-    if ($run -eq 1) { $expected = $names1 } else { $expected = @($expected | Where-Object { $_ -in $names1 }) }
+    $cleanNames = @(Dialog $clean | ForEach-Object { Split-Path $_ -Leaf })
+    if ($run -eq 1) { $expected = $cleanNames } else { $expected = @($expected | Where-Object { $_ -in $cleanNames }) }
     $modules = @(Dialog $planted $(if ($run -eq 1) { 'planted-dialog' }))
     foreach ($m in $modules) {
         if ($m.StartsWith("$planted\", 'OrdinalIgnoreCase')) { throw "planted dialog: loaded $m" }

@@ -191,11 +191,13 @@ pub fn data_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Where a handle really is, after every link on the way has been followed.
+/// Where a handle really is, after every link on the way has been followed. An NT device
+/// path: only for comparing with another result of this, never to open or to show.
 fn real_path(f: &File) -> io::Result<PathBuf> {
     let mut b = vec![0; 32 * 1024];
-    // The flag is zero and so is VOLUME_NAME_DOS: long names, with a drive letter or share.
-    let n = unsafe { GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut b, FILE_NAME_NORMALIZED) } as usize;
+    // Not a drive letter name: a volume may have none, or one the mount manager does not know.
+    // FILE_NAME_NORMALIZED is zero, so long names are still what comes back.
+    let n = unsafe { GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut b, VOLUME_NAME_NT) } as usize;
     if n == 0 || n >= b.len() {
         return Err(io::Error::last_os_error());
     }

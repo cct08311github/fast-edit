@@ -26,6 +26,8 @@ pub struct Theme {
     pub alert: u32,
     /// The lock and the close cross.
     pub mark: u32,
+    /// The colours a tab can be marked with, along its bottom.
+    pub tag: [u32; 5],
     pub close_hover: u32,
     pub close_pressed: u32,
     pub tip: u32,
@@ -52,6 +54,7 @@ pub const LIGHT: Theme = Theme {
     unsaved: 0xB4232C,
     alert: 0x8A4600,
     mark: 0x4D5560,
+    tag: [0xBC4C00, 0x1A7F37, 0x0E7490, 0x8250DF, 0xBF3989],
     close_hover: 0xD0D7DE,
     close_pressed: 0xAFB8C1,
     tip: 0x24292F,

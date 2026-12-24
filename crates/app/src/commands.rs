@@ -50,12 +50,14 @@ pub struct Command {
     pub shown: Option<&'static str>,
     /// Whether it can be used now.
     pub enabled: fn(&App) -> bool,
+    /// Whether its menu entry shows a tick.
+    pub checked: fn(&App) -> bool,
     /// Runs while the app is not borrowed, because dialogs pump messages.
     pub run: fn(HWND),
 }
 
 const fn command(id: u16, name: &'static str, group: Group, text: &'static str, run: fn(HWND)) -> Command {
-    Command { id, name, text, group, gap: false, shown: None, enabled: |_| true, run }
+    Command { id, name, text, group, gap: false, shown: None, enabled: |_| true, checked: |_| false, run }
 }
 /// The first of a block in its menu.
 const fn first(c: Command) -> Command {
@@ -63,6 +65,9 @@ const fn first(c: Command) -> Command {
 }
 const fn when(enabled: fn(&App) -> bool, c: Command) -> Command {
     Command { enabled, ..c }
+}
+const fn checked(checked: fn(&App) -> bool, c: Command) -> Command {
+    Command { checked, ..c }
 }
 const fn keyed(shown: &'static str, c: Command) -> Command {
     Command { shown: Some(shown), ..c }
@@ -82,6 +87,9 @@ fn close(h: HWND, which: Which) {
 }
 fn shift(h: HWND, to: Shift) {
     act(h, |a| a.move_tab(to));
+}
+fn color(h: HWND, to: u8) {
+    act(h, |a| a.set_color(to));
 }
 fn cycle(h: HWND, back: bool) {
     let held = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -122,6 +130,7 @@ pub const COMMANDS: &[Command] = &[
     command(63, "file.close_left", Group::File, "關閉左側頁籤", |h| close(h, Which::Left)),
     command(64, "file.close_right", Group::File, "關閉右側頁籤", |h| close(h, Which::Right)),
     command(65, "file.close_unchanged", Group::File, "關閉未變更的頁籤", |h| close(h, Which::Unchanged)),
+    command(66, "file.close_unpinned", Group::File, "關閉釘選以外的頁籤", |h| close(h, Which::Unpinned)),
     // Alt+F4 is Windows' own way of closing a window.
     first(keyed("Alt+F4", command(6, "app.exit", Group::File, "結束", |h| act(h, |a| a.quit_asked())))),
     command(10, "edit.undo", Group::Edit, "復原", |h| act(h, |a| a.push(Cmd::Undo))),
@@ -155,6 +164,13 @@ pub const COMMANDS: &[Command] = &[
     tab_command(77, "tab.move_prev", "頁籤往前移", |h| shift(h, Shift::Prev)),
     tab_command(78, "tab.move_first", "頁籤移到最前", |h| shift(h, Shift::First)),
     tab_command(79, "tab.move_last", "頁籤移到最後", |h| shift(h, Shift::Last)),
+    first(checked(|a| a.tab().mark.pinned, tab_command(100, "tab.pin", "釘選頁籤", |h| act(h, |a| a.toggle_pin(a.id()))))),
+    first(checked(|a| a.tab().mark.color == 1, tab_command(101, "tab.color_1", "標色 1（橘）", |h| color(h, 1)))),
+    checked(|a| a.tab().mark.color == 2, tab_command(102, "tab.color_2", "標色 2（綠）", |h| color(h, 2))),
+    checked(|a| a.tab().mark.color == 3, tab_command(103, "tab.color_3", "標色 3（青）", |h| color(h, 3))),
+    checked(|a| a.tab().mark.color == 4, tab_command(104, "tab.color_4", "標色 4（紫）", |h| color(h, 4))),
+    checked(|a| a.tab().mark.color == 5, tab_command(105, "tab.color_5", "標色 5（桃紅）", |h| color(h, 5))),
+    when(|a| a.tab().mark.color != 0, tab_command(106, "tab.color_none", "移除顏色", |h| color(h, 0))),
     nth(81, "tab.1", "第 1 個頁籤", |h| act(h, |a| a.activate_at(0))),
     nth(82, "tab.2", "第 2 個頁籤", |h| act(h, |a| a.activate_at(1))),
     nth(83, "tab.3", "第 3 個頁籤", |h| act(h, |a| a.activate_at(2))),
@@ -208,6 +224,14 @@ pub fn label(c: &Command) -> String {
     match c.shown.or_else(|| keys::shown(c.name)) {
         Some(k) if !k.is_empty() => format!("{}\t{k}", c.text),
         _ => c.text.into(),
+    }
+}
+/// Ticks what is so now, in a menu about to be shown.
+pub fn tick(menu: HMENU) {
+    for c in COMMANDS {
+        let on = with(|a| (c.checked)(a)) == Some(true);
+        // Does nothing for a command that is not in this menu.
+        let _ = unsafe { CheckMenuItem(menu, c.id as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0) };
     }
 }
 pub fn menus() -> windows::core::Result<HMENU> {

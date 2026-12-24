@@ -298,3 +298,33 @@ fn a_round_goes_on_when_an_answer_fails_on_the_spot() {
     let asked: Vec<bool> = a.modals.iter().map(|m| matches!(m.ask, Ask::Dirty(After::Close))).collect();
     assert_eq!(asked, [false, true], "the failure, then the question of the round");
 }
+
+#[test]
+fn batch_closing_leaves_pinned_tabs_and_close_still_asks_about_one() {
+    let (mut a, ids) = five(&[0]);
+    a.toggle_pin(ids[0]);
+    a.toggle_pin(ids[1]);
+    a.close(Which::All);
+    assert_eq!(open_ids(&a), [ids[0], ids[1]]);
+    assert!(a.modals.is_empty());
+    a.close(Which::Unpinned);
+    assert!(a.round.is_none() && open_ids(&a) == [ids[0], ids[1]]);
+    a.activate(ids[0]);
+    a.close(Which::One);
+    assert_eq!(put(&mut a), ids[0]);
+    a.stay(ids[0]);
+    assert_eq!((open_ids(&a), text(&a, ids[0])), (vec![ids[0], ids[1]], b"text 0".to_vec()));
+}
+
+#[test]
+fn the_pin_lets_go_and_the_middle_button_passes_a_pinned_tab_by() {
+    let (mut a, ids) = five(&[]);
+    a.toggle_pin(ids[2]);
+    a.middle_close(ids[2]);
+    assert_eq!(a.tabs.len(), 5);
+    a.press_close(ids[2]);
+    assert!(a.tabs.len() == 5 && a.pinned() == 0);
+    a.press_close(ids[2]);
+    a.middle_close(ids[3]);
+    assert_eq!(open_ids(&a), [ids[0], ids[1], ids[4]]);
+}

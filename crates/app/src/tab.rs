@@ -9,6 +9,7 @@ use crate::text::plain;
 use crate::view::View;
 use crate::watch;
 use fastedit_core::filelist::same_path;
+use fastedit_core::tabs::Mark;
 use fastedit_core::{Document, Enc, Snapshot, Source};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -98,6 +99,7 @@ pub struct Tab {
     pub id: u64,
     pub buf: Buffer,
     pub view: View,
+    pub mark: Mark,
 }
 
 fn empty() -> (Document, Arc<Source>) {
@@ -133,7 +135,7 @@ impl Tab {
             abandon: false,
             after: None,
         };
-        Tab { id: NEXT.fetch_add(1, Ordering::Relaxed), buf, view: View::default() }
+        Tab { id: NEXT.fetch_add(1, Ordering::Relaxed), buf, view: View::default(), mark: Mark::default() }
     }
 
     /// The file it has, or is waiting for.
@@ -236,7 +238,7 @@ impl App {
     }
 
     fn copy_ended(&mut self, i: usize, r: io::Result<Arc<Source>>, same: bool) {
-        let Tab { id: tab, buf, view } = &mut self.tabs[i];
+        let Tab { id: tab, buf, view, .. } = &mut self.tabs[i];
         match r {
             Ok(copy) => {
                 let doc = Document::new(Snapshot::from_source(copy.clone(), buf.doc.snapshot().enc));

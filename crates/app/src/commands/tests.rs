@@ -92,14 +92,15 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
     let enc: Vec<String> = Enc::ALL.iter().map(|e| e.name().into()).collect();
     let line = "";
     let mut want: Vec<(&str, Vec<&str>)> = vec![
-        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", line, "結束\tAlt+F4"]),
+        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", "關閉釘選以外的頁籤", line, "結束\tAlt+F4"]),
         ("編輯(&E)", vec!["復原\tCtrl+Z", "重做\tCtrl+Y", line, "剪下\tCtrl+X", "複製\tCtrl+C", "貼上\tCtrl+V", line, "全選\tCtrl+A"]),
         ("搜尋(&S)", vec!["尋找…\tCtrl+F", "下一筆\tF3", "上一筆\tShift+F3", line, "跳到行號…\tCtrl+G"]),
         ("檢視(&V)", vec!["放大\tCtrl+滾輪", "縮小"]),
         ("編碼(&N)", enc.iter().map(String::as_str).collect()),
         ("頁籤(&B)", vec![
             "下一個頁籤\tCtrl+PageDown", "上一個頁籤\tCtrl+PageUp", "切換到最近用過的頁籤\tCtrl+Tab", "反向切換\tCtrl+Shift+Tab", line,
-            "第一個頁籤", "最後一個頁籤", line, "頁籤往後移\tCtrl+Shift+PageDown", "頁籤往前移\tCtrl+Shift+PageUp", "頁籤移到最前", "頁籤移到最後",
+            "第一個頁籤", "最後一個頁籤", line, "頁籤往後移\tCtrl+Shift+PageDown", "頁籤往前移\tCtrl+Shift+PageUp", "頁籤移到最前", "頁籤移到最後", line, "釘選頁籤", line,
+            "標色 1（橘）", "標色 2（綠）", "標色 3（青）", "標色 4（紫）", "標色 5（桃紅）", "移除顏色",
         ]),
     ];
     want.push(if cfg!(feature = "bench") { ("量測(&T)", vec!["執行速度量測…", line, "關於試作版"]) } else { ("說明(&H)", vec!["關於試作版"]) });

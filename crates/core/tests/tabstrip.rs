@@ -167,3 +167,18 @@ fn colours_keep_their_contrast() {
         assert!(contrast(fg, bg) >= 3.0, "mark {fg:06X} on {bg:06X}: {:.2}", contrast(fg, bg));
     }
 }
+
+#[test]
+fn tag_colours_stand_out_and_differ_from_one_another() {
+    assert_eq!(LIGHT.tag.len(), fastedit_core::tabs::COLORS as usize);
+    let apart = |a: u32, b: u32| [16, 8, 0].iter().map(|s| ((a >> s & 0xFF) as i32 - (b >> s & 0xFF) as i32).pow(2)).sum::<i32>();
+    for (i, &tag) in LIGHT.tag.iter().enumerate() {
+        for bg in [LIGHT.tab, LIGHT.tab_hover, LIGHT.tab_pressed, LIGHT.tab_shown, LIGHT.strip] {
+            assert!(contrast(tag, bg) >= 3.0, "tag {tag:06X} on {bg:06X}: {:.2}", contrast(tag, bg));
+        }
+        // Not to be mistaken for another, or for the bar of the tab on screen.
+        for &other in LIGHT.tag[i + 1..].iter().chain([&LIGHT.accent, &LIGHT.accent_idle]) {
+            assert!(apart(tag, other) > 60 * 60, "{tag:06X} {other:06X}");
+        }
+    }
+}

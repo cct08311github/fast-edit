@@ -106,7 +106,7 @@ pub fn up(h: HWND, l: LPARAM, done: Option<Hit>) {
     let Some(done) = done else { return };
     act(h, |a| {
         if let Hit::Close(t) = done {
-            a.close_tab(t);
+            a.press_close(t);
         }
     });
     rest(h, point(l));
@@ -128,7 +128,7 @@ pub fn middle_up(h: HWND, l: LPARAM) {
     let on = hit(point(l)).and_then(Hit::tab);
     act(h, |a| {
         if let Some(t) = a.strip.middle.up(on) {
-            a.close_tab(t);
+            a.middle_close(t);
         }
     });
     rest(h, point(l));

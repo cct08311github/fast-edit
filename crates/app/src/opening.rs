@@ -246,7 +246,7 @@ impl App {
     fn opened(&mut self, i: usize, o: Opened, at: (u64, u64)) {
         let t = &mut self.tabs[i];
         t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
-        let Tab { id: tab, buf, view } = t;
+        let Tab { id: tab, buf, view, .. } = t;
         let tab = *tab;
         buf.path = Some(o.path.clone());
         buf.stamp = Some(o.stamp);

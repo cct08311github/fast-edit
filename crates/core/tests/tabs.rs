@@ -207,3 +207,27 @@ fn a_copied_disk_is_not_mistaken_for_the_original() {
     assert_eq!(one_file(None, one, share), None);
     assert_eq!(one_file(None, share, share), Some(true));
 }
+
+#[test]
+fn batch_closing_spares_pinned_tabs_and_a_direct_close_does_not() {
+    let pinned = |t| t <= 2;
+    for (which, at, want) in [
+        (Which::One, 0, vec![1]),
+        (Which::All, 2, vec![3, 4, 5]),
+        (Which::Others, 2, vec![4, 5]),
+        (Which::Unpinned, 2, vec![3, 4, 5]),
+        (Which::Left, 3, vec![3]),
+        (Which::Right, 0, vec![3, 4, 5]),
+        (Which::Unchanged, 2, vec![4]),
+    ] {
+        let mut gone = chosen(which, &TABS, at, |t| t % 2 == 0);
+        spare_pinned(which, &mut gone, pinned);
+        assert_eq!(gone, want, "{which:?}");
+    }
+}
+
+#[test]
+fn pinned_and_other_tabs_keep_to_their_own_places() {
+    assert_eq!((zone(true, 2, 5), zone(false, 2, 5)), (0..2, 2..5));
+    assert_eq!((zone(true, 0, 0), zone(false, 0, 3)), (0..0, 0..3));
+}

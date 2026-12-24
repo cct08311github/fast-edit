@@ -1,5 +1,6 @@
 //! The order of tabs and what closing, switching and moving do to it. A tab is only a
 //! number here, so all of it can be tested without a window.
+use std::ops::Range;
 
 /// Which tabs a close command is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -7,6 +8,8 @@ pub enum Which {
     One,
     All,
     Others,
+    /// Every one that is not pinned.
+    Unpinned,
     Left,
     Right,
     /// Those with nothing to save.
@@ -17,13 +20,38 @@ pub enum Which {
 pub fn chosen(which: Which, tabs: &[u64], at: usize, unchanged: impl Fn(u64) -> bool) -> Vec<u64> {
     let pick = |i: usize, t: u64| match which {
         Which::One => i == at,
-        Which::All => true,
+        Which::All | Which::Unpinned => true,
         Which::Others => i != at,
         Which::Left => i < at,
         Which::Right => i > at,
         Which::Unchanged => unchanged(t),
     };
     tabs.iter().enumerate().filter(|&(i, &t)| pick(i, t)).map(|(_, &t)| t).collect()
+}
+
+/// Pinned tabs close only when asked for one by one.
+pub fn spare_pinned(which: Which, gone: &mut Vec<u64>, pinned: impl Fn(u64) -> bool) {
+    if which != Which::One {
+        gone.retain(|&t| !pinned(t));
+    }
+}
+
+/// How many colours a tab can be marked with.
+pub const COLORS: u8 = 5;
+
+/// What the person has put on a tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Mark {
+    /// Kept before all the others.
+    pub pinned: bool,
+    /// 1 to `COLORS`; 0 is none.
+    pub color: u8,
+}
+
+/// The places a tab may take among `len` tabs of which the first `pinned` are pinned:
+/// pinned and other tabs never pass one another.
+pub fn zone(is_pinned: bool, pinned: usize, len: usize) -> Range<usize> {
+    if is_pinned { 0..pinned } else { pinned..len }
 }
 
 /// The tab to show once `gone` are removed, for someone who was on `home`: `home`

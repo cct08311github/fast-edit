@@ -13,7 +13,7 @@ use std::time::Instant;
 impl App {
     pub fn find(&mut self, text: String, back: bool) {
         let match_case = self.match_case;
-        let Tab { id: tab, buf, view } = self.tab_mut();
+        let Tab { id: tab, buf, view, .. } = self.tab_mut();
         view.find_cancel.store(true, Ordering::Relaxed);
         view.find_cancel = Default::default();
         if text.is_empty() {

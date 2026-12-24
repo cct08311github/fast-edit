@@ -188,6 +188,10 @@ impl App {
     pub fn id(&self) -> u64 {
         self.tab().id
     }
+    /// How many tabs are pinned; they are the first ones.
+    pub fn pinned(&self) -> usize {
+        self.tabs.iter().filter(|t| t.mark.pinned).count()
+    }
     /// Where the tab with this number is, if it is still there.
     pub fn at(&self, tab: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == tab)
@@ -232,7 +236,7 @@ impl App {
     /// The view of tab `i`, ready to work.
     pub fn pane(&mut self, i: usize) -> Pane<'_> {
         let head = self.head();
-        let Tab { id, buf, view } = &mut self.tabs[i];
+        let Tab { id, buf, view, .. } = &mut self.tabs[i];
         let (gfx, blink, modals) = (&self.gfx, &mut self.blink, &mut self.modals);
         Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head, blink, modals }
     }

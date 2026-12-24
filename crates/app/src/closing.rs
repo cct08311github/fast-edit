@@ -5,7 +5,7 @@ use crate::app::{App, Ask};
 use crate::background;
 use crate::tab::{After, Tab};
 use crate::watch;
-use fastedit_core::tabs::{chosen, survivor, Closing, Facts, Step, Which};
+use fastedit_core::tabs::{chosen, spare_pinned, survivor, Closing, Facts, Step, Which};
 
 pub struct Round {
     pub plan: Closing,
@@ -25,12 +25,31 @@ impl App {
     pub fn close(&mut self, which: Which) {
         let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
         let tabs = &self.tabs;
-        let gone = chosen(which, &ids, self.active, |t| tabs.iter().any(|x| x.id == t && !x.buf.doc.dirty()));
+        let mut gone = chosen(which, &ids, self.active, |t| tabs.iter().any(|x| x.id == t && !x.buf.doc.dirty()));
+        spare_pinned(which, &mut gone, |t| tabs.iter().any(|x| x.id == t && x.mark.pinned));
         self.close_these(gone);
     }
 
     pub fn close_tab(&mut self, tab: u64) {
         self.close_these(vec![tab]);
+    }
+
+    fn is_pinned(&self, tab: u64) -> bool {
+        self.at(tab).is_some_and(|i| self.tabs[i].mark.pinned)
+    }
+    /// The button at a tab's end: the cross closes, the pin of a pinned tab lets go of it.
+    pub fn press_close(&mut self, tab: u64) {
+        if self.is_pinned(tab) {
+            self.toggle_pin(tab);
+        } else {
+            self.close_tab(tab);
+        }
+    }
+    /// The middle button passes a pinned tab by.
+    pub fn middle_close(&mut self, tab: u64) {
+        if !self.is_pinned(tab) {
+            self.close_tab(tab);
+        }
     }
 
     fn close_these(&mut self, mut ids: Vec<u64>) {

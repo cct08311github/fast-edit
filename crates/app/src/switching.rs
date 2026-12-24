@@ -2,7 +2,7 @@
 use crate::app::App;
 use crate::background;
 use crate::watch;
-use fastedit_core::tabs::{moved, neighbour, Shift};
+use fastedit_core::tabs::{moved, neighbour, zone, Shift, COLORS};
 use std::sync::atomic::Ordering;
 
 impl App {
@@ -68,10 +68,32 @@ impl App {
     }
 
     pub fn move_tab(&mut self, shift: Shift) {
-        let to = moved(self.active, self.tabs.len(), shift);
-        let tab = self.tabs.remove(self.active);
+        let zone = zone(self.tab().mark.pinned, self.pinned(), self.tabs.len());
+        let to = zone.start + moved(self.active - zone.start, zone.len(), shift);
+        self.move_to(self.active, to);
+    }
+
+    /// Takes the tab at `from` to `to`; the one on screen stays on screen.
+    fn move_to(&mut self, from: usize, to: usize) {
+        let shown = self.id();
+        let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
-        self.active = to;
+        self.active = self.at(shown).unwrap_or(0);
+    }
+
+    /// Pins a tab after the pinned ones, or lets it go before all the others.
+    pub fn toggle_pin(&mut self, tab: u64) {
+        let Some(from) = self.at(tab) else { return };
+        let pinned = !self.tabs[from].mark.pinned;
+        self.tabs[from].mark.pinned = pinned;
+        // Either way it ends up where the pinned ones meet the rest.
+        let to = self.pinned() - pinned as usize;
+        self.move_to(from, to);
+    }
+
+    /// Marks the tab on screen with a colour, or with 0 takes it off.
+    pub fn set_color(&mut self, color: u8) {
+        self.tab_mut().mark.color = color.min(COLORS);
     }
 
     pub fn new_tab(&mut self) {
@@ -83,7 +105,36 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crate::app::App;
+    use fastedit_core::tabs::Shift;
     use windows::Win32::Foundation::HWND;
+
+    fn ids(a: &App) -> Vec<u64> {
+        a.tabs.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn pinned_tabs_stay_first_and_moving_does_not_cross_over() {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        for _ in 1..4 {
+            a.add_tab();
+        }
+        let t = ids(&a);
+        a.activate(t[2]);
+        a.toggle_pin(t[2]);
+        assert_eq!((ids(&a), a.id(), a.pinned()), (vec![t[2], t[0], t[1], t[3]], t[2], 1));
+        a.toggle_pin(t[3]);
+        assert_eq!((ids(&a), a.id()), (vec![t[2], t[3], t[0], t[1]], t[2]));
+        a.move_tab(Shift::Last);
+        assert_eq!((ids(&a), a.active), (vec![t[3], t[2], t[0], t[1]], 1));
+        a.move_tab(Shift::Next);
+        assert_eq!(ids(&a), [t[3], t[2], t[0], t[1]]);
+        a.activate(t[1]);
+        a.move_tab(Shift::First);
+        assert_eq!((ids(&a), a.active), (vec![t[3], t[2], t[1], t[0]], 2));
+        // Unpinned, it goes to the head of the others.
+        a.toggle_pin(t[3]);
+        assert_eq!((ids(&a), a.pinned()), (vec![t[2], t[3], t[1], t[0]], 1));
+    }
 
     #[test]
     fn ctrl_tab_follows_use_and_keeps_its_order_while_held() {

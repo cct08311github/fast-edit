@@ -251,15 +251,29 @@ impl Strip {
             if tab.buf.doc.dirty() {
                 c.dot(right - SLOT / 2.0, y + ROW / 2.0, 3.5, rgb(COLOR.unsaved));
             }
-            if shown || over {
+            if tab.mark.color != 0 {
+                // Along the bottom and short of the sides; the tab on screen is told by
+                // its white ground and the bar along the top.
+                let color = COLOR.tag[(tab.mark.color - 1) as usize % COLOR.tag.len()];
+                c.rect(x + 4.0, y + ROW - 5.0, w - 8.0, 3.0, rgb(color));
+            }
+            if shown || over || tab.mark.pinned {
                 let close = Hit::Close(item.id);
                 if self.hover == Some(close) {
                     let held = self.pressed.held() == Some(close);
                     c.rect(right, y + 4.0, CLOSE, CLOSE, rgb(if held { COLOR.close_pressed } else { COLOR.close_hover }));
                 }
                 let (cx, cy, r) = (right + CLOSE / 2.0, y + ROW / 2.0, 4.0);
-                c.stroke((cx - r, cy - r), (cx + r, cy + r), rgb(COLOR.mark), 1.4);
-                c.stroke((cx - r, cy + r), (cx + r, cy - r), rgb(COLOR.mark), 1.4);
+                if tab.mark.pinned {
+                    // A pin: head, collar and point.
+                    let color = rgb(COLOR.mark);
+                    c.dot(cx, cy - 3.5, 3.0, color);
+                    c.rect(cx - 4.5, cy - 1.0, 9.0, 1.8, color);
+                    c.stroke((cx, cy), (cx, cy + 6.0), color, 1.4);
+                } else {
+                    c.stroke((cx - r, cy - r), (cx + r, cy + r), rgb(COLOR.mark), 1.4);
+                    c.stroke((cx - r, cy + r), (cx + r, cy - r), rgb(COLOR.mark), 1.4);
+                }
             }
         }
         let rows = self.rows();

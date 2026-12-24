@@ -45,15 +45,39 @@ thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     /// The latest keyboard, mouse or wheel message.
     static INPUT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The latest keyboard message, or step of an input method.
+    static KEY: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The tab the menu bar was opened over.
+    static MENU_ON: Cell<Option<u64>> = const { Cell::new(None) };
     /// Whether the timer that waits for the graphics card runs.
     static CARD_WAIT: Cell<bool> = const { Cell::new(false) };
 }
 const CARD_TIMER: usize = 2;
+/// Runs while a question waits to be put.
+const ASK_TIMER: usize = 4;
 
 fn note_input(m: u32) {
     if matches!(m, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST | WM_VSCROLL | WM_IME_COMPOSITION) {
         INPUT.set(Some(Instant::now()));
     }
+    if matches!(m, WM_KEYFIRST..=WM_KEYLAST | WM_IME_COMPOSITION) {
+        KEY.set(Some(Instant::now()));
+    }
+}
+
+/// Whether a message means the person is working in the window again.
+fn is_work(m: u32, w: WPARAM) -> bool {
+    match m {
+        // A modifier alone does nothing yet.
+        WM_KEYDOWN | WM_SYSKEYDOWN => !matches!(VIRTUAL_KEY(w.0 as u16), VK_CONTROL | VK_SHIFT | VK_MENU),
+        WM_CHAR | WM_IME_COMPOSITION | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN => true,
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_VSCROLL | WM_CONTEXTMENU | WM_DROPFILES | WM_ENTERMENULOOP => true,
+        _ => false,
+    }
+}
+fn carry_on() {
+    MENU_ON.set(None);
+    with(|a| a.carry_on());
 }
 
 /// Moves to the graphics card when it is ready and the person pauses.
@@ -137,13 +161,22 @@ fn modals(h: HWND) {
         return;
     }
     BUSY.set(true);
-    while let Some(m) = with(|a| a.modals.pop_front()).flatten() {
+    loop {
+        let m = match with(|a| a.next_question(KEY.get().map(|t| t.elapsed()))) {
+            Some(Ok(m)) => m,
+            Some(Err(Some(wait))) => {
+                unsafe { SetTimer(Some(h), ASK_TIMER, wait.as_millis() as u32 + 1, None) };
+                break;
+            }
+            _ => break,
+        };
         let tab = m.tab;
         if !matches!(m.ask, Ask::Error(_)) {
             finish_composition(h);
         }
         // Brings the tab asked about to the screen, unless the question no longer stands.
         if with(|a| a.present(tab, &m.ask)) != Some(true) {
+            with(|a| a.answered());
             continue;
         }
         if unsafe { IsIconic(h) }.as_bool() && !matches!(m.ask, Ask::Error(_)) {
@@ -160,57 +193,65 @@ fn modals(h: HWND) {
             Ask::Copy => {
                 let t = format!("{}\n\n這個檔案超過 256 MB，目前是唯讀檢視。\n\n要編輯的話，會先在這台電腦建立一份副本，原檔在您存檔前不會變動。要建立副本嗎？", name.unwrap_or_default());
                 if message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                    with(|a| a.make_copy(tab));
+                    answer(|a| a.make_copy(tab));
                 }
             }
             Ask::Dirty(after) => match message(h, &format!("{}\n\n內容還沒有存檔，要先存檔嗎？", name.unwrap_or_default()), MB_YESNOCANCEL | MB_ICONWARNING) {
                 IDYES => {
-                    with(|a| a.save_then(tab, after));
+                    answer(|a| a.save_then(tab, after));
                 }
                 IDNO => {
-                    with(|a| a.discard_then(tab, after));
+                    answer(|a| a.discard_then(tab, after));
                 }
                 _ => {
-                    with(|a| a.stay(tab));
+                    answer(|a| a.stay(tab));
                 }
             },
             Ask::SaveChanged(path) => {
                 let t = format!("{}\n\n這個檔案開啟之後，已被其他程式修改或移除。\n\n仍要用目前的內容覆蓋嗎？選「否」可以改用另存新檔。", plain(&path.to_string_lossy()));
                 if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    with(|a| a.save(tab, Some(path), true, false));
+                    answer(|a| a.save(tab, Some(path), true, false));
                 } else {
-                    with(|a| a.stay(tab));
+                    answer(|a| a.stay(tab));
                 }
             }
             Ask::SaveInPlace { path, force, why } => {
                 let t = format!("{}\n\n無法用安全的方式存檔：{why}。\n\n要直接覆寫這個檔案嗎？覆寫中途若斷線，原檔可能不完整，但完整內容會保留在這台電腦。", plain(&path.to_string_lossy()));
                 if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    with(|a| a.save(tab, Some(path), force, true));
+                    answer(|a| a.save(tab, Some(path), force, true));
                 } else {
-                    with(|a| a.stay(tab));
+                    answer(|a| a.stay(tab));
                 }
             }
             Ask::ManyFiles(paths) => {
                 let t = format!("要一次開啟 {} 個檔案嗎？\n\n檔案很多時需要一些時間和記憶體。", paths.len());
                 if message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                    with(|a| a.open_now(paths));
+                    answer(|a| a.open_now(paths));
                 }
             }
             Ask::SaveAs => match save_name(h, &name.unwrap_or_default()) {
                 Some(p) => {
-                    with(|a| a.save(tab, Some(p), false, false));
+                    answer(|a| a.save(tab, Some(p), false, false));
                 }
                 None => {
-                    with(|a| a.stay(tab));
+                    answer(|a| a.stay(tab));
                 }
             },
         }
+        with(|a| a.answered());
         invalidate(h);
     }
     BUSY.set(false);
-    if with(|a| a.quit) == Some(true) {
+    if with(|a| a.may_quit()) == Some(true) {
         let _ = unsafe { DestroyWindow(h) };
     }
+}
+/// Applies the answer to a question, which is over before anything comes of it.
+fn answer(f: impl FnOnce(&mut App)) {
+    with(|a| {
+        a.answered();
+        f(a)
+    });
 }
 
 /// Room for a few thousand names.
@@ -508,7 +549,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
     match m {
         WM_APP => {
             jobs();
-            with(|a| a.pump());
+            // What these were waiting for has only just been read.
+            with(|a| a.in_background(|a| a.pump()));
             invalidate(h);
             modals(h);
         }
@@ -539,12 +581,16 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_TIMER if w.0 == CARD_TIMER => card(h),
         WM_TIMER if w.0 == TIP_TIMER => mouse::tip_due(h),
+        WM_TIMER if w.0 == ASK_TIMER => {
+            let _ = unsafe { KillTimer(Some(h), ASK_TIMER) };
+            modals(h);
+        }
         WM_TIMER => {
             background::kick();
             jobs();
             with(|a| {
                 a.blink = !a.blink || !a.focused;
-                a.pump()
+                a.in_background(|a| a.pump())
             });
             invalidate(h);
         }
@@ -569,8 +615,14 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_COMMAND if l.0 == 0 => {
             if let Some(c) = commands::by_id(w.0 & 0xFFFF) {
-                commands::invoke(h, c);
+                commands::invoke_on(h, c, MENU_ON.take());
             }
+        }
+        // The menu bar, not a menu of our own. A background result may change the tab on
+        // screen while it is open.
+        WM_ENTERMENULOOP if w.0 == 0 => {
+            MENU_ON.set(with(|a| a.id()));
+            return None;
         }
         WM_COMMAND => return None,
         WM_KEYUP | WM_SYSKEYUP if VIRTUAL_KEY(w.0 as u16) == VK_CONTROL => {
@@ -739,6 +791,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let unsaved = with(|a| a.unsaved()) != Some(false);
             if unsaved {
                 let _ = unsafe { ShutdownBlockReasonCreate(h, w!("還有內容沒有存檔")) };
+                // No dialog inside this message: Windows is waiting for the answer to it.
+                post(|a| a.session_ending());
             }
             return Some(!unsaved as isize);
         }
@@ -800,6 +854,9 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let outer = DEPTH.replace(DEPTH.get() + 1) == 0;
     let t = Instant::now();
     note_input(m);
+    if is_work(m, w) {
+        carry_on();
+    }
     #[cfg(feature = "bench")]
     let was = if outer { trace::start() } else { Default::default() };
     let r = handle(h, m, w, l).map_or_else(|| unsafe { DefWindowProcW(h, m, w, l) }, LRESULT);
@@ -913,6 +970,10 @@ fn start() -> windows::core::Result<()> {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             // Keys typed in the find box do not reach the main window.
             note_input(m.message);
+            // What is done in the find box does not reach the main window either.
+            if m.hwnd == edit && is_work(m.message, m.wParam) {
+                carry_on();
+            }
             if m.hwnd == edit && matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 match VIRTUAL_KEY(m.wParam.0 as u16) {

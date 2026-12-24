@@ -27,6 +27,7 @@ impl App {
         let top = self.strip.height();
         let (focused, blink, find_open, match_case) = (self.focused, self.blink, self.find_open, self.match_case);
         let kept = self.kept.clone();
+        let closing = self.closing_after_save();
         let mut p = self.here();
         p.view.frame += 1;
         let mut complete = p.view.queue.is_empty();
@@ -89,7 +90,7 @@ impl App {
                 .find(|l| l.row.start <= p.view.caret && l.row.next.map_or(p.view.caret <= len, |n| p.view.caret < n))
                 .map(|l| (tx + l.row.x(p.view.caret), l.y));
         }
-        let (left, right) = p.status(kept.as_deref());
+        let (left, right) = p.status(kept.as_deref(), closing);
         let wait_text = if p.buf.source.read_failures() > 0 { "目前讀不到這一段，連線恢復後會自動顯示" } else { "載入中…" };
         let show_caret = focused && blink;
         let find = find_open.map(|goto| {
@@ -177,9 +178,12 @@ impl App {
 }
 
 impl Pane<'_> {
-    fn status(&self, kept: Option<&str>) -> (String, String) {
+    fn status(&self, kept: Option<&str>, closing: bool) -> (String, String) {
         let pct = || self.buf.progress.load(Ordering::Relaxed) * 100 / self.buf.source.len().max(1);
         let mut left: Vec<String> = vec![];
+        if closing {
+            left.push("存檔完成後會關閉".into());
+        }
         if let Some(e) = self.buf.external {
             left.push(format!("⚠ {e}，按 F5 重新載入"));
         }

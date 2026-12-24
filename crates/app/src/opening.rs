@@ -117,7 +117,7 @@ impl App {
                     let back = if shown { self.recent.previous(tab).unwrap_or(tab) } else { self.id() };
                     self.remove_tabs(&[tab], back);
                 }
-                self.ask(tab, Ask::Error(format!("無法開啟 {}\n\n{e}", plain(&path.to_string_lossy()))));
+                self.open_failed(plain(&path.to_string_lossy()), e.to_string());
                 return;
             }
         };

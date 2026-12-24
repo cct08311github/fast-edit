@@ -5,7 +5,7 @@ use crate::app::{App, Ask};
 use crate::edit::Cmd;
 use crate::files::wide;
 use crate::tab::{After, State};
-use crate::window::{act, clipboard, find, finish_composition, message, pick_files, show_find, with, zoom};
+use crate::window::{act, clipboard, find, finish_composition, invalidate, message, pick_files, show_find, with, zoom};
 use fastedit_core::tabs::{Shift, Which};
 use fastedit_core::{keys, EditKind, Enc};
 use windows::core::PCWSTR;
@@ -189,9 +189,17 @@ pub fn for_keys(held: keys::Chord) -> Option<&'static Command> {
 
 /// The one way a command is run.
 pub fn invoke(h: HWND, c: &Command) {
+    invoke_on(h, c, None);
+}
+/// From a menu: `on` is the tab that was on screen, or clicked, when it was opened.
+pub fn invoke_on(h: HWND, c: &Command, on: Option<u64>) {
     // Text being composed belongs where it was typed, before anything moves.
     finish_composition(h);
-    if with(|a| (c.enabled)(a)) == Some(true) {
+    // Not `act`: a waiting question must not come between choosing the tab and running.
+    if with(|a| a.aim(on) && (c.enabled)(a)) == Some(true) {
+        if on.is_some() {
+            invalidate(h);
+        }
         (c.run)(h);
     }
 }

@@ -65,7 +65,7 @@ fn a_great_many_files_are_asked_about_first() {
     let files = |n: usize| (0..n).map(|i| PathBuf::from(format!("many-{i}.txt"))).collect::<Vec<_>>();
     let mut a = app();
     a.open_files(files(101));
-    let Some(Modal { tab, ask }) = a.modals.pop_front() else { panic!("a question") };
+    let Some(Modal { tab, ask, .. }) = a.modals.pop_front() else { panic!("a question") };
     assert!(matches!(&ask, Ask::ManyFiles(f) if f.len() == 101) && a.present(tab, &ask));
     // Nothing has happened, so "no" needs nothing.
     assert!(a.tabs.len() == 1 && a.tab().buf.is_blank());

@@ -24,7 +24,7 @@ fn open_ids(a: &App) -> Vec<u64> {
 }
 /// The one question waiting, as the window takes it: after showing its tab.
 fn put(a: &mut App) -> u64 {
-    let Modal { tab, ask } = a.modals.pop_front().expect("a question");
+    let Modal { tab, ask, .. } = a.modals.pop_front().expect("a question");
     assert!(matches!(ask, Ask::Dirty(After::Close)) && a.modals.is_empty());
     assert!(a.present(tab, &ask));
     assert_eq!(a.id(), tab);
@@ -174,4 +174,109 @@ fn a_question_that_no_longer_stands_is_not_put() {
     a.call_off();
     assert!(!a.present(m.tab, &m.ask));
     assert_eq!(a.id(), ids[0]);
+}
+
+#[test]
+fn a_question_being_shown_or_answered_is_not_asked_again() {
+    let (mut a, ids) = five(&[1]);
+    a.quit_asked();
+    let m = a.next_question(None).ok().expect("a question");
+    // A background result arrives while the dialog is open.
+    a.advance();
+    a.receive(ids[0], crate::tab::Version::Any, |_, _| {});
+    assert!(a.modals.is_empty());
+    a.answered();
+    a.save_then(m.tab, After::Close);
+    // "Save as" is now what is waiting for the person, and then what is open.
+    a.advance();
+    assert!(a.modals.len() == 1 && matches!(a.modals[0].ask, Ask::SaveAs));
+    assert!(a.next_question(None).is_ok());
+    a.advance();
+    assert!(a.modals.is_empty() && !a.quit);
+    a.answered();
+    a.stay(m.tab);
+    assert!(a.round.is_none());
+}
+
+#[test]
+fn what_comes_after_the_decision_to_quit_can_still_stop_it() {
+    let (mut a, ids) = five(&[]);
+    a.quit_asked();
+    assert!(a.quit && a.may_quit());
+    // A question put since then.
+    a.ask(ids[2], Ask::SaveAs);
+    assert!(!a.may_quit() && !a.quit && !a.tab().buf.message.is_empty());
+    a.modals.clear();
+    // Its answer started a save.
+    a.quit_asked();
+    a.tabs[2].buf.saving = true;
+    assert!(!a.may_quit() && !a.quit);
+    a.tabs[2].buf.saving = false;
+    // Or left something unsaved.
+    a.quit_asked();
+    a.tabs[2].buf.doc.edit(0, 0, b"late", 0, EditKind::Single);
+    assert!(!a.may_quit() && !a.quit);
+    // It can still be closed: ask again, and answer.
+    a.quit_asked();
+    assert_eq!(put(&mut a), ids[2]);
+    a.discard_then(ids[2], After::Close);
+    // A notice alone does not hold it up.
+    a.ask(ids[0], Ask::Error("x".into()));
+    assert!(a.may_quit());
+}
+
+#[test]
+fn going_on_working_calls_off_a_quit_that_waits_for_a_save() {
+    let (mut a, _) = five(&[2]);
+    let (revision, token) = (a.tabs[2].buf.doc.revision(), a.tabs[2].buf.token);
+    a.tabs[2].buf.saving = true;
+    a.quit_asked();
+    assert!(a.closing_after_save() && a.modals.is_empty());
+    a.carry_on();
+    assert!(!a.closing_after_save() && a.round.is_none());
+    a.save_ended(2, Ok(STAMP), "x.txt".into(), false, revision, token);
+    assert!(!a.quit && !a.may_quit());
+}
+
+#[test]
+fn the_end_of_the_session_leaves_the_questions_to_be_found() {
+    let (mut a, ids) = five(&[]);
+    a.tabs[2].buf.saving = true;
+    a.session_ending();
+    assert!(a.round.is_none() && !a.quit);
+    a.tabs[2].buf.saving = false;
+    a.tabs[2].buf.doc.edit(0, 0, b"mine", 0, EditKind::Single);
+    a.session_ending();
+    assert!(a.modals.len() == 1 && a.modals[0].background && a.modals[0].tab == ids[2]);
+}
+
+#[test]
+fn a_question_from_the_background_waits_for_a_pause_in_typing() {
+    let (mut a, ids) = five(&[1]);
+    let tab = ids[1];
+    a.receive(tab, crate::tab::Version::Any, move |a, _| a.ask(tab, Ask::Error("full".into())));
+    assert!(a.modals[0].background);
+    let just = Some(std::time::Duration::ZERO);
+    assert!(matches!(a.next_question(just), Err(Some(_))));
+    // One asked for by hand goes ahead of it.
+    a.close_tab(ids[1]);
+    let m = a.next_question(just).ok().expect("at once");
+    assert!(matches!(m.ask, Ask::Dirty(_)) && !m.background);
+    a.answered();
+    a.tab_mut().view.comp = Some((vec![0x3105], 1));
+    assert!(a.next_question(None).is_err());
+    a.tab_mut().view.comp = None;
+    let m = a.next_question(Some(std::time::Duration::from_secs(1))).ok().expect("after a pause");
+    assert!(matches!(m.ask, Ask::Error(_)));
+    assert!(matches!(a.next_question(None), Err(None)));
+}
+
+#[test]
+fn a_menu_acts_on_the_tab_it_was_opened_over() {
+    let (mut a, ids) = five(&[]);
+    a.activate(ids[3]);
+    assert!(a.aim(Some(ids[1])) && a.id() == ids[1]);
+    a.close_tab(ids[2]);
+    assert!(!a.aim(Some(ids[2])) && a.id() == ids[1]);
+    assert!(a.aim(None) && a.id() == ids[1]);
 }

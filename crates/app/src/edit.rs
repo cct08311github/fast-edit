@@ -109,7 +109,7 @@ impl Pane<'_> {
             State::Loading | State::Copying => None,
             State::ReadOnly => {
                 self.view.queue.clear();
-                self.modals.push_back(Modal { tab: self.tab, ask: Ask::Copy });
+                self.modals.push_back(Modal { tab: self.tab, ask: Ask::Copy, background: false });
                 Some(false)
             }
         }

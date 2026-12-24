@@ -168,3 +168,30 @@ fn an_identity_alone_does_not_merge_two_files() {
     }
     VERDICT.set(Some(true));
 }
+
+#[test]
+fn several_failures_to_open_share_one_box() {
+    let mut a = app();
+    let names: Vec<String> = (0..12).map(|i| format!("gone{i:02}.txt")).collect();
+    for name in &names {
+        a.open_file(name.into());
+    }
+    // One more that never answers.
+    a.open_file("stuck.txt".into());
+    let tabs: Vec<u64> = a.tabs.iter().map(|t| t.id).collect();
+    for (tab, name) in tabs.iter().zip(&names) {
+        let of = Version::Opening(a.tabs[a.at(*tab).unwrap()].buf.opening);
+        let name = name.clone();
+        a.receive(*tab, of, move |a, i| a.open_ended(i, Err(io::Error::other("no")), path(&name), 0, (0, 0), ASKED));
+    }
+    assert_eq!(a.modals.len(), 1);
+    // It waits a moment for the others, not for as long as they take.
+    assert!(matches!(a.next_question(None), Err(Some(w)) if w <= fastedit_core::timing::GATHER));
+    std::thread::sleep(fastedit_core::timing::GATHER);
+    let Ok(Modal { ask: Ask::Error(t), .. }) = a.next_question(None) else { panic!("the list") };
+    assert!(t.contains("有 12 個") && t.contains("gone00.txt") && t.contains("gone09.txt"));
+    assert!(!t.contains("gone10.txt") && t.contains("另有 2 個"));
+    // What fails after that box has been shown starts a new list.
+    a.open_failed("late.txt".into(), "no".into());
+    assert!(matches!(&a.modals[0].ask, Ask::Error(t) if t.contains("late.txt") && !t.contains("gone00")));
+}

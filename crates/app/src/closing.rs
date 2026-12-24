@@ -60,20 +60,66 @@ impl App {
     pub fn advance(&mut self) {
         let Some(round) = &self.round else { return };
         match round.plan.step(self.tabs.iter().map(|t| (t.id, t.facts()))) {
+            // Not again while it is asked, or while the answer "save" is still being
+            // carried out: "save as", overwriting, and so on.
             Step::Ask(tab) => {
-                let waiting = |m: &crate::app::Modal| m.tab == tab && matches!(m.ask, Ask::Dirty(After::Close));
-                if !self.modals.iter().any(waiting) {
+                if !self.being_asked(tab) {
                     self.ask(tab, Ask::Dirty(After::Close));
                 }
             }
             Step::Wait(_) => {}
             Step::Done => {
                 let Some(Round { plan, home }) = self.round.take() else { return };
-                match plan.only {
-                    Some(ids) => self.remove_tabs(&ids, home),
-                    None => self.quit = true,
+                match &plan.only {
+                    Some(ids) => self.remove_tabs(ids, home),
+                    None => {
+                        self.quit = true;
+                        self.leaving = Some(plan);
+                    }
                 }
             }
+        }
+    }
+
+    /// Asked right before the window is destroyed: questions still queued have been put
+    /// since the round ended, and their answers may have started a save or left changes.
+    /// If anything could be lost, leaving is called off.
+    pub fn may_quit(&mut self) -> bool {
+        if !self.quit {
+            return false;
+        }
+        let tabs = self.tabs.iter().map(|t| (t.id, t.facts()));
+        let settled = self.leaving.as_ref().is_none_or(|p| p.step(tabs) == Step::Done);
+        if settled && self.modals.iter().all(|m| m.ask.is_notice()) {
+            return true;
+        }
+        (self.quit, self.leaving) = (false, None);
+        self.tab_mut().buf.message = "還有尚未處理完的項目，沒有結束程式".into();
+        false
+    }
+
+    /// Whether leaving waits for nothing but a save to end.
+    pub fn closing_after_save(&self) -> bool {
+        let tabs = self.tabs.iter().map(|t| (t.id, t.facts()));
+        self.round.as_ref().is_some_and(|r| r.plan.is_quit() && matches!(r.plan.step(tabs), Step::Wait(_)))
+    }
+
+    /// The person went on working: the window must not close under their hands later.
+    pub fn carry_on(&mut self) {
+        if self.round.as_ref().is_some_and(|r| r.plan.is_quit()) {
+            self.call_off();
+        }
+        if self.leaving.take().is_some() {
+            self.quit = false;
+        }
+    }
+
+    /// Windows wants to end the session and was told to wait. The person, if they stay,
+    /// finds the questions when they come back.
+    pub fn session_ending(&mut self) {
+        // A save alone needs no answer, and must not close the window by itself.
+        if self.tabs.iter().any(|t| t.buf.doc.dirty()) {
+            self.in_background(|a| a.quit_asked());
         }
     }
 

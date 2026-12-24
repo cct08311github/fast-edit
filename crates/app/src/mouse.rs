@@ -167,7 +167,8 @@ pub fn wheel(h: HWND, keys: usize, turned: i16, l: LPARAM) -> bool {
 
 /// The menu of a tab: at the pointer, or by keyboard under the tab on screen.
 pub fn context_menu(h: HWND, l: LPARAM) -> bool {
-    let at = if l.0 == -1 {
+    let (at, on) = if l.0 == -1 {
+        let Some(on) = with(|a| a.id()) else { return false };
         let Some((x, y)) = with(|a| {
             let (x, y, _) = a.strip.rect_of(a.id())?;
             let px = |v: f32| (v * a.dpi / 96.0) as i32;
@@ -178,18 +179,18 @@ pub fn context_menu(h: HWND, l: LPARAM) -> bool {
         };
         let mut p = POINT { x, y };
         let _ = unsafe { ClientToScreen(h, &mut p) };
-        (p.x, p.y)
+        ((p.x, p.y), on)
     } else {
         let at = point(l);
         let Some(tab) = hit(inside(h, at)).and_then(Hit::tab) else { return false };
         finish_composition(h);
         act(h, |a| a.activate(tab));
-        at
+        (at, tab)
     };
     hide_tip(h);
     let _ = unsafe { ReleaseCapture() };
     if let Some(c) = choose(h, at).and_then(commands::by_name) {
-        commands::invoke(h, c);
+        commands::invoke_on(h, c, Some(on));
     }
     true
 }

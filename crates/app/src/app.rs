@@ -4,6 +4,8 @@
 use crate::background;
 use crate::card;
 use crate::closing::Round;
+use fastedit_core::tabs::Closing;
+use fastedit_core::timing::{self, Waiting};
 use crate::edit::Cmd;
 use crate::gfx::Gfx;
 use crate::tabs::{self, Strip};
@@ -26,7 +28,13 @@ use crate::window::trace::mark;
 pub struct Modal {
     pub tab: u64,
     pub ask: Ask,
+    /// It comes from a background result, and waits for a pause in typing.
+    pub background: bool,
 }
+/// The tab number of the list of files that could not be opened; no tab ever has it.
+const GATHERED: u64 = 0;
+/// Failures listed by name; the rest are counted.
+const LISTED: usize = 10;
 pub enum Ask {
     Error(String),
     Copy,
@@ -36,6 +44,29 @@ pub enum Ask {
     SaveAs,
     /// So many files at once are worth a second thought.
     ManyFiles(Vec<PathBuf>),
+}
+impl Ask {
+    /// Nothing to answer, only to read.
+    pub fn is_notice(&self) -> bool {
+        matches!(self, Ask::Error(_))
+    }
+    /// Part of deciding what happens to a tab's unsaved changes.
+    pub fn about_changes(&self) -> bool {
+        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::SaveInPlace { .. } | Ask::SaveAs)
+    }
+}
+fn list(failed: &[(String, String)]) -> String {
+    if let [(file, why)] = failed {
+        return format!("無法開啟 {file}\n\n{why}");
+    }
+    let mut t = format!("有 {} 個檔案無法開啟：\n", failed.len());
+    for (file, why) in failed.iter().take(LISTED) {
+        t += &format!("\n{file}\n　{why}\n");
+    }
+    if failed.len() > LISTED {
+        t += &format!("\n另有 {} 個沒有列出。", failed.len() - LISTED);
+    }
+    t
 }
 
 pub fn repaint_later() -> Arc<dyn Fn() + Send + Sync> {
@@ -86,7 +117,14 @@ pub struct App {
     pub find_open: Option<bool>,
     pub match_case: bool,
     pub modals: VecDeque<Modal>,
+    /// The tab whose changes are being asked about in a dialog open now.
+    asking: Option<u64>,
+    /// What the list of failures waiting to be shown is made of, and since when.
+    failed: Vec<(String, String)>,
+    failed_since: Instant,
     pub quit: bool,
+    /// The round that decided to quit, to be checked again right before doing so.
+    pub leaving: Option<Closing>,
     pub stats: Stats,
     born: Instant,
 }
@@ -114,7 +152,11 @@ impl App {
             find_open: None,
             match_case: false,
             modals: VecDeque::new(),
+            asking: None,
+            failed: vec![],
+            failed_since: Instant::now(),
             quit: false,
+            leaving: None,
             stats: Stats::default(),
             born: Instant::now(),
         })
@@ -154,9 +196,21 @@ impl App {
     /// tab is gone or has moved on from that version, and what it carries, which may
     /// hold the last handle of a file, is let go away from the screen.
     pub fn receive(&mut self, tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
-        match self.at(tab).filter(|&i| self.tabs[i].is(of)) {
-            Some(i) => f(self, i),
-            None => background::release(f),
+        self.in_background(|a| {
+            match a.at(tab).filter(|&i| a.tabs[i].is(of)) {
+                Some(i) => f(a, i),
+                None => background::release(f),
+            }
+            // A round may have been waiting for just this.
+            a.advance();
+        });
+    }
+    /// Runs `f`, marking what it asks as not asked for by hand.
+    pub fn in_background(&mut self, f: impl FnOnce(&mut App)) {
+        let before = self.modals.len();
+        f(self);
+        for m in self.modals.iter_mut().skip(before) {
+            m.background = true;
         }
     }
     /// Height of what lies above the text: the tabs, and the find bar when open.
@@ -193,7 +247,59 @@ impl App {
         self.here().pump();
     }
     pub fn ask(&mut self, tab: u64, ask: Ask) {
-        self.modals.push_back(Modal { tab, ask });
+        self.modals.push_back(Modal { tab, ask, background: false });
+    }
+    /// Adds to the one list of files that could not be opened, until it has been shown.
+    pub fn open_failed(&mut self, file: String, why: String) {
+        let waiting = self.modals.iter().position(|m| m.tab == GATHERED);
+        if waiting.is_none() {
+            self.failed.clear();
+            self.failed_since = Instant::now();
+        }
+        self.failed.push((file, why));
+        let ask = Ask::Error(list(&self.failed));
+        match waiting {
+            Some(i) => self.modals[i].ask = ask,
+            None => self.ask(GATHERED, ask),
+        }
+    }
+    /// Whether a question about this tab's changes is waiting or open.
+    pub fn being_asked(&self, tab: u64) -> bool {
+        self.asking == Some(tab) || self.modals.iter().any(|m| m.tab == tab && m.ask.about_changes())
+    }
+    /// Takes the first question that may be put now, and remembers it until `answered`.
+    /// Otherwise says how soon to look again, if any is waiting.
+    pub fn next_question(&mut self, since_key: Option<Duration>) -> Result<Modal, Option<Duration>> {
+        let composing = self.tab().view.comp.is_some();
+        let opening = self.tabs.iter().any(|t| t.buf.wanted.is_some());
+        let mut soonest: Option<Duration> = None;
+        for i in 0..self.modals.len() {
+            let m = &self.modals[i];
+            let gathering = (opening && m.tab == GATHERED).then(|| self.failed_since.elapsed());
+            let waiting = Waiting { background: m.background, since_key, composing, gathering };
+            // Nothing is worth waiting for on the way out.
+            let wait = if self.quit { Duration::ZERO } else { timing::hold(waiting) };
+            if wait.is_zero() {
+                let Some(m) = self.modals.remove(i) else { break };
+                self.asking = m.ask.about_changes().then_some(m.tab);
+                return Ok(m);
+            }
+            soonest = Some(soonest.map_or(wait, |s| s.min(wait)));
+        }
+        Err(soonest)
+    }
+    /// The dialog for the question taken last has closed.
+    pub fn answered(&mut self) {
+        self.asking = None;
+    }
+    /// The tab a menu was opened over is the one its command is for. False if it has gone.
+    pub fn aim(&mut self, tab: Option<u64>) -> bool {
+        let Some(tab) = tab else { return true };
+        let there = self.at(tab).is_some();
+        if there {
+            self.activate(tab);
+        }
+        there
     }
     /// Whether leaving now would lose something or cut a save short.
     pub fn unsaved(&self) -> bool {

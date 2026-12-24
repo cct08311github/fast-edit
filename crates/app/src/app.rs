@@ -267,6 +267,8 @@ impl App {
         self.token += 1;
         self.doc = doc;
         self.source = source;
+        // Layouts are keyed by bytes alone, and the encoding may differ now.
+        self.forget_texts();
         (self.top, self.x, self.caret, self.anchor, self.start) = (0, 0.0, 0, 0, 0);
         self.queue.clear();
         self.goal_x = None;
@@ -1269,5 +1271,21 @@ mod tests {
         }
         app.clear_texts();
         assert_eq!(app.units, 0);
+    }
+
+    #[test]
+    fn a_new_document_does_not_reuse_layouts() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let bytes = vec![0xA4, 0xA4, 0xA4, 0xE5];
+        let mut shown = vec![];
+        for enc in [Enc::Gb18030, Enc::Big5] {
+            let source = Source::from_bytes(bytes.clone(), enc);
+            app.reset(Document::new(Snapshot::from_source(source.clone(), enc)), source);
+            let text = app.row(0).unwrap().text.dec.text.clone();
+            assert_eq!(text, enc.decode(&bytes).text);
+            assert_eq!(app.units, text.len());
+            shown.push(text);
+        }
+        assert_ne!(shown[0], shown[1]);
     }
 }

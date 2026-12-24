@@ -560,6 +560,12 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return Some(1),
+        // Lets a measurement make the window larger than the build machine's screen.
+        #[cfg(feature = "bench")]
+        WM_GETMINMAXINFO => {
+            let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
+            info.ptMaxTrackSize = POINT { x: 8192, y: 8192 };
+        }
         WM_SIZE => {
             let (x, y) = ((l.0 & 0xFFFF) as u32, (l.0 >> 16 & 0xFFFF) as u32);
             with(|a| {
@@ -829,6 +835,8 @@ pub fn run() {
     if let Some(kept) = crate::files::tidy() {
         post(move |a| a.message = format!("先前沒有存成的內容保留在 {}", kept.display()));
     }
+    #[cfg(feature = "bench")]
+    crate::boot::mark(crate::boot::At::Ready);
     if let Err(e) = start() {
         message(HWND::default(), &format!("無法啟動\n\n{e}"), MB_ICONERROR);
     }
@@ -852,6 +860,8 @@ fn start() -> windows::core::Result<()> {
         let (d, menu) = (CW_USEDEFAULT, menus()?);
         let h = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("FastEdit"), style, d, d, d, d, None, Some(menu), Some(inst), None)?;
         MAIN.store(h.0 as isize, Ordering::Relaxed);
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Window);
         let edit = CreateWindowExW(WS_EX_CLIENTEDGE, w!("EDIT"), None, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(h), None, Some(inst), None)?;
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)), None);
         FIND.set(edit);
@@ -864,7 +874,11 @@ fn start() -> windows::core::Result<()> {
         SetTimer(Some(h), 1, 530, None);
 
         let args: Vec<_> = std::env::args_os().skip(1).collect();
+        #[cfg(feature = "bench")]
+        let timed = crate::boot::arguments(&args);
         let _ = ShowWindow(h, SW_SHOWDEFAULT);
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Shown);
         let _ = SetFocus(Some(h));
         #[cfg(feature = "bench")]
         let bench = args.first().is_some_and(|a| a == "--bench") && {
@@ -873,8 +887,10 @@ fn start() -> windows::core::Result<()> {
         };
         #[cfg(not(feature = "bench"))]
         let bench = false;
-        if bench {
-        } else if let Some(p) = args.first() {
+        let file = args.first().filter(|_| !bench);
+        #[cfg(feature = "bench")]
+        let file = timed.as_ref().or(file);
+        if let Some(p) = file {
             with(|a| a.open(PathBuf::from(p), false));
         }
         std::thread::spawn(watcher);

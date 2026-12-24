@@ -211,6 +211,23 @@ impl Source {
     pub fn not_utf8(&self) -> Option<u64> {
         Some(self.not_utf8.load(Ordering::Relaxed)).filter(|&o| o != u64::MAX)
     }
+    /// Bytes held by the page cache.
+    #[cfg(feature = "bench")]
+    pub fn cached_bytes(&self) -> usize {
+        self.pager.as_ref().map_or(0, |p| p.cache.lock().unwrap().map.values().map(|v| v.0.capacity()).sum())
+    }
+    /// Whether a requested page is still on its way.
+    #[cfg(feature = "bench")]
+    pub fn reading(&self) -> bool {
+        self.pager.as_ref().is_some_and(|p| !p.cache.lock().unwrap().pending.is_empty())
+    }
+    /// Empties the page cache; pages are read again when wanted.
+    #[cfg(feature = "bench")]
+    pub fn drop_pages(&self) {
+        if let Some(p) = &self.pager {
+            p.cache.lock().unwrap().map = HashMap::new();
+        }
+    }
     fn page_len(&self, page: u64) -> usize {
         (self.len - page * PAGE as u64).min(PAGE as u64) as usize
     }

@@ -7,7 +7,7 @@ publish = false
 
 [features]
 # Speed measurements. Never part of a released program.
-bench = []
+bench = ["fastedit-core/bench"]
 
 [dependencies]
 fastedit-core = { path = "../core" }

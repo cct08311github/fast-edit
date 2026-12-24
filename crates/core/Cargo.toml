@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Queries for the measurements in the app.
+bench = []
+
 [dependencies]
 encoding_rs = "0.8"
 memchr = "2"

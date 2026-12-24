@@ -596,6 +596,15 @@ impl App {
     pub fn pending(&self) -> usize {
         self.queue.len()
     }
+    /// Cached layouts: rows, and their UTF-16 units.
+    #[cfg(feature = "bench")]
+    pub fn layouts(&self) -> (usize, usize) {
+        (self.texts.len(), self.texts.values().map(|t| t.1.dec.text.len()).sum())
+    }
+    #[cfg(feature = "bench")]
+    pub fn drop_layouts(&mut self) {
+        self.texts = HashMap::new();
+    }
 
     pub fn selection(&self) -> (u64, u64) {
         (self.caret.min(self.anchor), self.caret.max(self.anchor))
@@ -1112,6 +1121,10 @@ impl App {
         mark("顯示");
         self.stats.complete = complete && ok;
         if self.stats.complete {
+            #[cfg(feature = "bench")]
+            if crate::boot::frame(self.path.is_some(), self.queue.len()) {
+                self.quit = true;
+            }
             if self.stats.want.is_some_and(|f| f(self)) {
                 self.stats.want = None;
                 self.stats.shown = Some(now);

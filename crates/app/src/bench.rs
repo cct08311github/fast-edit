@@ -1,20 +1,23 @@
 //! Built-in measurements. They drive the real window and write one text file.
 use crate::app::{App, Cmd, Move, State};
+use crate::boot;
 use crate::files::{self, wide};
 use crate::window::{message, pick_file, pick_folder, post};
 use fastedit_core::Enc;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
@@ -211,14 +214,29 @@ fn median(mut v: Vec<f64>) -> f64 {
 fn chill(p: &Path) {
     let _ = OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING.0).open(p);
 }
+/// In MB.
+struct Usage {
+    working: f64,
+    private: f64,
+    peak: f64,
+}
+fn usage(h: HANDLE) -> Usage {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let _ = unsafe { GetProcessMemoryInfo(h, (&raw mut m).cast(), size) };
+    let mb = |n: usize| n as f64 / 1048576.0;
+    Usage { working: mb(m.WorkingSetSize), private: mb(m.PrivateUsage), peak: mb(m.PeakWorkingSetSize) }
+}
 fn memory(h: HANDLE) -> f64 {
-    let mut m = PROCESS_MEMORY_COUNTERS::default();
-    let _ = unsafe { GetProcessMemoryInfo(h, &mut m, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) };
-    m.WorkingSetSize as f64 / 1048576.0
+    usage(h).working
+}
+fn own_usage() -> Usage {
+    usage(unsafe { GetCurrentProcess() })
 }
 
-const FILES: [&str; 8] = [
+const FILES: [&str; 9] = [
     "fe-utf8.log", "fe-big5.log", "fe-utf16.log", "fe-oneline.json", "fe-small.txt", "fe-500mb.log", "fe-attr.txt", "fe-grow.log",
+    "fe-start.txt",
 ];
 fn log_text() -> String {
     let mut s = String::new();
@@ -249,6 +267,8 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let far = remote(&p.dir);
     machine(r);
+    let ((w, h), dpi) = call(|a| (a.size, a.dpi));
+    r.line(&format!("視窗客戶區：{w}×{h} 像素，縮放 {:.0}%", dpi / 96.0 * 100.0));
     r.line(&format!("測試位置：{}，檔案大小比例 {}", if far { "網路磁碟" } else { "本機磁碟" }, p.scale));
 
     let gb = 1073741824.0 * p.scale;
@@ -279,21 +299,7 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
             warm_ms.push(open(&f(i))?);
         }
         r.check("第一個畫面，已有快取，10 次中位數", median(warm_ms), "毫秒", warm);
-        call(|a| a.stats.stall = 0.0);
-        let ms = timed(|a| a.push(Cmd::Move(Move::DocEnd, false)), |a| a.pending() == 0)?;
-        r.check("跳到檔尾", ms, "毫秒", if far { 500.0 } else { 100.0 });
-        let t = Instant::now();
-        wait("建立行號", LIMIT, |a| a.state != State::Loading)?;
-        r.line(&format!("參考  行號全部算完：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
-        for n in 1..60u32 {
-            let pos = (n * 37 % 61) as f64 / 61.0;
-            timed(move |a| a.push(Cmd::ScrollTo(pos)), |a| a.pending() == 0)?;
-        }
-        r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall) as f64, "毫秒", 50.0);
-        r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
-        if len > fastedit_core::SMALL_FILE {
-            r.check("記憶體", memory(unsafe { GetCurrentProcess() }), "MB", 150.0);
-        }
+        jumps(r, len, far)?;
         if i < 2 {
             for q in ["不存在的字串", "elapsed=8999ms"] {
                 let secs = search(q)?;
@@ -304,13 +310,276 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
         if i == 0 {
             typing(r)?;
         }
+        // Last, so that taking things apart changes none of the numbers above.
+        if i == 0 || i == 3 {
+            breakdown(r)?;
+        }
+        if i == 3 {
+            large(r, &f(3), len, far)?;
+        }
     }
     sharing(r, dir)?;
     if !far {
         attributes(r, dir)?;
         fill(&f(5), text.as_bytes(), 0.5 * gb).map_err(io)?;
+        startup(r, &f(4), &f(5), &f(8));
         compare(p, r, &f(4), &f(5));
     }
+    Ok(())
+}
+
+/// Jumps to the end and to 59 other places, while line numbers are still being counted.
+fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
+    call(|a| a.stats.stall = 0.0);
+    let ms = timed(|a| a.push(Cmd::Move(Move::DocEnd, false)), |a| a.pending() == 0)?;
+    r.check("跳到檔尾", ms, "毫秒", if far { 500.0 } else { 100.0 });
+    let t = Instant::now();
+    wait("建立行號", LIMIT, |a| a.state != State::Loading)?;
+    r.line(&format!("參考  行號全部算完：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
+    for n in 1..60u32 {
+        let pos = (n * 37 % 61) as f64 / 61.0;
+        timed(move |a| a.push(Cmd::ScrollTo(pos)), |a| a.pending() == 0)?;
+    }
+    r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall) as f64, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
+    if len > fastedit_core::SMALL_FILE {
+        r.check("記憶體", own_usage().working, "MB", 150.0);
+        let (pages, (rows, units)) = call(|a| (a.source.cached_bytes(), a.layouts()));
+        let u = own_usage();
+        r.line(&format!(
+            "參考  記憶體細目：工作集 {:.1} MB，私有 {:.1} MB，尖峰工作集 {:.1} MB，頁面快取 {pages} 位元組，排版快取 {rows} 列 {units} 字",
+            u.working, u.private, u.peak
+        ));
+    }
+    Ok(())
+}
+
+/// Lets go of one thing after another and notes how much each gave back.
+fn breakdown(r: &mut Report) -> Result<(), String> {
+    wait("讀取頁面", LIMIT, |a| !a.source.reading())?;
+    // One job on the UI thread, so no repaint can build anything again in between.
+    let v = call(|a| {
+        let free = |drop: &mut dyn FnMut()| {
+            drop();
+            if let Ok(heap) = unsafe { GetProcessHeap() } {
+                unsafe { HeapCompact(heap, HEAP_FLAGS(0)) };
+            }
+            own_usage()
+        };
+        [
+            own_usage(),
+            free(&mut || a.drop_layouts()),
+            free(&mut || a.source.drop_pages()),
+            free(&mut || a.gfx.release_target()),
+        ]
+    });
+    for (i, what) in ["排版快取（含整理堆積）", "頁面快取", "繪圖目標"].iter().enumerate() {
+        r.line(&format!(
+            "參考  清掉{what}：私有記憶體減少 {:.1} MB，工作集減少 {:.1} MB",
+            v[i].private - v[i + 1].private,
+            v[i].working - v[i + 1].working
+        ));
+    }
+    r.line(&format!("參考  其餘：私有記憶體 {:.1} MB，工作集 {:.1} MB", v[3].private, v[3].working));
+    // Let the window draw itself again before anything else is measured.
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(())
+}
+
+/// The long line again, in a window as large as a 2560×1440 screen holds.
+const LARGE: (u32, u32) = (2560, 1360);
+
+fn large(r: &mut Report, file: &Path, len: u64, far: bool) -> Result<(), String> {
+    r.head("超長單行檔，大視窗（2560×1360）");
+    let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
+    let mut was = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut was) }.map_err(|e| e.to_string())?;
+    // Called from this thread, so the window handles its new size while the app is free.
+    // Twice, because the menu may take another number of lines at the new width.
+    for _ in 0..2 {
+        let (mut outer, mut inner) = (RECT::default(), RECT::default());
+        let _ = unsafe { GetWindowRect(hwnd, &mut outer) };
+        let _ = unsafe { GetClientRect(hwnd, &mut inner) };
+        let w = LARGE.0 as i32 + (outer.right - outer.left) - inner.right;
+        let h = LARGE.1 as i32 + (outer.bottom - outer.top) - inner.bottom;
+        let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+    let result = (|| {
+        let (w, h) = call(|a| a.size);
+        r.line(&format!("參考  實際客戶區：{w}×{h} 像素"));
+        r.fact("視窗已放大到指定大小", (w, h) == LARGE);
+        call(|a| {
+            a.new_file();
+            a.drop_layouts();
+        });
+        open(file)?;
+        jumps(r, len, far)?;
+        breakdown(r)
+    })();
+    let (w, h) = (was.right - was.left, was.bottom - was.top);
+    let _ = unsafe { SetWindowPos(hwnd, None, was.left, was.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    result
+}
+
+// ---- Starting up -----------------------------------------------------------------------
+
+/// How long a process started here may take to end.
+const CHILD_LIMIT: Duration = Duration::from_secs(30);
+
+/// Waits for a child to end; after `limit` it is killed. True if it ended by itself.
+fn reap(c: &mut Child, limit: Duration) -> bool {
+    // Waits on the process itself, so nothing is lost to polling.
+    let ms = limit.as_millis() as u32;
+    let ended = unsafe { WaitForSingleObject(HANDLE(c.as_raw_handle()), ms) } == WAIT_OBJECT_0;
+    if !ended {
+        let _ = c.kill();
+    }
+    let _ = c.wait();
+    ended
+}
+
+struct Spawned {
+    child: Child,
+    /// The time just before the call that starts the process.
+    before: u64,
+    /// Milliseconds after `before`: when Windows says the process was created, and when the call returned.
+    created: f64,
+    returned: f64,
+}
+fn spawn(c: &mut Command) -> std::io::Result<Spawned> {
+    let before = boot::now();
+    let child = c.spawn()?;
+    let after = boot::now();
+    let born = boot::times(HANDLE(child.as_raw_handle())).0;
+    Ok(Spawned { child, before, created: boot::since(before, born), returned: boot::since(before, after) })
+}
+
+/// For a program that only starts and ends: when the call returned and when the process ended.
+fn start_and_end(c: &mut Command) -> Result<(f64, f64), String> {
+    let mut s = spawn(c).map_err(|e| e.to_string())?;
+    if !reap(&mut s.child, CHILD_LIMIT) {
+        return Err("超過 30 秒沒有結束".into());
+    }
+    let ended = boot::times(HANDLE(s.child.as_raw_handle())).1;
+    Ok((s.returned, boot::since(s.before, ended)))
+}
+
+/// One start of this program with a file, in milliseconds after just before the call.
+struct Start {
+    created: f64,
+    returned: f64,
+    at: [Option<f64>; boot::NAMES.len()],
+    drawn_by: String,
+}
+impl Start {
+    /// Per line of the table: when it was done, and how long it took.
+    fn rows(&self) -> Vec<Option<(f64, f64)>> {
+        let mut v = vec![Some((self.created, self.created)), Some((self.returned, self.returned))];
+        let mut last = Some(self.created);
+        for at in self.at {
+            v.push(at.zip(last).map(|(t, l)| (t, t - l)));
+            last = at;
+        }
+        v
+    }
+}
+
+fn start_once(file: &Path, out: &Path, software: bool) -> Result<Start, String> {
+    let _ = std::fs::remove_file(out);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut c = Command::new(exe);
+    c.arg("--bench-start").arg(out).arg(file);
+    if software {
+        c.arg("software");
+    }
+    let mut s = spawn(&mut c).map_err(|e| e.to_string())?;
+    let ended = reap(&mut s.child, CHILD_LIMIT);
+    let text = std::fs::read_to_string(out);
+    let _ = std::fs::remove_file(out);
+    if !ended {
+        return Err("超過 30 秒沒有結束".into());
+    }
+    let text = text.map_err(|_| "沒有寫出結果")?;
+    let value = |name: &str| text.lines().find_map(|l| l.split_once('\t').filter(|p| p.0 == name).map(|p| p.1));
+    let at = boot::NAMES.map(|name| value(name)?.parse::<f64>().ok().map(|ms| s.created + ms));
+    if at[boot::At::Frame as usize].is_none() {
+        return Err("結果不完整".into());
+    }
+    let drawn_by = value(boot::DRAWN_BY).unwrap_or("未記錄").to_string();
+    Ok(Start { created: s.created, returned: s.returned, at, drawn_by })
+}
+
+/// One line per step, one column per group of starts, each the median of its group.
+fn table(r: &mut Report, columns: &[(&str, &[Start])]) {
+    let rows: Vec<Vec<_>> = columns.iter().map(|c| c.1.iter().map(Start::rows).collect()).collect();
+    for (i, name) in ["行程建立", "建立行程的呼叫返回"].into_iter().chain(boot::NAMES).enumerate() {
+        let mut line = format!("    {name}");
+        for ((title, _), starts) in columns.iter().zip(&rows) {
+            let v: Option<Vec<(f64, f64)>> = starts.iter().map(|s| s[i]).collect();
+            line += &match v {
+                Some(v) => format!(
+                    "\t{title} 累計 {:.1}（本段 {:.1}）",
+                    median(v.iter().map(|p| p.0).collect()),
+                    median(v.iter().map(|p| p.1).collect())
+                ),
+                None => format!("\t{title} —"),
+            };
+        }
+        r.line(&line);
+    }
+}
+
+/// Where the time goes between asking for the program and seeing the file.
+fn startup(r: &mut Report, small: &Path, big: &Path, out: &Path) {
+    r.head("啟動分段");
+    r.line("這次量測程式本身的啟動（第一次；沒有開檔，畫面以空白文件為準），毫秒，從行程建立起算：");
+    let mut last = Some(0.0);
+    for (name, at) in boot::NAMES.iter().zip(boot::own()) {
+        match at.zip(last) {
+            Some((t, l)) => r.line(&format!("    {name}：累計 {t:.1}（本段 {:.1}）", t - l)),
+            None => r.line(&format!("    {name}：未記錄")),
+        }
+        last = at;
+    }
+    r.line(&format!("    預設模式實際的繪圖方式：{}", boot::renderer()));
+    r.line("以下以呼叫 CreateProcess 之前為 0 毫秒（行程建立時間的解析度較粗，差值可能略為負數）。");
+    if let Err(e) = started(r, small, big, out) {
+        r.line(&format!("未能量測：{e}"));
+        r.bad += 1;
+    }
+}
+
+fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), String> {
+    let many = |file: &Path, n: usize| (0..n).map(|_| start_once(file, out, false)).collect::<Result<Vec<_>, _>>();
+    let starts = many(small, 6)?;
+    r.line("開小檔啟動 6 次：");
+    table(r, &[("第 1 次", &starts[..1]), ("後續中位數", &starts[1..])]);
+
+    let size = crate::app::size(std::fs::metadata(big).map_or(0, |m| m.len()));
+    let ms = median(many(big, 3)?.iter().filter_map(|s| s.at[boot::At::Frame as usize]).collect());
+    r.line(&format!("開 {size} 檔：呼叫到第一個完整畫面 {ms:.0} 毫秒（3 次中位數）"));
+
+    // Controls, taken in turns so that none profits from running later.
+    let (mut windows, mut empty, mut usual, mut software) = (vec![], vec![], vec![], vec![]);
+    let own = std::env::current_exe().map_err(|e| e.to_string())?;
+    for _ in 0..3 {
+        let mut cmd = Command::new(system().join("cmd.exe"));
+        windows.push(start_and_end(cmd.args(["/c", "exit"]).creation_flags(CREATE_NO_WINDOW.0))?);
+        empty.push(start_and_end(Command::new(&own).arg("--bench-exit"))?);
+        usual.push(start_once(small, out, false)?);
+        software.push(start_once(small, out, true)?);
+    }
+    r.line("對照：只啟動就結束（3 次中位數）：");
+    for (name, v) in [("Windows 內建 cmd.exe /c exit", windows), ("本量測程式，進入 main 就結束", empty)] {
+        r.line(&format!(
+            "    {name}：呼叫前到返回 {:.1} 毫秒，到行程結束 {:.1} 毫秒",
+            median(v.iter().map(|p| p.0).collect()),
+            median(v.iter().map(|p| p.1).collect())
+        ));
+    }
+    r.line("對照：預設與軟體繪圖，開小檔（交錯各 3 次，取中位數）：");
+    r.line(&format!("    實際繪圖方式：預設 {}，指定軟體 {}", usual[0].drawn_by, software[0].drawn_by));
+    table(r, &[("預設", &usual), ("軟體", &software)]);
     Ok(())
 }
 
@@ -436,10 +705,19 @@ fn window_of(pid: u32, name: &str) -> Option<HWND> {
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut w as *mut _ as isize)) };
     w.2
 }
+struct Launch {
+    ms: f64,
+    mb: f64,
+    /// As in `Spawned`.
+    created: f64,
+    returned: f64,
+}
 /// Starts an editor with a file and waits until its window names the file and answers messages.
-fn launch(exe: &Path, args: &[&str], file: &Path) -> Result<(f64, f64), String> {
+fn launch(exe: &Path, args: &[&str], file: &Path) -> Result<Launch, String> {
     let t = Instant::now();
-    let mut c = Command::new(exe).args(args).arg(file).spawn().map_err(|e| e.to_string())?;
+    let mut command = Command::new(exe);
+    command.args(args).arg(file);
+    let Spawned { child: mut c, created, returned, .. } = spawn(&mut command).map_err(|e| e.to_string())?;
     let name = file.file_name().unwrap().to_string_lossy().into_owned();
     let result = loop {
         if t.elapsed() > LIMIT {
@@ -453,23 +731,14 @@ fn launch(exe: &Path, args: &[&str], file: &Path) -> Result<(f64, f64), String> 
             if ok.0 != 0 {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 std::thread::sleep(Duration::from_millis(1500));
-                use std::os::windows::io::AsRawHandle;
                 let mb = memory(HANDLE(c.as_raw_handle()));
                 let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                break Ok((ms, mb));
+                break Ok(Launch { ms, mb, created, returned });
             }
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    let t = Instant::now();
-    while c.try_wait().ok().flatten().is_none() {
-        if t.elapsed() > Duration::from_secs(10) {
-            let _ = c.kill();
-            let _ = c.wait();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    reap(&mut c, Duration::from_secs(10));
     result
 }
 fn version(p: &Path) -> String {
@@ -494,28 +763,31 @@ fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) {
     r.head("與其他編輯器比較");
     r.line("量法相同：從啟動程式，到視窗標題出現檔名且能回應為止；各 3 次取中位數。");
     let size = std::fs::metadata(big).map_or(0, |m| m.len());
-    let mut all = vec![("FastEdit".to_string(), std::env::current_exe().unwrap_or_default(), vec![])];
-    all.extend(p.editors.iter().cloned());
-    for (name, exe, args) in all {
+    let mut editors = vec![("FastEdit".to_string(), std::env::current_exe().unwrap_or_default(), vec![])];
+    editors.extend(p.editors.iter().cloned());
+    for (name, exe, args) in editors {
         let v = if name == "FastEdit" { env!("CARGO_PKG_VERSION").into() } else { version(&exe) };
         r.line(&format!("{name} {v}"));
         for (what, file) in [("小檔案".to_string(), small), (crate::app::size(size), big)] {
-            let mut ms = vec![];
-            let mut mb = 0.0;
+            let mut all = vec![];
             for _ in 0..3 {
                 match launch(&exe, &args, file) {
-                    Ok((t, m)) => {
-                        ms.push(t);
-                        mb = m;
-                    }
+                    Ok(l) => all.push(l),
                     Err(e) => {
                         r.line(&format!("    {what}：未能量測，{e}"));
                         break;
                     }
                 }
             }
-            if ms.len() == 3 {
-                r.line(&format!("    {what}：{:.0} 毫秒，記憶體 {mb:.0} MB", median(ms)));
+            if let [_, _, last] = &all[..] {
+                let mid = |f: fn(&Launch) -> f64| median(all.iter().map(f).collect());
+                let ms = mid(|l| l.ms);
+                r.line(&format!("    {what}：{ms:.0} 毫秒，記憶體 {:.0} MB", last.mb));
+                r.line(&format!(
+                    "    {what}分段：呼叫前到行程建立 {:.1} 毫秒，到呼叫返回 {:.1} 毫秒，總時間 {ms:.0} 毫秒",
+                    mid(|l| l.created),
+                    mid(|l| l.returned)
+                ));
             }
         }
     }

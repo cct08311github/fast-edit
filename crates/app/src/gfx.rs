@@ -26,9 +26,15 @@ pub fn rgb(c: u32) -> D2D1_COLOR_F {
 
 impl Gfx {
     pub fn new(hwnd: HWND, font_size: f32) -> Result<Gfx> {
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Gfx);
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            #[cfg(feature = "bench")]
+            crate::boot::mark(crate::boot::At::D2d);
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            #[cfg(feature = "bench")]
+            crate::boot::mark(crate::boot::At::DWrite);
             let format = |name, size| {
                 dw.CreateTextFormat(
                     name,
@@ -48,8 +54,12 @@ impl Gfx {
             let ui = format(w!("Microsoft JhengHei UI"), 12.0)?;
             ui.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             ui.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            #[cfg(feature = "bench")]
+            crate::boot::mark(crate::boot::At::Formats);
             let mut g = Gfx { d2d, dw, hwnd, target: None, text, ui, line_height, char_width: 8.0, font_size };
             g.char_width = width(&g.layout(&[b'0' as u16; 10])?) / 10.0;
+            #[cfg(feature = "bench")]
+            crate::boot::mark(crate::boot::At::Measured);
             g.text.SetIncrementalTabStop(g.char_width * 4.0)?;
             Ok(g)
         }
@@ -67,19 +77,25 @@ impl Gfx {
         }
     }
 
+    /// Drops the render target; the next frame makes a new one.
+    #[cfg(feature = "bench")]
+    pub fn release_target(&mut self) {
+        self.target = None;
+    }
+
     /// Draws one frame. A lost device is rebuilt on the next frame.
     pub fn frame(&mut self, size: (u32, u32), dpi: f32, draw: impl FnOnce(&Canvas)) -> bool {
         unsafe {
             if self.target.is_none() {
                 let made = (|| -> Result<_> {
+                    let kind = D2D1_RENDER_TARGET_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
+                        ..Default::default()
+                    };
+                    #[cfg(feature = "bench")]
+                    let kind = crate::boot::target_kind(kind);
                     let t = self.d2d.CreateHwndRenderTarget(
-                        &D2D1_RENDER_TARGET_PROPERTIES {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_UNKNOWN,
-                                alphaMode: D2D1_ALPHA_MODE_UNKNOWN,
-                            },
-                            ..Default::default()
-                        },
+                        &kind,
                         &D2D1_HWND_RENDER_TARGET_PROPERTIES {
                             hwnd: self.hwnd,
                             pixelSize: D2D_SIZE_U { width: size.0.max(1), height: size.1.max(1) },
@@ -93,6 +109,11 @@ impl Gfx {
                 match made {
                     Ok(t) => self.target = Some(t),
                     Err(_) => return false,
+                }
+                #[cfg(feature = "bench")]
+                if let Some((t, _)) = &self.target {
+                    crate::boot::mark(crate::boot::At::Target);
+                    crate::boot::drawn_by(t);
                 }
             }
             let (t, brush) = self.target.as_ref().unwrap();

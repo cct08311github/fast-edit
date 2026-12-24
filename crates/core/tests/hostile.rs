@@ -73,8 +73,8 @@ fn garbage_in_every_encoding() {
                 let mut from = 0;
                 let mut n = 0;
                 while let Some(h) = q.next(&s, from, &no).unwrap() {
-                    assert!(h >= from && h + q.len() <= len as u64);
-                    from = h + q.len().max(1);
+                    assert!(h.start >= from && h.end > h.start && h.end <= len as u64);
+                    from = h.end;
                     n += 1;
                 }
                 assert_eq!(q.count(&s, 3, &no).unwrap(), Some(n), "{enc:?} {text:?} round {round}");

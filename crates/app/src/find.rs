@@ -6,6 +6,7 @@ use crate::files;
 use crate::tab::{Tab, Version};
 use crate::text::commas;
 use fastedit_core::search::Query;
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,20 +45,20 @@ impl App {
                     h => Ok(h),
                 })
             };
-            let n = q.len();
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             let failed = hit.is_err();
             let hit = hit.ok().flatten();
+            let none = hit.is_none();
             let c = cancel.clone();
             deliver(tab, of, move |a, i| {
                 if c.load(Ordering::Relaxed) {
                     return;
                 }
-                a.found(i, hit, n, failed);
+                a.found(i, hit, failed);
             });
-            if hit.is_none() {
+            if none {
                 return;
             }
             let t = Instant::now();
@@ -75,11 +76,11 @@ impl App {
         }
     }
 
-    fn found(&mut self, i: usize, hit: Option<u64>, n: u64, failed: bool) {
+    fn found(&mut self, i: usize, hit: Option<Range<u64>>, failed: bool) {
         let mut p = self.pane(i);
         p.view.find_note = match hit {
-            Some(at) => {
-                p.push(Cmd::Select(at, at + n));
+            Some(m) => {
+                p.push(Cmd::Select(m.start, m.end));
                 "計算筆數…".into()
             }
             None if failed => "讀取失敗".into(),

@@ -1,0 +1,4 @@
+# Checked by SHA-256, so Git must not change their line ends; their spaces are as published.
+crates/core/data/* -text -whitespace
+licenses/FastPdf-folding.txt -text -whitespace
+licenses/Unicode.txt -text -whitespace

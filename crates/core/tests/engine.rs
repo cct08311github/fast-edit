@@ -179,13 +179,14 @@ fn search_matches_a_simple_scan() {
         let q = Query::new("蓋ab", enc, true).unwrap();
         let (mut at, mut fwd) = (0, vec![]);
         while let Some(i) = q.next(&s, at, &no()).unwrap() {
-            fwd.push(i);
-            at = i + q.len();
+            fwd.push(i.clone());
+            at = i.end;
+            assert_eq!(i.end - i.start, enc.encode("蓋ab").unwrap().len() as u64);
         }
         let (mut at, mut back) = (s.len(), vec![]);
         while let Some(i) = q.prev(&s, at, &no()).unwrap() {
+            at = i.start;
             back.push(i);
-            at = i;
             if back.len() > 50 { break; }
         }
         assert!(fwd.len() > 100);
@@ -201,7 +202,7 @@ fn big5_trail_bytes_are_not_matches() {
     let s = Snapshot::from_source(Source::from_bytes(m.clone(), Enc::Big5), Enc::Big5);
     let q = Query::new("\\", Enc::Big5, true).unwrap();
     assert_eq!(q.count(&s, 1, &no()).unwrap(), Some(1));
-    assert_eq!(q.next(&s, 0, &no()).unwrap(), Some(6));
+    assert_eq!(q.next(&s, 0, &no()).unwrap(), Some(6..7));
 }
 
 #[test]

@@ -12,6 +12,7 @@ pub mod pool;
 pub mod rows;
 pub mod search;
 pub mod source;
+pub mod syntax;
 pub mod tabs;
 pub mod tabstrip;
 pub mod theme;

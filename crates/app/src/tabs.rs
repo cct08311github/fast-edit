@@ -136,6 +136,12 @@ impl Strip {
         self.items.last().map_or(0.0, |i| i.place.x + i.place.width)
     }
 
+    /// The next layout brings the tab on screen into sight, scrolled away or not.
+    pub fn reveal_again(&mut self) {
+        // No tab has the number 0.
+        self.revealed.0 = 0;
+    }
+
     /// Lays out again if anything that decides places has changed, and keeps the tab on
     /// screen in sight when it or the layout changes. Scrolling by wheel is left alone.
     pub fn update(&mut self, tabs: &[Tab], active: usize, width: f32, most: usize, gfx: &Gfx) {

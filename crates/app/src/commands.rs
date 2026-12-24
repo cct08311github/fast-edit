@@ -12,6 +12,7 @@ use fastedit_core::tabstrip::menu_text;
 use fastedit_core::{keys, EditKind, Enc};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::mem::size_of;
 use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
@@ -36,6 +37,8 @@ pub enum Group {
 
 /// Characters of a path in the recent menu.
 const RECENT_WIDTH: usize = 80;
+/// Set on the recent menu to know it by.
+const RECENT_MARK: usize = 1;
 
 /// The menus, in the order of the menu bar.
 const MENUS: [(Group, &str); 7] = [
@@ -273,9 +276,9 @@ pub fn label(c: &Command) -> String {
 }
 /// Brings a menu about to be shown up to date: the recent files, and the ticks.
 pub fn about_to_show(menu: HMENU) {
-    // Only the menu that holds the recent list's own commands, not one above it.
-    let clear = by_name("recent.clear").map(|c| c.id as u32);
-    if (0..unsafe { GetMenuItemCount(Some(menu)) }).any(|i| Some(unsafe { GetMenuItemID(menu, i) }) == clear) {
+    // The recent menu says so itself. What numbers a menu holds proves nothing.
+    let mut info = MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_MENUDATA, ..Default::default() };
+    if unsafe { GetMenuInfo(menu, &mut info) }.is_ok() && info.dwMenuData == RECENT_MARK {
         fill_recent(menu);
     }
     for c in COMMANDS {
@@ -307,28 +310,41 @@ fn fill_recent(menu: HMENU) {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
         for c in COMMANDS.iter().filter(|c| c.group == Group::Recent) {
-            let off = if with(|a| (c.enabled)(a)) == Some(true) { MENU_ITEM_FLAGS(0) } else { MF_GRAYED };
-            let t = wide(label(c));
-            let _ = AppendMenuW(menu, MF_STRING | off, c.id as usize, PCWSTR(t.as_ptr()));
+            let _ = append(menu, c.name);
         }
     }
 }
-/// A menu of the commands of one group, or of the names given, "" being a line.
-pub fn submenu(names: impl Iterator<Item = &'static str>) -> windows::core::Result<HMENU> {
+/// Greyed when it cannot be used now. While that cannot be told, as before the window
+/// is up, it is left usable; running it asks again.
+fn greyed(c: &Command) -> MENU_ITEM_FLAGS {
+    if with(|a| (c.enabled)(a)) == Some(false) { MF_GRAYED } else { MENU_ITEM_FLAGS(0) }
+}
+/// Adds the command of this name to a menu, or a line if there is none.
+pub fn append(menu: HMENU, name: &str) -> windows::core::Result<()> {
     unsafe {
-        let m = CreatePopupMenu()?;
-        for name in names {
-            match by_name(name) {
-                Some(c) => {
-                    let off = if with(|a| (c.enabled)(a)) == Some(false) { MF_GRAYED } else { MENU_ITEM_FLAGS(0) };
-                    let t = wide(label(c));
-                    AppendMenuW(m, MF_STRING | off, c.id as usize, PCWSTR(t.as_ptr()))?;
-                }
-                None => AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?,
+        match by_name(name) {
+            Some(c) => {
+                let t = wide(label(c));
+                AppendMenuW(menu, MF_STRING | greyed(c), c.id as usize, PCWSTR(t.as_ptr()))
             }
+            None => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
         }
-        Ok(m)
     }
+}
+/// A menu of the commands of the names given.
+pub fn submenu(names: impl Iterator<Item = &'static str>) -> windows::core::Result<HMENU> {
+    let m = unsafe { CreatePopupMenu()? };
+    for name in names {
+        append(m, name)?;
+    }
+    Ok(m)
+}
+/// The menu of recent files, marked as such; the files are written when it is shown.
+pub fn recent_menu() -> windows::core::Result<HMENU> {
+    let m = submenu(COMMANDS.iter().filter(|c| c.group == Group::Recent).map(|c| c.name))?;
+    let info = MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_MENUDATA, dwMenuData: RECENT_MARK, ..Default::default() };
+    unsafe { SetMenuInfo(m, &info)? };
+    Ok(m)
 }
 /// The title of the recent files' menu, and where it hangs.
 pub const RECENT_MENU: &str = "最近開啟";
@@ -344,7 +360,7 @@ pub fn menus() -> windows::core::Result<HMENU> {
                 let t = wide(label(c));
                 AppendMenuW(m, MF_STRING, c.id as usize, PCWSTR(t.as_ptr()))?;
                 if c.name == "file.reopen" {
-                    let inner = submenu(COMMANDS.iter().filter(|c| c.group == Group::Recent).map(|c| c.name))?;
+                    let inner = recent_menu()?;
                     let t = wide(RECENT_MENU);
                     AppendMenuW(m, MF_POPUP, inner.0 as usize, PCWSTR(t.as_ptr()))?;
                 }

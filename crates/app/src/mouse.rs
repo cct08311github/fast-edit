@@ -13,6 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const TIP_TIMER: usize = 3;
 /// Runs while a dragged tab is held at an edge of the tabs.
 pub const DRAG_TIMER: usize = 5;
+/// The numbers of the list of all tabs start here: above any command's, which is 16 bits.
+const LIST_ID: usize = 1 << 16;
 const DRAG_EVERY_MS: u32 = 120;
 /// The left button, in the mouse messages.
 const LEFT: usize = 1;
@@ -288,6 +290,21 @@ fn on_screen(h: HWND, (x, y): (f32, f32), dpi: f32) -> (i32, i32) {
     (p.x, p.y)
 }
 
+/// The list of all tabs as a menu, the one on screen ticked.
+fn list_menu(tabs: &[(u64, String, bool)]) -> Option<HMENU> {
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    for (i, (_, text, shown)) in tabs.iter().enumerate() {
+        let text = crate::files::wide(text);
+        let tick = if *shown { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = unsafe { AppendMenuW(menu, MF_STRING | tick, LIST_ID + i, PCWSTR(text.as_ptr())) };
+    }
+    Some(menu)
+}
+/// The tab an entry of that menu stands for.
+fn listed(id: usize, tabs: &[(u64, String, bool)]) -> Option<u64> {
+    id.checked_sub(LIST_ID).and_then(|i| tabs.get(i)).map(|t| t.0)
+}
+
 /// Offers every tab by name, below the row of tabs.
 pub fn list_tabs(h: HWND) {
     finish_composition(h);
@@ -299,18 +316,13 @@ pub fn list_tabs(h: HWND) {
         return;
     };
     let (x, y) = on_screen(h, at, dpi);
+    let Some(menu) = list_menu(&tabs) else { return };
     let chosen = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for (i, (_, text, shown)) in tabs.iter().enumerate() {
-            let text = crate::files::wide(text);
-            let tick = if *shown { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | tick, i + 1, PCWSTR(text.as_ptr()));
-        }
         let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, h, None).0;
         let _ = DestroyMenu(menu);
-        (id as usize).checked_sub(1).and_then(|i| tabs.get(i))
+        listed(id as usize, &tabs)
     };
-    if let Some(&(tab, ..)) = chosen {
+    if let Some(tab) = chosen {
         act(h, |a| a.activate(tab));
     }
 }
@@ -320,6 +332,9 @@ pub fn context_menu(h: HWND, l: LPARAM) -> bool {
     let (at, on) = if l.0 == -1 {
         let Some(on) = with(|a| a.id()) else { return false };
         let Some((at, dpi)) = with(|a| {
+            // The tab may have been scrolled out of sight; the menu belongs under it.
+            a.strip.reveal_again();
+            a.lay_strip();
             let (x, y, _) = a.strip.rect_of(a.id())?;
             Some(((x.max(0.0), y + crate::tabs::ROW), a.dpi))
         })
@@ -342,6 +357,8 @@ pub fn context_menu(h: HWND, l: LPARAM) -> bool {
     true
 }
 
+/// Stands for the menu of recent files.
+const RECENT: &str = "@recent";
 /// The menu of a tab. "" is a line; an entry starting with `>` opens a menu of the
 /// names that follow its title, separated by spaces.
 const MENU: [&str; 25] = [
@@ -358,7 +375,7 @@ const MENU: [&str; 25] = [
     ">移動頁籤 tab.move_first tab.move_prev tab.move_next tab.move_last",
     "tab.multi_row",
     "tab.list",
-    ">最近開啟 recent.open_all recent.clear recent.toggle",
+    RECENT,
     "",
     "copy.path",
     "copy.name",
@@ -374,29 +391,19 @@ const MENU: [&str; 25] = [
 
 /// The menu of a tab, ready to show.
 fn tab_menu() -> Option<HMENU> {
-    let menu = commands::submenu(std::iter::empty()).ok()?;
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
     for entry in MENU {
-        let (title, names) = match entry.strip_prefix('>').and_then(|e| e.split_once(' ')) {
-            Some((title, names)) => (Some(title), names),
-            None => (None, entry),
+        let sub = match entry.strip_prefix('>').and_then(|e| e.split_once(' ')) {
+            Some((title, names)) => Some((title, commands::submenu(names.split(' ')))),
+            None => (entry == RECENT).then(|| (commands::RECENT_MENU, commands::recent_menu())),
         };
-        unsafe {
-            match title {
-                Some(title) => {
-                    let inner = commands::submenu(names.split(' ')).ok()?;
-                    let t = crate::files::wide(title);
-                    let _ = AppendMenuW(menu, MF_POPUP, inner.0 as usize, PCWSTR(t.as_ptr()));
-                }
-                None => match commands::by_name(names) {
-                    Some(c) => {
-                        let off = if with(|a| (c.enabled)(a)) == Some(false) { MF_GRAYED } else { MENU_ITEM_FLAGS(0) };
-                        let text = crate::files::wide(commands::label(c));
-                        let _ = AppendMenuW(menu, MF_STRING | off, c.id as usize, PCWSTR(text.as_ptr()));
-                    }
-                    None => {
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    }
-                },
+        match sub {
+            Some((title, inner)) => {
+                let t = crate::files::wide(title);
+                let _ = unsafe { AppendMenuW(menu, MF_POPUP, inner.ok()?.0 as usize, PCWSTR(t.as_ptr())) };
+            }
+            None => {
+                let _ = commands::append(menu, entry);
             }
         }
     }
@@ -423,12 +430,41 @@ mod tests {
                 Some(sub) => sub.split_once(' ').expect("a title and names").1,
                 None => entry,
             };
-            for name in names.split(' ').filter(|n| !matches!(*n, "" | "-")) {
+            for name in names.split(' ').filter(|n| !matches!(*n, "" | "-" | RECENT)) {
                 assert!(commands::by_name(name).is_some(), "{name}");
             }
         }
+        assert!(MENU.contains(&RECENT));
         let menu = tab_menu().expect("a menu");
         assert_eq!(unsafe { GetMenuItemCount(Some(menu)) }, MENU.len() as i32);
         let _ = unsafe { DestroyMenu(menu) };
+    }
+
+    #[test]
+    fn the_list_of_200_tabs_is_its_own() {
+        let tabs: Vec<(u64, String, bool)> = (0..200).map(|i| (1000 + i, format!("{i}.txt"), i == 130)).collect();
+        let menu = list_menu(&tabs).expect("a menu");
+        // What Windows asks before showing it must leave it as it is.
+        commands::about_to_show(menu);
+        assert_eq!(unsafe { GetMenuItemCount(Some(menu)) }, 200);
+        for (i, t) in tabs.iter().enumerate() {
+            let id = unsafe { GetMenuItemID(menu, i as i32) };
+            assert_eq!(listed(id as usize, &tabs), Some(t.0));
+            let state = unsafe { GetMenuState(menu, i as u32, MF_BYPOSITION) };
+            assert_eq!(state & MF_CHECKED.0 != 0, t.2, "{i}");
+            let mut text = [0u16; 32];
+            let n = unsafe { GetMenuStringW(menu, i as u32, Some(&mut text), MF_BYPOSITION) } as usize;
+            assert_eq!(String::from_utf16_lossy(&text[..n]), t.1);
+        }
+        let _ = unsafe { DestroyMenu(menu) };
+    }
+
+    #[test]
+    fn the_numbers_of_the_list_are_no_commands() {
+        // The recent files are commands of their own, unlike all others (their names and
+        // numbers are checked with the table).
+        assert!(commands::COMMANDS.iter().all(|c| (c.id as usize) < LIST_ID));
+        assert_eq!(commands::COMMANDS.iter().filter(|c| c.group == commands::Group::Keys && c.name.starts_with("recent.")).count(), fastedit_core::shelf::RECENT);
+        assert_eq!(listed(0, &[(1, String::new(), false)]), None);
     }
 }

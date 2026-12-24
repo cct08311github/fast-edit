@@ -246,3 +246,21 @@ fn the_list_names_every_tab_and_ticks_the_one_shown() {
     assert!(list[0].1.ends_with("（釘選）") && list[1].1 == "R&&D.txt");
     assert_eq!(list.iter().map(|t| t.2).collect::<Vec<_>>(), [true, false, false]);
 }
+
+#[test]
+fn a_tab_scrolled_away_can_be_brought_back_into_sight() {
+    for single in [false, true] {
+        let mut a = app(200);
+        if single {
+            a.toggle_rows();
+        }
+        a.activate_at(0);
+        a.lay_strip();
+        a.strip.scroll(1000);
+        a.lay_strip();
+        assert!(a.strip.rect_of(a.id()).is_none());
+        a.strip.reveal_again();
+        a.lay_strip();
+        assert!(a.strip.rect_of(a.id()).is_some());
+    }
+}

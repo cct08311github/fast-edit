@@ -187,3 +187,23 @@ fn spellings_of_one_path_are_the_same() {
     assert!(same_path(r"\\?\UNC\Server\Share\a", r"\\server\share\A"));
     assert!(!same_path(r"C:\a", r"D:\a") && !same_path(r"C:\a", r"C:\a.txt"));
 }
+
+#[test]
+fn a_copied_disk_is_not_mistaken_for_the_original() {
+    use fastedit_core::filelist::one_file;
+    let one = r"\Device\HarddiskVolume1\a\f.txt";
+    let link = r"\Device\HarddiskVolume1\b\link.txt";
+    let clone = r"\Device\HarddiskVolume2\a\f.txt";
+    let share = r"\Device\Mup\server\share\a\f.txt";
+    // Identity and serial can both repeat on a copied disk.
+    assert_eq!(one_file(Some(true), one, clone), Some(false));
+    assert_eq!(one_file(Some(true), one, link), Some(true));
+    assert_eq!(one_file(Some(true), one, one), Some(true));
+    assert_eq!(one_file(Some(true), share, r"\Device\Mup\SERVER\Share\other"), Some(true));
+    // Another road to the same file cannot be ruled out.
+    assert_eq!(one_file(Some(true), share, one), None);
+    assert_eq!(one_file(Some(true), share, r"\Device\Mup\10.0.0.1\share\a\f.txt"), None);
+    assert_eq!(one_file(Some(false), one, clone), Some(false));
+    assert_eq!(one_file(None, one, share), None);
+    assert_eq!(one_file(None, share, share), Some(true));
+}

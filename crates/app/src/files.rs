@@ -2,7 +2,7 @@
 use fastedit_core::encoding::detect;
 use crate::background;
 use fastedit_core::source::{open_shared, read_full_at};
-use fastedit_core::watchplan;
+use fastedit_core::{filelist, watchplan};
 use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -383,12 +383,10 @@ fn identical(a: &File, b: &File) -> Option<bool> {
             _ => None,
         },
     };
-    if by_id == Some(true) {
-        return by_id;
-    }
     match (real_path(a), real_path(b)) {
-        (Ok(x), Ok(y)) if x == y => Some(true),
-        _ => by_id,
+        (Ok(x), Ok(y)) => filelist::one_file(by_id, &x.to_string_lossy(), &y.to_string_lossy()),
+        // Where they are cannot be told, so neither can whether a match is a copy.
+        _ => by_id.filter(|&same| !same),
     }
 }
 /// Whether two paths lead to one file now; `None` if that cannot be told. A file that is

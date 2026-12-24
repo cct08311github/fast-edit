@@ -177,7 +177,6 @@ pub fn local_copy(
         .write(true)
         .create_new(true)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-        .attributes(FILE_ATTRIBUTE_TEMPORARY.0)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
         .open(&path)?;
     f.set_len(src.len())?; // Fails now, not halfway, when the disk is too full.
@@ -191,6 +190,10 @@ pub fn local_copy(
         src.read_at(at, &mut buf[..n])?;
         f.write_all(&buf[..n])?;
         at += n as u64;
+        // Unwritten data must not pile up: it ties up the disk while the user is typing.
+        if at % (64 << 20) == 0 || at == src.len() {
+            f.sync_data()?;
+        }
         progress(at);
     }
     let copy = Source::from_file(&path, f, src.len(), on_page);

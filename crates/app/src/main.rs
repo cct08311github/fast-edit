@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod background;
 #[cfg(all(windows, feature = "bench"))]
 mod bench;
 #[cfg(all(windows, feature = "bench"))]
@@ -27,6 +29,8 @@ mod modules;
 mod mouse;
 #[cfg(windows)]
 mod opening;
+#[cfg(all(windows, test))]
+mod resources;
 #[cfg(windows)]
 mod switching;
 #[cfg(windows)]

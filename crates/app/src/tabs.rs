@@ -3,7 +3,7 @@
 use crate::gfx::{self, rgb, Canvas, Gfx};
 use crate::tab::{State, Tab};
 use crate::text::plain;
-use fastedit_core::tabstrip::{self, Place, MAX_ROWS};
+use fastedit_core::tabstrip::{self, Place, Press};
 use fastedit_core::theme::LIGHT as COLOR;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -59,13 +59,15 @@ pub struct Strip {
     /// Laid out labels by name and folder.
     cache: HashMap<(String, Option<String>), (IDWriteTextLayout, f32)>,
     first: usize,
+    /// Rows the window has room for.
+    most: usize,
     /// Counts layouts, and with it the tab last scrolled to.
     version: u64,
-    revealed: (u64, u64),
+    revealed: (u64, u64, usize),
     pub hover: Option<Hit>,
-    pub pressed: Option<Hit>,
+    pub pressed: Press<Hit>,
     /// The tab the middle button went down on.
-    pub middle: Option<u64>,
+    pub middle: Press<u64>,
     pub tip_for: Option<u64>,
     tip: Option<Tip>,
     /// What is left of a part step of the wheel.
@@ -77,7 +79,10 @@ pub struct Strip {
 impl Strip {
     /// In DIPs. One row before the first layout.
     pub fn height(&self) -> f32 {
-        self.rows().clamp(1, MAX_ROWS) as f32 * ROW
+        self.rows().clamp(1, self.shown()) as f32 * ROW
+    }
+    fn shown(&self) -> usize {
+        self.most.max(1)
     }
     fn rows(&self) -> usize {
         self.items.last().map_or(0, |i| i.place.row + 1)
@@ -85,18 +90,20 @@ impl Strip {
 
     /// Lays out again if anything that decides places has changed, and keeps the tab on
     /// screen in sight when it or the layout changes. Scrolling by wheel is left alone.
-    pub fn update(&mut self, tabs: &[Tab], active: usize, width: f32, gfx: &Gfx) {
+    pub fn update(&mut self, tabs: &[Tab], active: usize, width: f32, most: usize, gfx: &Gfx) {
+        self.most = most;
         let same = self.width == width
             && self.names.len() == tabs.len()
             && self.names.iter().zip(tabs).all(|(n, t)| n.0 == t.id && n.1.as_ref() == t.file() && n.2 == t.buf.untitled);
         if !same {
             self.relayout(tabs, width, gfx);
         }
-        let shown = (tabs[active].id, self.version);
+        self.first = tabstrip::clamp_scroll(self.first, self.rows(), self.shown());
+        let shown = (tabs[active].id, self.version, self.most);
         if self.revealed != shown {
             self.revealed = shown;
             if let Some(i) = self.items.get(active) {
-                self.first = tabstrip::reveal(self.first, i.place.row, self.rows());
+                self.first = tabstrip::reveal(self.first, i.place.row, self.rows(), self.shown());
             }
         }
     }
@@ -132,18 +139,17 @@ impl Strip {
         let widths: Vec<f32> = texts.iter().map(|t| t.2).collect();
         let places = tabstrip::layout(&widths, width - MORE);
         self.items = texts.into_iter().zip(places).map(|((id, text, _), place)| Item { id, place, text }).collect();
-        self.first = tabstrip::clamp_scroll(self.first, self.rows());
     }
 
     /// Scrolls the rows themselves.
     pub fn scroll(&mut self, by: i64) {
-        self.first = tabstrip::clamp_scroll((self.first as i64 + by).max(0) as usize, self.rows());
+        self.first = tabstrip::clamp_scroll((self.first as i64 + by).max(0) as usize, self.rows(), self.shown());
     }
 
     /// Where a tab is on screen: x, y and width.
     pub fn rect_of(&self, tab: u64) -> Option<(f32, f32, f32)> {
         let p = self.items.iter().find(|i| i.id == tab)?.place;
-        let row = p.row.checked_sub(self.first).filter(|&r| r < MAX_ROWS)?;
+        let row = p.row.checked_sub(self.first).filter(|&r| r < self.shown())?;
         Some((p.x, row as f32 * ROW, p.width))
     }
 
@@ -186,11 +192,11 @@ impl Strip {
         c.rect(0.0, 0.0, width + MORE, height, rgb(COLOR.strip));
         c.rect(0.0, height - 1.0, width + MORE, 1.0, rgb(COLOR.border));
         for (i, (item, tab)) in self.items.iter().zip(tabs).enumerate() {
-            let Some(row) = item.place.row.checked_sub(self.first).filter(|&r| r < MAX_ROWS) else { continue };
+            let Some(row) = item.place.row.checked_sub(self.first).filter(|&r| r < self.shown()) else { continue };
             let (x, y, w) = (item.place.x, row as f32 * ROW, item.place.width);
             let shown = i == active;
             let over = self.hover.and_then(Hit::tab) == Some(item.id);
-            let held = self.pressed == Some(Hit::Tab(item.id));
+            let held = self.pressed.held() == Some(Hit::Tab(item.id));
             let back = match () {
                 _ if shown => COLOR.tab_shown,
                 _ if held => COLOR.tab_pressed,
@@ -229,7 +235,7 @@ impl Strip {
             if shown || over {
                 let close = Hit::Close(item.id);
                 if self.hover == Some(close) {
-                    let held = self.pressed == Some(close);
+                    let held = self.pressed.held() == Some(close);
                     c.rect(right, y + 4.0, CLOSE, CLOSE, rgb(if held { COLOR.close_pressed } else { COLOR.close_hover }));
                 }
                 let (cx, cy, r) = (right + CLOSE / 2.0, y + ROW / 2.0, 4.0);
@@ -238,9 +244,9 @@ impl Strip {
             }
         }
         let rows = self.rows();
-        if rows > MAX_ROWS {
+        if rows > self.shown() {
             let each = height / rows as f32;
-            c.rect(width - 6.0, self.first as f32 * each, 4.0, MAX_ROWS as f32 * each, rgb(COLOR.mark));
+            c.rect(width - 6.0, self.first as f32 * each, 4.0, self.shown() as f32 * each, rgb(COLOR.mark));
         }
     }
 

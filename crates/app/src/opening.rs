@@ -1,12 +1,14 @@
 //! Opening files into tabs: which tab a file goes to, and that no file is open twice.
 //! The disk is only touched on other threads.
 use crate::app::{deliver, repaint_later, App, Ask};
+use crate::background;
 use crate::edit::Cmd;
 use crate::files::{self, Opened, Scan};
 use crate::tab::{After, State, Tab, Version};
 use crate::text::plain;
 use crate::view::UI;
 use crate::watch;
+use fastedit_core::tabs::ASK_ABOVE;
 use fastedit_core::{Document, Snapshot, SMALL_FILE};
 use std::io;
 use std::path::PathBuf;
@@ -21,7 +23,17 @@ pub enum Load {
 }
 
 impl App {
+    /// What was asked for from outside: the dialog, a drop, the command line.
     pub fn open_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.len() > ASK_ABOVE {
+            let tab = self.id();
+            self.ask(tab, Ask::ManyFiles(paths));
+        } else {
+            self.open_now(paths);
+        }
+    }
+
+    pub fn open_now(&mut self, paths: Vec<PathBuf>) {
         for p in paths {
             self.open_file(p);
         }
@@ -32,7 +44,7 @@ impl App {
     pub fn open_file(&mut self, path: PathBuf) {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
-        let has = |t: &&Tab| t.buf.path.as_ref() == Some(&path) || t.buf.wanted.as_ref() == Some(&path);
+        let has = |t: &&Tab| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to].into_iter().any(|p| p.as_ref() == Some(&path));
         if let Some(tab) = self.tabs.iter().find(has).map(|t| t.id) {
             self.activate(tab);
             return;
@@ -57,10 +69,20 @@ impl App {
         let of = Version::Opening(buf.opening);
         buf.wanted = Some(path.clone());
         buf.message = "正在開啟…".into();
-        std::thread::spawn(move || {
+        let (cancel, asked) = (buf.cancel.clone(), path.clone());
+        let queued = background::open_job(&asked, tab, move || {
+            // Closed while it was waiting its turn.
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let r = files::open(&path, repaint_later());
             deliver(tab, of, move |a, i| a.open_ended(i, r, path, seen, at, how));
         });
+        match queued {
+            Err(e) => self.open_ended(i, Err(e), asked, seen, at, how),
+            Ok(()) if tab == self.id() => background::first(tab),
+            Ok(()) => {}
+        }
     }
 
     pub(crate) fn open_ended(&mut self, i: usize, r: io::Result<Opened>, path: PathBuf, seen: u64, at: (u64, u64), how: Load) {
@@ -144,10 +166,13 @@ impl App {
             view.queue.push_back(Cmd::ScrollTo(at.0 as f64 / buf.doc.snapshot().len().max(1) as f64));
         }
         let of = Version::Content(buf.token);
-        watch::watch(tab, buf.token, o.path.clone(), o.stamp);
+        if !watch::watch(tab, buf.token, o.path.clone(), o.stamp) {
+            buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
+        }
         let (cancel, progress) = (buf.cancel.clone(), buf.progress.clone());
-        std::thread::spawn(move || {
-            // The tab may have been closed before this thread got to run.
+        let (path, large) = (o.path.clone(), o.stamp.len > SMALL_FILE);
+        let queued = background::scan_job(&path, tab, large, move || {
+            // The tab may have been closed while this waited its turn.
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -156,6 +181,15 @@ impl App {
             });
             deliver(tab, of, move |a, i| a.scanned(i, r));
         });
+        match queued {
+            Err(e) => {
+                let buf = &mut self.tabs[i].buf;
+                buf.state = State::ReadOnly;
+                buf.message = format!("{e}目前只能檢視，稍後按 F5 重新載入");
+            }
+            Ok(()) if tab == self.id() => background::first(tab),
+            Ok(()) => {}
+        }
     }
 
     fn scanned(&mut self, i: usize, r: Scan) {

@@ -98,11 +98,14 @@ impl Card {
         }
         let (tx, rx) = channel();
         let (hwnd, kind) = (hwnd.0 as isize, self.kind);
-        std::thread::spawn(move || {
+        let started = crate::background::spawn(move || {
             let from = Instant::now();
             let set = prepare(HWND(hwnd as _), kind, size, dpi, font_size);
             let _ = tx.send((set, from.elapsed()));
         });
+        if started.is_err() {
+            return self.failed();
+        }
         self.state = State::Preparing(rx);
         #[cfg(feature = "bench")]
         self.log.started.get_or_insert(now);

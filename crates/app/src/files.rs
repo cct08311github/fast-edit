@@ -1,5 +1,6 @@
 //! Opening, copying, watching and saving. Everything here runs off the UI thread.
 use fastedit_core::encoding::detect;
+use crate::background;
 use fastedit_core::source::{open_shared, read_full_at};
 use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
@@ -8,6 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use windows::core::{PCWSTR, PWSTR};
@@ -332,6 +334,8 @@ pub fn local_copy(
 pub enum SaveError {
     /// The file on disk is no longer the one that was opened.
     Changed,
+    /// The target is open in another tab under this or another name.
+    OpenElsewhere,
     /// No temporary file can be made next to the target; it could be overwritten directly.
     NoTemp(io::Error),
     Io(String),
@@ -340,6 +344,41 @@ impl From<io::Error> for SaveError {
     fn from(e: io::Error) -> Self {
         SaveError::Io(e.to_string())
     }
+}
+
+/// How long to wait for files that are still being opened to say which they are.
+const IDENTIFY: Duration = Duration::from_secs(2);
+
+/// Whether `path` leads to a file that another tab has: `open` are those loaded, `loading`
+/// the paths still being opened. Where the file system gives no identity, or does not
+/// answer in time, this says no.
+pub fn open_elsewhere(path: &Path, open: &[Stamp], loading: Vec<PathBuf>) -> bool {
+    fn identity(p: &Path) -> Option<(u32, u64)> {
+        disk_path(p).and_then(|p| Stamp::of_path(&p)).ok().map(|s| s.id).filter(|id| id.1 != 0)
+    }
+    let Some(target) = identity(path) else { return false };
+    if open.iter().any(|s| s.id == target) {
+        return true;
+    }
+    // On a thread of their own: one of them may be on a share that does not answer.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asked = background::spawn(move || {
+        for p in loading {
+            if tx.send(identity(&p)).is_err() {
+                break;
+            }
+        }
+    });
+    if asked.is_err() {
+        return false;
+    }
+    let end = Instant::now() + IDENTIFY;
+    while let Ok(id) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        if id == Some(target) {
+            return true;
+        }
+    }
+    false
 }
 
 fn write_all(s: &Snapshot, f: &mut File) -> io::Result<()> {
@@ -570,7 +609,6 @@ mod tests {
     use super::*;
     use std::process::Command;
     use std::sync::Mutex;
-    use std::time::Duration;
 
     thread_local! {
         pub(super) static IGNORE_ENCRYPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -887,6 +925,24 @@ mod tests {
         tidy_copies(&via);
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn another_name_for_an_open_file_is_recognised_before_writing() {
+        let d = folder("elsewhere");
+        let (a, link, other, new) = (d.join("a.txt"), d.join("link.txt"), d.join("other.txt"), d.join("new.txt"));
+        let _ = std::fs::remove_file(&link);
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&other, "b").unwrap();
+        std::fs::hard_link(&a, &link).unwrap();
+        let held = [Stamp::of_path(&a).unwrap()];
+        assert!(open_elsewhere(&link, &held, vec![]));
+        assert!(open_elsewhere(&link, &[], vec![d.join("missing"), a.clone()]));
+        assert!(!open_elsewhere(&other, &held, vec![a.clone()]));
+        assert!(!open_elsewhere(&new, &held, vec![a.clone()]));
+        // No identity, nothing to compare.
+        assert!(!open_elsewhere(&link, &[Stamp { id: (0, 0), ..held[0] }], vec![]));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

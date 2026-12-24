@@ -153,7 +153,7 @@ impl Query {
             }
         };
         std::thread::scope(|s| {
-            let others: Vec<_> = (1..threads.max(1)).map(|_| s.spawn(work)).collect();
+            let others: Vec<_> = (1..threads.max(1)).filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok()).collect();
             let first = work();
             others.into_iter().map(|h| h.join().unwrap()).fold(first, |a, b| a.and(b))
         })?;

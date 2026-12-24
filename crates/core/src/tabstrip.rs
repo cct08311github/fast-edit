@@ -32,14 +32,44 @@ pub fn layout(widths: &[f32], available: f32) -> Vec<Place> {
 pub fn rows(places: &[Place]) -> usize {
     places.last().map_or(0, |p| p.row + 1)
 }
+/// How many rows to show where `height` is left for tabs and text together: tabs get
+/// about two fifths of it, at least one row and at most `MAX_ROWS`.
+pub fn rows_for(height: f32, row: f32) -> usize {
+    ((height * 0.4 / row).max(0.0) as usize).clamp(1, MAX_ROWS)
+}
 /// The first row shown, kept within what there is.
-pub fn clamp_scroll(first: usize, rows: usize) -> usize {
-    first.min(rows.saturating_sub(MAX_ROWS))
+pub fn clamp_scroll(first: usize, rows: usize, shown: usize) -> usize {
+    first.min(rows.saturating_sub(shown))
 }
 /// The first row to show so that `row` can be seen, moving as little as possible.
-pub fn reveal(first: usize, row: usize, rows: usize) -> usize {
-    let first = first.min(row).max((row + 1).saturating_sub(MAX_ROWS));
-    clamp_scroll(first, rows)
+pub fn reveal(first: usize, row: usize, rows: usize, shown: usize) -> usize {
+    let first = first.min(row).max((row + 1).saturating_sub(shown));
+    clamp_scroll(first, rows, shown)
+}
+
+/// A button held down on something. It acts only if let go on the same thing, and not at
+/// all if the hold was lost.
+#[derive(Clone, Copy, Debug)]
+pub struct Press<T>(Option<T>);
+impl<T> Default for Press<T> {
+    fn default() -> Self {
+        Press(None)
+    }
+}
+impl<T: Copy + PartialEq> Press<T> {
+    pub fn down(&mut self, on: Option<T>) {
+        self.0 = on;
+    }
+    pub fn lost(&mut self) {
+        self.0 = None;
+    }
+    pub fn held(&self) -> Option<T> {
+        self.0
+    }
+    /// What was both pressed and let go on.
+    pub fn up(&mut self, on: Option<T>) -> Option<T> {
+        self.0.take().filter(|&p| Some(p) == on)
+    }
 }
 
 /// Whether a character belongs to the one before it, so that no cut may part them.

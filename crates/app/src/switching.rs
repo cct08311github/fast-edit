@@ -1,5 +1,6 @@
 //! Which tab is on screen, and the order of the tabs.
 use crate::app::App;
+use crate::background;
 use crate::watch;
 use fastedit_core::tabs::{moved, neighbour, Shift};
 use std::sync::atomic::Ordering;
@@ -39,6 +40,7 @@ impl App {
         self.blink = true;
         self.selecting = None;
         watch::focus(self.id());
+        background::first(self.id());
         self.pump();
     }
 

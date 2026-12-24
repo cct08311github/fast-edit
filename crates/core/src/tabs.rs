@@ -175,3 +175,6 @@ impl Closing {
         }
     }
 }
+
+/// Opening more files than this at once is asked about first.
+pub const ASK_ABOVE: usize = 100;

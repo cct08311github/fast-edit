@@ -1,5 +1,6 @@
 //! With 200 tabs open: what switching, typing and scrolling cost.
 use super::*;
+use windows::Win32::System::Diagnostics::ToolHelp::*;
 
 const COUNT: usize = 200;
 const SUB: &str = "fe-tabs";
@@ -35,7 +36,8 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     }
     let t = Instant::now();
     let asked = files.to_vec();
-    call(move |a| a.open_files(asked));
+    // Past the question about so many, which nobody would answer here.
+    call(move |a| a.open_now(asked));
     let folder = sub.to_owned();
     wait("開啟全部頁籤", LIMIT, move |a| {
         let ours = a.tabs.iter().filter(|t| t.buf.path.as_ref().is_some_and(|p| p.starts_with(&folder)) && t.buf.state != State::Loading);
@@ -44,6 +46,14 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     r.line(&format!("參考  一次開啟 {COUNT} 個小檔：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
     let m = own_usage();
     r.line(&format!("參考  記憶體：工作集 {:.1} MB、私有 {:.1} MB", m.working, m.private));
+
+    // Left alone, once the threads that opened them have ended.
+    std::thread::sleep(Duration::from_secs(4));
+    let painted = call(|a| a.stats.paints);
+    std::thread::sleep(Duration::from_secs(5));
+    let (painted, threads) = (call(|a| a.stats.paints) - painted, threads());
+    r.check("閒置 5 秒內的重畫次數", painted as f64, "次", 20.0);
+    r.check("閒置時的執行緒數", threads as f64, "條", 40.0);
 
     let last = call(|a| a.tabs.len() - 1);
     let mut ms = vec![];
@@ -70,6 +80,21 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     r.fact("打字與捲動時頁籤列沒有重新排版", call(|a| a.strip.layouts_made) == before);
     // What was typed is thrown away with the tab.
     Ok(())
+}
+
+/// The threads this program has now.
+fn threads() -> usize {
+    let me = unsafe { GetCurrentProcessId() };
+    let Ok(all) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else { return usize::MAX };
+    let mut t = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+    let mut n = 0;
+    let mut more = unsafe { Thread32First(all, &mut t) }.is_ok();
+    while more {
+        n += (t.th32OwnerProcessID == me) as usize;
+        more = unsafe { Thread32Next(all, &mut t) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(all) };
+    n
 }
 
 fn timed_at(i: usize) -> Result<f64, String> {

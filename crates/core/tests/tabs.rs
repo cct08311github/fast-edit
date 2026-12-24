@@ -155,3 +155,35 @@ fn chosen_files_are_read_from_the_dialog_buffer() {
     assert_eq!(many, [("X:\\dir".into(), Some("a.txt".into())), ("X:\\dir".into(), Some("乙.log".into()))]);
     assert!(read("\0\0").is_empty());
 }
+
+#[test]
+fn many_tabs_behind_are_looked_at_less_often() {
+    use fastedit_core::watchplan::{behind, BACK, GAP};
+    assert_eq!((behind(0), behind(1), behind(44)), (BACK, BACK, BACK));
+    for n in [50, 200, 5000] {
+        // A second holds no more than about nine of them, plus the one on screen.
+        let each = behind(n);
+        assert!(each > BACK && n as f64 / each.as_secs_f64() <= 9.0, "{n}: {each:?}");
+    }
+    assert!(GAP.as_secs_f64() * 9.0 >= 1.0);
+}
+
+#[test]
+fn only_a_change_is_news() {
+    use fastedit_core::watchplan::news;
+    let mut told = None;
+    assert!(!news(&mut told, None));
+    assert!(news(&mut told, Some("changed")));
+    assert!(!news(&mut told, Some("changed")));
+    assert!(news(&mut told, Some("removed")));
+    assert!(news(&mut told, None) && told.is_none());
+}
+
+#[test]
+fn spellings_of_one_path_are_the_same() {
+    use fastedit_core::filelist::same_path;
+    assert!(same_path(r"C:\Data\A.txt", "c:/data/a.TXT"));
+    assert!(same_path(r"\\?\C:\a", r"c:\A"));
+    assert!(same_path(r"\\?\UNC\Server\Share\a", r"\\server\share\A"));
+    assert!(!same_path(r"C:\a", r"D:\a") && !same_path(r"C:\a", r"C:\a.txt"));
+}

@@ -60,3 +60,23 @@ fn a_point_hits_the_tab_its_cross_or_the_space_beside() {
     assert_eq!(a.strip.hit(10.0, ROW + 1.0), None);
     assert_eq!(a.strip.hit(-5.0, -5.0), None);
 }
+
+#[test]
+fn a_short_window_shows_fewer_rows_and_keeps_room_for_text() {
+    let mut a = app(200);
+    a.size = (800, 200);
+    a.activate_at(150);
+    a.lay_strip();
+    assert_eq!(a.strip.height(), 2.0 * ROW);
+    let (x, y, _) = a.strip.rect_of(a.id()).expect("in sight");
+    assert_eq!(a.strip.hit(x + 10.0, y + 14.0), Some(Hit::Tab(a.id())));
+    assert_eq!(a.strip.hit(10.0, 2.0 * ROW + 1.0), None);
+    assert_eq!(a.head(), 2.0 * ROW);
+    a.find_open = Some(false);
+    a.lay_strip();
+    assert_eq!(a.strip.height(), ROW);
+    assert!(a.strip.rect_of(a.id()).is_some());
+    a.size = (800, 60);
+    a.lay_strip();
+    assert_eq!(a.strip.height(), ROW);
+}

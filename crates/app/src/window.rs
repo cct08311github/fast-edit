@@ -1,5 +1,6 @@
 //! The Win32 window: messages, menus, dialogs, input method and clipboard.
 use crate::app::{App, Ask};
+use crate::background;
 use crate::commands;
 use crate::card::Card;
 use crate::edit::{editing_key, Cmd};
@@ -167,6 +168,12 @@ fn modals(h: HWND) {
                     with(|a| a.save(tab, Some(path), force, true));
                 } else {
                     with(|a| a.stay(tab));
+                }
+            }
+            Ask::ManyFiles(paths) => {
+                let t = format!("要一次開啟 {} 個檔案嗎？\n\n檔案很多時需要一些時間和記憶體。", paths.len());
+                if message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                    with(|a| a.open_now(paths));
                 }
             }
             Ask::SaveAs => match save_name(h, &name.unwrap_or_default()) {
@@ -653,14 +660,17 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             });
         }
         WM_MOUSELEAVE => mouse::left(h),
+        WM_CAPTURECHANGED => mouse::lost(),
         WM_MBUTTONDOWN => mouse::middle_down(h, l),
         WM_MBUTTONUP => mouse::middle_up(h, l),
         WM_CONTEXTMENU if mouse::context_menu(h, l) => {}
         WM_LBUTTONUP => {
             with(|a| a.selecting = None);
-            // Before the click acts: it may ask something.
+            // Read before the release, which counts as losing the hold; released before
+            // the click acts, which may ask something.
+            let done = mouse::let_go(l);
             let _ = unsafe { ReleaseCapture() };
-            mouse::up(h, l);
+            mouse::up(h, l, done);
         }
         WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && w.0 == h.0 as usize => {
             // The text beam over the text only.
@@ -796,7 +806,8 @@ pub fn tidy_once() {
     if STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(|| {
+    // Old copies can wait for another run.
+    let _ = background::spawn(|| {
         if let Some(kept) = crate::files::tidy() {
             post(move |a| a.kept = Some(format!("先前沒有存成的內容保留在 {}", kept.display())));
         }
@@ -871,8 +882,8 @@ fn start() -> windows::core::Result<()> {
         // A timed start names one file among its other words.
         #[cfg(feature = "bench")]
         let files = timed.map_or(files, |f| vec![f.into()]);
-        with(|a| a.open_files(files));
-        std::thread::spawn(|| {
+        act(h, |a| a.open_files(files));
+        let _ = background::spawn(|| {
             std::thread::sleep(Duration::from_secs(5));
             tidy_once();
         });

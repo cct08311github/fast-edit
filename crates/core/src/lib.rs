@@ -8,6 +8,7 @@ pub mod encoding;
 pub mod filelist;
 pub mod keys;
 pub mod pieces;
+pub mod pool;
 pub mod rows;
 pub mod search;
 pub mod source;

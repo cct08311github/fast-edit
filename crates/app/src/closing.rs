@@ -2,6 +2,7 @@
 //! each shown while it is asked about, then everything closes at once. Cancelling any
 //! of them closes nothing.
 use crate::app::{App, Ask};
+use crate::background;
 use crate::tab::{After, Tab};
 use crate::watch;
 use fastedit_core::tabs::{chosen, survivor, Closing, Facts, Step, Which};
@@ -86,6 +87,8 @@ impl App {
         match ask {
             // Worth reading even when its tab is gone, and no reason to move.
             Ask::Error(_) => return true,
+            // About no tab at all.
+            Ask::ManyFiles(_) => return true,
             Ask::Dirty(After::Close) => {
                 let facts = self.at(tab).map(|i| self.tabs[i].facts());
                 if !self.round.as_ref().zip(facts).is_some_and(|(r, f)| r.plan.asks(tab, f)) {
@@ -123,7 +126,8 @@ impl App {
             }
         }
         // Freeing large documents takes a while, which the screen must not notice.
-        std::thread::spawn(move || drop(bin));
+        // Without a thread, they are freed here and now.
+        let _ = background::spawn(move || drop(bin));
         self.tabs = kept;
         self.active = 0;
         let next = if self.tabs.is_empty() {

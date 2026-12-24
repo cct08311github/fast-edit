@@ -3,13 +3,14 @@
 //! Files are never memory mapped: a mapping faults the whole process when a
 //! network share drops, and it blocks other programs from truncating the file.
 use crate::encoding::Enc;
+use crate::pool::Pool;
+use crate::watchplan;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 pub const PAGE: usize = 256 * 1024;
@@ -19,6 +20,21 @@ const CACHE_PAGES: usize = 96;
 const RETRY: Duration = Duration::from_secs(1);
 /// The longest one indexing job waits for the screen's pages.
 const YIELD_LIMIT: Duration = Duration::from_secs(1);
+
+/// Threads reading pages for the screen: at most this many for one drive or share, and
+/// this many in all, however many files are open.
+const READERS_EACH: usize = 4;
+const READERS: usize = 32;
+const LINGER: Duration = Duration::from_secs(2);
+
+fn readers() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new(READERS_EACH, READERS, LINGER))
+}
+/// How many such threads there are now.
+pub fn reader_threads() -> usize {
+    readers().threads()
+}
 
 /// Whether a read may wait for the disk. The UI thread always uses `Cached`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,7 +76,10 @@ struct Pager {
     was: Option<Identity>,
     file: RwLock<Option<Arc<File>>>,
     cache: Mutex<PageCache>,
-    requests: Mutex<Option<Sender<u64>>>,
+    group: String,
+    /// For the readers, so that dropping the source ends what is asked for it.
+    me: Weak<Source>,
+    on_page: Arc<dyn Fn() + Send + Sync>,
 }
 
 type Identity = (u64, std::time::SystemTime, Option<std::time::SystemTime>);
@@ -154,8 +173,7 @@ impl Source {
         len: u64,
         on_page: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Source> {
-        let (tx, rx) = channel::<u64>();
-        let src = Arc::new(Source {
+        Arc::new_cyclic(|me| Source {
             len,
             mem: OnceLock::new(),
             pager: Some(Pager {
@@ -168,28 +186,31 @@ impl Source {
                     pending: HashSet::new(),
                     failed: HashMap::new(),
                 }),
-                requests: Mutex::new(Some(tx)),
+                group: watchplan::group(&path.to_string_lossy()),
+                me: me.clone(),
+                on_page,
             }),
             index: OnceLock::new(),
             failures: AtomicU64::new(0),
             not_utf8: AtomicU64::new(u64::MAX),
+        })
+    }
+
+    /// Hands a page to the readers.
+    fn request(&self, p: &Pager, page: u64) {
+        let (me, on_page) = (p.me.clone(), p.on_page.clone());
+        let asked = readers().submit(&p.group, 0, move || {
+            let Some(src) = me.upgrade() else { return };
+            src.load_page(page);
+            drop(src);
+            on_page();
         });
-        // Readers hold weak references, so dropping the source ends them.
-        let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..2 {
-            let (rx, weak, on_page) = (rx.clone(), Arc::downgrade(&src), on_page.clone());
-            std::thread::spawn(move || loop {
-                let page = match rx.lock().unwrap().recv() {
-                    Ok(p) => p,
-                    Err(_) => return,
-                };
-                let Some(src) = weak.upgrade() else { return };
-                src.load_page(page);
-                drop(src);
-                on_page();
-            });
+        // No thread to be had: it counts as a failed read, and is asked for again.
+        if asked.is_err() {
+            let mut c = p.cache.lock().unwrap();
+            c.pending.remove(&page);
+            c.failed.insert(page, Instant::now());
         }
-        src
     }
 
     pub fn len(&self) -> u64 {
@@ -279,9 +300,8 @@ impl Source {
         }
         let waiting = c.failed.get(&page).is_some_and(|t| t.elapsed() < RETRY);
         if !waiting && c.pending.insert(page) {
-            if let Some(tx) = p.requests.lock().unwrap().as_ref() {
-                let _ = tx.send(page);
-            }
+            drop(c);
+            self.request(p, page);
         }
         None
     }
@@ -386,7 +406,8 @@ impl Source {
                 }
             };
             for _ in 1..threads.max(1) {
-                s.spawn(work);
+                // Without one, this thread does that share of the work too.
+                let _ = std::thread::Builder::new().spawn_scoped(s, work);
             }
             work();
         });

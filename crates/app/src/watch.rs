@@ -2,13 +2,14 @@
 //! share has a thread of its own, so that a server that does not answer holds up only
 //! its own files, and never more than that one thread.
 use crate::app::deliver;
+use crate::background;
 use crate::files::Stamp;
 use crate::tab::Version;
-use fastedit_core::watchplan::{self, BACK, FRONT};
+use fastedit_core::watchplan::{self, FRONT, GAP};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct File {
     token: u64,
@@ -16,6 +17,8 @@ struct File {
     was: Stamp,
     group: String,
     due: Instant,
+    /// What the tab was last told; a new watch starts over.
+    told: Option<&'static str>,
 }
 #[derive(Default)]
 struct Watched {
@@ -32,16 +35,34 @@ fn with<R>(f: impl FnOnce(&mut Watched) -> R) -> R {
     f(WATCHED.lock().unwrap().get_or_insert_with(Default::default))
 }
 
-pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp) {
-    let group = watchplan::group(&path.to_string_lossy());
-    with(|w| {
-        let due = Instant::now() + if w.front == tab { FRONT } else { BACK };
-        w.files.insert(tab, File { token, path, was, group: group.clone(), due });
-        if w.threads.insert(group.clone()) {
-            std::thread::spawn(move || run(group));
+impl Watched {
+    /// False if the group has no thread and none can be started.
+    fn start(&mut self, group: &str) -> bool {
+        if self.threads.contains(group) {
+            return true;
         }
+        let of = group.to_string();
+        let ok = background::spawn(move || run(of)).is_ok();
+        if ok {
+            self.threads.insert(group.to_string());
+        }
+        ok
+    }
+    fn behind(&self, group: &str) -> Duration {
+        watchplan::behind(self.files.values().filter(|f| f.group == group).count())
+    }
+}
+
+/// False if the file cannot be watched for now.
+pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp) -> bool {
+    let group = watchplan::group(&path.to_string_lossy());
+    let ok = with(|w| {
+        let due = Instant::now() + if w.front == tab { FRONT } else { w.behind(&group) };
+        w.files.insert(tab, File { token, path, was, group: group.clone(), due, told: None });
+        w.start(&group)
     });
     WAKE.notify_all();
+    ok
 }
 pub fn unwatch(tab: u64) {
     with(|w| w.files.remove(&tab));
@@ -53,36 +74,46 @@ pub fn focus(tab: u64) {
         w.front = tab;
         if let Some(f) = w.files.get_mut(&tab) {
             f.due = Instant::now();
+            // Tried again if no thread could be had before.
+            let group = f.group.clone();
+            w.start(&group);
         }
     });
     WAKE.notify_all();
 }
 
 /// Sleeps until a file of this group is due. `None` when the group has none left.
-fn next(group: &str) -> Option<(u64, u64, PathBuf, Stamp)> {
+/// `last` is when a tab behind was last looked at, which sets their pace.
+fn next(group: &str, last: &mut Instant) -> Option<(u64, u64, PathBuf, Stamp)> {
     let mut lock: MutexGuard<Option<Watched>> = WATCHED.lock().unwrap();
     loop {
         let w = lock.get_or_insert_with(Default::default);
         let front = w.front;
         let now = Instant::now();
-        // Of those already due, the one on screen goes first.
-        let soonest = w.files.iter().filter(|f| f.1.group == group).min_by_key(|(&tab, f)| (f.due.max(now), tab != front, f.due));
+        let paced = *last + GAP;
+        // The one on screen does not wait for the pace, and goes first of those due.
+        let when = |tab: u64, f: &File| if tab == front { f.due } else { f.due.max(paced) };
+        let soonest = w.files.iter().filter(|f| f.1.group == group).min_by_key(|(&tab, f)| (when(tab, f).max(now), tab != front, f.due));
         let Some((&tab, f)) = soonest else {
             w.threads.remove(group);
             return None;
         };
-        if f.due <= now {
+        let at = when(tab, f);
+        if at <= now {
+            if tab != front {
+                *last = now;
+            }
             return Some((tab, f.token, f.path.clone(), f.was));
         }
-        let pause = f.due - now;
-        lock = WAKE.wait_timeout(lock, pause).unwrap().0;
+        lock = WAKE.wait_timeout(lock, at - now).unwrap().0;
     }
 }
 
 fn run(group: String) {
     // Longer than usual while the drive or server does not answer.
     let mut wait = FRONT;
-    while let Some((tab, token, path, was)) = next(&group) {
+    let mut last = Instant::now();
+    while let Some((tab, token, path, was)) = next(&group, &mut last) {
         let found = Stamp::of_path(&path);
         let away = found.as_ref().is_err_and(|e| e.raw_os_error().is_some_and(watchplan::unreachable));
         let note = match found {
@@ -94,7 +125,7 @@ fn run(group: String) {
             Err(e) if !away && e.kind() == std::io::ErrorKind::NotFound => Some("檔案已被移除或改名"),
             Err(_) => Some("目前連不上這個檔案"),
         };
-        let current = with(|w| {
+        let news = with(|w| {
             let now = Instant::now();
             let back = wait > FRONT;
             wait = if away { watchplan::longer(wait) } else { FRONT };
@@ -107,14 +138,15 @@ fn run(group: String) {
                 }
             }
             let front = w.front == tab;
+            let behind = w.behind(&group);
             // The file may have been saved or replaced while we were looking.
             let Some(f) = w.files.get_mut(&tab).filter(|f| (f.token, f.was) == (token, was)) else { return false };
             if !away {
-                f.due = now + if front { FRONT } else { BACK };
+                f.due = now + if front { FRONT } else { behind };
             }
-            true
+            watchplan::news(&mut f.told, note)
         });
-        if !current {
+        if !news {
             continue;
         }
         deliver(tab, Version::Content(token), move |a, i| {

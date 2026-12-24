@@ -2,14 +2,16 @@
 //! Work for it runs on other threads and comes back with the tab's number and the
 //! version it was started for.
 use crate::app::{deliver, repaint_later, App, Ask};
+use crate::background;
 use crate::edit::Cmd;
 use crate::files::{self, SaveError, Stamp};
 use crate::text::plain;
 use crate::view::View;
 use crate::watch;
+use fastedit_core::filelist::same_path;
 use fastedit_core::{Document, Enc, Snapshot, Source};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -56,10 +58,12 @@ pub struct Buffer {
     pub locked: bool,
     pub message: String,
     pub saving: bool,
+    /// Where that save is writing to.
+    pub saving_to: Option<PathBuf>,
     /// The person chose to drop unsaved changes.
     abandon: bool,
     /// What to do once it is safe to leave this document.
-    after: Option<After>,
+    pub after: Option<After>,
 }
 
 /// What a result was computed for, besides the tab.
@@ -122,6 +126,7 @@ impl Tab {
             locked: false,
             message: String::new(),
             saving: false,
+            saving_to: None,
             abandon: false,
             after: None,
         };
@@ -164,7 +169,8 @@ impl Tab {
         b.token += 1;
         let old = (std::mem::replace(&mut b.doc, doc), std::mem::replace(&mut b.source, source));
         // Freeing a large document takes a while, which the screen must not notice.
-        std::thread::spawn(move || drop(old));
+        // Without a thread, it is freed here and now.
+        let _ = background::spawn(move || drop(old));
         b.start = 0;
         b.external = None;
         b.locked = false;
@@ -214,13 +220,16 @@ impl App {
         let of = Version::Content(buf.token);
         let (cancel, progress) = (buf.cancel.clone(), buf.progress.clone());
         let (src, path, stamp, enc) = (buf.source.clone(), buf.path.clone(), buf.stamp, buf.doc.snapshot().enc);
-        std::thread::spawn(move || {
+        let started = background::spawn(move || {
             let r = files::must_encrypt(stamp, path.as_deref()).and_then(|encrypted| {
                 files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later(), encrypted)
             });
             let same = path.and_then(|p| Stamp::of_path(&p).ok()) == stamp;
             deliver(tab, of, move |a, i| a.copy_ended(i, r, same));
         });
+        if let Err(e) = started {
+            self.copy_ended(i, Err(e), true);
+        }
     }
 
     fn copy_ended(&mut self, i: usize, r: io::Result<Arc<Source>>, same: bool) {
@@ -271,12 +280,28 @@ impl App {
             self.finish(tab);
             return;
         }
+        // Another tab's file is not to be written over: it would then be open twice.
+        // By name here, and by the file's identity on the saving thread.
+        if !same && self.held_elsewhere(tab, &path) {
+            self.refuse_save(tab, &path);
+            return;
+        }
+        let others = self.tabs.iter().filter(|t| t.id != tab);
+        let held: Vec<Stamp> = others.clone().filter_map(|t| t.buf.stamp).collect();
+        let loading: Vec<PathBuf> = others.filter_map(|t| t.buf.wanted.clone()).collect();
+        let buf = &mut self.tabs[i].buf;
+        buf.saving_to = Some(path.clone());
         buf.saving = true;
         buf.message = "正在存檔…".into();
         let expect = if same && !force { buf.stamp } else { None };
         let (opened, own) = (buf.stamp, buf.path.clone());
         let (snap, id, token) = (buf.doc.snapshot().clone(), buf.doc.revision(), buf.token);
-        std::thread::spawn(move || {
+        let name = plain(&path.to_string_lossy());
+        let started = background::spawn(move || {
+            if !same && files::open_elsewhere(&path, &held, loading) {
+                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(SaveError::OpenElsewhere), path, force, id, token));
+                return;
+            }
             // Encryption follows the content, under whatever name it is saved. If the original
             // cannot be reached (a dropped share), saving elsewhere must still work, so what
             // was seen when it was opened has to do.
@@ -285,11 +310,40 @@ impl App {
             // Whatever the tab holds by now, its save is over.
             deliver(tab, Version::Any, move |a, i| a.save_ended(i, r, path, force, id, token));
         });
+        if let Err(e) = started {
+            let buf = &mut self.tabs[i].buf;
+            (buf.saving, buf.saving_to) = (false, None);
+            buf.message.clear();
+            self.give_up_saving(tab, format!("無法開始存檔：{name}\n您的內容仍在編輯器中。\n\n{e}"));
+        }
+    }
+
+    fn held_elsewhere(&self, tab: u64, path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        let mut held = self.tabs.iter().filter(|t| t.id != tab).flat_map(|t| [t.file(), t.buf.saving_to.as_ref()]).flatten();
+        held.any(|p| same_path(&p.to_string_lossy(), &text))
+    }
+    fn refuse_save(&mut self, tab: u64, path: &Path) {
+        let name = plain(&path.to_string_lossy());
+        self.give_up_saving(
+            tab,
+            format!("無法存到 {name}\n這個檔案已在另一個頁籤開啟。請先關閉那個頁籤，或換一個名稱再存。\n檔案沒有被寫入，您的內容仍在編輯器中。"),
+        );
+    }
+    /// A save that did not happen: whatever waited for it is called off, as by Cancel.
+    fn give_up_saving(&mut self, tab: u64, why: String) {
+        if let Some(i) = self.at(tab) {
+            self.tabs[i].buf.after = None;
+        }
+        if self.round.as_ref().is_some_and(|r| r.plan.covers(tab)) {
+            self.call_off();
+        }
+        self.ask(tab, Ask::Error(why));
     }
     /// `id` and `token` tell which content was written.
     pub(crate) fn save_ended(&mut self, i: usize, r: Result<Stamp, SaveError>, path: PathBuf, force: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
-        buf.saving = false;
+        (buf.saving, buf.saving_to) = (false, None);
         buf.message.clear();
         if buf.abandon {
             self.finish(tab);
@@ -316,13 +370,10 @@ impl App {
             }
             Err(SaveError::Changed) => self.ask(tab, Ask::SaveChanged(path)),
             Err(SaveError::NoTemp(e)) => self.ask(tab, Ask::SaveInPlace { path, force, why: e.to_string() }),
+            Err(SaveError::OpenElsewhere) => self.refuse_save(tab, &path),
             Err(SaveError::Io(e)) => {
-                buf.after = None;
-                if self.round.as_ref().is_some_and(|r| r.plan.covers(tab)) {
-                    self.call_off();
-                }
                 let name = plain(&path.to_string_lossy());
-                self.ask(tab, Ask::Error(format!("存檔失敗：{name}\n您的內容仍在編輯器中。\n\n{e}")));
+                self.give_up_saving(tab, format!("存檔失敗：{name}\n您的內容仍在編輯器中。\n\n{e}"));
             }
         }
     }

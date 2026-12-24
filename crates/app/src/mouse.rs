@@ -67,7 +67,11 @@ pub fn tip_due(h: HWND) {
 
 /// True if the press was on the row of tabs.
 pub fn down(h: HWND, l: LPARAM, double: bool) -> bool {
-    let Some(on) = hit(point(l)) else { return false };
+    let Some(on) = hit(point(l)) else {
+        // Pressed somewhere else: nothing on the tabs is held any more.
+        lost();
+        return false;
+    };
     hide_tip(h);
     finish_composition(h);
     unsafe {
@@ -75,7 +79,7 @@ pub fn down(h: HWND, l: LPARAM, double: bool) -> bool {
         SetCapture(h);
     }
     act(h, |a| {
-        a.strip.pressed = Some(on);
+        a.strip.pressed.down(Some(on));
         a.strip.hover = Some(on);
         match on {
             Hit::Tab(t) => a.activate(t),
@@ -85,12 +89,23 @@ pub fn down(h: HWND, l: LPARAM, double: bool) -> bool {
     });
     true
 }
-pub fn up(h: HWND, l: LPARAM) {
+/// Takes what the button was let go on. To be called before the capture is released, as
+/// releasing it counts as losing the hold.
+pub fn let_go(l: LPARAM) -> Option<Hit> {
     let on = hit(point(l));
-    let Some(pressed) = with(|a| a.strip.pressed.take()).flatten() else { return };
+    with(|a| a.strip.pressed.up(on)).flatten()
+}
+/// The pointer was taken away while a button was held.
+pub fn lost() {
+    with(|a| {
+        a.strip.pressed.lost();
+        a.strip.middle.lost();
+    });
+}
+pub fn up(h: HWND, l: LPARAM, done: Option<Hit>) {
+    let Some(done) = done else { return };
     act(h, |a| {
-        // Only if let go where it was pressed.
-        if let (Hit::Close(t), true) = (pressed, on == Some(pressed)) {
+        if let Hit::Close(t) = done {
             a.close_tab(t);
         }
     });
@@ -103,7 +118,7 @@ fn rest(h: HWND, p: (i32, i32)) {
 }
 pub fn middle_down(h: HWND, l: LPARAM) {
     let on = hit(point(l)).and_then(Hit::tab);
-    with(|a| a.strip.middle = on);
+    with(|a| a.strip.middle.down(on));
     if on.is_some() {
         hide_tip(h);
         finish_composition(h);
@@ -112,7 +127,7 @@ pub fn middle_down(h: HWND, l: LPARAM) {
 pub fn middle_up(h: HWND, l: LPARAM) {
     let on = hit(point(l)).and_then(Hit::tab);
     act(h, |a| {
-        if let Some(t) = a.strip.middle.take().filter(|&t| Some(t) == on) {
+        if let Some(t) = a.strip.middle.up(on) {
             a.close_tab(t);
         }
     });

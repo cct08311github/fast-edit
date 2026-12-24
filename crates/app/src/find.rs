@@ -1,5 +1,6 @@
 //! Searching the text of the current tab.
 use crate::app::{deliver, App};
+use crate::background;
 use crate::edit::Cmd;
 use crate::files;
 use crate::tab::{Tab, Version};
@@ -31,7 +32,7 @@ impl App {
         let (a, b) = view.selection();
         let (snap, cancel, tab) = (buf.doc.snapshot().clone(), view.find_cancel.clone(), *tab);
         let of = Version::Revision(buf.token, buf.doc.revision());
-        std::thread::spawn(move || {
+        let started = background::spawn(move || {
             let hit = if back {
                 q.prev(&snap, a, &cancel).and_then(|h| match h {
                     None => q.prev(&snap, snap.len(), &cancel),
@@ -69,6 +70,9 @@ impl App {
                 });
             }
         });
+        if started.is_err() {
+            view.find_note = "系統資源不足，無法開始搜尋".into();
+        }
     }
 
     fn found(&mut self, i: usize, hit: Option<u64>, n: u64, failed: bool) {

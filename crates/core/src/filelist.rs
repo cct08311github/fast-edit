@@ -10,3 +10,16 @@ pub fn chosen(buf: &[u16]) -> Vec<(&[u16], Option<&[u16]>)> {
         None => vec![],
     }
 }
+
+/// Whether two full Windows paths are spelled for the same place. Only the text is
+/// compared; another route to the same file is found by its identity instead.
+pub fn same_path(a: &str, b: &str) -> bool {
+    let plain = |p: &str| {
+        let p = p.replace('/', "\\").to_lowercase();
+        match p.strip_prefix(r"\\?\unc\") {
+            Some(share) => format!(r"\\{share}"),
+            None => p.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(p),
+        }
+    };
+    plain(a) == plain(b)
+}

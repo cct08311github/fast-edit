@@ -28,9 +28,39 @@ fn tabs_fill_rows_without_overlapping() {
 fn the_shown_tab_is_scrolled_into_view() {
     assert_eq!(MAX_ROWS, 5);
     // All rows fit: never scrolled.
-    assert_eq!((reveal(0, 4, 5), clamp_scroll(3, 4)), (0, 0));
-    assert_eq!((reveal(0, 7, 20), reveal(10, 2, 20), reveal(5, 7, 20)), (3, 2, 5));
-    assert_eq!((reveal(0, 19, 20), clamp_scroll(99, 20)), (15, 15));
+    let five = MAX_ROWS;
+    assert_eq!((reveal(0, 4, 5, five), clamp_scroll(3, 4, five)), (0, 0));
+    assert_eq!((reveal(0, 7, 20, five), reveal(10, 2, 20, five), reveal(5, 7, 20, five)), (3, 2, 5));
+    assert_eq!((reveal(0, 19, 20, five), clamp_scroll(99, 20, five)), (15, 15));
+    // A short window shows fewer, and the same rules hold.
+    assert_eq!((reveal(0, 7, 20, 1), reveal(9, 2, 20, 2), clamp_scroll(99, 20, 1)), (7, 2, 19));
+}
+
+#[test]
+fn a_short_window_keeps_most_of_itself_for_text() {
+    assert_eq!(rows_for(-50.0, 28.0), 1);
+    assert_eq!(rows_for(0.0, 28.0), 1);
+    assert_eq!(rows_for(139.0, 28.0), 1);
+    assert_eq!(rows_for(140.0, 28.0), 2);
+    assert_eq!(rows_for(5000.0, 28.0), MAX_ROWS);
+    for height in (70..2000).map(|h| h as f32) {
+        assert!(rows_for(height, 28.0) as f32 * 28.0 <= height * 0.4 + 0.01 || rows_for(height, 28.0) == 1);
+    }
+}
+
+#[test]
+fn a_press_that_was_lost_does_nothing() {
+    let mut p = Press::default();
+    p.down(Some(1));
+    assert_eq!((p.held(), p.up(Some(1)), p.up(Some(1))), (Some(1), Some(1), None));
+    p.down(Some(1));
+    assert_eq!(p.up(Some(2)), None);
+    p.down(Some(1));
+    p.lost();
+    assert_eq!(p.up(Some(1)), None);
+    p.down(Some(1));
+    p.down(None);
+    assert_eq!(p.up(Some(1)), None);
 }
 
 /// Wide for Chinese and full-width forms, narrow for the rest, nothing for accents.

@@ -16,6 +16,10 @@ impl App {
     /// Returns the caret rectangle in pixels, for the input method window.
     pub fn paint(&mut self) -> Option<(i32, i32, i32)> {
         mark("開始");
+        #[cfg(feature = "bench")]
+        {
+            self.stats.paints += 1;
+        }
         self.pump();
         mark("指令");
         // Before the view, whose place depends on how many rows the tabs take.

@@ -1,5 +1,6 @@
 //! Commands on the text: moving, selecting, editing and copying, in one view.
 use crate::app::{deliver, Ask, Modal};
+use crate::background;
 use crate::tab::{State, Version};
 use crate::text::class;
 use crate::view::{Pane, UI};
@@ -243,7 +244,7 @@ impl Pane<'_> {
                     self.copied(&t, a, b, *cut);
                 } else {
                     let (cut, id, token, tab) = (*cut, self.buf.doc.revision(), self.buf.token, self.tab);
-                    std::thread::spawn(move || {
+                    let started = background::spawn(move || {
                         let mut v = vec![];
                         let t = snap.read_into(a, b, &mut v).is_ok().then(|| put(v));
                         deliver(tab, Version::Any, move |app, i| {
@@ -255,6 +256,9 @@ impl Pane<'_> {
                             }
                         });
                     });
+                    if let Err(e) = started {
+                        self.buf.message = format!("{e}沒有複製");
+                    }
                 }
             }
         }

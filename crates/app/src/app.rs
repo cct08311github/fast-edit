@@ -5,11 +5,13 @@ use crate::card;
 use crate::closing::Round;
 use crate::edit::Cmd;
 use crate::gfx::Gfx;
-use crate::tabs::Strip;
+use crate::tabs::{self, Strip};
+use crate::view::STATUS_H;
 use crate::tab::{After, Tab, Version};
 use crate::view::{Pane, FIND_H};
 use crate::window::post;
 use fastedit_core::tabs::Recent;
+use fastedit_core::tabstrip;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +33,8 @@ pub enum Ask {
     SaveChanged(PathBuf),
     SaveInPlace { path: PathBuf, force: bool, why: String },
     SaveAs,
+    /// So many files at once are worth a second thought.
+    ManyFiles(Vec<PathBuf>),
 }
 
 pub fn repaint_later() -> Arc<dyn Fn() + Send + Sync> {
@@ -53,6 +57,8 @@ pub struct Stats {
     #[cfg(feature = "bench")]
     pub stall_at: String,
     pub external_at: Option<Instant>,
+    #[cfg(feature = "bench")]
+    pub paints: u64,
 }
 
 pub struct App {
@@ -160,8 +166,10 @@ impl App {
         if self.size.0 == 0 && self.hwnd != Default::default() {
             return;
         }
-        let width = self.size.0 as f32 * 96.0 / self.dpi;
-        self.strip.update(&self.tabs, self.active, width, &self.gfx);
+        let dip = |v: u32| v as f32 * 96.0 / self.dpi;
+        let find = if self.find_open.is_some() { FIND_H } else { 0.0 };
+        let most = tabstrip::rows_for(dip(self.size.1) - find - STATUS_H, tabs::ROW);
+        self.strip.update(&self.tabs, self.active, dip(self.size.0), most, &self.gfx);
         self.strip.update_tip(&self.tabs, &self.gfx);
     }
     /// The view of tab `i`, ready to work.

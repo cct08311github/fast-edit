@@ -138,3 +138,58 @@ fn without_a_thread_the_job_is_refused_and_forgotten() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(ran.load(Ordering::SeqCst), 10);
 }
+
+#[test]
+fn stuck_shares_leave_room_for_local_disks() {
+    let pool = Pool::new(2, 6, Duration::from_millis(50)).keeping_for_local(2);
+    let held = Held::new();
+    for group in [r"\\a\x", r"\\b\x", r"\\c\x", r"\\d\x"] {
+        held.add(&pool, group, 0, "share");
+        held.add(&pool, group, 0, "share");
+    }
+    // Eight are waiting, but shares get four of the six threads.
+    for _ in 0..4 {
+        assert_eq!(held.next(), "share");
+    }
+    held.none_starts();
+    held.add(&pool, "c:", 0, "local");
+    assert_eq!(held.next(), "local");
+    held.add(&pool, "d:", 0, "local too");
+    assert_eq!(held.next(), "local too");
+    for _ in 0..10 {
+        held.release.send(()).unwrap();
+    }
+    for _ in 0..4 {
+        assert_eq!(held.next(), "share");
+    }
+    until(|| pool.threads() == 0);
+}
+
+static SECOND: AtomicBool = AtomicBool::new(true);
+static STARTS: AtomicUsize = AtomicUsize::new(0);
+/// Gives one thread, then none while `SECOND` is set.
+fn one_only(f: Job) -> io::Result<()> {
+    if STARTS.fetch_add(1, Ordering::SeqCst) > 0 && SECOND.load(Ordering::SeqCst) {
+        return Err(io::Error::other("no more threads"));
+    }
+    std::thread::Builder::new().spawn(f).map(|_| ())
+}
+
+#[test]
+fn work_waiting_behind_a_stuck_thread_is_tried_again() {
+    let pool = Pool::with_spawner(1, 4, Duration::from_millis(50), one_only);
+    let held = Held::new();
+    held.add(&pool, r"\\stuck\x", 0, "stuck");
+    assert_eq!(held.next(), "stuck");
+    held.add(&pool, "c:", 0, "local");
+    held.none_starts();
+    pool.kick();
+    held.none_starts();
+    SECOND.store(false, Ordering::SeqCst);
+    pool.kick();
+    assert_eq!(held.next(), "local");
+    for _ in 0..2 {
+        held.release.send(()).unwrap();
+    }
+    until(|| pool.threads() == 0);
+}

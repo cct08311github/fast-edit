@@ -43,6 +43,11 @@ pub fn group(path: &str) -> String {
     p.split('\\').next().unwrap_or_default().to_string()
 }
 
+/// Whether a group is a network share by its name.
+pub fn is_share(group: &str) -> bool {
+    group.starts_with(r"\\")
+}
+
 /// The wait after another failed attempt to reach a group.
 pub fn longer(wait: Duration) -> Duration {
     (wait.max(FRONT) * 2).min(LONGEST)

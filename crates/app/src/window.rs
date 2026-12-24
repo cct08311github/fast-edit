@@ -520,6 +520,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_TIMER if w.0 == CARD_TIMER => card(h),
         WM_TIMER if w.0 == TIP_TIMER => mouse::tip_due(h),
         WM_TIMER => {
+            background::kick();
             jobs();
             with(|a| {
                 a.blink = !a.blink || !a.focused;

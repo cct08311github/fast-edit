@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 const LINGER: Duration = Duration::from_secs(2);
+/// Of each pool's 32 threads, those network shares never take.
+const LOCAL: usize = 8;
 
 #[cfg(test)]
 thread_local! {
@@ -38,13 +40,13 @@ fn start(f: Job) -> io::Result<()> {
 /// Reading the start of a file, which is what shows it.
 fn openers() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::with_spawner(2, 32, LINGER, start))
+    POOL.get_or_init(|| Pool::with_spawner(2, 32, LINGER, start).keeping_for_local(LOCAL))
 }
 /// Reading a whole file. Small ones, which cannot be edited until this is done, have a
 /// line of their own and never wait behind gigabytes.
 fn scanners() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::with_spawner(1, 32, LINGER, start))
+    POOL.get_or_init(|| Pool::with_spawner(1, 32, LINGER, start).keeping_for_local(LOCAL))
 }
 
 pub fn open_job(path: &Path, tab: u64, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -57,6 +59,12 @@ pub fn scan_job(path: &Path, tab: u64, large: bool, f: impl FnOnce() + Send + 's
         group.push_str("|large");
     }
     allowed().and_then(|_| scanners().submit(&group, tab, f)).map_err(explain)
+}
+/// Tries again for work no thread could be started for.
+pub fn kick() {
+    openers().kick();
+    scanners().kick();
+    fastedit_core::source::kick_readers();
 }
 /// The tab on screen does not wait behind the others.
 pub fn first(tab: u64) {

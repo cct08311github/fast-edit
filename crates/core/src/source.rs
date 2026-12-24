@@ -25,15 +25,22 @@ const YIELD_LIMIT: Duration = Duration::from_secs(1);
 /// this many in all, however many files are open.
 const READERS_EACH: usize = 4;
 const READERS: usize = 32;
+/// Of those, threads that network shares never take.
+const LOCAL_READERS: usize = 8;
 const LINGER: Duration = Duration::from_secs(2);
 
 fn readers() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new(READERS_EACH, READERS, LINGER))
+    POOL.get_or_init(|| Pool::new(READERS_EACH, READERS, LINGER).keeping_for_local(LOCAL_READERS))
 }
 /// How many such threads there are now.
 pub fn reader_threads() -> usize {
     readers().threads()
+}
+
+/// Tries again for pages no thread could be started for.
+pub fn kick_readers() {
+    readers().kick();
 }
 
 /// Whether a read may wait for the disk. The UI thread always uses `Cached`.

@@ -163,9 +163,12 @@ fn run(group: String) {
 mod tests {
     use super::*;
 
-    /// No other test uses this tab or this drive.
+    /// No other test uses this tab or this group.
     const TAB: u64 = u64::MAX - 1;
-    const GROUP: &str = "q:";
+    /// A volume name that no machine has: not a drive or a share, so it is refused
+    /// without any disk being asked.
+    const PATH: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt";
+    const GROUP: &str = "volume{00000000-0000-0000-0000-000000000000}";
 
     fn until(f: impl Fn(&mut Watched) -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
@@ -180,7 +183,8 @@ mod tests {
 
     #[test]
     fn a_new_watch_starts_over_and_a_group_thread_comes_back() {
-        let path = PathBuf::from(r"q:\fastedit-not-there\a.txt");
+        assert_eq!(watchplan::group(PATH), GROUP);
+        let path = PathBuf::from(PATH);
         let was = Stamp { len: 0, modified: 0, id: (0, 0), encrypted: false };
         let start = || {
             assert!(watch(TAB, 1, path.clone(), was));

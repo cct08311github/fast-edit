@@ -1,0 +1,157 @@
+use fastedit_core::filelist;
+use fastedit_core::tabs::*;
+use fastedit_core::watchplan::{group, longer, unreachable, FRONT, LONGEST};
+
+const TABS: [u64; 5] = [1, 2, 3, 4, 5];
+
+#[test]
+fn close_commands_name_the_right_tabs() {
+    let clean = |t| t % 2 == 0;
+    for (which, want) in [
+        (Which::One, vec![3]),
+        (Which::All, vec![1, 2, 3, 4, 5]),
+        (Which::Others, vec![1, 2, 4, 5]),
+        (Which::Left, vec![1, 2]),
+        (Which::Right, vec![4, 5]),
+        (Which::Unchanged, vec![2, 4]),
+    ] {
+        assert_eq!(chosen(which, &TABS, 2, clean), want, "{which:?}");
+    }
+    assert!(chosen(Which::Left, &TABS, 0, clean).is_empty() && chosen(Which::Right, &TABS, 4, clean).is_empty());
+}
+
+#[test]
+fn after_closing_the_one_to_the_right_is_shown_else_to_the_left() {
+    assert_eq!(survivor(&TABS, 3, &[1]), Some(3));
+    assert_eq!(survivor(&TABS, 3, &[3]), Some(4));
+    assert_eq!(survivor(&TABS, 3, &[3, 4]), Some(5));
+    assert_eq!(survivor(&TABS, 3, &[3, 4, 5]), Some(2));
+    assert_eq!(survivor(&TABS, 5, &[5, 4]), Some(3));
+    assert_eq!(survivor(&TABS, 3, &TABS), None);
+}
+
+#[test]
+fn stepping_goes_round_and_moving_stops_at_the_ends() {
+    assert_eq!((neighbour(4, 5, false), neighbour(0, 5, true), neighbour(0, 1, true)), (0, 4, 0));
+    assert_eq!([Shift::First, Shift::Last, Shift::Next, Shift::Prev].map(|s| moved(2, 5, s)), [0, 4, 3, 1]);
+    assert_eq!((moved(4, 5, Shift::Next), moved(0, 5, Shift::Prev), moved(0, 1, Shift::Last)), (4, 0, 0));
+}
+
+fn used(tabs: &[u64]) -> Recent {
+    let mut r = Recent::default();
+    for &t in tabs {
+        r.used(t);
+    }
+    r
+}
+
+#[test]
+fn ctrl_tab_goes_through_a_fixed_order_until_ctrl_is_let_go() {
+    // Latest first: 3, 2, 1.
+    let mut r = used(&[1, 2, 3]);
+    assert_eq!([r.step(false), r.step(false), r.step(false)], [Some(2), Some(1), Some(3)]);
+    assert_eq!([r.step(false), r.step(true), r.step(true)], [Some(2), Some(3), Some(1)]);
+    r.release();
+    // Now 1, 3, 2: one tap goes back to where it came from, and the next returns.
+    assert_eq!(r.step(false), Some(3));
+    r.release();
+    assert_eq!(r.step(false), Some(1));
+    r.release();
+    assert_eq!(r.step(true), Some(2));
+    // Going elsewhere while Ctrl is down ends the round first.
+    r.used(3);
+    assert_eq!(r.step(false), Some(2));
+}
+
+#[test]
+fn a_tab_removed_while_switching_is_not_offered() {
+    let mut r = used(&[1, 2, 3, 4]);
+    assert_eq!(r.step(false), Some(3));
+    r.remove(4);
+    assert_eq!(r.step(false), Some(2));
+    r.remove(2);
+    r.remove(1);
+    assert_eq!(r.step(false), Some(3));
+    r.remove(3);
+    assert_eq!(r.step(false), None);
+    r.release();
+    r.add(7);
+    r.add(7);
+    assert_eq!(r.step(false), Some(7));
+    assert_eq!(used(&[1, 2]).previous(2), Some(1));
+}
+
+fn facts(dirty: bool, saving: bool) -> Facts {
+    Facts { dirty, saving, content: (0, 1) }
+}
+
+#[test]
+fn closing_settles_every_tab_before_anything_is_closed() {
+    let mut c = Closing::of(vec![2, 3, 4]);
+    let mut tabs = vec![(1, facts(true, false)), (2, facts(false, false)), (3, facts(true, false)), (4, facts(false, true))];
+    assert_eq!(c.step(tabs.clone()), Step::Ask(3));
+    assert!(c.asks(3, tabs[2].1) && !c.asks(1, tabs[0].1) && !c.asks(2, tabs[1].1) && !c.asks(4, tabs[3].1));
+    c.drop_changes(3, (0, 1));
+    assert!(!c.asks(3, tabs[2].1));
+    assert_eq!(c.step(tabs.clone()), Step::Wait(4));
+    tabs[3].1 = facts(false, false);
+    assert_eq!(c.step(tabs.clone()), Step::Done);
+    // Changed after the answer: that content was never agreed to be dropped.
+    tabs[2].1.content = (0, 2);
+    assert_eq!(c.step(tabs), Step::Ask(3));
+}
+
+#[test]
+fn leaving_the_program_covers_every_tab_also_new_ones() {
+    let mut c = Closing::quit();
+    assert!(c.is_quit() && c.covers(99));
+    c.drop_changes(1, (0, 1));
+    assert_eq!(c.step([(1, facts(true, false)), (2, facts(false, false))]), Step::Done);
+    assert_eq!(c.step([(1, facts(true, false)), (9, facts(true, false))]), Step::Ask(9));
+    // A save in an earlier tab is waited for before later ones are asked about.
+    assert_eq!(c.step([(3, facts(true, true)), (9, facts(true, false))]), Step::Wait(3));
+}
+
+#[test]
+fn files_are_grouped_by_drive_or_share() {
+    for (path, want) in [
+        (r"C:\a\b.txt", "c:"),
+        (r"c:\other.txt", "c:"),
+        (r"\\?\C:\a\b.txt", "c:"),
+        (r"\\server\share\x\y.log", r"\\server\share"),
+        (r"\\SERVER\Share\z.log", r"\\server\share"),
+        (r"\\?\UNC\server\share\x.log", r"\\server\share"),
+        (r"\\?\unc\Server\Share\x.log", r"\\server\share"),
+        ("//server/share/x", r"\\server\share"),
+        (r"\\server\other\x", r"\\server\other"),
+        (r"D:\", "d:"),
+    ] {
+        assert_eq!(group(path), want, "{path}");
+    }
+}
+
+#[test]
+fn waiting_for_a_server_grows_up_to_half_a_minute() {
+    let mut wait = FRONT;
+    let mut seen = vec![];
+    for _ in 0..7 {
+        wait = longer(wait);
+        seen.push(wait.as_secs());
+    }
+    assert_eq!(seen, [2, 4, 8, 16, 30, 30, 30]);
+    assert_eq!(wait, LONGEST);
+    assert!(unreachable(53) && unreachable(121) && !unreachable(2) && !unreachable(3) && !unreachable(5));
+}
+
+#[test]
+fn chosen_files_are_read_from_the_dialog_buffer() {
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let read = |s: &str| {
+        let b = wide(s);
+        filelist::chosen(&b).iter().map(|(d, n)| (String::from_utf16_lossy(d), n.map(String::from_utf16_lossy))).collect::<Vec<_>>()
+    };
+    assert_eq!(read("X:\\dir\\a.txt\0\0junk"), [("X:\\dir\\a.txt".to_string(), None)]);
+    let many = read("X:\\dir\0a.txt\0乙.log\0\0old\0");
+    assert_eq!(many, [("X:\\dir".into(), Some("a.txt".into())), ("X:\\dir".into(), Some("乙.log".into()))]);
+    assert!(read("\0\0").is_empty());
+}

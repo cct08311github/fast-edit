@@ -2,11 +2,13 @@
 //! asked and the way background results find their tab. Runs on the UI thread and never
 //! waits for a disk: a command that needs a missing page stays queued until it arrives.
 use crate::card;
+use crate::closing::Round;
 use crate::edit::Cmd;
 use crate::gfx::Gfx;
 use crate::tab::{After, Tab, Version};
 use crate::view::{Pane, FIND_H};
 use crate::window::post;
+use fastedit_core::tabs::Recent;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,6 +63,12 @@ pub struct App {
     pub tabs: Vec<Tab>,
     /// The tab on screen, which commands act on.
     pub active: usize,
+    /// For Ctrl+Tab.
+    pub recent: Recent,
+    /// Tabs being closed, or the program being left.
+    pub round: Option<Round>,
+    /// The tab in which text is being selected with the mouse.
+    pub selecting: Option<u64>,
     pub blink: bool,
     pub focused: bool,
     /// Where content that could not be saved was kept. Shown whenever there is no
@@ -77,6 +85,9 @@ pub struct App {
 impl App {
     pub fn new(hwnd: HWND, dpi: f32) -> windows::core::Result<App> {
         let tab = Tab::new();
+        let mut recent = Recent::default();
+        recent.used(tab.id);
+        crate::watch::focus(tab.id);
         Ok(App {
             hwnd,
             gfx: Gfx::new(hwnd, 15.0)?,
@@ -84,6 +95,9 @@ impl App {
             size: (1, 1),
             tabs: vec![tab],
             active: 0,
+            recent,
+            round: None,
+            selecting: None,
             blink: true,
             focused: true,
             kept: None,
@@ -98,6 +112,20 @@ impl App {
 
     // ---- Tabs ----------------------------------------------------------------------
 
+    /// The smallest number no other unnamed tab has.
+    pub fn free_number(&self, but: u64) -> u32 {
+        let taken: std::collections::HashSet<u32> = self.tabs.iter().filter(|t| t.id != but && t.file().is_none()).map(|t| t.buf.untitled).collect();
+        (1..).find(|n| !taken.contains(n)).unwrap_or(1)
+    }
+    /// An empty tab at the end of the row, not yet shown.
+    pub fn add_tab(&mut self) -> u64 {
+        let mut tab = Tab::new();
+        tab.buf.untitled = self.free_number(tab.id);
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.recent.add(id);
+        id
+    }
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
@@ -167,8 +195,13 @@ impl App {
     pub fn zoom(&mut self, d: f32) {
         let size = (self.gfx.font_size + d).clamp(8.0, 40.0);
         if self.gfx.set_font_size(size).is_ok() {
-            for t in &mut self.tabs {
-                t.view.clear_texts();
+            for (i, t) in self.tabs.iter_mut().enumerate() {
+                // Tabs behind keep their place instead of jumping to the caret.
+                if i == self.active {
+                    t.view.clear_texts();
+                } else {
+                    t.view.forget_texts();
+                }
             }
         }
     }

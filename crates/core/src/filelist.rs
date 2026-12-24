@@ -1,0 +1,12 @@
+//! What the file dialog returns when several files may be chosen.
+
+/// NUL-separated text ended by an empty entry: either one full path, or a folder
+/// followed by the names in it. Returns (folder, name) pairs; a lone path has no name.
+pub fn chosen(buf: &[u16]) -> Vec<(&[u16], Option<&[u16]>)> {
+    let parts: Vec<&[u16]> = buf.split(|&c| c == 0).take_while(|p| !p.is_empty()).collect();
+    match parts.split_first() {
+        Some((only, [])) => vec![(*only, None)],
+        Some((folder, names)) => names.iter().map(|n| (*folder, Some(*n))).collect(),
+        None => vec![],
+    }
+}

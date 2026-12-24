@@ -8,6 +8,8 @@ mod boot;
 #[cfg(windows)]
 mod card;
 #[cfg(windows)]
+mod closing;
+#[cfg(windows)]
 mod commands;
 #[cfg(windows)]
 mod draw;
@@ -22,11 +24,17 @@ mod gfx;
 #[cfg(all(windows, feature = "bench"))]
 mod modules;
 #[cfg(windows)]
+mod opening;
+#[cfg(windows)]
+mod switching;
+#[cfg(windows)]
 mod tab;
 #[cfg(windows)]
 mod text;
 #[cfg(windows)]
 mod view;
+#[cfg(windows)]
+mod watch;
 #[cfg(windows)]
 mod window;
 

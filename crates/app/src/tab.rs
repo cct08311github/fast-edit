@@ -3,11 +3,11 @@
 //! version it was started for.
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::edit::Cmd;
-use crate::files::{self, Opened, SaveError, Scan, Stamp};
+use crate::files::{self, SaveError, Stamp};
 use crate::text::plain;
-use crate::view::{View, UI};
-use crate::window::watch;
-use fastedit_core::{Document, Enc, Snapshot, Source, SMALL_FILE};
+use crate::view::View;
+use crate::watch;
+use fastedit_core::{Document, Enc, Snapshot, Source};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub enum After {
-    Quit,
-    New,
+    /// Go on with the round of closing tabs.
+    Close,
     Open(PathBuf),
 }
 
@@ -42,7 +42,11 @@ pub struct Buffer {
     pub token: u64,
     /// The latest request to open a file; the current one stays usable until it succeeds.
     pub opening: u64,
-    cancel: Arc<AtomicBool>,
+    /// The file that request is for, until it has been answered.
+    pub wanted: Option<PathBuf>,
+    /// The number an unnamed document is called by.
+    pub untitled: u32,
+    pub cancel: Arc<AtomicBool>,
     pub progress: Arc<AtomicU64>,
     /// Where the text starts, after a byte order mark.
     pub start: u64,
@@ -67,6 +71,18 @@ pub enum Version {
     Content(u64),
     /// A document exactly as it was: `token` and revision.
     Revision(u64, u64),
+}
+
+impl Buffer {
+    /// An empty, unnamed document that nothing is under way for: a file may take its place.
+    pub fn is_blank(&self) -> bool {
+        self.path.is_none() && self.wanted.is_none() && !self.doc.dirty() && !self.saving && self.doc.snapshot().len() == 0 && self.state == State::Ready
+    }
+    /// Stops what runs for it, and hands over what takes time to free.
+    pub fn close(self) -> (Document, Arc<Source>) {
+        self.cancel.store(true, Ordering::Relaxed);
+        (self.doc, self.source)
+    }
 }
 
 pub struct Tab {
@@ -94,6 +110,8 @@ impl Tab {
             state: State::Ready,
             token: 0,
             opening: 0,
+            wanted: None,
+            untitled: 1,
             cancel: Default::default(),
             progress: Default::default(),
             start: 0,
@@ -107,14 +125,22 @@ impl Tab {
         Tab { id: NEXT.fetch_add(1, Ordering::Relaxed), buf, view: View::default() }
     }
 
-    fn name(&self) -> Option<String> {
-        self.buf.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+    /// The file it has, or is waiting for.
+    pub fn file(&self) -> Option<&PathBuf> {
+        self.buf.path.as_ref().or(self.buf.wanted.as_ref())
+    }
+    /// The short name, as shown on the tab and the window.
+    pub fn name(&self) -> String {
+        match self.file().and_then(|p| p.file_name()) {
+            Some(n) => plain(&n.to_string_lossy()),
+            None => format!("未命名 {}", self.buf.untitled),
+        }
     }
     pub fn title(&self) -> String {
-        format!("{}{} - FastEdit", if self.buf.doc.dirty() { "*" } else { "" }, plain(&self.name().unwrap_or("未命名".into())))
+        format!("{}{} - FastEdit", if self.buf.doc.dirty() { "*" } else { "" }, self.name())
     }
     pub fn full_name(&self) -> String {
-        self.buf.path.as_ref().map_or("未命名".into(), |p| plain(&p.to_string_lossy()))
+        self.file().map_or_else(|| self.name(), |p| plain(&p.to_string_lossy()))
     }
 
     pub fn is(&self, v: Version) -> bool {
@@ -133,8 +159,9 @@ impl Tab {
         b.cancel = Default::default();
         b.progress = Default::default();
         b.token += 1;
-        b.doc = doc;
-        b.source = source;
+        let old = (std::mem::replace(&mut b.doc, doc), std::mem::replace(&mut b.source, source));
+        // Freeing a large document takes a while, which the screen must not notice.
+        std::thread::spawn(move || drop(old));
         b.start = 0;
         b.external = None;
         b.message.clear();
@@ -159,96 +186,17 @@ impl Tab {
 }
 
 impl App {
+    /// Empties the tab. Only for one with nothing to lose.
+    #[cfg(any(test, feature = "bench"))]
     pub fn new_file(&mut self, tab: u64) {
         let Some(i) = self.at(tab) else { return };
+        let number = self.free_number(tab);
         let t = &mut self.tabs[i];
         let (doc, source) = empty();
         t.reset(doc, source);
         (t.buf.path, t.buf.stamp, t.buf.state, t.buf.crlf) = (None, None, State::Ready, true);
-        watch(None);
-    }
-
-    /// `keep` restores the caret, for reloading.
-    pub fn open(&mut self, tab: u64, path: PathBuf, keep: bool) {
-        let Some(i) = self.at(tab) else { return };
-        let Tab { buf, view, .. } = &mut self.tabs[i];
-        let seen = buf.doc.revision();
-        let at = if keep { (view.top, view.caret) } else { (0, 0) };
-        buf.opening += 1;
-        let of = Version::Opening(buf.opening);
-        buf.message = "正在開啟…".into();
-        std::thread::spawn(move || {
-            let r = files::open(&path, repaint_later());
-            deliver(tab, of, move |a, i| a.open_ended(i, r, path, seen, at));
-        });
-    }
-
-    fn open_ended(&mut self, i: usize, r: io::Result<Opened>, path: PathBuf, seen: u64, at: (u64, u64)) {
-        let (tab, doc) = (self.tabs[i].id, &self.tabs[i].buf.doc);
-        match r {
-            // Something was typed while the file was being opened: ask again.
-            Ok(_) if doc.dirty() && doc.revision() != seen => self.leave(tab, After::Open(path)),
-            Ok(o) => self.opened(i, o, at),
-            Err(e) => {
-                self.tabs[i].buf.message.clear();
-                self.ask(tab, Ask::Error(format!("無法開啟 {}\n\n{e}", plain(&path.to_string_lossy()))));
-            }
-        }
-    }
-
-    fn opened(&mut self, i: usize, o: Opened, at: (u64, u64)) {
-        let t = &mut self.tabs[i];
-        t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
-        let Tab { id: tab, buf, view } = t;
-        let tab = *tab;
-        buf.path = Some(o.path.clone());
-        buf.stamp = Some(o.stamp);
-        buf.state = State::Loading;
-        let snap = buf.doc.snapshot();
-        let head = snap.read(0, snap.len().min(65536), UI).unwrap_or_default();
-        buf.start = o.enc.bom(&head) as u64;
-        let u = o.enc.unit();
-        buf.crlf = match o.enc.after_nth_newline(&head, 1) {
-            Some(i) if i >= 2 * u => o.enc.decode(&head[i - 2 * u..i]).text.first() == Some(&13),
-            Some(_) => false,
-            None => true,
-        };
-        (view.caret, view.anchor) = (buf.start, buf.start);
-        if at != (0, 0) {
-            // Offsets may have moved; row_start snaps them to something valid.
-            view.queue.push_back(Cmd::ScrollTo(at.0 as f64 / buf.doc.snapshot().len().max(1) as f64));
-        }
-        let of = Version::Content(buf.token);
-        watch(Some((tab, buf.token, o.path.clone(), o.stamp)));
-        let (cancel, progress) = (buf.cancel.clone(), buf.progress.clone());
-        std::thread::spawn(move || {
-            let r = files::scan(&o, &cancel, &|n| {
-                progress.fetch_max(n, Ordering::Relaxed);
-            });
-            deliver(tab, of, move |a, i| a.scanned(i, r));
-        });
-    }
-
-    fn scanned(&mut self, i: usize, r: Scan) {
-        match r {
-            Scan::Done { enc, stray } => {
-                if enc != self.tabs[i].buf.doc.snapshot().enc {
-                    self.tabs[i].set_encoding(enc);
-                    self.tabs[i].buf.message = format!("內容不是 UTF-8，已改用 {}", enc.name());
-                } else if stray {
-                    self.tabs[i].buf.message = "檔案中有無法辨識的位元組，存檔時會原樣保留".into();
-                }
-                let buf = &mut self.tabs[i].buf;
-                buf.doc.index_ready();
-                let small = buf.source.len() <= SMALL_FILE;
-                buf.state = if small { State::Ready } else { State::ReadOnly };
-            }
-            Scan::Failed => {
-                let buf = &mut self.tabs[i].buf;
-                buf.state = State::ReadOnly;
-                buf.message = "檔案讀取不完整，目前只能檢視；按 F5 重新載入".into();
-            }
-        }
+        (t.buf.wanted, t.buf.untitled) = (None, number);
+        watch::unwatch(tab);
     }
 
     pub fn make_copy(&mut self, tab: u64) {
@@ -292,7 +240,8 @@ impl App {
             Err(e) => {
                 let tab = *tab;
                 buf.state = State::ReadOnly;
-                self.ask(tab, Ask::Error(format!("無法建立本機副本\n\n{e}")));
+                let name = self.tabs[i].full_name();
+                self.ask(tab, Ask::Error(format!("無法建立本機副本：{name}\n\n{e}")));
             }
         }
     }
@@ -303,6 +252,10 @@ impl App {
         let Some(i) = self.at(tab) else { return };
         let buf = &mut self.tabs[i].buf;
         if buf.saving {
+            return;
+        }
+        // Nothing to write while the file is still on its way.
+        if to.is_none() && buf.wanted.is_some() && buf.path.is_none() && !buf.doc.dirty() {
             return;
         }
         let Some(path) = to.clone().or(buf.path.clone()) else {
@@ -330,15 +283,16 @@ impl App {
         });
     }
     /// `id` and `token` tell which content was written.
-    fn save_ended(&mut self, i: usize, r: Result<Stamp, SaveError>, path: PathBuf, force: bool, id: u64, token: u64) {
+    pub(crate) fn save_ended(&mut self, i: usize, r: Result<Stamp, SaveError>, path: PathBuf, force: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
         buf.saving = false;
         buf.message.clear();
         if buf.abandon {
-            return self.finish(tab);
+            self.finish(tab);
+            return self.advance();
         }
         if buf.token != token {
-            return;
+            return self.advance();
         }
         match r {
             Ok(stamp) => {
@@ -347,17 +301,23 @@ impl App {
                 buf.stamp = Some(stamp);
                 buf.external = None;
                 buf.message = "已存檔".into();
-                watch(Some((tab, buf.token, path, stamp)));
-                // Typing during the save leaves changes that are not on disk.
-                if let Some(next) = buf.after.take() {
+                watch::watch(tab, buf.token, path, stamp);
+                // Typing during the save leaves changes that are not on disk, which
+                // whatever waits for the save asks about again.
+                if let Some(next @ After::Open(_)) = buf.after.take() {
                     self.leave(tab, next);
                 }
+                self.advance();
             }
             Err(SaveError::Changed) => self.ask(tab, Ask::SaveChanged(path)),
             Err(SaveError::NoTemp(e)) => self.ask(tab, Ask::SaveInPlace { path, force, why: e.to_string() }),
             Err(SaveError::Io(e)) => {
                 buf.after = None;
-                self.ask(tab, Ask::Error(format!("存檔失敗，您的內容仍在編輯器中\n\n{e}")));
+                if self.round.as_ref().is_some_and(|r| r.plan.covers(tab)) {
+                    self.call_off();
+                }
+                let name = plain(&path.to_string_lossy());
+                self.ask(tab, Ask::Error(format!("存檔失敗：{name}\n您的內容仍在編輯器中。\n\n{e}")));
             }
         }
     }
@@ -380,6 +340,13 @@ impl App {
     }
     pub fn discard_then(&mut self, tab: u64, after: After) {
         let Some(i) = self.at(tab) else { return };
+        if matches!(after, After::Close) {
+            let content = self.tabs[i].facts().content;
+            if let Some(round) = &mut self.round {
+                round.plan.drop_changes(tab, content);
+            }
+            return self.advance();
+        }
         let buf = &mut self.tabs[i].buf;
         buf.after = Some(after);
         buf.abandon = true;
@@ -389,6 +356,7 @@ impl App {
     pub fn stay(&mut self, tab: u64) {
         let Some(i) = self.at(tab) else { return };
         self.tabs[i].buf.after = None;
+        self.call_off();
     }
     pub fn finish(&mut self, tab: u64) {
         let Some(i) = self.at(tab) else { return };
@@ -399,8 +367,7 @@ impl App {
         }
         buf.abandon = false;
         match buf.after.take() {
-            Some(After::Quit) => self.quit = true,
-            Some(After::New) => self.new_file(tab),
+            Some(After::Close) => self.advance(),
             Some(After::Open(p)) => {
                 let keep = buf.path.as_ref() == Some(&p);
                 self.open(tab, p, keep)

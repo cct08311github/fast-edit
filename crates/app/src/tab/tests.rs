@@ -2,14 +2,17 @@
 //! no longer the one on screen.
 use super::*;
 use crate::app::Modal;
+use crate::files::Opened;
+use crate::opening::Load;
+use crate::view::UI;
 use fastedit_core::EditKind;
 use windows::Win32::Foundation::HWND;
 
 /// Two tabs with something typed into each; the second is on screen.
 fn two() -> (App, u64, u64) {
     let mut a = App::new(HWND::default(), 96.0).unwrap();
-    a.tabs.push(Tab::new());
-    a.active = 1;
+    let second = a.add_tab();
+    a.activate(second);
     for (i, text) in [b"first", b"other"].iter().enumerate() {
         a.tabs[i].buf.doc.edit(0, 0, *text, 0, EditKind::Single);
     }
@@ -52,8 +55,9 @@ fn nothing_reaches_a_tab_that_is_gone() {
     a.active = 0;
     assert!(!ran(&mut a, first, Version::Any));
     // Answers to dialogs that were open for it.
-    a.save_then(first, After::New);
-    a.discard_then(first, After::Quit);
+    a.save_then(first, After::Close);
+    a.discard_then(first, After::Close);
+    a.close_tab(first);
     a.stay(first);
     a.save(first, Some("x.txt".into()), true, false);
     a.make_copy(first);
@@ -98,7 +102,7 @@ fn typing_while_opening_asks_in_that_tab() {
     let source = Source::from_bytes(b"from disk".to_vec(), Enc::Utf8);
     let o = Opened { path: path.clone(), stamp: STAMP, source, enc: Enc::Utf8, guess: false };
     // Revision 0 is what was there when the file was asked for.
-    a.open_ended(0, Ok(o), path, 0, (0, 0));
+    a.open_ended(0, Ok(o), path, 0, (0, 0), Load::Here);
     let m = asked(&mut a);
     assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Open(_))));
     assert_eq!(content(&a, first), b"first");
@@ -108,13 +112,18 @@ fn typing_while_opening_asks_in_that_tab() {
 #[test]
 fn a_dialog_answer_applies_to_the_tab_it_was_asked_for() {
     let (mut a, first, other) = two();
-    a.save_then(first, After::New);
+    a.close_tab(first);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Close)));
+    a.save_then(first, After::Close);
     let m = asked(&mut a);
     assert!(m.tab == first && matches!(m.ask, Ask::SaveAs));
     a.stay(first);
-    assert!(a.tabs[0].buf.after.is_none());
-    a.discard_then(first, After::New);
-    assert_eq!(content(&a, first), b"");
+    assert!(a.tabs[0].buf.after.is_none() && a.round.is_none());
+    a.close_tab(first);
+    asked(&mut a);
+    a.discard_then(first, After::Close);
+    assert!(a.at(first).is_none());
     untouched(&a, other);
 }
 
@@ -122,13 +131,14 @@ fn a_dialog_answer_applies_to_the_tab_it_was_asked_for() {
 fn a_tab_is_not_left_while_it_is_being_saved() {
     let (mut a, first, other) = two();
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.close_tab(first);
+    asked(&mut a);
     a.tabs[0].buf.saving = true;
     assert!(a.unsaved());
-    a.discard_then(first, After::New);
+    a.discard_then(first, After::Close);
     assert_eq!(content(&a, first), b"first");
     a.save_ended(0, Ok(STAMP), "a.txt".into(), false, id, token);
-    assert_eq!(content(&a, first), b"");
-    assert!(!a.tabs[0].buf.saving);
+    assert!(a.at(first).is_none());
     untouched(&a, other);
 }
 
@@ -136,14 +146,16 @@ fn a_tab_is_not_left_while_it_is_being_saved() {
 fn typing_during_a_save_is_still_unsaved() {
     let (mut a, first, other) = two();
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.close_tab(first);
+    asked(&mut a);
     a.tabs[0].buf.saving = true;
     a.tabs[0].buf.doc.edit(0, 0, b"more ", 0, EditKind::Single);
-    a.tabs[0].buf.after = Some(After::New);
+    a.tabs[0].buf.after = Some(After::Close);
     a.save_ended(0, Ok(STAMP), "a.txt".into(), false, id, token);
     let buf = &a.tabs[0].buf;
     assert!(buf.doc.dirty() && buf.path == Some("a.txt".into()) && !buf.saving);
     let m = asked(&mut a);
-    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::New)));
+    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Close)));
     assert_eq!(content(&a, first), b"more first");
     untouched(&a, other);
 }

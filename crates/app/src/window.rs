@@ -1,15 +1,15 @@
 //! The Win32 window: messages, menus, dialogs, input method and clipboard.
-use crate::app::{deliver, App, Ask};
+use crate::app::{App, Ask};
 use crate::commands;
 use crate::card::Card;
 use crate::edit::{editing_key, Cmd};
-use crate::files::{wide, Stamp};
-use crate::tab::{After, Version};
+use crate::files::wide;
 use crate::text::plain;
 use fastedit_core::keys::{Chord, Mods};
 use fastedit_core::EditKind;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
@@ -31,9 +31,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 type Job = Box<dyn FnOnce(&mut App) + Send>;
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static MAIN: AtomicIsize = AtomicIsize::new(0);
-/// The tab, its token, and the file as it was.
-type Watched = Option<(u64, u64, PathBuf, Stamp)>;
-static WATCHED: Mutex<Watched> = Mutex::new(None);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -81,10 +78,6 @@ pub fn post(f: impl FnOnce(&mut App) + Send + 'static) {
     JOBS.lock().unwrap().push_back(Box::new(f));
     let _ = unsafe { PostMessageW(Some(HWND(MAIN.load(Ordering::Relaxed) as _)), WM_APP, WPARAM(0), LPARAM(0)) };
 }
-pub fn watch(w: Watched) {
-    *WATCHED.lock().unwrap() = w;
-}
-
 /// `None` while the app is busy, which only happens for messages Windows sends us
 /// in the middle of our own calls.
 pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -120,18 +113,27 @@ fn modals(h: HWND) {
     BUSY.set(true);
     while let Some(m) = with(|a| a.modals.pop_front()).flatten() {
         let tab = m.tab;
-        // A tab that is gone has nothing left to ask about; an error is still worth reading.
-        let name = with(|a| a.at(tab).map(|i| a.tabs[i].full_name())).flatten();
-        if name.is_none() && !matches!(m.ask, Ask::Error(_)) {
+        if !matches!(m.ask, Ask::Error(_)) {
+            finish_composition(h);
+        }
+        // Brings the tab asked about to the screen, unless the question no longer stands.
+        if with(|a| a.present(tab, &m.ask)) != Some(true) {
             continue;
         }
+        if unsafe { IsIconic(h) }.as_bool() && !matches!(m.ask, Ask::Error(_)) {
+            let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+        }
+        // Painted now, so that the content can be seen behind the question.
+        invalidate(h);
+        let _ = unsafe { UpdateWindow(h) };
+        let name = with(|a| a.at(tab).map(|i| a.tabs[i].full_name())).flatten();
         match m.ask {
             Ask::Error(t) => {
                 message(h, &t, MB_ICONERROR);
             }
             Ask::Copy => {
-                let t = "這個檔案超過 256 MB，目前是唯讀檢視。\n\n要編輯的話，會先在這台電腦建立一份副本，原檔在您存檔前不會變動。要建立副本嗎？";
-                if message(h, t, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                let t = format!("{}\n\n這個檔案超過 256 MB，目前是唯讀檢視。\n\n要編輯的話，會先在這台電腦建立一份副本，原檔在您存檔前不會變動。要建立副本嗎？", name.unwrap_or_default());
+                if message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES {
                     with(|a| a.make_copy(tab));
                 }
             }
@@ -162,7 +164,7 @@ fn modals(h: HWND) {
                     with(|a| a.stay(tab));
                 }
             }
-            Ask::SaveAs => match pick_file(h, true) {
+            Ask::SaveAs => match save_name(h, &name.unwrap_or_default()) {
                 Some(p) => {
                     with(|a| a.save(tab, Some(p), false, false));
                 }
@@ -179,21 +181,52 @@ fn modals(h: HWND) {
     }
 }
 
-pub fn pick_file(h: HWND, save: bool) -> Option<PathBuf> {
-    let mut buf = vec![0u16; 32768];
+/// Room for a few thousand names.
+const NAMES: usize = 1 << 18;
+
+fn file_dialog(h: HWND, save: bool, flags: OPEN_FILENAME_FLAGS, title: Option<&str>) -> Option<Vec<u16>> {
+    let mut buf = vec![0u16; NAMES];
     let filter: Vec<u16> = "所有檔案\0*.*\0文字檔\0*.txt;*.log;*.sql;*.csv;*.json;*.xml\0\0".encode_utf16().collect();
+    let title = title.map(wide);
     let mut o = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: h,
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
-        Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
+        lpstrTitle: title.as_ref().map_or(PCWSTR::null(), |t| PCWSTR(t.as_ptr())),
+        Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | flags,
         ..Default::default()
     };
     let ok = unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } };
-    let n = buf.iter().position(|&c| c == 0)?;
-    ok.as_bool().then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    if !ok.as_bool() {
+        if unsafe { CommDlgExtendedError() } == FNERR_BUFFERTOOSMALL {
+            message(h, "一次選的檔案太多，請分批開啟。", MB_ICONWARNING);
+        }
+        return None;
+    }
+    Some(buf)
+}
+fn path_of(units: &[u16]) -> PathBuf {
+    let n = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    PathBuf::from(std::ffi::OsString::from_wide(&units[..n]))
+}
+
+/// One existing file.
+#[cfg(feature = "bench")]
+pub fn pick_file(h: HWND) -> Option<PathBuf> {
+    file_dialog(h, false, OFN_FILEMUSTEXIST, None).map(|b| path_of(&b))
+}
+/// Where to save the document called `name`.
+fn save_name(h: HWND, name: &str) -> Option<PathBuf> {
+    let title = format!("另存新檔：{name}");
+    file_dialog(h, true, OFN_OVERWRITEPROMPT, Some(&title)).map(|b| path_of(&b))
+}
+/// The files to open; several may be chosen.
+pub fn pick_files(h: HWND) -> Vec<PathBuf> {
+    let Some(buf) = file_dialog(h, false, OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT, None) else { return vec![] };
+    let chosen = fastedit_core::filelist::chosen(&buf).into_iter();
+    chosen.map(|(first, name)| name.map_or_else(|| path_of(first), |n| path_of(first).join(path_of(n)))).collect()
 }
 
 #[cfg(feature = "bench")]
@@ -382,8 +415,8 @@ fn composition(h: HWND, flags: u32) {
         let _ = ImmReleaseContext(h, c);
     }
 }
-/// A click elsewhere finishes what is being composed.
-fn finish_composition(h: HWND) {
+/// A click elsewhere, or a command, finishes what is being composed.
+pub fn finish_composition(h: HWND) {
     if with(|a| a.tab().view.comp.is_some()) == Some(true) {
         unsafe {
             let c = ImmGetContext(h);
@@ -488,7 +521,13 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                     let _ = DestroyCaret();
                 }
             }
-            with(|a| a.focused = on);
+            with(|a| {
+                a.focused = on;
+                if !on {
+                    // Ctrl may be let go in another window, unseen.
+                    a.recent.release();
+                }
+            });
             invalidate(h);
         }
         WM_COMMAND if l.0 == 0 => {
@@ -497,6 +536,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
         }
         WM_COMMAND => return None,
+        WM_KEYUP | WM_SYSKEYUP if VIRTUAL_KEY(w.0 as u16) == VK_CONTROL => {
+            with(|a| a.recent.release());
+            return None;
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = VIRTUAL_KEY(w.0 as u16);
             // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.
@@ -511,6 +554,11 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             with(|a| {
                 a.stats.key_at.get_or_insert_with(Instant::now);
             });
+            // Ctrl+Tab has switched tabs; it must not type one too.
+            let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+            if c == 9 && down(VK_CONTROL) && down(VK_TAB) {
+                return Some(0);
+            }
             match c {
                 8 => act(h, |a| a.push(Cmd::Backspace)),
                 13 => act(h, |a| a.push(Cmd::Insert("\n".into(), EditKind::Single))),
@@ -564,6 +612,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 SetCapture(h);
             }
             act(h, |a| {
+                a.selecting = Some(a.id());
                 if let Some((row, x)) = a.here().hit(x, y) {
                     a.push(if m == WM_LBUTTONDOWN { Cmd::Click { row, x, extend: shift() } } else { Cmd::Word { row, x } });
                 }
@@ -572,6 +621,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_MOUSEMOVE if w.0 & 1 != 0 && unsafe { GetCapture() } == h => {
             let (x, y) = point(l);
             act(h, |a| {
+                // The tab may have been switched by key while the button is held.
+                if a.selecting != Some(a.id()) {
+                    return;
+                }
                 let d = a.here().beyond(y);
                 if d != 0 {
                     a.push(Cmd::Scroll(d));
@@ -582,6 +635,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             });
         }
         WM_LBUTTONUP => {
+            with(|a| a.selecting = None);
             let _ = unsafe { ReleaseCapture() };
         }
         WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && w.0 == h.0 as usize => {
@@ -599,11 +653,21 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_DROPFILES => {
             let d = HDROP(w.0 as _);
             let mut b = vec![0u16; 32768];
-            let n = unsafe { DragQueryFileW(d, 0, Some(&mut b)) } as usize;
+            let count = unsafe { DragQueryFileW(d, u32::MAX, None) };
+            let files = (0..count)
+                .map(|i| {
+                    let n = unsafe { DragQueryFileW(d, i, Some(&mut b)) } as usize;
+                    path_of(&b[..n])
+                })
+                .collect();
             unsafe { DragFinish(d) };
-            act(h, |a| a.leave(a.id(), After::Open(PathBuf::from(String::from_utf16_lossy(&b[..n])))));
+            finish_composition(h);
+            act(h, |a| a.open_files(files));
         }
-        WM_CLOSE => act(h, |a| a.leave(a.id(), After::Quit)),
+        WM_CLOSE => {
+            finish_composition(h);
+            act(h, |a| a.quit_asked());
+        }
         WM_QUERYENDSESSION => {
             // Signing out must not throw away changes or stop in the middle of a save.
             let unsaved = with(|a| a.unsaved()) != Some(false);
@@ -690,34 +754,6 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     r
 }
 
-/// Notices when another program changes, cuts or replaces the open file.
-fn watcher() {
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-        let Some((tab, token, path, was)) = WATCHED.lock().unwrap().clone() else { continue };
-        let note = match Stamp::of_path(&path) {
-            Ok(now) if now == was => None,
-            Ok(now) if now.id != was.id => Some("檔案已被換成另一個新檔"),
-            Ok(now) if now.len > was.len => Some("檔案有新增內容"),
-            Ok(now) if now.len < was.len => Some("檔案已被截短"),
-            Ok(_) => Some("檔案已被其他程式修改"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("檔案已被移除或改名"),
-            Err(_) => Some("目前連不上這個檔案"),
-        };
-        // The file may have been saved or replaced while we were looking.
-        if WATCHED.lock().unwrap().as_ref().is_none_or(|w| (w.0, w.1, w.3) != (tab, token, was)) {
-            continue;
-        }
-        deliver(tab, Version::Content(token), move |a, i| {
-            let buf = &mut a.tabs[i].buf;
-            if buf.stamp == Some(was) && buf.external != note {
-                buf.external = note;
-                a.stats.external_at = note.map(|_| Instant::now());
-            }
-        });
-    }
-}
-
 /// Clears away old private copies, once and off the UI thread: after the first complete
 /// frame, or some seconds after the window if that one does not come.
 pub fn tidy_once() {
@@ -796,13 +832,11 @@ fn start() -> windows::core::Result<()> {
         let bench = false;
         #[cfg(feature = "bench")]
         crate::bench::drive(&args);
-        let file = args.first().filter(|_| !bench);
+        let files: Vec<PathBuf> = args.iter().filter(|_| !bench).map(PathBuf::from).collect();
+        // A timed start names one file among its other words.
         #[cfg(feature = "bench")]
-        let file = timed.as_ref().or(file);
-        if let Some(p) = file {
-            with(|a| a.open(a.id(), PathBuf::from(p), false));
-        }
-        std::thread::spawn(watcher);
+        let files = timed.map_or(files, |f| vec![f.into()]);
+        with(|a| a.open_files(files));
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(5));
             tidy_once();

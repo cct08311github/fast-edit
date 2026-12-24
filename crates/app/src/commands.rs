@@ -5,10 +5,12 @@ use crate::app::{App, Ask};
 use crate::edit::Cmd;
 use crate::files::wide;
 use crate::tab::{After, State};
-use crate::window::{act, clipboard, find, message, pick_file, show_find, with, zoom};
+use crate::window::{act, clipboard, find, finish_composition, message, pick_files, show_find, with, zoom};
+use fastedit_core::tabs::{Shift, Which};
 use fastedit_core::{keys, EditKind, Enc};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,6 +20,7 @@ pub enum Group {
     Search,
     View,
     Encoding,
+    Tabs,
     /// The last menu: help, and measurements in builds that have them.
     Help,
     /// Reached by keys only.
@@ -25,12 +28,13 @@ pub enum Group {
 }
 
 /// The menus, in the order of the menu bar.
-const MENUS: [(Group, &str); 6] = [
+const MENUS: [(Group, &str); 7] = [
     (Group::File, "檔案(&F)"),
     (Group::Edit, "編輯(&E)"),
     (Group::Search, "搜尋(&S)"),
     (Group::View, "檢視(&V)"),
     (Group::Encoding, "編碼(&N)"),
+    (Group::Tabs, "頁籤(&B)"),
     (Group::Help, if cfg!(feature = "bench") { "量測(&T)" } else { "說明(&H)" }),
 ];
 
@@ -66,19 +70,39 @@ const fn keyed(shown: &'static str, c: Command) -> Command {
 const fn encoding(id: u16, name: &'static str, text: &'static str, run: fn(HWND)) -> Command {
     when(|a| a.tab().buf.state != State::Loading, command(id, name, Group::Encoding, text, run))
 }
+const fn tab_command(id: u16, name: &'static str, text: &'static str, run: fn(HWND)) -> Command {
+    command(id, name, Group::Tabs, text, run)
+}
+/// Ctrl with a digit of the numeric pad; not in the menu.
+const fn nth(id: u16, name: &'static str, text: &'static str, run: fn(HWND)) -> Command {
+    command(id, name, Group::Keys, text, run)
+}
+fn close(h: HWND, which: Which) {
+    act(h, |a| a.close(which));
+}
+fn shift(h: HWND, to: Shift) {
+    act(h, |a| a.move_tab(to));
+}
+fn cycle(h: HWND, back: bool) {
+    let held = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    act(h, |a| {
+        a.cycle(back);
+        // Chosen from the menu, there is no Ctrl to let go.
+        if !held {
+            a.recent.release();
+        }
+    });
+}
 fn reread(h: HWND, enc: Enc) {
     act(h, |a| a.tab_mut().set_encoding(enc));
 }
 
 /// Menu entries are in menu order.
 pub const COMMANDS: &[Command] = &[
-    command(1, "file.new", Group::File, "開新檔案", |h| act(h, |a| a.leave(a.id(), After::New))),
+    command(1, "file.new", Group::File, "開新檔案", |h| act(h, |a| a.new_tab())),
     command(2, "file.open", Group::File, "開啟…", |h| {
-        // The dialog is for the tab that was on screen when it was asked for.
-        let tab = with(|a| a.id());
-        if let (Some(tab), Some(p)) = (tab, pick_file(h, false)) {
-            act(h, |a| a.leave(tab, After::Open(p)));
-        }
+        let files = pick_files(h);
+        act(h, |a| a.open_files(files));
     }),
     when(
         |a| a.tab().buf.path.is_some(),
@@ -92,8 +116,14 @@ pub const COMMANDS: &[Command] = &[
     ),
     first(command(4, "file.save", Group::File, "儲存", |h| act(h, |a| a.save(a.id(), None, false, false)))),
     command(5, "file.save_as", Group::File, "另存新檔…", |h| act(h, |a| a.ask(a.id(), Ask::SaveAs))),
+    first(command(60, "file.close", Group::File, "關閉", |h| close(h, Which::One))),
+    command(61, "file.close_all", Group::File, "全部關閉", |h| close(h, Which::All)),
+    command(62, "file.close_others", Group::File, "關閉其他頁籤", |h| close(h, Which::Others)),
+    command(63, "file.close_left", Group::File, "關閉左側頁籤", |h| close(h, Which::Left)),
+    command(64, "file.close_right", Group::File, "關閉右側頁籤", |h| close(h, Which::Right)),
+    command(65, "file.close_unchanged", Group::File, "關閉未變更的頁籤", |h| close(h, Which::Unchanged)),
     // Alt+F4 is Windows' own way of closing a window.
-    first(keyed("Alt+F4", command(6, "app.exit", Group::File, "結束", |h| act(h, |a| a.leave(a.id(), After::Quit))))),
+    first(keyed("Alt+F4", command(6, "app.exit", Group::File, "結束", |h| act(h, |a| a.quit_asked())))),
     command(10, "edit.undo", Group::Edit, "復原", |h| act(h, |a| a.push(Cmd::Undo))),
     command(11, "edit.redo", Group::Edit, "重做", |h| act(h, |a| a.push(Cmd::Redo))),
     first(command(12, "edit.cut", Group::Edit, "剪下", |h| act(h, |a| a.push(Cmd::Copy { cut: true })))),
@@ -115,6 +145,25 @@ pub const COMMANDS: &[Command] = &[
     encoding(52, "encoding.read_gb18030", "GB18030", |h| reread(h, Enc::Gb18030)),
     encoding(53, "encoding.read_utf16le", "UTF-16 LE", |h| reread(h, Enc::Utf16Le)),
     encoding(54, "encoding.read_utf16be", "UTF-16 BE", |h| reread(h, Enc::Utf16Be)),
+    tab_command(70, "tab.next", "下一個頁籤", |h| act(h, |a| a.step(false))),
+    tab_command(71, "tab.prev", "上一個頁籤", |h| act(h, |a| a.step(true))),
+    tab_command(72, "tab.switch_next", "切換到最近用過的頁籤", |h| cycle(h, false)),
+    tab_command(73, "tab.switch_prev", "反向切換", |h| cycle(h, true)),
+    first(tab_command(74, "tab.first", "第一個頁籤", |h| act(h, |a| a.activate_end(false)))),
+    tab_command(75, "tab.last", "最後一個頁籤", |h| act(h, |a| a.activate_end(true))),
+    first(tab_command(76, "tab.move_next", "頁籤往後移", |h| shift(h, Shift::Next))),
+    tab_command(77, "tab.move_prev", "頁籤往前移", |h| shift(h, Shift::Prev)),
+    tab_command(78, "tab.move_first", "頁籤移到最前", |h| shift(h, Shift::First)),
+    tab_command(79, "tab.move_last", "頁籤移到最後", |h| shift(h, Shift::Last)),
+    nth(81, "tab.1", "第 1 個頁籤", |h| act(h, |a| a.activate_at(0))),
+    nth(82, "tab.2", "第 2 個頁籤", |h| act(h, |a| a.activate_at(1))),
+    nth(83, "tab.3", "第 3 個頁籤", |h| act(h, |a| a.activate_at(2))),
+    nth(84, "tab.4", "第 4 個頁籤", |h| act(h, |a| a.activate_at(3))),
+    nth(85, "tab.5", "第 5 個頁籤", |h| act(h, |a| a.activate_at(4))),
+    nth(86, "tab.6", "第 6 個頁籤", |h| act(h, |a| a.activate_at(5))),
+    nth(87, "tab.7", "第 7 個頁籤", |h| act(h, |a| a.activate_at(6))),
+    nth(88, "tab.8", "第 8 個頁籤", |h| act(h, |a| a.activate_at(7))),
+    nth(89, "tab.9", "第 9 個頁籤", |h| act(h, |a| a.activate_at(8))),
     #[cfg(feature = "bench")]
     command(40, "tools.bench", Group::Help, "執行速度量測…", |h| crate::bench::ask(h)),
     first(command(41, "help.about", Group::Help, "關於試作版", |h| {
@@ -140,6 +189,8 @@ pub fn for_keys(held: keys::Chord) -> Option<&'static Command> {
 
 /// The one way a command is run.
 pub fn invoke(h: HWND, c: &Command) {
+    // Text being composed belongs where it was typed, before anything moves.
+    finish_composition(h);
     if with(|a| (c.enabled)(a)) == Some(true) {
         (c.run)(h);
     }

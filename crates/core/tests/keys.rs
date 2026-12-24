@@ -87,17 +87,37 @@ fn before(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
     })
 }
 
+/// Keys given to tabs, on purpose. Ctrl+PageUp and Ctrl+PageDown, with or without
+/// Shift, used to move by a page like the plain keys; the others did nothing.
+fn changed(key: u16, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
+    const NUM: [&str; 9] = ["tab.1", "tab.2", "tab.3", "tab.4", "tab.5", "tab.6", "tab.7", "tab.8", "tab.9"];
+    Some(match (key, ctrl, shift, alt) {
+        (0x57, true, false, false) => "file.close",
+        (0x57, true, true, false) => "file.close_all",
+        (0x09, true, false, false) => "tab.switch_next",
+        (0x09, true, true, false) => "tab.switch_prev",
+        (0x22, true, false, false) => "tab.next",
+        (0x21, true, false, false) => "tab.prev",
+        (0x22, true, true, false) => "tab.move_next",
+        (0x21, true, true, false) => "tab.move_prev",
+        (0x61..=0x69, true, false, false) => NUM[(key - 0x61) as usize],
+        _ => return None,
+    })
+}
+
 #[test]
-fn defaults_do_what_the_keys_did_before_and_two_more() {
+fn defaults_do_what_the_keys_did_before_but_for_those_listed() {
     for key in 0..=255 {
         for mods in every_mods() {
-            // Cursor movement and scrolling (0x21 to 0x28) are handled before the table is asked.
-            if !(0x21..=0x28).contains(&key) {
+            // Cursor movement and scrolling (0x21 to 0x28) are handled before the table is
+            // asked, except for the page keys with Ctrl, which now move between tabs.
+            let paging = matches!(key, 0x21 | 0x22) && mods.ctrl;
+            if !(0x21..=0x28).contains(&key) || paging {
                 // Added since, as Notepad++ has them.
                 let added = match (key, mods.ctrl, mods.shift, mods.alt) {
                     (0x52, true, false, false) => Some("file.reload"),
                     (0x08, false, false, true) => Some("edit.undo"),
-                    _ => None,
+                    _ => changed(key, mods.ctrl, mods.shift, mods.alt),
                 };
                 let was = before(key, mods.ctrl, mods.shift, mods.alt);
                 assert!(added.is_none() || was.is_none());

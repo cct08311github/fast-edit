@@ -1,0 +1,133 @@
+//! Which tab a file ends up in.
+use super::*;
+use crate::app::Modal;
+use crate::files::Stamp;
+use fastedit_core::{EditKind, Enc, Source};
+use windows::Win32::Foundation::HWND;
+
+fn app() -> App {
+    App::new(HWND::default(), 96.0).unwrap()
+}
+/// A file as the background thread would bring it, with identity `id`.
+fn file(name: &str, id: u64) -> io::Result<Opened> {
+    let source = Source::from_bytes(b"from disk".to_vec(), Enc::Utf8);
+    let stamp = Stamp { len: 9, modified: 1, id: (7, id), encrypted: false };
+    Ok(Opened { path: path(name), stamp, source, enc: Enc::Utf8, guess: false })
+}
+fn path(name: &str) -> PathBuf {
+    std::path::absolute(name).unwrap()
+}
+const ASKED: Load = Load::Asked { made: true };
+/// The result of the latest request made in the tab arrives.
+fn arrive(a: &mut App, tab: u64, r: io::Result<Opened>, name: &str, how: Load) {
+    let i = a.at(tab).unwrap();
+    a.open_ended(i, r, path(name), 0, (0, 0), how);
+}
+
+#[test]
+fn an_empty_tab_is_used_and_further_files_get_their_own() {
+    let mut a = app();
+    let first = a.id();
+    a.open_file("a.txt".into());
+    assert_eq!((a.tabs.len(), a.id()), (1, first));
+    a.open_file("b.txt".into());
+    a.open_file("c.txt".into());
+    assert_eq!((a.tabs.len(), a.active), (3, 2));
+    assert!(a.tab().title().starts_with("c.txt"));
+}
+
+#[test]
+fn asking_for_the_same_path_twice_gives_one_tab() {
+    let mut a = app();
+    a.open_file("a.txt".into());
+    a.open_file("b.txt".into());
+    a.open_file("a.txt".into());
+    assert_eq!((a.tabs.len(), a.active, a.tabs[0].buf.opening), (2, 0, 1));
+}
+
+#[test]
+fn the_same_file_under_another_name_goes_to_its_tab() {
+    let mut a = app();
+    a.open_file("a.txt".into());
+    let first = a.id();
+    arrive(&mut a, first, file("a.txt", 1), "a.txt", Load::Asked { made: false });
+    a.open_file("link.txt".into());
+    let second = a.id();
+    arrive(&mut a, second, file("link.txt", 1), "link.txt", ASKED);
+    assert_eq!((a.tabs.len(), a.id()), (1, first));
+    assert!(a.modals.is_empty());
+}
+
+#[test]
+fn two_names_asked_at_once_give_one_tab_whichever_arrives_first() {
+    let mut a = app();
+    a.open_file("a.txt".into());
+    let first = a.id();
+    a.open_file("link.txt".into());
+    let second = a.id();
+    arrive(&mut a, second, file("link.txt", 1), "link.txt", ASKED);
+    arrive(&mut a, first, file("a.txt", 1), "a.txt", Load::Asked { made: false });
+    // The tab that was there before is left empty rather than taken away.
+    assert_eq!(a.tabs.len(), 2);
+    assert_eq!(a.tabs.iter().filter(|t| t.buf.path.is_some()).count(), 1);
+}
+
+#[test]
+fn a_file_system_without_identities_tells_nothing_apart() {
+    let mut a = app();
+    a.open_file("a.txt".into());
+    let first = a.id();
+    arrive(&mut a, first, file("a.txt", 0), "a.txt", Load::Asked { made: false });
+    a.open_file("b.txt".into());
+    let second = a.id();
+    arrive(&mut a, second, file("b.txt", 0), "b.txt", ASKED);
+    assert_eq!(a.tabs.len(), 2);
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_leaves_no_tab() {
+    let mut a = app();
+    let first = a.id();
+    a.tabs[0].buf.doc.edit(0, 0, b"mine", 0, EditKind::Single);
+    a.open_file("gone.txt".into());
+    let second = a.id();
+    arrive(&mut a, second, Err(io::Error::other("no")), "gone.txt", ASKED);
+    assert_eq!((a.tabs.len(), a.id()), (1, first));
+    assert!(matches!(a.modals.pop_front(), Some(Modal { ask: Ask::Error(t), .. }) if t.contains("gone.txt")));
+}
+
+#[test]
+fn a_tab_that_was_there_before_stays_after_a_failure() {
+    let mut a = app();
+    let first = a.id();
+    a.open_file("gone.txt".into());
+    arrive(&mut a, first, Err(io::Error::other("no")), "gone.txt", Load::Asked { made: false });
+    assert_eq!((a.tabs.len(), a.id()), (1, first));
+    assert!(a.tab().buf.is_blank());
+}
+
+#[test]
+fn typing_in_the_waiting_tab_is_kept_and_the_file_gets_another() {
+    let mut a = app();
+    let first = a.id();
+    a.open_file("a.txt".into());
+    a.tabs[0].buf.doc.edit(0, 0, b"typed", 0, EditKind::Single);
+    arrive(&mut a, first, file("a.txt", 1), "a.txt", Load::Asked { made: false });
+    assert_eq!((a.tabs.len(), a.active), (2, 1));
+    assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
+    assert_eq!(a.tabs[1].buf.path, Some(path("a.txt")));
+    assert!(a.modals.is_empty());
+}
+
+#[test]
+fn a_result_for_a_closed_tab_is_dropped() {
+    let mut a = app();
+    a.open_file("a.txt".into());
+    a.open_file("b.txt".into());
+    let gone = a.id();
+    let of = Version::Opening(a.tab().buf.opening);
+    a.close_tab(gone);
+    let mut ran = false;
+    a.receive(gone, of, |_, _| ran = true);
+    assert!(!ran && a.tabs.len() == 1);
+}

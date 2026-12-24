@@ -65,8 +65,8 @@ fn known() -> Vec<(String, Option<PathBuf>, Vec<&'static str>)> {
     ]
 }
 
-fn with_dirty() -> bool {
-    crate::window::with(|a| a.tab().buf.doc.dirty()) != Some(false)
+fn with_unsaved() -> bool {
+    crate::window::with(|a| a.unsaved()) != Some(false)
 }
 
 /// Menu entry: explains, asks where, and starts.
@@ -74,7 +74,7 @@ pub fn ask(h: HWND) {
     if RUNNING.load(Ordering::Relaxed) {
         return;
     }
-    if with_dirty() {
+    if with_unsaved() {
         message(h, "請先存檔，再執行量測。", MB_ICONWARNING);
         return;
     }
@@ -97,13 +97,15 @@ pub fn ask(h: HWND) {
         for (name, path, args) in known() {
             let path = path.or_else(|| {
                 let t = format!("找不到 {name}。要自己指定它的執行檔嗎？選「否」會略過。");
-                (message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES).then(|| pick_file(h, false)).flatten()
+                (message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES).then(|| pick_file(h)).flatten()
             });
             if let Some(p) = path {
                 editors.push((name, p, args));
             }
         }
     }
+    // In a tab of its own, so that the files already open stay as they are.
+    crate::window::with(|a| a.new_tab());
     start(Plan { dir, scale, editors, quit: false });
 }
 

@@ -54,8 +54,9 @@ pub fn editing_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Cmd> {
         (VK_RIGHT, true) => Move::WordRight,
         (VK_UP, false) => Move::Up,
         (VK_DOWN, false) => Move::Down,
-        (VK_PRIOR, _) => Move::PageUp,
-        (VK_NEXT, _) => Move::PageDown,
+        // With Ctrl these two move between tabs.
+        (VK_PRIOR, false) => Move::PageUp,
+        (VK_NEXT, false) => Move::PageDown,
         (VK_HOME, false) => Move::Home,
         (VK_END, false) => Move::End,
         (VK_HOME, true) => Move::DocHome,

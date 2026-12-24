@@ -128,7 +128,7 @@ impl View {
     pub fn layouts(&self) -> (usize, usize) {
         (self.texts.len(), self.units)
     }
-    #[cfg(feature = "bench")]
+    /// Forgets the layouts and gives their memory back.
     pub fn drop_layouts(&mut self) {
         self.texts = HashMap::new();
         self.units = 0;

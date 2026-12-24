@@ -4,7 +4,7 @@ use fastedit_core::source::{open_shared, read_full_at};
 use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -176,34 +176,111 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
     Scan::Done { enc, stray: enc == Enc::Utf8 }
 }
 
-/// The person's own folder; Windows lets nobody else but administrators read it.
-pub fn data_dir() -> io::Result<PathBuf> {
-    let dir = unsafe {
+fn local_app_data() -> io::Result<PathBuf> {
+    unsafe {
         let p = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)?;
         let s = p.to_string();
         CoTaskMemFree(Some(p.0 as _));
-        PathBuf::from(s.map_err(io::Error::other)?).join("FastEdit")
-    };
+        Ok(PathBuf::from(s.map_err(io::Error::other)?))
+    }
+}
+/// The person's own folder; Windows lets nobody else but administrators read it.
+pub fn data_dir() -> io::Result<PathBuf> {
+    let dir = local_app_data()?.join("FastEdit");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
+
+/// Where a handle really is, after every link on the way has been followed.
+fn real_path(f: &File) -> io::Result<PathBuf> {
+    let mut b = vec![0; 32 * 1024];
+    // The flag is zero and so is VOLUME_NAME_DOS: long names, with a drive letter or share.
+    let n = unsafe { GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut b, FILE_NAME_NORMALIZED) } as usize;
+    if n == 0 || n >= b.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&b[..n]).into())
+}
+/// Where `FastEdit\<kind>` under `base` has to be. `base` itself may be redirected, the two
+/// folders below it must not be links.
+fn private_folder(base: &Path, kind: &str) -> io::Result<PathBuf> {
+    let mut o = OpenOptions::new();
+    o.access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+    Ok(real_path(&o.open(base)?)?.join("FastEdit").join(kind))
+}
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+/// Deletes the file behind this handle, whatever its path leads to by now.
+fn delete(f: &File) -> io::Result<()> {
+    let i = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = std::mem::size_of_val(&i) as u32;
+    unsafe { SetFileInformationByHandle(HANDLE(f.as_raw_handle()), FileDispositionInfo, &i as *const _ as _, size) }?;
+    Ok(())
+}
+/// Creates a new file in a private folder under `base` (`o` as for `create`, with the right
+/// to delete) and makes sure it landed there, before any content goes in.
+fn create_private(base: &Path, kind: &str, name: &str, o: &mut OpenOptions, encrypted: bool) -> io::Result<(File, PathBuf)> {
+    let dir = base.join("FastEdit").join(kind);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    let f = create(o, &path, encrypted)?;
+    let there = private_folder(base, kind).and_then(|want| Ok(real_path(&f)?.parent().is_some_and(|d| same_path(d, &want))));
+    if matches!(there, Ok(true)) {
+        return Ok((f, path));
+    }
+    let _ = delete(&f);
+    let why = there.err().map_or_else(|| "它指向了別的位置（可能是資料夾連結）".into(), |e| format!("無法確認它的實際位置：{e}"));
+    Err(io::Error::other(format!(
+        "不能使用 FastEdit 的私用資料夾 {}：{why}。為免內容寫到別處，已停止。請檢查這個資料夾和它的上一層 FastEdit，若是連結請改名或移除，再試一次",
+        dir.display()
+    )))
+}
+
 /// Removes private copies left by a crash or power loss. Returns where content is kept
 /// that an earlier save could not write.
 pub fn tidy() -> Option<PathBuf> {
-    let dir = data_dir().ok()?;
-    for f in std::fs::read_dir(dir.join("copies")).into_iter().flatten().flatten() {
-        // A copy in use by another window cannot be opened exclusively.
-        if OpenOptions::new().read(true).share_mode(0).open(f.path()).is_ok() {
-            let _ = std::fs::remove_file(f.path());
+    let base = local_app_data().ok()?;
+    tidy_copies(&base);
+    let kept = base.join("FastEdit").join("saves");
+    std::fs::read_dir(&kept).ok()?.next().map(|_| kept)
+}
+fn tidy_copies(base: &Path) {
+    let Ok(want) = private_folder(base, "copies") else { return };
+    for f in std::fs::read_dir(base.join("FastEdit").join("copies")).into_iter().flatten().flatten() {
+        let name = f.file_name();
+        if name.to_str().is_some_and(is_copy_name) {
+            // Anything that cannot be confirmed and removed stays.
+            let _ = remove_copy(&f.path(), &want.join(&name));
         }
     }
-    let kept = dir.join("saves");
-    std::fs::read_dir(&kept).ok()?.next().map(|_| kept)
+}
+/// Checks and deletes through one handle, so nothing can be swapped in between.
+fn remove_copy(path: &Path, want: &Path) -> io::Result<()> {
+    // A copy in use by another window cannot be opened exclusively.
+    let f = OpenOptions::new()
+        .access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let other = FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0;
+    if f.metadata()?.file_attributes() & other == 0 && same_path(&real_path(&f)?, want) {
+        delete(&f)?;
+    }
+    Ok(())
 }
 fn unique() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     format!("{:x}-{:x}-{:x}", std::process::id(), t, N.fetch_add(1, Ordering::Relaxed))
+}
+/// The name of a private copy. `is_copy_name` must accept exactly what this makes.
+fn copy_name() -> String {
+    format!("{}.tmp", unique())
+}
+fn is_copy_name(name: &str) -> bool {
+    let hex = |p: &str| !p.is_empty() && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    name.strip_suffix(".tmp").is_some_and(|s| s.split('-').count() == 3 && s.split('-').all(hex))
 }
 
 /// A private local copy, deleted by Windows when the last handle closes.
@@ -215,16 +292,13 @@ pub fn local_copy(
     on_page: Arc<dyn Fn() + Send + Sync>,
     encrypted: bool,
 ) -> io::Result<Arc<Source>> {
-    let dir = data_dir()?.join("copies");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.tmp", unique()));
     let mut o = OpenOptions::new();
     o.read(true)
         .write(true)
         .create_new(true)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
-    let mut f = create(&mut o, &path, encrypted)?;
+    let (mut f, path) = create_private(&local_app_data()?, "copies", &copy_name(), &mut o, encrypted)?;
     f.set_len(src.len())?; // Fails now, not halfway, when the disk is too full.
     let mut buf = vec![0; 4 << 20];
     let mut at = 0;
@@ -444,11 +518,11 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool, ke
 /// For folders where no new file may be created. Goes through a local copy, so the
 /// target is only touched once the complete content is known to be readable.
 fn overwrite(s: &Snapshot, path: &Path, unchanged: &dyn Fn() -> Result<(), SaveError>, encrypted: bool) -> Result<Stamp, SaveError> {
-    let dir = data_dir()?.join("saves");
-    std::fs::create_dir_all(&dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let local = dir.join(format!("{}-{name}", unique()));
-    let mut l = create(OpenOptions::new().read(true).write(true).create_new(true), &local, encrypted).map_err(|e| {
+    let mut o = OpenOptions::new();
+    o.access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0).write(true).create_new(true);
+    let made = create_private(&local_app_data()?, "saves", &format!("{}-{name}", unique()), &mut o, encrypted);
+    let (mut l, local) = made.map_err(|e| {
         if encrypted && e.kind() == io::ErrorKind::PermissionDenied {
             SaveError::Io(format!("這份內容來自加密的檔案，但無法建立加密的中繼副本，已停止：{e}"))
         } else {
@@ -675,7 +749,7 @@ mod tests {
         let dir = data_dir().unwrap().join("copies");
         std::fs::create_dir_all(&dir).unwrap();
         let before = private("copies", ".tmp");
-        let stale = dir.join(format!("{}-stale.tmp", unique()));
+        let stale = dir.join(copy_name());
         std::fs::write(&stale, "left by a crash").unwrap();
         let body = b"still in use\n".repeat(10_000);
         let done = AtomicBool::new(false);
@@ -703,6 +777,111 @@ mod tests {
         });
         tidy();
         assert!(!stale.exists());
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let o = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(o.status.success(), "mklink: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    /// An empty stand-in for LocalAppData.
+    fn base(name: &str) -> PathBuf {
+        let d = folder(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn only_names_of_copies_are_recognised() {
+        assert!(is_copy_name(&copy_name()) && is_copy_name("0-a-f.tmp"));
+        for other in ["a.tmp", "1-2.tmp", "1-2-3-4.tmp", "1--3.tmp", "-2-3.tmp", "1-2-.tmp", "1-2-g.tmp", "A-2-3.tmp", "1-2-3.TMP", "1-2-3.tmp.txt", "1-2-3"] {
+            assert!(!is_copy_name(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn tidying_removes_only_what_is_certainly_ours() {
+        let b = base("tidy");
+        let copies = b.join("FastEdit").join("copies");
+        let outside = b.join("outside");
+        std::fs::create_dir_all(&copies).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let stale = copies.join(copy_name());
+        std::fs::write(&stale, "left by a crash").unwrap();
+        let protected = copies.join(copy_name());
+        std::fs::write(&protected, "left by a crash").unwrap();
+        // Where there is no EFS this is just another leftover.
+        let _ = unsafe { EncryptFileW(PCWSTR(wide(&protected).as_ptr())) };
+        let foreign = copies.join("notes.tmp");
+        std::fs::write(&foreign, "not ours").unwrap();
+        let sub = copies.join(copy_name());
+        std::fs::create_dir(&sub).unwrap();
+        let link = copies.join(copy_name());
+        junction(&link, &outside);
+        let original = outside.join("original");
+        std::fs::write(&original, "other name").unwrap();
+        let hard = copies.join(copy_name());
+        std::fs::hard_link(&original, &hard).unwrap();
+        tidy_copies(&b);
+        assert!(!stale.exists() && !protected.exists() && !hard.exists());
+        assert_eq!(std::fs::read(&original).unwrap(), b"other name");
+        assert!(foreign.exists() && sub.is_dir() && std::fs::symlink_metadata(&link).is_ok() && outside.is_dir());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// A link in place of either folder: nothing behind it is removed or written.
+    #[test]
+    fn a_linked_private_folder_is_left_alone() {
+        for level in ["copies", "FastEdit"] {
+            let b = base(&format!("linked-{level}"));
+            let target = b.join("target");
+            let (link, behind) = match level {
+                "copies" => (b.join("FastEdit").join("copies"), target.clone()),
+                _ => (b.join("FastEdit"), target.join("copies")),
+            };
+            std::fs::create_dir_all(&behind).unwrap();
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            junction(&link, &target);
+            let theirs = behind.join(copy_name());
+            std::fs::write(&theirs, "theirs").unwrap();
+            tidy_copies(&b);
+            assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs", "{level}");
+            let mut o = OpenOptions::new();
+            o.read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
+            let made = create_private(&b, "copies", &copy_name(), &mut o, false);
+            assert!(made.is_err_and(|e| e.to_string().contains("別的位置")), "{level}");
+            assert_eq!(files_in(&behind), [theirs], "{level}");
+            let _ = std::fs::remove_dir_all(&b);
+        }
+        // The same for the folder that keeps what could not be saved.
+        let b = base("linked-saves");
+        let target = b.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(b.join("FastEdit")).unwrap();
+        junction(&b.join("FastEdit").join("saves"), &target);
+        let mut o = OpenOptions::new();
+        o.access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0).write(true).create_new(true);
+        assert!(create_private(&b, "saves", "1-2-3-a.txt", &mut o, false).is_err());
+        assert!(files_in(&target).is_empty());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// The folder above the private ones may be redirected by the system or an administrator.
+    #[test]
+    fn a_redirected_base_still_works() {
+        let b = base("redirected");
+        let target = b.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let via = b.join("via");
+        junction(&via, &target);
+        let mut o = OpenOptions::new();
+        o.access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0).write(true).create_new(true);
+        let (f, path) = create_private(&via, "copies", &copy_name(), &mut o, false).unwrap();
+        drop(f);
+        assert!(path.exists());
+        tidy_copies(&via);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

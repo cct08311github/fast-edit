@@ -185,16 +185,14 @@ fn a_question_being_shown_or_answered_is_not_asked_again() {
     a.advance();
     a.receive(ids[0], crate::tab::Version::Any, |_, _| {});
     assert!(a.modals.is_empty());
-    a.answer(|_| {});
-    a.save_then(m.tab, After::Close);
+    a.answer(|a| a.save_then(m.tab, After::Close));
     // "Save as" is now what is waiting for the person, and then what is open.
     a.advance();
     assert!(a.modals.len() == 1 && matches!(a.modals[0].ask, Ask::SaveAs));
     assert!(a.next_question(None).is_ok());
     a.advance();
     assert!(a.modals.is_empty() && !a.quit);
-    a.answer(|_| {});
-    a.stay(m.tab);
+    a.answer(|a| a.stay(m.tab));
     assert!(a.round.is_none());
 }
 
@@ -262,7 +260,8 @@ fn a_question_from_the_background_waits_for_a_pause_in_typing() {
     a.close_tab(ids[1]);
     let m = a.next_question(just).ok().expect("at once");
     assert!(matches!(m.ask, Ask::Dirty(_)) && !m.background);
-    a.answer(|_| {});
+    a.answer(|a| a.stay(m.tab));
+    assert!(a.modals.len() == 1 && a.modals[0].background && matches!(a.modals[0].ask, Ask::Error(_)));
     a.tab_mut().view.comp = Some((vec![0x3105], 1));
     assert!(a.next_question(None).is_err());
     a.tab_mut().view.comp = None;

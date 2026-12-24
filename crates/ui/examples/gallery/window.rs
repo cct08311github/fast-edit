@@ -6,7 +6,7 @@ use crate::scene::{commands, notes, people, Sample};
 use crate::typing::Typing;
 use fast_ui::d2d::{system_theme, EditStyle, Renderer};
 use fast_ui::icons::Icon;
-use fast_ui::ime::{place, Ime};
+use fast_ui::ime::Ime;
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::{Theme, DARK, HEIGHT, LIGHT};
@@ -429,12 +429,9 @@ impl App {
         }
         let now = Instant::now();
         let (shapes, caret) = self.frame(now);
-        // SAFETY: no pointers.
-        if unsafe { GetFocus() } == self.hwnd {
-            let px = |v: f32| (v * self.scale).round() as i32;
-            let area = RECT { left: px(caret.x), top: px(caret.y), right: px(caret.right()), bottom: px(caret.bottom()) };
-            place(self.hwnd, area.left, area.top, area);
-        }
+        let px = |v: f32| (v * self.scale).round() as i32;
+        let area = RECT { left: px(caret.x), top: px(caret.y), right: px(caret.right()), bottom: px(caret.bottom()) };
+        IME.with(|i| i.place(self.hwnd, area));
         let Some(target) = &self.target else { return Ok(()) };
         // SAFETY: drawing is between BeginDraw and EndDraw.
         unsafe {
@@ -525,6 +522,14 @@ fn key_of(code: u16) -> Option<Key> {
     })
 }
 
+/// Finishes what is being composed. Not to be called while the app is borrowed.
+fn commit(hwnd: HWND) {
+    IME.with(|i| i.commit(hwnd));
+    if !IME.with(Ime::composing) {
+        update(|app| app.typing.drop_composition());
+    }
+}
+
 /// Keys that belong to the widgets, also while an edit control has the keyboard. While
 /// an input method is composing, the key code is not one of these.
 fn take_key(message: &MSG) -> bool {
@@ -536,7 +541,7 @@ fn take_key(message: &MSG) -> bool {
     let (shift, ctrl) = unsafe { (GetKeyState(VK_SHIFT.0.into()) < 0, GetKeyState(VK_CONTROL.0.into()) < 0) };
     if ctrl && code == u16::from(b'P') {
         // Before the focus moves, and while the app is free to take the result.
-        IME.with(|i| i.end(message.hwnd, true));
+        commit(message.hwnd);
     }
     with(|app| {
         if ctrl && code == u16::from(b'P') {
@@ -614,7 +619,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 app.over_list(x, y)
             });
             // A click finishes what is being composed.
-            IME.with(|i| i.end(hwnd, true));
+            commit(hwnd);
             // SAFETY: a window of this thread.
             unsafe {
                 SetCapture(hwnd);

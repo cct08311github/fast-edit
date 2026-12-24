@@ -38,6 +38,10 @@ impl Typing {
         }
     }
 
+    pub fn drop_composition(&mut self) {
+        self.composition = None;
+    }
+
     /// One `WM_CHAR`.
     pub fn character(&mut self, unit: u16) {
         let high = std::mem::replace(&mut self.high, 0);

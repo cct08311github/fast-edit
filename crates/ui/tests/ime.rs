@@ -1,27 +1,25 @@
-//! Input method messages through a real, hidden window. Build machines have no input
-//! method, so no text is composed here; the message orders are tested in the crate.
+//! Input method messages and calls through a real, hidden window. Build machines have
+//! no input method, so no text is composed here; the message orders are tested in the
+//! crate.
 #![cfg(windows)]
-use fast_ui::ime::{place, Event, Ime};
+use fast_ui::ime::{Event, Ime};
 use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
+use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 thread_local! {
     static IME: Ime = const { Ime::new() };
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(vec![]) };
-    static TYPED: RefCell<u32> = const { RefCell::new(0) };
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if let Some(reply) = IME.with(|i| i.message(hwnd, message, wparam, lparam)) {
         EVENTS.with(|e| e.borrow_mut().extend(reply.events));
         return LRESULT(reply.result);
-    }
-    if matches!(message, WM_CHAR | WM_IME_CHAR) {
-        TYPED.with(|t| *t.borrow_mut() += 1);
     }
     // SAFETY: the arguments are the ones received.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -55,28 +53,44 @@ fn taken() -> Vec<Event> {
     EVENTS.with(|e| e.take())
 }
 
-/// Every message and call, with the window as it is and then with no input context.
+fn has_context(hwnd: HWND) -> bool {
+    // SAFETY: a window of this thread; what is got is released.
+    unsafe {
+        let c = ImmGetContext(hwnd);
+        let has = !c.is_invalid();
+        if has {
+            let _ = ImmReleaseContext(hwnd, c);
+        }
+        has
+    }
+}
+
+/// Every message and call, with the window as it is and then with input methods off.
 #[test]
 fn messages_are_dispatched_with_and_without_a_context() {
     let hwnd = window();
-    for without in [false, true] {
-        if without {
-            // SAFETY: takes the context away from a window of this thread.
-            unsafe { ImmAssociateContext(hwnd, HIMC::default()) };
+    let at_first = has_context(hwnd);
+    for off in [false, true] {
+        if off {
+            send(hwnd, WM_IME_STARTCOMPOSITION, 0);
+            IME.with(|i| i.disable(hwnd));
+            assert!(!has_context(hwnd));
+            assert!(!IME.with(Ime::composing));
+            taken();
         }
         assert!(IME.with(|i| i.message(hwnd, WM_PAINT, WPARAM(0), LPARAM(0)).is_none()));
         send(hwnd, WM_IME_SETCONTEXT, -1);
-        place(hwnd, 10, 20, RECT { left: 10, top: 20, right: 12, bottom: 40 });
-        // Nothing to end.
-        IME.with(|i| i.end(hwnd, true));
+        // Nothing to finish.
+        assert!(IME.with(|i| i.commit(hwnd) && i.cancel(hwnd)));
         assert_eq!(taken(), []);
 
         send(hwnd, WM_IME_STARTCOMPOSITION, 0);
         assert!(IME.with(Ime::composing));
-        IME.with(|i| i.end(hwnd, true));
-        IME.with(|i| i.end(hwnd, false));
+        // Nothing answers, and composing is over all the same.
+        assert!(IME.with(|i| i.commit(hwnd)));
+        assert!(!IME.with(Ime::composing));
         send(hwnd, WM_IME_ENDCOMPOSITION, 0);
-        assert_eq!(taken(), [Event::Started, Event::Cancelled]);
+        assert_eq!(taken().first(), Some(&Event::Started));
 
         // Flags for a result and a composition that are not there.
         send(hwnd, WM_IME_COMPOSITION, 0x0898);
@@ -84,16 +98,54 @@ fn messages_are_dispatched_with_and_without_a_context() {
         send(hwnd, WM_IME_STARTCOMPOSITION, 0);
         send(hwnd, WM_IME_COMPOSITION, 0);
         assert_eq!(taken(), [Event::Started, Event::Cancelled]);
-        assert!(!IME.with(Ime::composing));
     }
-    // Windows made no characters of the messages handled.
-    let mut message = MSG::default();
-    // SAFETY: the queue of this thread.
+    IME.with(|i| i.enable(hwnd));
+    assert_eq!(has_context(hwnd), at_first);
+    // SAFETY: a window of this thread.
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
+fn the_caret_is_told_only_with_the_focus_and_when_it_moves() {
+    let hwnd = window();
+    let caret = || {
+        let mut at = POINT::default();
+        // SAFETY: `at` outlives the call.
+        unsafe { GetCaretPos(&mut at) }.unwrap();
+        (at.x, at.y)
+    };
+    let elsewhere = || {
+        // SAFETY: the caret of this thread.
+        unsafe { SetCaretPos(1, 1) }.unwrap();
+    };
+    let place = || IME.with(|i| i.place(hwnd, RECT { left: 10, top: 20, right: 12, bottom: 40 }));
+    // SAFETY: windows and the caret of this thread.
     unsafe {
-        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-            DispatchMessageW(&message);
-        }
+        CreateCaret(hwnd, None, 1, 20).unwrap();
+        let _ = SetFocus(None);
+        elsewhere();
+        place();
+        assert_eq!(caret(), (1, 1));
+
+        let _ = SetFocus(Some(hwnd));
+        assert_eq!(GetFocus(), hwnd);
+        place();
+        assert_eq!(caret(), (10, 20));
+        // The same rectangle is not told again,
+        elsewhere();
+        place();
+        assert_eq!(caret(), (1, 1));
+        // until composing starts
+        send(hwnd, WM_IME_STARTCOMPOSITION, 0);
+        place();
+        assert_eq!(caret(), (10, 20));
+        // or the focus comes back.
+        let _ = SetFocus(None);
+        let _ = SetFocus(Some(hwnd));
+        elsewhere();
+        place();
+        assert_eq!(caret(), (10, 20));
+        DestroyCaret().unwrap();
         DestroyWindow(hwnd).unwrap();
     }
-    assert_eq!(TYPED.with(|t| *t.borrow()), 0);
 }

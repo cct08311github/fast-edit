@@ -1,27 +1,32 @@
 //! Input methods (IMM32) for text the program draws itself. A system edit control
 //! needs none of this.
 //!
-//! Keep one [`Ime`] per window and give `message` every window message. The result
-//! tells whether it was an input method's and, if so, what happened to the composed
-//! text. Apply the events in order:
+//! Keep one [`Ime`] per window and give `message` every window message first. It says
+//! whether it was one of the four input method messages it handles and, if so, what
+//! happened to the composed text. Apply the events in order:
 //!
-//! - [`Event::Started`]: composing began.
+//! - [`Event::Started`]: composing began; before any [`Event::Updated`].
 //! - [`Event::Updated`]: show this text at the caret in place of the previous one.
-//! - [`Event::Committed`]: drop the composed text and insert this.
+//! - [`Event::Committed`]: drop the composed text, if any, and insert this.
 //! - [`Event::Cancelled`]: drop the composed text.
 //!
-//! Results are taken from `WM_IME_COMPOSITION` and the message is not passed on, so
-//! Windows does not send them again as `WM_IME_CHAR` or `WM_CHAR`. Keep handling
-//! `WM_CHAR` for what is typed without composing.
+//! What the window has to do:
 //!
-//! `Ime` holds only whether something is being composed, never any text. It takes
-//! `&self`, so it may live outside whatever the program borrows while handling
-//! messages, such as in a `thread_local!`.
+//! - Pass every other message, other `WM_IME_*` included, to `DefWindowProc`. Keep
+//!   handling `WM_CHAR` for what is typed without composing; results are not sent
+//!   again that way.
+//! - While composing, ignore keys reported as `VK_PROCESSKEY`.
+//! - `commit` before acting on a shortcut or a click, and before its own `SetFocus`;
+//!   `WM_KILLFOCUS` is too late.
+//! - Never compose in a password or other secret field, as the input method may keep
+//!   what was typed: `disable` it while such a field has the keyboard.
+//!
+//! `Ime` never holds text. It takes `&self`, so it may live outside whatever the
+//! program borrows while handling messages, such as in a `thread_local!`.
 //!
 //! Not covered: reconversion, the Text Services Framework, layout and drawing of the
-//! composed text, clause boundaries (neighbouring clauses of one kind are one
-//! segment), and a cursor move reported without the composed text. Buffers that held
-//! text are freed, not wiped.
+//! composed text, and clause boundaries (neighbouring clauses of one kind are one
+//! segment). Buffers that held text are freed, not wiped.
 use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
@@ -29,7 +34,7 @@ use std::ops::Range;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{place, Reply};
+pub use win::Reply;
 
 #[cfg(test)]
 mod tests;
@@ -109,14 +114,19 @@ impl fmt::Debug for Event {
 
 /// The input method state of one window.
 #[derive(Debug, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Ime {
     composing: Cell<bool>,
+    /// Counts [`Event::Updated`], to see whether a call was answered with one.
+    updates: Cell<u32>,
+    /// The caret rectangle the input method was last told of.
+    placed: Cell<Option<[i32; 4]>>,
 }
 
 impl Ime {
     /// Nothing is being composed.
     pub const fn new() -> Ime {
-        Ime { composing: Cell::new(false) }
+        Ime { composing: Cell::new(false), updates: Cell::new(0), placed: Cell::new(None) }
     }
 
     /// Whether something is being composed.
@@ -125,13 +135,35 @@ impl Ime {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    fn start(&self) -> Option<Event> {
-        (!self.composing.replace(true)).then_some(Event::Started)
+    fn start_message(&self) -> Option<Event> {
+        (!self.composing.replace(true)).then(|| self.started())
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    fn ended(&self) -> Option<Event> {
+    fn end_message(&self) -> Option<Event> {
         self.composing.replace(false).then_some(Event::Cancelled)
+    }
+
+    fn started(&self) -> Event {
+        // The input method is told of the caret again.
+        self.placed.set(None);
+        Event::Started
+    }
+
+    /// `ask` has the input method finish, which it does with messages during the call.
+    /// Where it does not, as when its context is gone, the composition is given up, so
+    /// that it cannot last for ever. A result that still comes later is committed as any.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn settle(&self, ask: impl FnOnce()) -> bool {
+        if self.composing.get() {
+            let updates = self.updates.get();
+            ask();
+            // An update means there is a composition, a new one perhaps.
+            if self.updates.get() == updates {
+                self.composing.set(false);
+            }
+        }
+        !self.composing.get()
     }
 
     /// One `WM_IME_COMPOSITION`. `get` is `ImmGetCompositionStringW` on the window's
@@ -139,35 +171,39 @@ impl Ime {
     /// the cursor position), or a negative number on failure.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn composition(&self, flags: u32, mut get: impl FnMut(u32, Option<&mut [u8]>) -> i32) -> Vec<Event> {
-        let was = self.composing.get();
-        let mut on = was;
+        let mut on = self.composing.get();
         let mut events = vec![];
         // The result first: a new composition in the same message follows it.
-        if flags & GCS_RESULTSTR != 0 {
+        let result = flags & GCS_RESULTSTR != 0;
+        if result {
             let text = units(&read(&mut get, GCS_RESULTSTR));
             if !text.is_empty() {
                 events.push(Event::Committed(String::from_utf16_lossy(&text)));
                 on = false;
             }
         }
-        if flags & GCS_COMPSTR != 0 {
+        let comp = flags & GCS_COMPSTR != 0;
+        // Only the attributes or the cursor changed.
+        let moved = on && !comp && !result && flags & (GCS_COMPATTR | GCS_CURSORPOS) != 0;
+        if comp || moved {
             let text = units(&read(&mut get, GCS_COMPSTR));
-            if text.is_empty() {
-                if on {
-                    events.push(Event::Cancelled);
-                }
-                on = false;
-            } else {
+            if !text.is_empty() {
                 // Also for an update that no start message came before.
-                if !was {
-                    events.push(Event::Started);
+                if !on {
+                    events.push(self.started());
                 }
                 let attributes = read(&mut get, GCS_COMPATTR);
                 let cursor = get(GCS_CURSORPOS, None).max(0) as usize & 0xFFFF;
                 events.push(Event::Updated(compose(&text, &attributes, cursor)));
+                self.updates.set(self.updates.get().wrapping_add(1));
                 on = true;
+            } else if comp {
+                if on {
+                    events.push(Event::Cancelled);
+                }
+                on = false;
             }
-        } else if on && (flags == 0 || flags & GCS_RESULTSTR != 0) {
+        } else if on && (flags == 0 || result) {
             events.push(Event::Cancelled);
             on = false;
         }
@@ -176,22 +212,14 @@ impl Ime {
     }
 }
 
-/// Asks for the length, then for the content, which may have changed in between.
+/// Asks for the length, then for the content, and keeps as much as came.
 fn read(get: &mut impl FnMut(u32, Option<&mut [u8]>) -> i32, what: u32) -> Vec<u8> {
-    for _ in 0..3 {
-        let need = get(what, None);
-        if need <= 0 {
-            break;
-        }
-        let mut bytes = vec![0; need as usize];
-        let got = get(what, Some(&mut bytes));
-        // If it has grown, only a part of it is here.
-        if get(what, None) <= need {
-            bytes.truncate(got.max(0) as usize);
-            return bytes;
-        }
+    let mut bytes = vec![0; get(what, None).max(0) as usize];
+    if !bytes.is_empty() {
+        let got = get(what, Some(&mut bytes)).max(0) as usize;
+        bytes.truncate(got);
     }
-    vec![]
+    bytes
 }
 
 fn units(bytes: &[u8]) -> Vec<u16> {

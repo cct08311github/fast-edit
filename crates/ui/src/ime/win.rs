@@ -2,9 +2,10 @@
 use super::{Event, Ime};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::Ime::{self as imm, *};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, SetCaretPos, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
-    WM_IME_STARTCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_SETFOCUS,
 };
 
 const _: () = assert!(
@@ -54,73 +55,117 @@ impl Drop for Context {
 
 impl Ime {
     /// Handles `WM_IME_SETCONTEXT`, `WM_IME_STARTCOMPOSITION`, `WM_IME_COMPOSITION` and
-    /// `WM_IME_ENDCOMPOSITION`. `None` for every other message, which is the caller's.
+    /// `WM_IME_ENDCOMPOSITION`. `None` for every other message, which is the caller's;
+    /// give it those too, as it takes note of `WM_SETFOCUS`.
     ///
     /// The composition window of the system is turned off and the candidate window kept,
     /// so the caller draws the composed text.
     pub fn message(&self, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Reply> {
         let mut reply = Reply::default();
         match message {
+            WM_SETFOCUS => {
+                self.placed.set(None);
+                return None;
+            }
             WM_IME_SETCONTEXT => {
                 let lparam = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
                 // SAFETY: the arguments received, with one flag taken out.
                 reply.result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }.0;
             }
-            WM_IME_STARTCOMPOSITION => reply.events.extend(self.start()),
+            WM_IME_STARTCOMPOSITION => reply.events.extend(self.start_message()),
             WM_IME_COMPOSITION => {
                 let context = Context::of(hwnd);
                 let get = |what, buffer: Option<&mut [u8]>| context.as_ref().map_or(-1, |c| c.read(what, buffer));
                 reply.events = self.composition(lparam.0 as u32, get);
             }
-            WM_IME_ENDCOMPOSITION => reply.events.extend(self.ended()),
+            WM_IME_ENDCOMPOSITION => reply.events.extend(self.end_message()),
             _ => return None,
         }
         Some(reply)
     }
 
-    /// Asks the input method to commit (`commit`) or cancel what is being composed, as
-    /// before the caret moves, the document changes or the window closes. Does nothing
-    /// if nothing is.
+    /// Has the input method commit what is being composed. Returns whether composing
+    /// is over, as it is if nothing was.
     ///
     /// The input method answers with messages to the window *during this call*, and
     /// their events come out of [`Ime::message`] as usual. So hold no borrow that the
-    /// window procedure needs to apply them, or the text is lost.
-    pub fn end(&self, hwnd: HWND, commit: bool) {
-        if !self.composing() {
+    /// window procedure needs to apply them, or the text is lost. Afterwards, drop the
+    /// composed text still shown if [`Ime::composing`] is false: an input method that
+    /// did not answer sends no event. Do not insert it, as its result may yet come.
+    pub fn commit(&self, hwnd: HWND) -> bool {
+        self.finish(hwnd, CPS_COMPLETE)
+    }
+
+    /// Like [`Ime::commit`], throwing the composed text away.
+    pub fn cancel(&self, hwnd: HWND) -> bool {
+        self.finish(hwnd, CPS_CANCEL)
+    }
+
+    fn finish(&self, hwnd: HWND, how: NOTIFY_IME_INDEX) -> bool {
+        self.settle(|| {
+            if let Some(c) = Context::of(hwnd) {
+                // SAFETY: a live context.
+                let _ = unsafe { ImmNotifyIME(c.1, NI_COMPOSITIONSTR, how, 0) };
+            }
+        })
+    }
+
+    /// Turns input methods off for the window, as for a password, cancelling what is
+    /// being composed; what is typed then comes as `WM_CHAR`. Returns false if Windows
+    /// refused. Like [`Ime::cancel`], it sends messages during the call.
+    pub fn disable(&self, hwnd: HWND) -> bool {
+        self.cancel(hwnd);
+        // The context goes, whatever the answer was.
+        self.composing.set(false);
+        // SAFETY: takes the context from the window; nothing is kept to destroy.
+        unsafe { ImmAssociateContextEx(hwnd, HIMC::default(), IACE_IGNORENOCONTEXT) }.as_bool()
+    }
+
+    /// Gives the window its default input context again. Returns false if Windows
+    /// refused.
+    pub fn enable(&self, hwnd: HWND) -> bool {
+        self.placed.set(None);
+        // SAFETY: the context argument is ignored with this flag.
+        unsafe { ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT) }.as_bool()
+    }
+
+    /// Tells the input method where typing happens: `caret` is the caret's rectangle,
+    /// or its whole line's height at the caret, and the candidate window opens below it
+    /// without covering it. Call it after every drawing; it does nothing unless the
+    /// window has the keyboard focus, or if the rectangle is the one told last.
+    ///
+    /// The rectangle is in client pixels, the unit of the window's mouse messages. The
+    /// process should be DPI aware (per monitor, version 2), or Windows scales
+    /// positions; convert DIPs with the window's DPI / 96.
+    ///
+    /// Some input methods follow the system caret instead, which this moves too. It
+    /// only exists if the window made one with `CreateCaret` on `WM_SETFOCUS`; it need
+    /// not show.
+    pub fn place(&self, hwnd: HWND, caret: RECT) {
+        // The caret and the context's positions are shared by the thread's windows.
+        // SAFETY: no pointers.
+        if unsafe { GetFocus() } != hwnd {
             return;
         }
-        if let Some(c) = Context::of(hwnd) {
-            let how = if commit { CPS_COMPLETE } else { CPS_CANCEL };
-            // SAFETY: a live context.
-            let _ = unsafe { ImmNotifyIME(c.1, NI_COMPOSITIONSTR, how, 0) };
+        let now = [caret.left, caret.top, caret.right, caret.bottom];
+        if self.placed.replace(Some(now)) == Some(now) {
+            return;
         }
-    }
-}
-
-/// Tells the input method where typing happens: the caret at `x`, `y`, and a rectangle
-/// the candidate window must not cover, usually the caret's line, below which it opens.
-/// Call it whenever the caret has moved, also while composing.
-///
-/// All are physical pixels of the window's client area. The process must be DPI aware
-/// (per monitor, version 2), or Windows scales the positions; convert DIPs with the
-/// window's DPI / 96.
-///
-/// Some input methods follow the system caret instead, which this moves too. It only
-/// exists if the window made one with `CreateCaret` on `WM_SETFOCUS`; it need not show.
-pub fn place(hwnd: HWND, x: i32, y: i32, exclude: RECT) {
-    // SAFETY: fails harmlessly without a caret.
-    let _ = unsafe { SetCaretPos(x, y) };
-    let Some(c) = Context::of(hwnd) else { return };
-    let form = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x, y }, rcArea: RECT::default() };
-    let candidate = CANDIDATEFORM {
-        dwIndex: 0,
-        dwStyle: CFS_EXCLUDE,
-        ptCurrentPos: POINT { x, y: exclude.bottom },
-        rcArea: exclude,
-    };
-    // SAFETY: a live context, and structures that outlive the calls.
-    unsafe {
-        let _ = ImmSetCompositionWindow(c.1, &form);
-        let _ = ImmSetCandidateWindow(c.1, &candidate);
+        // SAFETY: fails harmlessly without a caret.
+        let _ = unsafe { SetCaretPos(caret.left, caret.top) };
+        let Some(c) = Context::of(hwnd) else { return };
+        let at = POINT { x: caret.left, y: caret.top };
+        let form = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: at, rcArea: RECT::default() };
+        let candidate = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_EXCLUDE,
+            ptCurrentPos: POINT { x: caret.left, y: caret.bottom },
+            rcArea: caret,
+        };
+        // SAFETY: a live context, and structures that outlive the calls.
+        unsafe {
+            let _ = ImmSetCompositionWindow(c.1, &form);
+            let _ = ImmSetCandidateWindow(c.1, &candidate);
+        }
     }
 }

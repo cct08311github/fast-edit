@@ -30,9 +30,10 @@ fn untouched(a: &App, tab: u64) {
     assert!(t.buf.after.is_none() && t.buf.path.is_none() && t.buf.message.is_empty());
 }
 fn ran(a: &mut App, tab: u64, of: Version) -> bool {
-    let mut ran = false;
-    a.receive(tab, of, |_, _| ran = true);
-    ran
+    let ran = Arc::new(AtomicBool::new(false));
+    let r = ran.clone();
+    a.receive(tab, of, move |_, _| r.store(true, Ordering::Relaxed));
+    ran.load(Ordering::Relaxed)
 }
 fn asked(a: &mut App) -> Modal {
     let m = a.modals.pop_front().expect("a question");
@@ -192,4 +193,25 @@ fn saving_over_another_tabs_file_under_another_name_is_refused() {
     assert_eq!(std::fs::read(&held).unwrap(), b"theirs");
     assert!(a.tabs[1].buf.doc.dirty() && a.tabs[1].buf.path.is_none());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Says on which thread it was dropped.
+struct Held(std::sync::mpsc::Sender<std::thread::ThreadId>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+#[test]
+fn what_a_dropped_result_carries_is_let_go_away_from_the_screen() {
+    let (mut a, first, _) = two();
+    // A tab that is gone, and a version that has passed.
+    for (tab, of) in [(u64::MAX, Version::Any), (first, Version::Opening(9))] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = Held(tx);
+        a.receive(tab, of, move |_, _| drop(held));
+        let on = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_ne!(on, std::thread::current().id());
+    }
 }

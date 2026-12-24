@@ -132,9 +132,10 @@ fn a_result_for_a_closed_tab_is_dropped() {
     let gone = a.id();
     let of = Version::Opening(a.tab().buf.opening);
     a.close_tab(gone);
-    let mut ran = false;
-    a.receive(gone, of, |_, _| ran = true);
-    assert!(!ran && a.tabs.len() == 1);
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r = ran.clone();
+    a.receive(gone, of, move |_, _| r.store(true, std::sync::atomic::Ordering::Relaxed));
+    assert!(!ran.load(std::sync::atomic::Ordering::Relaxed) && a.tabs.len() == 1);
 }
 
 #[test]

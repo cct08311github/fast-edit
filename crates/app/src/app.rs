@@ -1,6 +1,7 @@
 //! What belongs to the window: its drawing, the tabs, the questions waiting to be
 //! asked and the way background results find their tab. Runs on the UI thread and never
 //! waits for a disk: a command that needs a missing page stays queued until it arrives.
+use crate::background;
 use crate::card;
 use crate::closing::Round;
 use crate::edit::Cmd;
@@ -150,10 +151,12 @@ impl App {
         self.tabs.iter().position(|t| t.id == tab)
     }
     /// Hands a background result to the tab it was computed for. It is dropped if the
-    /// tab is gone or has moved on from that version.
-    pub fn receive(&mut self, tab: u64, of: Version, f: impl FnOnce(&mut App, usize)) {
-        if let Some(i) = self.at(tab).filter(|&i| self.tabs[i].is(of)) {
-            f(self, i);
+    /// tab is gone or has moved on from that version, and what it carries, which may
+    /// hold the last handle of a file, is let go away from the screen.
+    pub fn receive(&mut self, tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
+        match self.at(tab).filter(|&i| self.tabs[i].is(of)) {
+            Some(i) => f(self, i),
+            None => background::release(f),
         }
     }
     /// Height of what lies above the text: the tabs, and the find bar when open.

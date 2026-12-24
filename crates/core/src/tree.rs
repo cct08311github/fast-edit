@@ -1,0 +1,324 @@
+//! An immutable piece tree. Every edit makes a new root that shares almost all
+//! nodes with the old one, so undo and background snapshots cost next to nothing.
+use crate::encoding::Enc;
+use crate::source::{Access, Source};
+use std::cell::Cell;
+use std::io;
+use std::sync::Arc;
+
+#[derive(Clone)]
+enum Text {
+    File(Arc<Source>),
+    Added(Arc<[u8]>),
+}
+
+#[derive(Clone)]
+struct Piece {
+    text: Text,
+    off: u64,
+    len: u64,
+    /// `None` until the file's line index is ready.
+    newlines: Option<u64>,
+}
+
+pub(crate) struct Node {
+    left: Link,
+    right: Link,
+    piece: Piece,
+    prio: u64,
+    len: u64,
+    newlines: Option<u64>,
+}
+pub(crate) type Link = Option<Arc<Node>>;
+
+fn len(n: &Link) -> u64 {
+    n.as_ref().map_or(0, |n| n.len)
+}
+fn newlines(n: &Link) -> Option<u64> {
+    n.as_ref().map_or(Some(0), |n| n.newlines)
+}
+fn rand() -> u64 {
+    thread_local!(static S: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) });
+    S.with(|s| {
+        let mut x = s.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.set(x);
+        x
+    })
+}
+fn node(left: Link, piece: Piece, right: Link, prio: u64) -> Link {
+    let total = len(&left) + piece.len + len(&right);
+    let nl = (|| Some(newlines(&left)? + piece.newlines? + newlines(&right)?))();
+    Some(Arc::new(Node { left, right, piece, prio, len: total, newlines: nl }))
+}
+fn join(a: Link, b: Link) -> Link {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(a), Some(b)) if a.prio >= b.prio => {
+            node(a.left.clone(), a.piece.clone(), join(a.right.clone(), Some(b)), a.prio)
+        }
+        (a, Some(b)) => node(join(a, b.left.clone()), b.piece.clone(), b.right.clone(), b.prio),
+    }
+}
+fn split(n: &Link, at: u64, enc: Enc) -> (Link, Link) {
+    let Some(n) = n else { return (None, None) };
+    let l = len(&n.left);
+    if at <= l {
+        let (a, b) = split(&n.left, at, enc);
+        (a, node(b, n.piece.clone(), n.right.clone(), n.prio))
+    } else if at >= l + n.piece.len {
+        let (a, b) = split(&n.right, at - l - n.piece.len, enc);
+        (node(n.left.clone(), n.piece.clone(), a, n.prio), b)
+    } else {
+        let (a, b) = n.piece.split(at - l, enc);
+        (node(n.left.clone(), a, None, n.prio), node(None, b, n.right.clone(), n.prio))
+    }
+}
+
+impl Piece {
+    fn split(&self, k: u64, enc: Enc) -> (Piece, Piece) {
+        let left = self.newlines.and_then(|_| self.newlines_in(k, enc, Access::Block));
+        let mk = |off, len, newlines| Piece { text: self.text.clone(), off, len, newlines };
+        let right = left.and_then(|l| Some(self.newlines? - l));
+        (mk(self.off, k, left), mk(self.off + k, self.len - k, right))
+    }
+    /// Newlines in the first `k` bytes.
+    fn newlines_in(&self, k: u64, enc: Enc, access: Access) -> Option<u64> {
+        match &self.text {
+            Text::File(s) => {
+                Some(s.newlines_before(self.off + k, enc, access)? - s.newlines_before(self.off, enc, access)?)
+            }
+            Text::Added(b) => Some(enc.count_newlines(&b[self.off as usize..(self.off + k) as usize])),
+        }
+    }
+    fn after_newline(&self, n: u64, enc: Enc, access: Access) -> Option<u64> {
+        match &self.text {
+            Text::File(s) => {
+                let base = s.newlines_before(self.off, enc, access)?;
+                Some(s.after_newline(base + n, enc, access)? - self.off)
+            }
+            Text::Added(b) => {
+                enc.after_nth_newline(&b[self.off as usize..(self.off + self.len) as usize], n).map(|i| i as u64)
+            }
+        }
+    }
+}
+
+/// A frozen view of the document. Cheap to clone and safe to send to other threads.
+#[derive(Clone)]
+pub struct Snapshot {
+    pub(crate) root: Link,
+    pub enc: Enc,
+}
+
+impl Snapshot {
+    pub fn from_source(src: Arc<Source>, enc: Enc) -> Snapshot {
+        let (len, newlines) = (src.len(), src.index().map(|i| i.total));
+        let root = if len == 0 {
+            None
+        } else {
+            node(None, Piece { text: Text::File(src), off: 0, len, newlines }, None, rand())
+        };
+        Snapshot { root, enc }
+    }
+    pub fn len(&self) -> u64 {
+        len(&self.root)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+    pub fn newlines(&self) -> Option<u64> {
+        newlines(&self.root)
+    }
+    pub fn same_as(&self, o: &Snapshot) -> bool {
+        match (&self.root, &o.root) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+
+    pub(crate) fn replace(&self, start: u64, end: u64, text: &[u8]) -> Snapshot {
+        let (a, rest) = split(&self.root, start, self.enc);
+        let (_, b) = split(&rest, end - start, self.enc);
+        let (a, bytes) = match (text.is_empty(), last_added(&a)) {
+            // Keep typing in one small piece instead of one piece per key.
+            (false, Some(prev)) if prev.len() + text.len() <= 1024 => {
+                let joined: Vec<u8> = [prev, text].concat();
+                (split(&a, len(&a) - prev.len() as u64, self.enc).0, joined)
+            }
+            _ => (a, text.to_vec()),
+        };
+        let mid = if bytes.is_empty() {
+            None
+        } else {
+            let newlines = Some(self.enc.count_newlines(&bytes));
+            let len = bytes.len() as u64;
+            node(None, Piece { text: Text::Added(bytes.into()), off: 0, len, newlines }, None, rand())
+        };
+        Snapshot { root: join(join(a, mid), b), enc: self.enc }
+    }
+
+    /// Fills in line counts that were unknown while the index was being built.
+    pub(crate) fn resolve(&self) -> Snapshot {
+        fn go(n: &Link, enc: Enc) -> Link {
+            let x = n.as_ref()?;
+            if x.newlines.is_some() {
+                return n.clone();
+            }
+            let mut p = x.piece.clone();
+            if p.newlines.is_none() {
+                p.newlines = p.newlines_in(p.len, enc, Access::Block);
+            }
+            node(go(&x.left, enc), p, go(&x.right, enc), x.prio)
+        }
+        Snapshot { root: go(&self.root, self.enc), enc: self.enc }
+    }
+
+    fn visit<E>(
+        &self,
+        start: u64,
+        end: u64,
+        f: &mut impl FnMut(&Source, u64, u64) -> Result<(), E>,
+        g: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        fn go<E>(
+            n: &Link,
+            s: u64,
+            e: u64,
+            f: &mut impl FnMut(&Source, u64, u64) -> Result<(), E>,
+            g: &mut impl FnMut(&[u8]) -> Result<(), E>,
+        ) -> Result<(), E> {
+            let Some(n) = n else { return Ok(()) };
+            let l = len(&n.left);
+            if s < l {
+                go(&n.left, s, e.min(l), f, g)?;
+            }
+            let (a, b) = (s.max(l), e.min(l + n.piece.len));
+            if a < b {
+                let off = n.piece.off + a - l;
+                match &n.piece.text {
+                    Text::File(src) => f(src, off, b - a)?,
+                    Text::Added(t) => g(&t[off as usize..(off + b - a) as usize])?,
+                }
+            }
+            let r = l + n.piece.len;
+            if e > r {
+                go(&n.right, s.saturating_sub(r), e - r, f, g)?;
+            }
+            Ok(())
+        }
+        if start >= end { Ok(()) } else { go(&self.root, start, end.min(self.len()), f, g) }
+    }
+
+    /// `[start, end)` from the page cache, or `None` if a page is missing (it is then requested).
+    pub fn read(&self, start: u64, end: u64, access: Access) -> Option<Vec<u8>> {
+        let out = std::cell::RefCell::new(Vec::with_capacity(end.saturating_sub(start) as usize));
+        // Visit everything even after a miss, so all missing pages are requested together.
+        let mut missing = false;
+        let _ = self.visit::<()>(
+            start,
+            end,
+            &mut |src, mut off, mut n| {
+                while n > 0 {
+                    let Some(c) = src.chunk(off, access) else {
+                        missing = true;
+                        let skip = (crate::source::PAGE as u64 - off % crate::source::PAGE as u64).min(n);
+                        off += skip;
+                        n -= skip;
+                        continue;
+                    };
+                    let take = c.len().min(n as usize);
+                    out.borrow_mut().extend_from_slice(&c[..take]);
+                    off += take as u64;
+                    n -= take as u64;
+                }
+                Ok(())
+            },
+            &mut |b| {
+                out.borrow_mut().extend_from_slice(b);
+                Ok(())
+            },
+        );
+        (!missing).then(|| out.into_inner())
+    }
+
+    /// Blocking read for background work. Does not disturb the page cache.
+    pub fn read_into(&self, start: u64, end: u64, out: &mut Vec<u8>) -> io::Result<()> {
+        out.clear();
+        let out = std::cell::RefCell::new(out);
+        self.visit(
+            start,
+            end,
+            &mut |src, off, n| {
+                let mut o = out.borrow_mut();
+                let at = o.len();
+                o.resize(at + n as usize, 0);
+                src.read_at(off, &mut o[at..])
+            },
+            &mut |b| {
+                out.borrow_mut().extend_from_slice(b);
+                Ok(())
+            },
+        )
+    }
+
+    /// Zero-based line containing `off`.
+    pub fn line_of(&self, off: u64, access: Access) -> Option<u64> {
+        let (mut n, mut at, mut lines) = (&self.root, off, 0);
+        while let Some(x) = n {
+            let l = len(&x.left);
+            if at < l {
+                n = &x.left;
+                continue;
+            }
+            lines += newlines(&x.left)?;
+            at -= l;
+            if at < x.piece.len {
+                return Some(lines + x.piece.newlines_in(at, self.enc, access)?);
+            }
+            lines += x.piece.newlines?;
+            at -= x.piece.len;
+            n = &x.right;
+        }
+        Some(lines)
+    }
+
+    /// Offset where zero-based `line` starts. `None` if it does not exist or is not loaded.
+    pub fn line_start(&self, line: u64, access: Access) -> Option<u64> {
+        if line == 0 {
+            return Some(0);
+        }
+        let (mut n, mut want, mut at) = (&self.root, line, 0);
+        while let Some(x) = n {
+            let l = newlines(&x.left)?;
+            if want <= l {
+                n = &x.left;
+                continue;
+            }
+            want -= l;
+            at += len(&x.left);
+            let p = x.piece.newlines?;
+            if want <= p {
+                return Some(at + x.piece.after_newline(want, self.enc, access)?);
+            }
+            want -= p;
+            at += x.piece.len;
+            n = &x.right;
+        }
+        None
+    }
+}
+
+/// The text of the last piece, if it was typed.
+fn last_added(n: &Link) -> Option<&[u8]> {
+    let mut n = n.as_ref()?;
+    while let Some(r) = &n.right {
+        n = r;
+    }
+    match &n.piece.text {
+        Text::Added(b) => Some(&b[n.piece.off as usize..(n.piece.off + n.piece.len) as usize]),
+        _ => None,
+    }
+}

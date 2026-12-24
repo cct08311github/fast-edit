@@ -1,0 +1,67 @@
+//! Display rows: one per line, except that a very long line is cut into pieces.
+//!
+//! A cut sits at a multiple of `CUT` (moved back to a character start) when no
+//! newline lies in the `CUT` bytes before it. The rule only looks at nearby
+//! bytes, so any position in a 500 MB line finds its row without scanning the line.
+use crate::source::Access;
+use crate::tree::Snapshot;
+
+pub const CUT: u64 = 4096;
+
+impl Snapshot {
+    /// Start of the row containing `p`.
+    pub fn row_start(&self, p: u64, access: Access) -> Option<u64> {
+        let e = self.enc;
+        let base = p.saturating_sub(2 * CUT) / 2 * 2;
+        let b = self.read(base, (p + CUT + 8).min(self.len()), access)?;
+        let mut best = e.after_last_newline(&b[..(p - base) as usize]).map(|i| base + i as u64);
+        if best.is_none() && base == 0 {
+            best = Some(0);
+        }
+        let k = p / CUT * CUT;
+        for k in [k, k + CUT] {
+            if k == 0 || k >= self.len() || k < base + CUT {
+                continue;
+            }
+            let i = (k - base) as usize;
+            if e.count_newlines(&b[i - CUT as usize..i]) == 0 {
+                let cut = k - CUT + e.snap(&b[i - CUT as usize..], CUT as usize) as u64;
+                if cut <= p {
+                    best = Some(best.map_or(cut, |x| x.max(cut)));
+                }
+            }
+        }
+        best
+    }
+
+    /// Start of the row after the one starting at `row`. `Some(None)` at the end.
+    pub fn next_row(&self, row: u64, access: Access) -> Option<Option<u64>> {
+        let e = self.enc;
+        // The same left margin as row_start, so both compute the same cuts.
+        let first = (row / CUT + 1) * CUT;
+        let base = first.saturating_sub(3 * CUT);
+        let b = self.read(base, (first + CUT + 8).min(self.len()), access)?;
+        let from = (row - base) as usize;
+        let nl = e.after_nth_newline(&b[from..], 1).map(|i| row + i as u64);
+        for k in [first, first + CUT] {
+            if k >= self.len() || nl.is_some_and(|n| n <= k) {
+                break;
+            }
+            let i = (k - base) as usize;
+            if k >= CUT && e.count_newlines(&b[i - CUT as usize..i]) == 0 {
+                let cut = k - CUT + e.snap(&b[i - CUT as usize..], CUT as usize) as u64;
+                if cut > row {
+                    return Some(Some(cut));
+                }
+            }
+        }
+        Some(nl)
+    }
+
+    pub fn prev_row(&self, row: u64, access: Access) -> Option<Option<u64>> {
+        if row == 0 {
+            return Some(None);
+        }
+        self.row_start(row - self.enc.unit() as u64, access).map(Some)
+    }
+}

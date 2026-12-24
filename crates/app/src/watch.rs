@@ -114,7 +114,7 @@ fn run(group: String) {
     let mut wait = FRONT;
     let mut last = Instant::now();
     while let Some((tab, token, path, was)) = next(&group, &mut last) {
-        let found = Stamp::of_path(&path);
+        let found = Stamp::peek(&path);
         let away = found.as_ref().is_err_and(|e| e.raw_os_error().is_some_and(watchplan::unreachable));
         let note = match found {
             Ok(now) if now == was => None,
@@ -156,5 +156,47 @@ fn run(group: String) {
                 a.stats.external_at = note.map(|_| Instant::now());
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No other test uses this tab or this drive.
+    const TAB: u64 = u64::MAX - 1;
+    const GROUP: &str = "q:";
+
+    fn until(f: impl Fn(&mut Watched) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !with(&f) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn told(w: &mut Watched) -> bool {
+        w.files[&TAB].told.is_some()
+    }
+
+    #[test]
+    fn a_new_watch_starts_over_and_a_group_thread_comes_back() {
+        let path = PathBuf::from(r"q:\fastedit-not-there\a.txt");
+        let was = Stamp { len: 0, modified: 0, id: (0, 0), encrypted: false };
+        let start = || {
+            assert!(watch(TAB, 1, path.clone(), was));
+            focus(TAB);
+        };
+        start();
+        until(told);
+        // Watched again, as after saving: the same news is news once more.
+        assert!(watch(TAB, 1, path.clone(), was));
+        assert!(!with(told));
+        unwatch(TAB);
+        until(|w| !w.threads.contains(GROUP));
+        start();
+        assert!(with(|w| w.threads.contains(GROUP)));
+        until(told);
+        unwatch(TAB);
+        until(|w| !w.threads.contains(GROUP));
     }
 }

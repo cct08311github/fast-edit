@@ -4,7 +4,7 @@
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
 use crate::edit::Cmd;
-use crate::files::{self, SaveError, Stamp};
+use crate::files::{self, Elsewhere, SaveError, Stamp};
 use crate::text::plain;
 use crate::view::View;
 use crate::watch;
@@ -287,7 +287,7 @@ impl App {
             return;
         }
         let others = self.tabs.iter().filter(|t| t.id != tab);
-        let held: Vec<Stamp> = others.clone().filter_map(|t| t.buf.stamp).collect();
+        let held: Vec<(Stamp, PathBuf)> = others.clone().filter_map(|t| Some((t.buf.stamp?, t.buf.path.clone()?))).collect();
         let loading: Vec<PathBuf> = others.filter_map(|t| t.buf.wanted.clone()).collect();
         let buf = &mut self.tabs[i].buf;
         buf.saving_to = Some(path.clone());
@@ -298,8 +298,14 @@ impl App {
         let (snap, id, token) = (buf.doc.snapshot().clone(), buf.doc.revision(), buf.token);
         let name = plain(&path.to_string_lossy());
         let started = background::spawn(move || {
-            if !same && files::open_elsewhere(&path, &held, loading) {
-                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(SaveError::OpenElsewhere), path, force, id, token));
+            let elsewhere = if same { Elsewhere::No } else { files::open_elsewhere(&path, &held, loading) };
+            let refused = match elsewhere {
+                Elsewhere::No => None,
+                Elsewhere::Yes => Some(SaveError::OpenElsewhere),
+                Elsewhere::Unsure => Some(SaveError::MaybeElsewhere),
+            };
+            if let Some(why) = refused {
+                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(why), path, force, id, token));
                 return;
             }
             // Encryption follows the content, under whatever name it is saved. If the original
@@ -371,6 +377,10 @@ impl App {
             Err(SaveError::Changed) => self.ask(tab, Ask::SaveChanged(path)),
             Err(SaveError::NoTemp(e)) => self.ask(tab, Ask::SaveInPlace { path, force, why: e.to_string() }),
             Err(SaveError::OpenElsewhere) => self.refuse_save(tab, &path),
+            Err(SaveError::MaybeElsewhere) => {
+                let name = plain(&path.to_string_lossy());
+                self.give_up_saving(tab, format!("無法存到 {name}\n無法確認它是不是另一個頁籤裡的同一個檔案（對方沒有回應），為免蓋掉它，沒有寫入。請換一個名稱，或稍後再試。\n您的內容仍在編輯器中。"));
+            }
             Err(SaveError::Io(e)) => {
                 let name = plain(&path.to_string_lossy());
                 self.give_up_saving(tab, format!("存檔失敗：{name}\n您的內容仍在編輯器中。\n\n{e}"));

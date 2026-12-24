@@ -2,6 +2,7 @@
 use fastedit_core::encoding::detect;
 use crate::background;
 use fastedit_core::source::{open_shared, read_full_at};
+use fastedit_core::watchplan;
 use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -41,6 +42,10 @@ impl Stamp {
     }
     pub fn of_path(p: &Path) -> io::Result<Stamp> {
         Stamp::of(&open_shared(p)?)
+    }
+    /// As `of_path`, for watching and telling files apart, which read nothing.
+    pub fn peek(p: &Path) -> io::Result<Stamp> {
+        Stamp::of(&open_to_ask(p)?)
     }
 }
 
@@ -127,7 +132,17 @@ pub fn disk_path(p: &Path) -> io::Result<PathBuf> {
     Ok(full)
 }
 fn open_regular(p: &Path) -> io::Result<File> {
-    let f = open_shared(p)?;
+    regular(open_shared(p)?)
+}
+/// Opens to ask about a file only. Asking for its attributes breaks no other program's
+/// oplock and cannot run into anyone's sharing mode.
+fn open_to_ask(p: &Path) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    // SECURITY_IDENTIFICATION, as for `open_shared`.
+    o.access_mode(FILE_READ_ATTRIBUTES.0).share_mode(1 | 2 | 4).security_qos_flags(1 << 16);
+    regular(o.open(disk_path(p)?)?)
+}
+fn regular(f: File) -> io::Result<File> {
     if unsafe { GetFileType(HANDLE(f.as_raw_handle())) } != FILE_TYPE_DISK || !f.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "這不是一般檔案"));
     }
@@ -336,6 +351,8 @@ pub enum SaveError {
     Changed,
     /// The target is open in another tab under this or another name.
     OpenElsewhere,
+    /// It may be, and that could not be told.
+    MaybeElsewhere,
     /// No temporary file can be made next to the target; it could be overwritten directly.
     NoTemp(io::Error),
     Io(String),
@@ -346,39 +363,99 @@ impl From<io::Error> for SaveError {
     }
 }
 
-/// How long to wait for files that are still being opened to say which they are.
+/// How long to wait for files to say which they are.
 const IDENTIFY: Duration = Duration::from_secs(2);
 
-/// Whether `path` leads to a file that another tab has: `open` are those loaded, `loading`
-/// the paths still being opened. Where the file system gives no identity, or does not
-/// answer in time, this says no.
-pub fn open_elsewhere(path: &Path, open: &[Stamp], loading: Vec<PathBuf>) -> bool {
-    fn identity(p: &Path) -> Option<(u32, u64)> {
-        disk_path(p).and_then(|p| Stamp::of_path(&p)).ok().map(|s| s.id).filter(|id| id.1 != 0)
+/// The 128-bit identity, where the system and the file system have one.
+fn long_id(f: &File) -> Option<(u64, [u8; 16])> {
+    let mut i = FILE_ID_INFO::default();
+    let size = std::mem::size_of_val(&i) as u32;
+    unsafe { GetFileInformationByHandleEx(HANDLE(f.as_raw_handle()), FileIdInfo, &mut i as *mut _ as _, size) }.ok()?;
+    Some((i.VolumeSerialNumber, i.FileId.Identifier)).filter(|id| id.1 != [0; 16])
+}
+/// Whether two open handles are of one file. Both are held while they are compared, so
+/// an identity cannot have passed from a deleted file to another, as it can on FAT.
+fn identical(a: &File, b: &File) -> Option<bool> {
+    let by_id = match (long_id(a), long_id(b)) {
+        (Some(x), Some(y)) => Some(x == y),
+        _ => match (Stamp::of(a), Stamp::of(b)) {
+            (Ok(x), Ok(y)) if x.id.1 != 0 && y.id.1 != 0 => Some(x.id == y.id),
+            _ => None,
+        },
+    };
+    if by_id == Some(true) {
+        return by_id;
     }
-    let Some(target) = identity(path) else { return false };
-    if open.iter().any(|s| s.id == target) {
-        return true;
+    match (real_path(a), real_path(b)) {
+        (Ok(x), Ok(y)) if x == y => Some(true),
+        _ => by_id,
     }
+}
+/// Whether two paths lead to one file now; `None` if that cannot be told. A file that is
+/// not there is not the same as any.
+pub fn same_file(a: &Path, b: &Path) -> Option<bool> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable);
+    match (open_to_ask(a), open_to_ask(b)) {
+        (Ok(a), Ok(b)) => identical(&a, &b),
+        (a, b) => [a.err(), b.err()].iter().flatten().any(gone).then_some(false),
+    }
+}
+/// `same_file` of `path` and each of `others`, in order, as far as it can be told within
+/// `IDENTIFY`. Ends early at the first that is the same.
+pub fn which_are(path: &Path, others: Vec<PathBuf>) -> Vec<Option<bool>> {
+    let mut found = vec![None; others.len()];
     // On a thread of their own: one of them may be on a share that does not answer.
     let (tx, rx) = std::sync::mpsc::channel();
+    let path = path.to_owned();
     let asked = background::spawn(move || {
-        for p in loading {
-            if tx.send(identity(&p)).is_err() {
+        for (i, other) in others.iter().enumerate() {
+            if tx.send((i, same_file(&path, other))).is_err() {
                 break;
             }
         }
     });
     if asked.is_err() {
-        return false;
+        return found;
     }
     let end = Instant::now() + IDENTIFY;
-    while let Ok(id) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-        if id == Some(target) {
-            return true;
+    while let Ok((i, same)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        found[i] = same;
+        if same == Some(true) {
+            break;
         }
     }
-    false
+    found
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Elsewhere {
+    No,
+    Yes,
+    /// Another tab's file looks like it, and whether it is could not be told.
+    Unsure,
+}
+
+/// Whether `path` leads to a file that another tab has: `open` are those loaded, `loading`
+/// the paths still being opened. An identity that matches is only a hint, confirmed by
+/// `same_file`. If that gets no answer in time, a matching loaded file counts as `Unsure`
+/// and nothing is written: the person can choose another name. A file still being opened
+/// with no answer does not count, or one dead share would stop every "save as".
+pub fn open_elsewhere(path: &Path, open: &[(Stamp, PathBuf)], loading: Vec<PathBuf>) -> Elsewhere {
+    let target = Stamp::peek(path).ok().map(|s| s.id).filter(|id| id.1 != 0);
+    let mut others: Vec<PathBuf> = open.iter().filter(|(s, _)| Some(s.id) == target).map(|(_, p)| p.clone()).collect();
+    let hinted = others.len();
+    others.extend(loading);
+    if others.is_empty() {
+        return Elsewhere::No;
+    }
+    let found = which_are(path, others);
+    if found.contains(&Some(true)) {
+        Elsewhere::Yes
+    } else if found[..hinted].contains(&None) {
+        Elsewhere::Unsure
+    } else {
+        Elsewhere::No
+    }
 }
 
 fn write_all(s: &Snapshot, f: &mut File) -> io::Result<()> {
@@ -935,13 +1012,39 @@ mod tests {
         std::fs::write(&a, "a").unwrap();
         std::fs::write(&other, "b").unwrap();
         std::fs::hard_link(&a, &link).unwrap();
-        let held = [Stamp::of_path(&a).unwrap()];
-        assert!(open_elsewhere(&link, &held, vec![]));
-        assert!(open_elsewhere(&link, &[], vec![d.join("missing"), a.clone()]));
-        assert!(!open_elsewhere(&other, &held, vec![a.clone()]));
-        assert!(!open_elsewhere(&new, &held, vec![a.clone()]));
-        // No identity, nothing to compare.
-        assert!(!open_elsewhere(&link, &[Stamp { id: (0, 0), ..held[0] }], vec![]));
+        let held = [(Stamp::of_path(&a).unwrap(), a.clone())];
+        assert_eq!(open_elsewhere(&link, &held, vec![]), Elsewhere::Yes);
+        assert_eq!(open_elsewhere(&link, &[], vec![d.join("missing"), a.clone()]), Elsewhere::Yes);
+        assert_eq!(open_elsewhere(&other, &held, vec![a.clone()]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&new, &held, vec![a.clone()]), Elsewhere::No);
+        // No identity, no hint.
+        let unknown = [(Stamp { id: (0, 0), ..held[0].0 }, a.clone())];
+        assert_eq!(open_elsewhere(&link, &unknown, vec![]), Elsewhere::No);
+        // The identity matches but the files differ, as when FAT gives a new file the
+        // identity of a deleted one, or two file systems happen to agree.
+        let collided = Stamp::of_path(&other).unwrap();
+        assert_eq!(open_elsewhere(&other, &[(collided, a.clone())], vec![]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&other, &[(collided, d.join("deleted"))], vec![]), Elsewhere::No);
+        assert_eq!(same_file(&a, &link), Some(true));
+        assert_eq!(same_file(&a, &other), Some(false));
+        assert_eq!(same_file(&a, &d.join("deleted")), Some(false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn asking_about_a_file_gets_in_nobodys_way() {
+        let d = folder("asking");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "one").unwrap();
+        // Another program lets nobody else read, write or delete it.
+        let held = OpenOptions::new().read(true).write(true).share_mode(0).open(&p).unwrap();
+        if !wine() {
+            assert!(Stamp::of_path(&p).is_err());
+        }
+        assert_eq!(Stamp::peek(&p).unwrap().len, 3);
+        assert_eq!(same_file(&p, &p), Some(true));
+        drop(held);
+        assert!(Stamp::peek(&d).is_err() && Stamp::peek(Path::new(r"\\.\NUL")).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

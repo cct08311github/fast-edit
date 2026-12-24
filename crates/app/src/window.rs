@@ -84,6 +84,26 @@ pub fn post(f: impl FnOnce(&mut App) + Send + 'static) {
     JOBS.lock().unwrap().push_back(Box::new(f));
     let _ = unsafe { PostMessageW(Some(HWND(MAIN.load(Ordering::Relaxed) as _)), WM_APP, WPARAM(0), LPARAM(0)) };
 }
+/// For a test that waits for what other threads post: held from before it starts them,
+/// so that no other such test takes its results away.
+#[cfg(test)]
+pub fn posted_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Runs what has been posted on `a` until `done`, as the window's messages would.
+#[cfg(test)]
+pub fn run_posted(a: &mut App, done: impl Fn(&App) -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done(a) {
+        assert!(Instant::now() < end, "nothing arrived");
+        let job = JOBS.lock().unwrap().pop_front();
+        match job {
+            Some(job) => job(a),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
 /// `None` while the app is busy, which only happens for messages Windows sends us
 /// in the middle of our own calls.
 pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {

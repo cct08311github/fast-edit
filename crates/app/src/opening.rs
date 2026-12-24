@@ -14,6 +14,8 @@ use fastedit_core::{Document, Snapshot, SMALL_FILE};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+#[cfg(not(test))]
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Load {
@@ -21,6 +23,19 @@ pub enum Load {
     Here,
     /// The person asked for the file; `made` says the tab was added for it.
     Asked { made: bool },
+}
+
+/// A file that has been opened and waits for its tab.
+struct Arrival {
+    o: Opened,
+    /// As it was asked for.
+    path: PathBuf,
+    at: (u64, u64),
+    how: Load,
+    /// Tabs already compared with it, by the path each had then, and what came of it.
+    checked: Vec<(u64, PathBuf, Option<bool>)>,
+    /// Those being compared now.
+    asked: Vec<(u64, PathBuf)>,
 }
 
 impl App {
@@ -90,13 +105,13 @@ impl App {
     pub(crate) fn open_ended(&mut self, i: usize, r: io::Result<Opened>, path: PathBuf, seen: u64, at: (u64, u64), how: Load) {
         self.tabs[i].buf.wanted = None;
         let tab = self.tabs[i].id;
-        let shown = self.active == i;
-        // A background result never takes the screen from someone who is composing.
-        let composing = self.tab().view.comp.is_some();
-        let unused = how == Load::Asked { made: true } && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
         let o = match r {
             Ok(o) => o,
             Err(e) => {
+                let shown = self.active == i;
+                // A background result never takes the screen from someone who is composing.
+                let composing = self.tab().view.comp.is_some();
+                let unused = how == Load::Asked { made: true } && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
                 self.tabs[i].buf.message.clear();
                 if unused && !(shown && composing) {
                     let back = if shown { self.recent.previous(tab).unwrap_or(tab) } else { self.id() };
@@ -116,32 +131,110 @@ impl App {
             }
             return;
         }
-        // The same file under another name: a mapped drive, another spelling, a hard link.
-        // Some file systems give no identity, which then says nothing.
-        let same = |t: &&Tab| t.id != tab && o.stamp.id.1 != 0 && t.buf.stamp.is_some_and(|s| s.id == o.stamp.id);
-        if let Some(other) = self.tabs.iter().find(same).map(|t| t.id) {
+        self.place(i, Arrival { o, path, at, how, checked: vec![], asked: vec![] });
+    }
+
+    /// Gives an opened file its tab, unless a tab already has it under another name: a
+    /// mapped drive, another spelling, a hard link.
+    fn place(&mut self, i: usize, a: Arrival) {
+        let tab = self.tabs[i].id;
+        // A matching identity is only a hint: FAT reuses them, and ReFS does not promise
+        // that 64 bits of one are unique. Some file systems give none.
+        let id = a.o.stamp.id;
+        let like = |t: &&Tab| t.id != tab && id.1 != 0 && t.buf.stamp.is_some_and(|s| s.id == id);
+        let hinted = self.tabs.iter().filter(like).filter_map(|t| Some((t.id, t.buf.path.clone()?)));
+        let mut unasked = vec![];
+        let (mut found, mut unsure) = (None, None);
+        for (other, path) in hinted {
+            match a.checked.iter().find(|c| c.0 == other && c.1 == path) {
+                Some(&(_, _, Some(true))) => found = Some(other),
+                Some(&(_, _, None)) => unsure = Some(other),
+                Some(_) => {}
+                None => unasked.push((other, path)),
+            }
+        }
+        if found.is_none() && !unasked.is_empty() {
+            return self.identify(i, a, unasked);
+        }
+        let Arrival { o, at, how, .. } = a;
+        let shown = self.active == i;
+        // A background result never takes the screen from someone who is composing.
+        let composing = self.tab().view.comp.is_some();
+        let unused = how == Load::Asked { made: true } && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
+        if let Some(other) = found {
             self.tabs[i].buf.message.clear();
+            // Its handles may take a while to close.
+            background::release(o);
             if unused && !(shown && composing) {
                 self.remove_tabs(&[tab], if shown { other } else { self.id() });
             } else if shown && !composing {
                 self.activate(other);
             }
+            if let Some(n) = self.at(other) {
+                let name = self.tabs[n].name();
+                self.tabs[n].buf.message = format!("要開啟的就是「{name}」這個檔案，沒有另開頁籤");
+            }
             return;
         }
+        let note = unsure.and_then(|t| self.at(t)).map(|n| format!("無法確認是否與「{}」是同一個檔案，已另開頁籤", self.tabs[n].name()));
         let buf = &self.tabs[i].buf;
         let taken = buf.doc.dirty() || buf.path.is_some() || buf.saving || self.tabs[i].view.comp.is_some();
-        if !taken {
-            self.opened(i, o, at);
-            return;
+        // If the empty tab was typed into meanwhile, what was typed stays where it is.
+        let to = if taken { self.add_tab() } else { tab };
+        let Some(n) = self.at(to) else { return };
+        self.opened(n, o, at);
+        if let Some(note) = note {
+            self.tabs[n].buf.message = note;
         }
-        // The empty tab was typed into meanwhile; what was typed stays where it is.
-        let new = self.add_tab();
-        if let Some(n) = self.at(new) {
-            self.opened(n, o, at);
+        if taken && shown && !composing {
+            self.activate(to);
         }
-        if shown && !composing {
-            self.activate(new);
+    }
+
+    /// Asks the disk, on another thread, whether the arrived file is one of `suspects`.
+    fn identify(&mut self, i: usize, mut a: Arrival, suspects: Vec<(u64, PathBuf)>) {
+        let tab = self.tabs[i].id;
+        let of = Version::Opening(self.tabs[i].buf.opening);
+        // Still on its way, as far as anyone else is concerned.
+        self.tabs[i].buf.wanted = Some(a.path.clone());
+        let paths: Vec<PathBuf> = suspects.iter().map(|s| s.1.clone()).collect();
+        a.asked = suspects;
+        // Tests have no window to bring the answer back through.
+        #[cfg(test)]
+        let _ = (tab, of, paths);
+        #[cfg(test)]
+        {
+            let found = vec![tests::VERDICT.get(); a.asked.len()];
+            self.identified(i, a, found);
         }
+        #[cfg(not(test))]
+        {
+            let (path, count) = (a.o.path.clone(), paths.len());
+            // Shared, so that it is still here if no thread can be had.
+            let held = Arc::new(Mutex::new(Some(a)));
+            let there = held.clone();
+            let started = background::spawn(move || {
+                let found = files::which_are(&path, paths);
+                deliver(tab, of, move |app, i| {
+                    if let Some(a) = there.lock().unwrap().take() {
+                        app.identified(i, a, found);
+                    }
+                });
+            });
+            if started.is_err() {
+                let a = held.lock().unwrap().take();
+                if let Some(a) = a {
+                    self.identified(i, a, vec![None; count]);
+                }
+            }
+        }
+    }
+
+    fn identified(&mut self, i: usize, mut a: Arrival, found: Vec<Option<bool>>) {
+        self.tabs[i].buf.wanted = None;
+        let asked = std::mem::take(&mut a.asked);
+        a.checked.extend(asked.into_iter().zip(found).map(|((t, p), same)| (t, p, same)));
+        self.place(i, a);
     }
 
     fn opened(&mut self, i: usize, o: Opened, at: (u64, u64)) {

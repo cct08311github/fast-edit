@@ -5,6 +5,11 @@ use crate::files::Stamp;
 use fastedit_core::{EditKind, Enc, Source};
 use windows::Win32::Foundation::HWND;
 
+thread_local! {
+    /// What asking the disk whether two files are one answers on this thread.
+    pub(super) static VERDICT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(true)) };
+}
+
 fn app() -> App {
     App::new(HWND::default(), 96.0).unwrap()
 }
@@ -139,4 +144,26 @@ fn another_spelling_of_a_path_goes_to_its_tab_without_asking_the_disk() {
     a.open_file(r"C:\dir\b.txt".into());
     a.open_file(r"c:/DIR/A.TXT".into());
     assert_eq!((a.tabs.len(), a.active, a.tabs[0].buf.opening), (2, 0, 1));
+}
+
+#[test]
+fn an_identity_alone_does_not_merge_two_files() {
+    // Another file with the same identity, or no answer from whoever has it.
+    for (answer, told) in [(Some(false), false), (None, true), (Some(true), true)] {
+        VERDICT.set(answer);
+        let mut a = app();
+        a.open_file("a.txt".into());
+        let first = a.id();
+        arrive(&mut a, first, file("a.txt", 1), "a.txt", Load::Asked { made: false });
+        a.open_file("b.txt".into());
+        let second = a.id();
+        let before = background::RELEASED.get();
+        arrive(&mut a, second, file("b.txt", 1), "b.txt", ASKED);
+        assert_eq!(a.tabs.len(), if answer == Some(true) { 1 } else { 2 });
+        assert_eq!(!a.tab().buf.message.is_empty(), told);
+        assert!(a.tabs.iter().all(|t| t.buf.wanted.is_none()));
+        // The file not taken in is let go away from the screen.
+        assert_eq!(background::RELEASED.get() - before, (answer == Some(true)) as u32);
+    }
+    VERDICT.set(Some(true));
 }

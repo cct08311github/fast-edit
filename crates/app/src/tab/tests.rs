@@ -172,3 +172,24 @@ fn a_failed_save_asks_in_that_tab() {
     assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
     untouched(&a, other);
 }
+
+#[test]
+fn saving_over_another_tabs_file_under_another_name_is_refused() {
+    let _one = crate::window::posted_alone();
+    let d = std::env::temp_dir().join(format!("fastedit-test-held-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (held, link) = (d.join("held.txt"), d.join("link.txt"));
+    let _ = std::fs::remove_file(&link);
+    std::fs::write(&held, "theirs").unwrap();
+    std::fs::hard_link(&held, &link).unwrap();
+    let (mut a, _, other) = two();
+    a.tabs[0].buf.path = Some(held.clone());
+    a.tabs[0].buf.stamp = Some(Stamp::of_path(&held).unwrap());
+    a.save(other, Some(link), false, false);
+    crate::window::run_posted(&mut a, |a| !a.tabs[1].buf.saving);
+    let m = asked(&mut a);
+    assert!(m.tab == other && matches!(m.ask, Ask::Error(t) if t.contains("另一個頁籤")));
+    assert_eq!(std::fs::read(&held).unwrap(), b"theirs");
+    assert!(a.tabs[1].buf.doc.dirty() && a.tabs[1].buf.path.is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}

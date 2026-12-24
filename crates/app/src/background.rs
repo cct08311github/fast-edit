@@ -34,6 +34,19 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) -> io::Result<()> {
     allowed().and_then(|_| std::thread::Builder::new().spawn(f).map(|_| ())).map_err(explain)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many things this thread has handed over to be let go.
+    pub static RELEASED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Lets go of something that may take a while, such as the last handle of a file on a
+/// share, away from the screen. Without a thread, it is dropped here and now.
+pub fn release(t: impl Send + 'static) {
+    #[cfg(test)]
+    RELEASED.set(RELEASED.get() + 1);
+    let _ = spawn(move || drop(t));
+}
+
 fn start(f: Job) -> io::Result<()> {
     std::thread::Builder::new().spawn(f).map(|_| ())
 }

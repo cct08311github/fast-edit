@@ -1,9 +1,12 @@
 //! The widgets in a window, to try them: buttons with Tab, a command bar (Ctrl+P), a
 //! text field where typing `@` opens a mention list, a list whose selected note the
-//! delete button removes, both scrollbars, tooltips and messages.
+//! delete button removes, both scrollbars, tooltips and messages, and a text area that
+//! takes input methods.
 use crate::scene::{commands, notes, people, Sample};
+use crate::typing::Typing;
 use fast_ui::d2d::{system_theme, EditStyle, Renderer};
 use fast_ui::icons::Icon;
+use fast_ui::ime::{place, Ime};
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::{Theme, DARK, HEIGHT, LIGHT};
@@ -55,10 +58,13 @@ struct App {
     deleted: Option<(usize, (u64, Row, bool))>,
     all: Sample,
     found: Sample,
+    typing: Typing,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Outside `APP`, so that messages sent during a call of the app find it free.
+    static IME: Ime = const { Ime::new() };
 }
 
 /// Runs `f` unless the app is already busy, which it is when a call it made sends the
@@ -120,6 +126,7 @@ impl App {
         self.card.place(24.0, 176.0, 460.0, &self.renderer);
         self.list.set_rect(Rect::new(520.0, 320.0, 240.0, 3.0 * self.list.row_height()));
         self.toast.place(bounds, &self.renderer);
+        self.typing.rect = Rect::new(24.0, 376.0, 460.0, HEIGHT);
         let (bx, by) = (520.0, 128.0);
         self.bars[0].rect = Rect::new(bx + 228.0, by, Scrollbar::WIDTH, 160.0);
         self.bars[1].rect = Rect::new(bx, by + 160.0, 228.0, Scrollbar::WIDTH);
@@ -421,7 +428,13 @@ impl App {
             self.target = Some(unsafe { self.d2d.CreateHwndRenderTarget(&Default::default(), &window) }?);
         }
         let now = Instant::now();
-        let shapes = self.frame(now);
+        let (shapes, caret) = self.frame(now);
+        // SAFETY: no pointers.
+        if unsafe { GetFocus() } == self.hwnd {
+            let px = |v: f32| (v * self.scale).round() as i32;
+            let area = RECT { left: px(caret.x), top: px(caret.y), right: px(caret.right()), bottom: px(caret.bottom()) };
+            place(self.hwnd, area.left, area.top, area);
+        }
         let Some(target) = &self.target else { return Ok(()) };
         // SAFETY: drawing is between BeginDraw and EndDraw.
         unsafe {
@@ -438,7 +451,8 @@ impl App {
         }
     }
 
-    fn frame(&self, now: Instant) -> Vec<fast_ui::paint::Shape> {
+    /// The shapes, and where the caret of the text area is.
+    fn frame(&self, now: Instant) -> (Vec<fast_ui::paint::Shape>, Rect) {
         let t = self.theme;
         let bounds = self.size();
         let mut p = Painter::new(t, self.scale, &self.renderer);
@@ -462,6 +476,8 @@ impl App {
         for bar in &self.bars {
             bar.paint(&mut p);
         }
+        // SAFETY: no pointers.
+        let caret = self.typing.paint(&mut p, unsafe { GetFocus() } == self.hwnd);
         self.toast.paint(&mut p);
         self.tip.paint(&mut p, bounds, now);
         if self.palette_open {
@@ -470,7 +486,7 @@ impl App {
         if self.mention_open {
             self.mention.paint(&mut p, &self.mention_results());
         }
-        p.finish()
+        (p.finish(), caret)
     }
 
     /// Draws again and asks to be woken for what comes or goes next.
@@ -518,6 +534,10 @@ fn take_key(message: &MSG) -> bool {
     let code = message.wParam.0 as u16;
     // SAFETY: no pointers.
     let (shift, ctrl) = unsafe { (GetKeyState(VK_SHIFT.0.into()) < 0, GetKeyState(VK_CONTROL.0.into()) < 0) };
+    if ctrl && code == u16::from(b'P') {
+        // Before the focus moves, and while the app is free to take the result.
+        IME.with(|i| i.end(message.hwnd, true));
+    }
     with(|app| {
         if ctrl && code == u16::from(b'P') {
             app.open_palette();
@@ -526,7 +546,7 @@ fn take_key(message: &MSG) -> bool {
             let for_list = !matches!(key, Key::Home | Key::End | Key::Space);
             if listing && for_list {
                 app.to_list(&Event::Key(key));
-            } else if message.hwnd == app.hwnd {
+            } else if message.hwnd == app.hwnd && (app.focus.is_some() || key == Key::Tab) {
                 app.key(key, shift);
             } else {
                 return false;
@@ -551,7 +571,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             app.mouse(make(x, y));
         });
     };
+    if let Some(reply) = IME.with(|i| i.message(hwnd, message, wparam, lparam)) {
+        update(|app| app.typing.apply(reply.events));
+        return LRESULT(reply.result);
+    }
     match message {
+        WM_CHAR => update(|app| app.typing.character(wparam.0 as u16)),
+        // Never shown; some input methods ask it where typing happens.
+        WM_SETFOCUS => {
+            // SAFETY: a window of this thread.
+            let _ = unsafe { CreateCaret(hwnd, None, 1, 20) };
+            update(|_| {});
+        }
+        WM_KILLFOCUS => {
+            // SAFETY: no pointers.
+            let _ = unsafe { DestroyCaret() };
+            update(|_| {});
+        }
         WM_PAINT => {
             // Validated first, so that painting can ask for another frame.
             // SAFETY: a window of this thread.
@@ -577,6 +613,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 let (x, y) = at(app);
                 app.over_list(x, y)
             });
+            // A click finishes what is being composed.
+            IME.with(|i| i.end(hwnd, true));
             // SAFETY: a window of this thread.
             unsafe {
                 SetCapture(hwnd);
@@ -727,6 +765,7 @@ pub fn run(theme: Theme) -> Result<()> {
             deleted: None,
             all: commands(),
             found: Sample(vec![]),
+            typing: Typing::default(),
         };
         app.retheme();
         APP.with(|a| *a.borrow_mut() = Some(app));

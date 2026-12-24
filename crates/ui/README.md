@@ -10,8 +10,9 @@
 | 一般清單（單行或兩行） | `List` |
 | 指令清單（搜尋列或游標旁浮動清單） | `CommandList`，內部就是 `Field` 加 `List` |
 | 工具提示、訊息卡、狀態訊息 | `Tooltip`、`Card`、`Toast` |
+| 自繪文字區的輸入法（IMM32） | `ime::Ime` |
 
-狀態與排版是純 Rust，每一畫面產生一串簡單圖形；只有 `d2d` 模組呼叫 Windows。除了 `windows`、`windows-numerics` 沒有其他相依套件。
+狀態與排版是純 Rust，每一畫面產生一串簡單圖形；只有 `d2d` 模組與 `ime` 的 Windows 部分呼叫 Windows。除了 `windows`、`windows-numerics` 沒有其他相依套件。
 
 ## 最小用法
 
@@ -63,6 +64,31 @@ let edit = bar.edit_rect();                        // EDIT 子視窗放這裡
 // 浮動清單：CommandList::new，位置用 place_at_caret；焦點留在原處，只轉送上下鍵、Enter、Tab、Esc。
 ```
 
+Input methods, for text the program draws itself (positions here are physical pixels, not DIPs; the process must be per monitor DPI aware):
+
+```rust,ignore
+use fast_ui::ime::{place, Event, Ime};
+thread_local!(static IME: Ime = const { Ime::new() });   // one per window
+
+// First in the window procedure:
+if let Some(reply) = IME.with(|i| i.message(hwnd, msg, wparam, lparam)) {
+    for event in reply.events {
+        match event {
+            Event::Started => {}
+            Event::Updated(c) => { /* draw c.text at the caret: c.segments, c.cursor */ }
+            Event::Committed(text) => { /* drop the composed text, insert this */ }
+            Event::Cancelled => { /* drop the composed text */ }
+        }
+    }
+    return LRESULT(reply.result);
+}
+
+place(hwnd, x, y, caret_line);   // after the caret moved, while the window has the focus
+IME.with(|i| i.end(hwnd, true)); // before a click, another document or closing; hold no borrow
+```
+
+The window calls `CreateCaret` on `WM_SETFOCUS` and `DestroyCaret` on `WM_KILLFOCUS`, and keeps handling `WM_CHAR`. Not covered: reconversion, the Text Services Framework, text layout; see the module documentation. The gallery has a small text area to try it.
+
 輸入框外框：`Field::new(提示)`，`place` 排版；`editing()` 為真時把 EDIT 放在 `edit_rect()`，否則隱藏；`event` 回傳 `Focus` 時顯示 EDIT 並給焦點。EDIT 的字型與顏色用 `renderer.edit_style(&theme, scale)`。
 
 ## 呼叫端負責
@@ -78,4 +104,4 @@ let edit = bar.edit_rect();                        // EDIT 子視窗放這裡
 
 ## 限制與不在範圍內
 
-文字輸入與輸入法（交給 Windows 的 EDIT）、選單、切換與核取方塊、分段選擇、進度條、動畫、陰影、UI Automation、右到左版面、多選。EDIT 裡的提示字需要程式的 manifest 要求 common controls 6，顏色由系統決定。
+單行欄位的文字輸入與輸入法（交給 Windows 的 EDIT）、選單、切換與核取方塊、分段選擇、進度條、動畫、陰影、UI Automation、右到左版面、多選。EDIT 裡的提示字需要程式的 manifest 要求 common controls 6，顏色由系統決定。

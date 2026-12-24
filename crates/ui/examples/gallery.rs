@@ -7,6 +7,9 @@ mod offscreen;
 #[path = "gallery/scene.rs"]
 mod scene;
 #[cfg(windows)]
+#[path = "gallery/typing.rs"]
+mod typing;
+#[cfg(windows)]
 #[path = "gallery/window.rs"]
 mod window;
 

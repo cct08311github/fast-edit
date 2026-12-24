@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_TEXT_RANGE};
+use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 
 use crate::window::trace::mark;
 
@@ -23,6 +23,9 @@ pub const FIND_H: f32 = 38.0;
 const PAD: f32 = 8.0;
 /// Clipboard limit; more would need several times this much memory.
 const COPY_MAX: u64 = 100 * 1024 * 1024;
+/// Rows kept laid out, in number and in UTF-16 units.
+const TEXT_ROWS: usize = 1500;
+const TEXT_UNITS: usize = 400_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Move {
@@ -86,7 +89,7 @@ pub enum State {
 
 struct Text {
     dec: Decoded,
-    layout: IDWriteTextLayout,
+    line: gfx::Line,
 }
 #[derive(Clone)]
 struct Row {
@@ -99,7 +102,7 @@ struct Row {
 }
 impl Row {
     fn x(&self, off: u64) -> f32 {
-        gfx::x_of(&self.text.layout, self.unit(off))
+        self.text.line.x_of(self.unit(off))
     }
     fn unit(&self, off: u64) -> usize {
         self.text.dec.unit_at(off.clamp(self.from, self.to) as usize - self.from as usize)
@@ -108,7 +111,7 @@ impl Row {
         self.from + self.text.dec.offsets[unit.min(self.text.dec.text.len())] as u64
     }
     fn at_x(&self, x: f32) -> u64 {
-        let o = self.offset(gfx::unit_at(&self.text.layout, x));
+        let o = self.offset(self.text.line.unit_at(x));
         // The end of a cut row is drawn on the next row, so stay before it.
         if self.next == Some(o) && o > self.from { self.offset(self.text.dec.text.len() - 1) } else { o }
     }
@@ -154,6 +157,8 @@ pub struct App {
     queue: VecDeque<Cmd>,
     /// Laid out rows by their exact bytes, with the frame that last used them.
     texts: HashMap<Vec<u8>, (u64, Rc<Text>)>,
+    /// UTF-16 units of all rows in `texts`.
+    units: usize,
     frame: u64,
     rows: Vec<(u64, f32)>,
     gutter: f32,
@@ -212,6 +217,7 @@ impl App {
             reveal: false,
             queue: VecDeque::new(),
             texts: HashMap::new(),
+            units: 0,
             frame: 0,
             rows: vec![],
             gutter: 50.0,
@@ -366,7 +372,7 @@ impl App {
             return;
         }
         self.doc = Document::new(Snapshot::from_source(self.source.clone(), enc));
-        self.texts.clear();
+        self.forget_texts();
         self.queue.push_back(Cmd::Select(self.caret, self.caret));
     }
 
@@ -588,8 +594,12 @@ impl App {
             self.blink = true;
         }
     }
-    pub fn clear_texts(&mut self) {
+    fn forget_texts(&mut self) {
         self.texts.clear();
+        self.units = 0;
+    }
+    pub fn clear_texts(&mut self) {
+        self.forget_texts();
         self.reveal = true;
     }
     #[cfg(feature = "bench")]
@@ -599,11 +609,12 @@ impl App {
     /// Cached layouts: rows, and their UTF-16 units.
     #[cfg(feature = "bench")]
     pub fn layouts(&self) -> (usize, usize) {
-        (self.texts.len(), self.texts.values().map(|t| t.1.dec.text.len()).sum())
+        (self.texts.len(), self.units)
     }
     #[cfg(feature = "bench")]
     pub fn drop_layouts(&mut self) {
         self.texts = HashMap::new();
+        self.units = 0;
     }
 
     pub fn selection(&self) -> (u64, u64) {
@@ -788,19 +799,19 @@ impl App {
         let r = self.row(self.snap().row_start(p, UI)?)?;
         if p > r.from {
             let u = r.unit(p);
-            return Some(r.offset(gfx::cluster(&r.text.layout, u.saturating_sub(1)).0).min(p));
+            return Some(r.offset(r.text.line.cluster(u.saturating_sub(1)).0).min(p));
         }
         let Some(prev) = self.snap().prev_row(r.start, UI)? else { return Some(p) };
         let r2 = self.row(prev)?;
         if r2.to < r.start || r2.to == r2.from {
             return Some(r2.to);
         }
-        Some(r2.offset(gfx::cluster(&r2.text.layout, r2.text.dec.text.len() - 1).0))
+        Some(r2.offset(r2.text.line.cluster(r2.text.dec.text.len() - 1).0))
     }
     fn right(&mut self, p: u64) -> Option<u64> {
         let r = self.row(self.snap().row_start(p, UI)?)?;
         if p < r.to {
-            let (s, n) = gfx::cluster(&r.text.layout, r.unit(p));
+            let (s, n) = r.text.line.cluster(r.unit(p));
             return Some(r.offset(s + n));
         }
         Some(r.next.unwrap_or(p))
@@ -912,11 +923,19 @@ impl App {
         let dec = e.decode(&b);
         // Control characters get visible stand-ins of the same length.
         let shown: Vec<u16> = dec.text.iter().map(|&c| stand_in(c)).collect();
-        let text = Rc::new(Text { layout: self.gfx.layout(&shown).ok()?, dec });
-        if self.texts.len() > 1500 {
-            let old = self.frame.saturating_sub(2);
-            self.texts.retain(|_, v| v.0 >= old);
+        let text = Rc::new(Text { line: self.gfx.line(shown)?, dec });
+        let n = text.dec.text.len();
+        if self.texts.len() > TEXT_ROWS || self.units + n > TEXT_UNITS {
+            let (old, units) = (self.frame.saturating_sub(2), &mut self.units);
+            self.texts.retain(|_, v| {
+                let keep = v.0 >= old;
+                if !keep {
+                    *units -= v.1.dec.text.len();
+                }
+                keep
+            });
         }
+        self.units += n;
         self.texts.insert(b, (self.frame, text.clone()));
         Some(Row { start, from, to, next, text })
     }
@@ -1099,7 +1118,7 @@ impl App {
                     }
                     match &composing {
                         Some((s, layout)) if *s == r.start => c.layout(tx, l.y, layout, ink),
-                        _ => c.layout(tx, l.y, &r.text.layout, ink),
+                        _ => c.line(tx, l.y, &r.text.line, ink, (gutter, w)),
                     }
                 }
                 if let Some(y) = waiting {
@@ -1226,5 +1245,29 @@ pub fn size(n: u64) -> String {
         1024..=1048575 => format!("{:.1} KB", n as f64 / 1024.0),
         1048576..=1073741823 => format!("{:.1} MB", n as f64 / 1048576.0),
         _ => format!("{:.2} GB", n as f64 / 1073741824.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_text_is_limited_by_length() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        // 400 different rows of one long line.
+        let bytes: Vec<u8> = (0..400).flat_map(|i| format!("{i:08}").repeat(256).into_bytes()).collect();
+        let source = Source::from_bytes(bytes, Enc::Utf8);
+        app.doc = Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
+        app.source = source;
+        let mut at = Some(0);
+        while let Some(p) = at.filter(|&p| p < app.snap().len()) {
+            app.frame += 1;
+            at = app.row(p).unwrap().next;
+            assert_eq!(app.units, app.texts.values().map(|t| t.1.dec.text.len()).sum::<usize>());
+            assert!(app.units <= TEXT_UNITS);
+        }
+        app.clear_texts();
+        assert_eq!(app.units, 0);
     }
 }

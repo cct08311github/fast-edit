@@ -1,70 +1,457 @@
 {
-  "version": 1,
-  "說明": "檔名都是自造的。只看檔名、假設兩個檔案在同一資料夾；結果是建議，最後由使用者決定。a 與 b 對調後結果必須相同，也不代表哪一份較新。",
-  "expect": {
-    "same": "建議當成同一份檔案的不同版本",
-    "possible": "檔名不足以判斷，須比對內容或讓使用者選，不可自動配對",
-    "different": "不建議配對"
+ "version": 2,
+ "說明": "檔名都是自造的。只看檔名、假設兩個檔案在同一資料夾；結果是建議，最後由使用者決定。a 與 b 對調後結果必須相同，也不代表哪一份較新。",
+ "expect": {
+  "same": "建議當成同一份檔案的不同版本",
+  "possible": "檔名不足以判斷，須比對內容或讓使用者選，不可自動配對",
+  "different": "不建議配對"
+ },
+ "cases": [
+  {
+   "id": "s01",
+   "a": "月結報表.sql",
+   "b": "月結報表_v2.sql",
+   "expect": "same",
+   "why": "版本尾碼"
   },
-  "cases": [
-    {"id": "s01", "a": "月結報表.sql", "b": "月結報表_v2.sql", "expect": "same", "why": "版本尾碼"},
-    {"id": "s02", "a": "月結報表_v2.sql", "b": "月結報表_V10.sql", "expect": "same", "why": "版本尾碼不分大小寫，2 與 10 依數值比較"},
-    {"id": "s03", "a": "月結報表 v1.2.sql", "b": "月結報表 v1.10.sql", "expect": "same", "why": "多段版本號"},
-    {"id": "s04", "a": "月結報表-ver3.sql", "b": "月結報表-ver4.sql", "expect": "same", "why": "ver 尾碼"},
-    {"id": "s05", "a": "報表Ｖ２.txt", "b": "報表V2.txt", "expect": "same", "why": "全形與半形"},
-    {"id": "s06", "a": "對帳程序_8.sql", "b": "對帳程序_9.sql", "expect": "same", "why": "底線加小數字"},
-    {"id": "s07", "a": "對帳程序_9.sql", "b": "對帳程序_10.sql", "expect": "same", "why": "位數不同的小數字"},
-    {"id": "s08", "a": "對帳程序.sql", "b": "對帳程序_8.sql", "expect": "same", "why": "一份沒有尾碼"},
-    {"id": "s09", "a": "對帳程序_20260105.sql", "b": "對帳程序_20260212.sql", "expect": "same", "why": "日期尾碼；日期不代表哪一份較新"},
-    {"id": "s10", "a": "對帳程序_2026-01-05.sql", "b": "對帳程序_20260105.sql", "expect": "same", "why": "同一日期的不同寫法"},
-    {"id": "s11", "a": "對帳程序_20260105_1430.sql", "b": "對帳程序_20260105_0910.sql", "expect": "same", "why": "日期加時間"},
-    {"id": "s12", "a": "對帳程序_1150105.sql", "b": "對帳程序_1150212.sql", "expect": "same", "why": "民國日期"},
-    {"id": "s13", "a": "對帳程序.sql", "b": "對帳程序_20260105.sql", "expect": "same", "why": "一份沒有日期"},
-    {"id": "s14", "a": "對帳程序_v2_20260105.sql", "b": "對帳程序_v3_20260212.sql", "expect": "same", "why": "版本加日期"},
-    {"id": "s15", "a": "需求說明.docx", "b": "需求說明 - 複製.docx", "expect": "same", "why": "檔案總管的複本（繁體）"},
-    {"id": "s16", "a": "需求說明.docx", "b": "需求說明 - 複製 (2).docx", "expect": "same", "why": "檔案總管的第二份複本"},
-    {"id": "s17", "a": "需求說明.docx", "b": "需求說明 - 副本.docx", "expect": "same", "why": "檔案總管的複本（簡體）"},
-    {"id": "s18", "a": "notes.txt", "b": "notes - Copy.txt", "expect": "same", "why": "檔案總管的複本（英文）"},
-    {"id": "s19", "a": "notes.txt", "b": "Copy of notes.txt", "expect": "same", "why": "複本字樣在開頭"},
-    {"id": "s20", "a": "notes.txt", "b": "副本 notes.txt", "expect": "same", "why": "副本字樣在開頭"},
-    {"id": "s21", "a": "notes.txt", "b": "notes (1).txt", "expect": "same", "why": "重複下載"},
-    {"id": "s22", "a": "notes (1).txt", "b": "notes (2).txt", "expect": "same", "why": "重複下載"},
-    {"id": "s23", "a": "轉檔作業.sql", "b": "轉檔作業(ReRun).sql", "expect": "same", "why": "括號註記：重跑"},
-    {"id": "s24", "a": "轉檔作業(ReRun).sql", "b": "轉檔作業(ReRun2).sql", "expect": "same", "why": "括號註記加次數"},
-    {"id": "s25", "a": "轉檔作業.sql", "b": "轉檔作業（重跑）.sql", "expect": "same", "why": "全形括號註記"},
-    {"id": "s26", "a": "轉檔作業.sql", "b": "轉檔作業(修正版).sql", "expect": "same", "why": "括號註記：修正版"},
-    {"id": "s27", "a": "轉檔作業_final.sql", "b": "轉檔作業_final2.sql", "expect": "same", "why": "final 尾碼"},
-    {"id": "s28", "a": "轉檔作業_old.sql", "b": "轉檔作業_new.sql", "expect": "same", "why": "新舊尾碼"},
-    {"id": "s29", "a": "轉檔作業.sql", "b": "轉檔作業.sql.bak", "expect": "same", "why": "備份副檔名"},
-    {"id": "s30", "a": "轉檔作業_定稿.docx", "b": "轉檔作業_初稿.docx", "expect": "same", "why": "初稿與定稿"},
-    {"id": "s31", "a": "帳務報表_v1.sql", "b": "帐务报表_v2.sql", "expect": "same", "why": "繁簡混用，需要共用對照表"},
-    {"id": "s32", "a": "匯率轉換.sql", "b": "汇率转换 - 副本.sql", "expect": "same", "why": "繁簡加副本"},
-    {"id": "s33", "a": "README.md", "b": "readme_v2.md", "expect": "same", "why": "Windows 檔名不分大小寫"},
-    {"id": "s34", "a": "a.b.report_v1.sql", "b": "a.b.report_v2.sql", "expect": "same", "why": "檔名中有多個點"},
-    {"id": "p35", "a": "月報_202601.csv", "b": "月報_202602.csv", "expect": "possible", "why": "年月可能是不同期資料，也可能是版本"},
-    {"id": "p36", "a": "年度計畫_2025.docx", "b": "年度計畫_2026.docx", "expect": "possible", "why": "只有年份，可能是不同年度"},
-    {"id": "p37", "a": "日結_20260105.csv", "b": "日結_20260106.csv", "expect": "possible", "why": "資料檔的連續日期，多半是每日資料"},
-    {"id": "p38", "a": "轉檔作業.sql", "b": "轉檔作業.txt", "expect": "possible", "why": "只有副檔名不同，內容可能相同"},
-    {"id": "p39", "a": "api_v1_client.sql", "b": "api_v2_client.sql", "expect": "possible", "why": "版本字樣在中間，可能是兩個並存的介面"},
-    {"id": "p40", "a": "對帳程序_8.sql", "b": "對帳程序_80.sql", "expect": "possible", "why": "數字差距大，可能是編號"},
-    {"id": "p41", "a": "對帳程序(甲).sql", "b": "對帳程序(乙).sql", "expect": "possible", "why": "意義不明的括號註記"},
-    {"id": "d42", "a": "第1章.txt", "b": "第2章.txt", "expect": "different", "why": "章節編號"},
-    {"id": "d43", "a": "匯入_part1.csv", "b": "匯入_part2.csv", "expect": "different", "why": "同一份資料的不同分段"},
-    {"id": "d44", "a": "step_1.sql", "b": "step_2.sql", "expect": "different", "why": "步驟編號，不是版本"},
-    {"id": "d45", "a": "附件一.docx", "b": "附件二.docx", "expect": "different", "why": "附件編號"},
-    {"id": "d46", "a": "表8.xlsx", "b": "表9.xlsx", "expect": "different", "why": "數字屬於名稱本身"},
-    {"id": "d47", "a": "server1.log", "b": "server2.log", "expect": "different", "why": "不同來源的記錄檔"},
-    {"id": "d48", "a": "app.log.1", "b": "app.log.2", "expect": "different", "why": "輪替的記錄檔，內容接續而不是版本"},
-    {"id": "d49", "a": "客戶_100234.csv", "b": "客戶_100235.csv", "expect": "different", "why": "六位數編號，不是合法日期"},
-    {"id": "d50", "a": "PROC_A100.sql", "b": "PROC_A101.sql", "expect": "different", "why": "物件編號"},
-    {"id": "d51", "a": "報表(PROD).sql", "b": "報表(TEST).sql", "expect": "different", "why": "不同環境，不可當成新舊版本"},
-    {"id": "d52", "a": "銷售_Q1.xlsx", "b": "銷售_Q2.xlsx", "expect": "different", "why": "不同季度"},
-    {"id": "d53", "a": "utf8.txt", "b": "utf16.txt", "expect": "different", "why": "數字屬於名稱本身"},
-    {"id": "d54", "a": "book.txt", "b": "copybook.txt", "expect": "different", "why": "copy 是單字的一部分"},
-    {"id": "d55", "a": "old_customer.sql", "b": "new_customer.sql", "expect": "different", "why": "新舊字樣在開頭，描述的是客戶"},
-    {"id": "d56", "a": "v2.sql", "b": "v3.sql", "expect": "different", "why": "去掉版本字樣後沒有名稱可以判斷"},
-    {"id": "d57", "a": "20260105.txt", "b": "20260106.txt", "expect": "different", "why": "去掉日期後沒有名稱可以判斷"},
-    {"id": "d58", "a": "月結報表_v2.sql", "b": "日結報表_v2.sql", "expect": "different", "why": "尾碼相同但名稱不同"},
-    {"id": "d59", "a": "對帳程序_20261345.sql", "b": "對帳程序_20260105.sql", "expect": "different", "why": "前者不是合法日期，視為編號"}
-  ]
+  {
+   "id": "s02",
+   "a": "月結報表_v2.sql",
+   "b": "月結報表_V10.sql",
+   "expect": "same",
+   "why": "版本尾碼不分大小寫，2 與 10 依數值比較"
+  },
+  {
+   "id": "s03",
+   "a": "月結報表 v1.2.sql",
+   "b": "月結報表 v1.10.sql",
+   "expect": "same",
+   "why": "多段版本號"
+  },
+  {
+   "id": "s04",
+   "a": "月結報表-ver3.sql",
+   "b": "月結報表-ver4.sql",
+   "expect": "same",
+   "why": "ver 尾碼"
+  },
+  {
+   "id": "s05",
+   "a": "報表Ｖ２.txt",
+   "b": "報表V2.txt",
+   "expect": "same",
+   "why": "全形與半形"
+  },
+  {
+   "id": "s06",
+   "a": "對帳程序_8.sql",
+   "b": "對帳程序_9.sql",
+   "expect": "same",
+   "why": "底線加小數字"
+  },
+  {
+   "id": "s07",
+   "a": "對帳程序_9.sql",
+   "b": "對帳程序_10.sql",
+   "expect": "same",
+   "why": "位數不同的小數字"
+  },
+  {
+   "id": "s08",
+   "a": "對帳程序.sql",
+   "b": "對帳程序_8.sql",
+   "expect": "same",
+   "why": "一份沒有尾碼"
+  },
+  {
+   "id": "s09",
+   "a": "對帳程序_20260105.sql",
+   "b": "對帳程序_20260212.sql",
+   "expect": "same",
+   "why": "日期尾碼；日期不代表哪一份較新"
+  },
+  {
+   "id": "s10",
+   "a": "對帳程序_2026-01-05.sql",
+   "b": "對帳程序_20260105.sql",
+   "expect": "same",
+   "why": "同一日期的不同寫法"
+  },
+  {
+   "id": "s11",
+   "a": "對帳程序_20260105_1430.sql",
+   "b": "對帳程序_20260105_0910.sql",
+   "expect": "same",
+   "why": "日期加時間"
+  },
+  {
+   "id": "s12",
+   "a": "對帳程序_1150105.sql",
+   "b": "對帳程序_1150212.sql",
+   "expect": "same",
+   "why": "民國日期"
+  },
+  {
+   "id": "s13",
+   "a": "對帳程序.sql",
+   "b": "對帳程序_20260105.sql",
+   "expect": "same",
+   "why": "一份沒有日期"
+  },
+  {
+   "id": "s14",
+   "a": "對帳程序_v2_20260105.sql",
+   "b": "對帳程序_v3_20260212.sql",
+   "expect": "same",
+   "why": "版本加日期"
+  },
+  {
+   "id": "s15",
+   "a": "需求說明.docx",
+   "b": "需求說明 - 複製.docx",
+   "expect": "same",
+   "why": "檔案總管的複本（繁體）"
+  },
+  {
+   "id": "s16",
+   "a": "需求說明.docx",
+   "b": "需求說明 - 複製 (2).docx",
+   "expect": "same",
+   "why": "檔案總管的第二份複本"
+  },
+  {
+   "id": "s17",
+   "a": "需求說明.docx",
+   "b": "需求說明 - 副本.docx",
+   "expect": "same",
+   "why": "檔案總管的複本（簡體）"
+  },
+  {
+   "id": "s18",
+   "a": "notes.txt",
+   "b": "notes - Copy.txt",
+   "expect": "same",
+   "why": "檔案總管的複本（英文）"
+  },
+  {
+   "id": "s19",
+   "a": "notes.txt",
+   "b": "Copy of notes.txt",
+   "expect": "same",
+   "why": "複本字樣在開頭"
+  },
+  {
+   "id": "s20",
+   "a": "notes.txt",
+   "b": "副本 notes.txt",
+   "expect": "same",
+   "why": "副本字樣在開頭"
+  },
+  {
+   "id": "s21",
+   "a": "notes.txt",
+   "b": "notes (1).txt",
+   "expect": "same",
+   "why": "重複下載"
+  },
+  {
+   "id": "s22",
+   "a": "notes (1).txt",
+   "b": "notes (2).txt",
+   "expect": "same",
+   "why": "重複下載"
+  },
+  {
+   "id": "s23",
+   "a": "轉檔作業.sql",
+   "b": "轉檔作業(ReRun).sql",
+   "expect": "same",
+   "why": "括號註記：重跑"
+  },
+  {
+   "id": "s24",
+   "a": "轉檔作業(ReRun).sql",
+   "b": "轉檔作業(ReRun2).sql",
+   "expect": "same",
+   "why": "括號註記加次數"
+  },
+  {
+   "id": "s25",
+   "a": "轉檔作業.sql",
+   "b": "轉檔作業（重跑）.sql",
+   "expect": "same",
+   "why": "全形括號註記"
+  },
+  {
+   "id": "s26",
+   "a": "轉檔作業.sql",
+   "b": "轉檔作業(修正版).sql",
+   "expect": "same",
+   "why": "括號註記：修正版"
+  },
+  {
+   "id": "s27",
+   "a": "轉檔作業_final.sql",
+   "b": "轉檔作業_final2.sql",
+   "expect": "same",
+   "why": "final 尾碼"
+  },
+  {
+   "id": "s28",
+   "a": "轉檔作業_old.sql",
+   "b": "轉檔作業_new.sql",
+   "expect": "same",
+   "why": "新舊尾碼"
+  },
+  {
+   "id": "s29",
+   "a": "轉檔作業.sql",
+   "b": "轉檔作業.sql.bak",
+   "expect": "same",
+   "why": "備份副檔名"
+  },
+  {
+   "id": "s30",
+   "a": "轉檔作業_定稿.docx",
+   "b": "轉檔作業_初稿.docx",
+   "expect": "same",
+   "why": "初稿與定稿"
+  },
+  {
+   "id": "s31",
+   "a": "帳務報表_v1.sql",
+   "b": "帐务报表_v2.sql",
+   "expect": "same",
+   "why": "繁簡混用，需要共用對照表"
+  },
+  {
+   "id": "s32",
+   "a": "匯率轉換.sql",
+   "b": "汇率转换 - 副本.sql",
+   "expect": "same",
+   "why": "繁簡加副本"
+  },
+  {
+   "id": "s33",
+   "a": "README.md",
+   "b": "readme_v2.md",
+   "expect": "same",
+   "why": "Windows 檔名不分大小寫"
+  },
+  {
+   "id": "s34",
+   "a": "a.b.report_v1.sql",
+   "b": "a.b.report_v2.sql",
+   "expect": "same",
+   "why": "檔名中有多個點"
+  },
+  {
+   "id": "p35",
+   "a": "月報_202601.csv",
+   "b": "月報_202602.csv",
+   "expect": "possible",
+   "why": "年月可能是不同期資料，也可能是版本"
+  },
+  {
+   "id": "p36",
+   "a": "年度計畫_2025.docx",
+   "b": "年度計畫_2026.docx",
+   "expect": "possible",
+   "why": "只有年份，可能是不同年度"
+  },
+  {
+   "id": "p37",
+   "a": "日結_20260105.csv",
+   "b": "日結_20260106.csv",
+   "expect": "possible",
+   "why": "資料檔的連續日期，多半是每日資料"
+  },
+  {
+   "id": "p38",
+   "a": "轉檔作業.sql",
+   "b": "轉檔作業.txt",
+   "expect": "possible",
+   "why": "只有副檔名不同，內容可能相同"
+  },
+  {
+   "id": "p39",
+   "a": "api_v1_client.sql",
+   "b": "api_v2_client.sql",
+   "expect": "possible",
+   "why": "版本字樣在中間，可能是兩個並存的介面"
+  },
+  {
+   "id": "p40",
+   "a": "對帳程序_8.sql",
+   "b": "對帳程序_80.sql",
+   "expect": "possible",
+   "why": "數字差距大，可能是編號"
+  },
+  {
+   "id": "p41",
+   "a": "對帳程序(甲).sql",
+   "b": "對帳程序(乙).sql",
+   "expect": "possible",
+   "why": "意義不明的括號註記"
+  },
+  {
+   "id": "d42",
+   "a": "第1章.txt",
+   "b": "第2章.txt",
+   "expect": "different",
+   "why": "章節編號"
+  },
+  {
+   "id": "d43",
+   "a": "匯入_part1.csv",
+   "b": "匯入_part2.csv",
+   "expect": "different",
+   "why": "同一份資料的不同分段"
+  },
+  {
+   "id": "d44",
+   "a": "step_1.sql",
+   "b": "step_2.sql",
+   "expect": "different",
+   "why": "步驟編號，不是版本"
+  },
+  {
+   "id": "d45",
+   "a": "附件一.docx",
+   "b": "附件二.docx",
+   "expect": "different",
+   "why": "附件編號"
+  },
+  {
+   "id": "d46",
+   "a": "表8.xlsx",
+   "b": "表9.xlsx",
+   "expect": "different",
+   "why": "數字屬於名稱本身"
+  },
+  {
+   "id": "d47",
+   "a": "server1.log",
+   "b": "server2.log",
+   "expect": "different",
+   "why": "不同來源的記錄檔"
+  },
+  {
+   "id": "d48",
+   "a": "app.log.1",
+   "b": "app.log.2",
+   "expect": "different",
+   "why": "輪替的記錄檔，內容接續而不是版本"
+  },
+  {
+   "id": "d49",
+   "a": "客戶_100234.csv",
+   "b": "客戶_100235.csv",
+   "expect": "different",
+   "why": "六位數編號，不是合法日期"
+  },
+  {
+   "id": "d50",
+   "a": "PROC_A100.sql",
+   "b": "PROC_A101.sql",
+   "expect": "different",
+   "why": "物件編號"
+  },
+  {
+   "id": "d51",
+   "a": "報表(PROD).sql",
+   "b": "報表(TEST).sql",
+   "expect": "different",
+   "why": "不同環境，不可當成新舊版本"
+  },
+  {
+   "id": "d52",
+   "a": "銷售_Q1.xlsx",
+   "b": "銷售_Q2.xlsx",
+   "expect": "different",
+   "why": "不同季度"
+  },
+  {
+   "id": "d53",
+   "a": "utf8.txt",
+   "b": "utf16.txt",
+   "expect": "different",
+   "why": "數字屬於名稱本身"
+  },
+  {
+   "id": "d54",
+   "a": "book.txt",
+   "b": "copybook.txt",
+   "expect": "different",
+   "why": "copy 是單字的一部分"
+  },
+  {
+   "id": "d55",
+   "a": "old_customer.sql",
+   "b": "new_customer.sql",
+   "expect": "different",
+   "why": "新舊字樣在開頭，描述的是客戶"
+  },
+  {
+   "id": "d56",
+   "a": "v2.sql",
+   "b": "v3.sql",
+   "expect": "different",
+   "why": "去掉版本字樣後沒有名稱可以判斷"
+  },
+  {
+   "id": "d57",
+   "a": "20260105.txt",
+   "b": "20260106.txt",
+   "expect": "different",
+   "why": "去掉日期後沒有名稱可以判斷"
+  },
+  {
+   "id": "d58",
+   "a": "月結報表_v2.sql",
+   "b": "日結報表_v2.sql",
+   "expect": "different",
+   "why": "尾碼相同但名稱不同"
+  },
+  {
+   "id": "d59",
+   "a": "對帳程序_20261345.sql",
+   "b": "對帳程序_20260105.sql",
+   "expect": "different",
+   "why": "前者不是合法日期，視為編號"
+  },
+  {
+   "id": "p60",
+   "a": "部位彙總_20260105.xlsx",
+   "b": "部位彙總_20260106.xlsx",
+   "expect": "possible",
+   "why": "報表類的日期尾碼，多半是每日產出"
+  },
+  {
+   "id": "s61",
+   "a": "專案簡報_20260105.pptx",
+   "b": "專案簡報_20260212.pptx",
+   "expect": "same",
+   "why": "文件類的日期尾碼視為版本"
+  },
+  {
+   "id": "p62",
+   "a": "部位彙總.xlsx",
+   "b": "部位彙總_20260105.xlsx",
+   "expect": "possible",
+   "why": "報表類，一份沒有日期"
+  },
+  {
+   "id": "p63",
+   "a": "報表_v1.docx",
+   "b": "報表_v2.pdf",
+   "expect": "possible",
+   "why": "副檔名不同，常是同一份文件的匯出檔"
+  }
+ ],
+ "rules": [
+  "expect 只看 a、b 兩個檔名，不代表整組的歸類。整組歸類只用 same 連接；possible 只列為建議，不可連接。即使中間的檔案把 8、9、10 到 80 連成同一組，組內要比對哪兩份仍由使用者選。",
+  "日期尾碼依副檔名判斷：sql、程式碼、docx、pptx 為 same；csv、txt、log、xlsx 等資料與報表，以及不認得的副檔名，為 possible。其中一份沒有日期時，規則相同。只有年份或年月時，一律為 possible。",
+  "副檔名不同時最多為 possible，即使帶有版本尾碼。例外：在完整檔名後面加上 .bak 等備份副檔名，為 same。"
+ ]
 }

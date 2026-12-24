@@ -6,6 +6,8 @@ mod bench;
 #[cfg(all(windows, feature = "bench"))]
 mod boot;
 #[cfg(windows)]
+mod card;
+#[cfg(windows)]
 mod files;
 #[cfg(windows)]
 mod gfx;

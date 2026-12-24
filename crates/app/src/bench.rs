@@ -241,9 +241,9 @@ fn own_usage() -> Usage {
     usage(unsafe { GetCurrentProcess() })
 }
 
-const FILES: [&str; 9] = [
+const FILES: [&str; 10] = [
     "fe-utf8.log", "fe-big5.log", "fe-utf16.log", "fe-oneline.json", "fe-small.txt", "fe-500mb.log", "fe-attr.txt", "fe-grow.log",
-    "fe-start.txt",
+    "fe-start.txt", "fe-drive.txt",
 ];
 fn log_text() -> String {
     let mut s = String::new();
@@ -274,6 +274,14 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let far = remote(&p.dir);
     machine(r);
+    // Everything below is measured with whatever the window ends up drawing with.
+    wait("顯示卡切換", LIMIT, |a| a.gfx.card.settled())?;
+    let drawing = call(|a| match (a.gfx.on_card, a.gfx.card.log.error) {
+        (true, _) => "顯示卡".to_string(),
+        (false, Some(e)) => format!("軟體（未切換，錯誤 {e:#010X}）"),
+        (false, None) => "軟體".to_string(),
+    });
+    r.line(&format!("以下量測的繪圖方式：{drawing}"));
     let ((w, h), dpi) = call(|a| (a.size, a.dpi));
     r.line(&format!("視窗客戶區：{w}×{h} 像素，縮放 {:.0}%", dpi / 96.0 * 100.0));
     r.line(&format!("測試位置：{}，檔案大小比例 {}", if far { "網路磁碟" } else { "本機磁碟" }, p.scale));
@@ -316,6 +324,7 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
         }
         if i == 0 {
             typing(r)?;
+            zooming(r)?;
         }
         // Last, so that taking things apart changes none of the numbers above.
         if i == 0 || i == 3 {
@@ -330,6 +339,8 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
         attributes(r, dir)?;
         fill(&f(5), text.as_bytes(), 0.5 * gb).map_err(io)?;
         startup(r, &f(4), &f(5), &f(8));
+        switching(r, &f(4), &f(9));
+        cards(r, &[("超長單行檔", &f(3)), ("一般記錄檔", &f(5))], &f(9));
         compare(p, r, &f(4), &f(5));
     }
     Ok(())
@@ -398,6 +409,19 @@ const LARGE: (u32, u32) = (2560, 1360);
 
 fn large(r: &mut Report, file: &Path, len: u64, far: bool) -> Result<(), String> {
     r.head("超長單行檔，大視窗（2560×1360）");
+    enlarged(r, |r| {
+        call(|a| {
+            a.new_file();
+            a.drop_layouts();
+        });
+        open(file)?;
+        jumps(r, len, far)?;
+        breakdown(r)
+    })
+}
+
+/// Runs `f` with the client area as large as `LARGE`, then gives the window back its size.
+fn enlarged(r: &mut Report, f: impl FnOnce(&mut Report) -> Result<(), String>) -> Result<(), String> {
     let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
     let mut was = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut was) }.map_err(|e| e.to_string())?;
@@ -411,21 +435,200 @@ fn large(r: &mut Report, file: &Path, len: u64, far: bool) -> Result<(), String>
         let h = LARGE.1 as i32 + (outer.bottom - outer.top) - inner.bottom;
         let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
-    let result = (|| {
-        let (w, h) = call(|a| a.size);
-        r.line(&format!("參考  實際客戶區：{w}×{h} 像素"));
-        r.fact("視窗已放大到指定大小", (w, h) == LARGE);
-        call(|a| {
-            a.new_file();
-            a.drop_layouts();
-        });
-        open(file)?;
-        jumps(r, len, far)?;
-        breakdown(r)
-    })();
+    let (w, h) = call(|a| a.size);
+    r.line(&format!("參考  實際客戶區：{w}×{h} 像素"));
+    r.fact("視窗已放大到指定大小", (w, h) == LARGE);
+    let result = f(r);
     let (w, h) = (was.right - was.left, was.bottom - was.top);
     let _ = unsafe { SetWindowPos(hwnd, None, was.left, was.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
     result
+}
+
+/// One zoom step, to the frame that shows it.
+fn zooming(r: &mut Report) -> Result<(), String> {
+    let mut v = vec![];
+    for i in 0..10 {
+        let d = if i % 2 == 0 { 1.0 } else { -1.0 };
+        v.push(timed(move |a| a.zoom(d), |a| a.pending() == 0)?);
+    }
+    v.sort_by(f64::total_cmp);
+    r.line(&format!("參考  縮放一次到畫面更新的時間中位數：{:.1} 毫秒", v[v.len() / 2]));
+    r.check("縮放一次的停頓（10 次最長）", v[v.len() - 1], "毫秒", 50.0);
+    Ok(())
+}
+
+// ---- Graphics card ----------------------------------------------------------------------
+
+/// Runs this program again to measure something in a process of its own, where the
+/// graphics driver is loaded from cold, or not at all.
+fn child(r: &mut Report, how: &str, file: &Path, out: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(out);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut s = spawn(Command::new(exe).arg("--bench-start").arg(out).arg(file).arg(how)).map_err(|e| e.to_string())?;
+    let ended = reap(&mut s.child, LIMIT);
+    let text = std::fs::read_to_string(out);
+    let _ = std::fs::remove_file(out);
+    if !ended {
+        return Err("超過 180 秒沒有結束".into());
+    }
+    let text = text.map_err(|_| "沒有寫出結果")?;
+    let (bad, lines) = text.split_once('\n').ok_or("結果不完整")?;
+    r.bad += bad.parse::<usize>().map_err(|_| "結果不完整")?;
+    r.text += lines;
+    Ok(())
+}
+
+fn switching(r: &mut Report, small: &Path, out: &Path) {
+    r.head("顯示卡切換");
+    r.line("另開一個行程開小檔；準備期間持續模擬打字與捲動，準備完成後停止輸入等待切換，切換後再輸入 1 秒。");
+    if let Err(e) = child(r, "switch", small, out) {
+        r.line(&format!("未能量測：{e}"));
+        r.bad += 1;
+    }
+}
+
+fn cards(r: &mut Report, files: &[(&str, &Path)], out: &Path) {
+    r.head("軟體與顯示卡繪圖比較（2560×1360）");
+    r.line("各另開行程；時間從送出動作到畫面完成（顯示卡是到指令送出為止，不含顯示卡實際完成的時間）。");
+    for (name, file) in files {
+        for (how, title) in [("draw-software", "軟體"), ("draw-hardware", "顯示卡")] {
+            r.line(&format!("{name}，{title}："));
+            if let Err(e) = child(r, how, file, out) {
+                r.line(&format!("    未能量測：{e}"));
+                r.bad += 1;
+            }
+        }
+    }
+}
+
+/// What a run started by `child` does, on a thread beside its window.
+pub fn drive(args: &[std::ffi::OsString]) {
+    let Some(how) = boot::how(args).filter(|h| boot::driven(h)).map(str::to_string) else { return };
+    let out = PathBuf::from(&args[1]);
+    std::thread::spawn(move || {
+        let mut r = Report { text: String::new(), bad: 0 };
+        let done = match how.as_str() {
+            "switch" => switch_run(&mut r),
+            _ => draw_run(&mut r, how == "draw-hardware"),
+        };
+        if let Err(e) = done {
+            r.line(&format!("    未能量測：{e}"));
+            r.bad += 1;
+        }
+        let _ = std::fs::write(out, format!("{}\n{}", r.bad, r.text));
+        post(|a| a.quit = true);
+    });
+}
+
+/// A key press or a wheel step, taking turns.
+fn input(h: HWND, i: u32) {
+    let (message, w) = match i % 4 {
+        0 => (WM_CHAR, 'a' as usize),
+        1 => (WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16),
+        2 => (WM_CHAR, '中' as usize),
+        _ => (WM_MOUSEWHEEL, 120 << 16),
+    };
+    let _ = unsafe { PostMessageW(Some(h), message, WPARAM(w), LPARAM(0)) };
+}
+
+/// The longest stall since the last call, and its details.
+fn stall() -> (f64, String) {
+    call(|a| (std::mem::take(&mut a.stats.stall) as f64, std::mem::take(&mut a.stats.stall_at)))
+}
+
+fn switch_run(r: &mut Report) -> Result<(), String> {
+    wait("開檔", LIMIT, |a| a.path.is_some() && a.stats.complete)?;
+    let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
+    let software = own_usage();
+    stall();
+    let t = Instant::now();
+    let mut i = 0;
+    while call(|a| a.gfx.card.under_way()) && t.elapsed() < Duration::from_secs(60) {
+        input(hwnd, i);
+        i += 1;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let (during, during_at) = stall();
+    let (ready, ms, error) = call(|a| (a.gfx.card.ready() || a.gfx.on_card, a.gfx.card.log.prepared_ms, a.gfx.card.log.error));
+    r.line(&format!("參考  背景準備用時：{ms:.0} 毫秒"));
+    r.check("背景準備期間畫面最長停頓", during, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{during_at}"));
+    if !ready {
+        r.line(&match error {
+            Some(e) => format!("未切換：這台電腦無法建立顯示卡繪圖目標，錯誤 {e:#010X}；繼續用軟體繪圖"),
+            None => "未切換：背景準備沒有完成".into(),
+        });
+        return Ok(());
+    }
+    wait("切換", Duration::from_secs(10), |a| a.gfx.on_card)?;
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(1) {
+        input(hwnd, i);
+        i += 1;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let (after, after_at) = stall();
+    let (moved, frame, still) = call(|a| {
+        let log = &a.gfx.card.log;
+        let moved = log.switched.zip(log.started).map_or(0.0, |(to, from)| (to - from).as_secs_f64() * 1e3);
+        (moved, log.frame_ms, a.gfx.on_card)
+    });
+    r.line(&format!("參考  第一個完整畫面到換成顯示卡：{moved:.0} 毫秒（含模擬輸入的時間）"));
+    r.line(&format!("參考  換後第一個畫面：{frame:.1} 毫秒"));
+    r.check("換的那一刻到之後 1 秒，畫面最長停頓", after, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{after_at}"));
+    r.fact("已換成顯示卡繪圖", still);
+    let card = own_usage();
+    r.line(&format!(
+        "參考  記憶體：換之前工作集 {:.1} MB、私有 {:.1} MB；換之後工作集 {:.1} MB、私有 {:.1} MB",
+        software.working, software.private, card.working, card.private
+    ));
+    Ok(())
+}
+
+fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
+    wait("開檔", LIMIT, |a| a.path.is_some() && a.state != State::Loading)?;
+    call(|a| a.make_copy());
+    wait("本機副本", LIMIT, |a| a.state == State::Ready)?;
+    enlarged(r, |r| {
+        if card {
+            call(|a| a.gfx.set_card(true));
+        }
+        timed(|a| a.push(Cmd::ScrollTo(0.5)), |a| a.pending() == 0)?;
+        if card && !call(|a| a.gfx.on_card) {
+            r.line("    顯示卡不可用（未切換），沒有數字");
+            return Ok(());
+        }
+        let mut scroll = vec![];
+        for _ in 0..200 {
+            scroll.push(timed(|a| a.push(Cmd::Scroll(3)), |a| a.pending() == 0)?);
+        }
+        // Puts the caret on screen, between two characters.
+        let click = |a: &mut App| {
+            if let Some((row, x)) = a.hit(300, 300) {
+                a.push(Cmd::Click { row, x, extend: false });
+            }
+        };
+        timed(click, |a| a.pending() == 0)?;
+        let mut typing = vec![];
+        for i in 0..200 {
+            let c = ["a", "中", " ", "z"][i % 4];
+            typing.push(timed(move |a| a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing)), |a| a.pending() == 0)?);
+        }
+        for (what, mut v) in [("捲動", scroll), ("打字", typing)] {
+            v.sort_by(f64::total_cmp);
+            r.line(&format!(
+                "    {what}畫面時間：中位數 {:.1}，99% {:.1}，最長 {:.1} 毫秒",
+                v[v.len() / 2],
+                v[v.len() * 99 / 100],
+                v[v.len() - 1]
+            ));
+        }
+        let u = own_usage();
+        r.line(&format!("    記憶體：工作集 {:.1} MB，私有 {:.1} MB", u.working, u.private));
+        r.fact("    量測期間繪圖方式沒有改變", call(|a| a.gfx.on_card) == card);
+        Ok(())
+    })
 }
 
 // ---- Starting up -----------------------------------------------------------------------
@@ -491,14 +694,12 @@ impl Start {
     }
 }
 
-fn start_once(file: &Path, out: &Path, software: bool) -> Result<Start, String> {
+fn start_once(file: &Path, out: &Path, how: Option<&str>) -> Result<Start, String> {
     let _ = std::fs::remove_file(out);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut c = Command::new(exe);
     c.arg("--bench-start").arg(out).arg(file);
-    if software {
-        c.arg("software");
-    }
+    c.args(how);
     let mut s = spawn(&mut c).map_err(|e| e.to_string())?;
     let ended = reap(&mut s.child, CHILD_LIMIT);
     let text = std::fs::read_to_string(out);
@@ -548,7 +749,7 @@ fn startup(r: &mut Report, small: &Path, big: &Path, out: &Path) {
         }
         last = at;
     }
-    r.line(&format!("    預設模式實際的繪圖方式：{}", boot::renderer()));
+    r.line(&format!("    第一個畫面的繪圖方式：{}", boot::renderer()));
     r.line("以下以呼叫 CreateProcess 之前為 0 毫秒（行程建立時間的解析度較粗，差值可能略為負數）。");
     if let Err(e) = started(r, small, big, out) {
         r.line(&format!("未能量測：{e}"));
@@ -557,7 +758,7 @@ fn startup(r: &mut Report, small: &Path, big: &Path, out: &Path) {
 }
 
 fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), String> {
-    let many = |file: &Path, n: usize| (0..n).map(|_| start_once(file, out, false)).collect::<Result<Vec<_>, _>>();
+    let many = |file: &Path, n: usize| (0..n).map(|_| start_once(file, out, None)).collect::<Result<Vec<_>, _>>();
     let starts = many(small, 6)?;
     r.line("開小檔啟動 6 次：");
     table(r, &[("第 1 次", &starts[..1]), ("後續中位數", &starts[1..])]);
@@ -567,14 +768,15 @@ fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), S
     r.line(&format!("開 {size} 檔：呼叫到第一個完整畫面 {ms:.0} 毫秒（3 次中位數）"));
 
     // Controls, taken in turns so that none profits from running later.
-    let (mut windows, mut empty, mut usual, mut software) = (vec![], vec![], vec![], vec![]);
+    let (mut windows, mut empty, mut usual, mut hardware, mut software) = (vec![], vec![], vec![], vec![], vec![]);
     let own = std::env::current_exe().map_err(|e| e.to_string())?;
     for _ in 0..3 {
         let mut cmd = Command::new(system().join("cmd.exe"));
         windows.push(start_and_end(cmd.args(["/c", "exit"]).creation_flags(CREATE_NO_WINDOW.0))?);
         empty.push(start_and_end(Command::new(&own).arg("--bench-exit"))?);
-        usual.push(start_once(small, out, false)?);
-        software.push(start_once(small, out, true)?);
+        usual.push(start_once(small, out, None)?);
+        hardware.push(start_once(small, out, Some("hardware"))?);
+        software.push(start_once(small, out, Some("software"))?);
     }
     r.line("對照：只啟動就結束（3 次中位數）：");
     for (name, v) in [("Windows 內建 cmd.exe /c exit", windows), ("本量測程式，進入 main 就結束", empty)] {
@@ -584,9 +786,12 @@ fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), S
             median(v.iter().map(|p| p.1).collect())
         ));
     }
-    r.line("對照：預設與軟體繪圖，開小檔（交錯各 3 次，取中位數）：");
-    r.line(&format!("    實際繪圖方式：預設 {}，指定軟體 {}", usual[0].drawn_by, software[0].drawn_by));
-    table(r, &[("預設", &usual), ("軟體", &software)]);
+    r.line("對照：預設（先軟體再換）、硬體（原做法）與只用軟體，開小檔（交錯各 3 次，取中位數）：");
+    r.line(&format!(
+        "    第一個畫面的繪圖方式：預設 {}，硬體 {}，軟體 {}",
+        usual[0].drawn_by, hardware[0].drawn_by, software[0].drawn_by
+    ));
+    table(r, &[("預設", &usual), ("硬體", &hardware), ("軟體", &software)]);
     Ok(())
 }
 

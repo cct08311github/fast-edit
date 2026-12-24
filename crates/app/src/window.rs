@@ -1,5 +1,6 @@
 //! The Win32 window: messages, menus, dialogs, input method and clipboard.
 use crate::app::{plain, After, App, Cmd, Modal, Move, State};
+use crate::card::Card;
 use crate::files::{wide, Stamp};
 use fastedit_core::{EditKind, Enc};
 use std::cell::{Cell, RefCell};
@@ -33,6 +34,40 @@ thread_local! {
     static FIND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static HIGH: Cell<u16> = const { Cell::new(0) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The latest keyboard, mouse or wheel message.
+    static INPUT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Whether the timer that waits for the graphics card runs.
+    static CARD_WAIT: Cell<bool> = const { Cell::new(false) };
+}
+const CARD_TIMER: usize = 2;
+
+fn note_input(m: u32) {
+    if matches!(m, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST | WM_VSCROLL | WM_IME_COMPOSITION) {
+        INPUT.set(Some(Instant::now()));
+    }
+}
+
+/// Moves to the graphics card when it is ready and the person pauses.
+fn card(h: HWND) {
+    let quiet = INPUT.get().map_or(Duration::MAX, |t| t.elapsed());
+    // Something holds the mouse: text being selected, or the scroll bar being dragged.
+    let dragging = !unsafe { GetCapture() }.is_invalid();
+    let Some((moved, waiting)) = with(|a| a.card_tick(quiet, dragging)) else { return };
+    if CARD_WAIT.replace(waiting) != waiting {
+        if waiting {
+            unsafe { SetTimer(Some(h), CARD_TIMER, 100, None) };
+        } else {
+            let _ = unsafe { KillTimer(Some(h), CARD_TIMER) };
+        }
+    }
+    if moved {
+        #[cfg(feature = "bench")]
+        let from = Instant::now();
+        invalidate(h);
+        let _ = unsafe { UpdateWindow(h) };
+        #[cfg(feature = "bench")]
+        with(|a| a.gfx.card.log.frame_ms = from.elapsed().as_secs_f64() * 1e3);
+    }
 }
 
 /// Runs `f` on the UI thread, then repaints.
@@ -370,12 +405,7 @@ fn command(h: HWND, id: usize) {
     }
 }
 fn zoom(h: HWND, d: f32) {
-    act(h, |a| {
-        let size = (a.gfx.font_size + d).clamp(8.0, 40.0);
-        if a.gfx.set_font_size(size).is_ok() {
-            a.clear_texts();
-        }
-    });
+    act(h, |a| a.zoom(d));
 }
 
 fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
@@ -540,6 +570,7 @@ fn paint(h: HWND) {
     if let Some(c) = caret {
         ime_place(h, c);
     }
+    card(h);
     modals(h);
 }
 const SCROLL: i32 = 1_000_000;
@@ -581,6 +612,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             place_find(h);
             invalidate(h);
         }
+        WM_TIMER if w.0 == CARD_TIMER => card(h),
         WM_TIMER => {
             jobs();
             with(|a| {
@@ -772,6 +804,7 @@ pub mod trace {
 extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let outer = DEPTH.replace(DEPTH.get() + 1) == 0;
     let t = Instant::now();
+    note_input(m);
     #[cfg(feature = "bench")]
     let was = if outer { trace::start() } else { Default::default() };
     let r = handle(h, m, w, l).map_or_else(|| unsafe { DefWindowProcW(h, m, w, l) }, LRESULT);
@@ -895,6 +928,8 @@ fn start() -> windows::core::Result<()> {
         };
         #[cfg(not(feature = "bench"))]
         let bench = false;
+        #[cfg(feature = "bench")]
+        crate::bench::drive(&args);
         let file = args.first().filter(|_| !bench);
         #[cfg(feature = "bench")]
         let file = timed.as_ref().or(file);
@@ -909,6 +944,8 @@ fn start() -> windows::core::Result<()> {
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            // Keys typed in the find box do not reach the main window.
+            note_input(m.message);
             if m.hwnd == edit && matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 match VIRTUAL_KEY(m.wParam.0 as u16) {
@@ -936,7 +973,13 @@ fn start() -> windows::core::Result<()> {
             DispatchMessageW(&m);
         }
         // Closes the private copies, which deletes them.
-        APP.with(|a| a.borrow_mut().take());
+        if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
+            let card = std::mem::replace(&mut app.gfx.card, Card::off());
+            drop(app);
+            // Ending in the middle of a driver's set-up is best avoided. The window is
+            // gone by now, so nothing can be waiting for it.
+            card.finish(Duration::from_secs(3));
+        }
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
 //! When each step of starting up happened, on the clock Windows stamps new processes with.
+use crate::card::Card;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,12 +65,26 @@ pub fn own() -> [Option<f64>; NAMES.len()] {
     std::array::from_fn(|i| Some(TIMES[i].load(Ordering::Relaxed)).filter(|&t| t != 0).map(|t| since(born, t)))
 }
 
-/// Reads `--bench-start <result file> <file> [software]`: an ordinary start that
-/// times itself. Returns the file to open for it.
+/// The last word of `--bench-start <result file> <file> [how]`.
+pub fn how(args: &[OsString]) -> Option<&str> {
+    match args {
+        [flag, _, _, how] if flag == "--bench-start" => how.to_str(),
+        _ => None,
+    }
+}
+/// Runs that a measurement steers, instead of ending at their first frame.
+pub fn driven(how: &str) -> bool {
+    matches!(how, "switch" | "draw-software" | "draw-hardware")
+}
+
+/// Reads `--bench-start`: an ordinary start that times itself. Returns the file to
+/// open for it.
 pub fn arguments(args: &[OsString]) -> Option<OsString> {
     let file = match args {
         [flag, out, file, ..] if flag == "--bench-start" => {
-            let _ = OUT.set(out.into());
+            if !how(args).is_some_and(driven) {
+                let _ = OUT.set(out.into());
+            }
             Some(file.clone())
         }
         _ => None,
@@ -79,13 +94,15 @@ pub fn arguments(args: &[OsString]) -> Option<OsString> {
     file
 }
 
-/// The render target to ask for: software drawing only when a measurement says so.
-pub fn target_kind(mut p: D2D1_RENDER_TARGET_PROPERTIES) -> D2D1_RENDER_TARGET_PROPERTIES {
+/// What draws first and whether to look for the graphics card, when a measurement
+/// says otherwise than usual. `hardware` is how every start used to draw.
+pub fn drawing(base: D2D1_RENDER_TARGET_TYPE, card: Card) -> (D2D1_RENDER_TARGET_TYPE, Card) {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if matches!(&args[..], [flag, _, _, how] if flag == "--bench-start" && how == "software") {
-        p.r#type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+    match how(&args) {
+        Some("hardware") => (D2D1_RENDER_TARGET_TYPE_DEFAULT, Card::off()),
+        Some("software" | "draw-software" | "draw-hardware") => (base, Card::off()),
+        _ => (base, card),
     }
-    p
 }
 /// Notes whether the first render target draws with the graphics card.
 pub fn drawn_by(t: &ID2D1HwndRenderTarget) {

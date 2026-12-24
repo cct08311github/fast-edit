@@ -1,0 +1,299 @@
+//! Moving to the graphics card. The first frames are drawn in software, which starts
+//! much sooner; a background thread then gets a target on the card ready, and the UI
+//! thread takes it over when the person pauses.
+use crate::gfx::{self, rgb};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+use windows::core::{w, Result};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows_numerics::Vector2;
+
+/// Failures, preparing or drawing, after which software drawing stays.
+pub const TRIES: u32 = 3;
+/// Pause after a failure.
+pub const RETRY: Duration = Duration::from_secs(5);
+/// A target that served this long before being lost starts the count again.
+const STEADY: Duration = Duration::from_secs(60);
+/// No keyboard, mouse or wheel for this long counts as a pause.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// Whether the targets may be exchanged now without the person noticing.
+pub fn idle(quiet: Duration, composing: bool, pending: bool, dragging: bool) -> bool {
+    quiet >= QUIET && !composing && !pending && !dragging
+}
+
+/// A factory with the target and brush it made.
+pub struct Set {
+    pub factory: ID2D1Factory,
+    pub target: ID2D1HwndRenderTarget,
+    pub brush: ID2D1SolidColorBrush,
+}
+// SAFETY: all three come from one single-threaded factory. Direct2D adds no locking to
+// such a factory and what it makes, and leaves it to the program never to use them from
+// two threads at once (D2D1_FACTORY_TYPE); it does not tie them to a thread. The thread
+// that makes a set sends it away whole, keeps no reference and ends, so afterwards only
+// the UI thread uses it.
+unsafe impl Send for Set {}
+
+/// What a preparation brought, and how long it took.
+type Prepared = (Result<Set>, Duration);
+
+enum State {
+    Off,
+    /// To be prepared, not before this time.
+    Waiting(Instant),
+    Preparing(Receiver<Prepared>),
+    Ready(Set),
+    /// Drawing with the card since then.
+    Active(Instant),
+}
+
+/// What a measurement reports.
+#[cfg(feature = "bench")]
+#[derive(Default)]
+pub struct Log {
+    /// The first preparation began, which is right after the first complete frame.
+    pub started: Option<Instant>,
+    pub prepared_ms: f64,
+    pub error: Option<i32>,
+    pub switched: Option<Instant>,
+    /// The first frame drawn with the card.
+    pub frame_ms: f64,
+}
+
+pub struct Card {
+    state: State,
+    /// The kind of target to prepare. Only tests and measurements change it.
+    pub kind: D2D1_RENDER_TARGET_TYPE,
+    failures: u32,
+    #[cfg(feature = "bench")]
+    pub log: Log,
+}
+
+impl Card {
+    /// Stays with whatever draws now.
+    pub fn off() -> Card {
+        Card {
+            state: State::Off,
+            kind: D2D1_RENDER_TARGET_TYPE_HARDWARE,
+            failures: 0,
+            #[cfg(feature = "bench")]
+            log: Log::default(),
+        }
+    }
+    pub fn new() -> Card {
+        Card { state: State::Waiting(Instant::now()), ..Card::off() }
+    }
+
+    /// Starts preparing in the background, if that is due. The UI thread must never
+    /// wait for it while the window exists: making a swap chain from another thread
+    /// may send the window messages (DXGI, "Multithreading and DXGI").
+    pub fn start(&mut self, hwnd: HWND, size: (u32, u32), dpi: f32, font_size: f32, now: Instant) {
+        if !matches!(self.state, State::Waiting(t) if now >= t) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (hwnd, kind) = (hwnd.0 as isize, self.kind);
+        std::thread::spawn(move || {
+            let from = Instant::now();
+            let set = prepare(HWND(hwnd as _), kind, size, dpi, font_size);
+            let _ = tx.send((set, from.elapsed()));
+        });
+        self.state = State::Preparing(rx);
+        #[cfg(feature = "bench")]
+        self.log.started.get_or_insert(now);
+    }
+
+    /// Takes in what the background thread has sent, without waiting.
+    pub fn poll(&mut self) {
+        let State::Preparing(rx) = &self.state else { return };
+        match rx.try_recv() {
+            Ok((set, _took)) => {
+                #[cfg(feature = "bench")]
+                {
+                    self.log.prepared_ms = _took.as_secs_f64() * 1e3;
+                    self.log.error = set.as_ref().err().map(|e| e.code().0);
+                }
+                match set {
+                    Ok(set) => self.state = State::Ready(set),
+                    Err(_) => self.failed(),
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.failed(),
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        matches!(self.state, State::Ready(_))
+    }
+    /// Preparing, or prepared and not yet in use.
+    pub fn waiting(&self) -> bool {
+        matches!(self.state, State::Preparing(_) | State::Ready(_))
+    }
+    /// The prepared set, to be put to use with `active` or given up with `failed`.
+    pub fn take(&mut self) -> Option<Set> {
+        match std::mem::replace(&mut self.state, State::Off) {
+            State::Ready(set) => Some(set),
+            other => {
+                self.state = other;
+                None
+            }
+        }
+    }
+    pub fn active(&mut self) {
+        self.state = State::Active(Instant::now());
+        #[cfg(feature = "bench")]
+        self.log.switched.get_or_insert_with(Instant::now);
+    }
+    /// The target in use stopped working.
+    pub fn lost(&mut self) {
+        match self.state {
+            // Not looking for the card at all.
+            State::Off => return,
+            State::Active(since) if since.elapsed() >= STEADY => self.failures = 0,
+            _ => {}
+        }
+        self.failed();
+    }
+    pub fn failed(&mut self) {
+        self.failures += 1;
+        self.state = if self.failures < TRIES { State::Waiting(Instant::now() + RETRY) } else { State::Off };
+    }
+
+    /// Gives a preparation still running a moment, for a program that is ending.
+    pub fn finish(self, limit: Duration) {
+        if let State::Preparing(rx) = self.state {
+            let _ = rx.recv_timeout(limit);
+        }
+    }
+
+    /// Before the first preparation has ended, well or badly.
+    #[cfg(feature = "bench")]
+    pub fn under_way(&self) -> bool {
+        matches!(self.state, State::Waiting(_) if self.failures == 0) || matches!(self.state, State::Preparing(_))
+    }
+    /// Nothing is going to change any more.
+    #[cfg(feature = "bench")]
+    pub fn settled(&self) -> bool {
+        matches!(self.state, State::Off | State::Active(_))
+    }
+}
+
+/// Runs on a thread of its own, with a factory of its own.
+fn prepare(hwnd: HWND, kind: D2D1_RENDER_TARGET_TYPE, size: (u32, u32), dpi: f32, font_size: f32) -> Result<Set> {
+    let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
+    let (target, brush) = gfx::target(&factory, hwnd, kind, size)?;
+    unsafe { target.SetDpi(dpi, dpi) };
+    warm_up(&target, &brush, font_size)?;
+    Ok(Set { factory, target, brush })
+}
+
+/// Draws off screen what a first frame draws, so that the driver's parts, its shaders
+/// and the glyphs are ready. Nothing is shown in the window.
+fn warm_up(t: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, font_size: f32) -> Result<()> {
+    unsafe {
+        let off = t.CreateCompatibleRenderTarget(None, None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
+        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let text: Vec<u16> = "0123456789 ABCDEFG abcdefg []{}=/:.,_- 交易處理完成，第行字".encode_utf16().collect();
+        let layout = |font, size| -> Result<IDWriteTextLayout> {
+            let (weight, style) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL);
+            let f = dw.CreateTextFormat(font, None, weight, style, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-TW"))?;
+            dw.CreateTextLayout(&text, &f, 1.0e6, size * 2.0)
+        };
+        let rows = [layout(w!("Consolas"), font_size)?, layout(w!("Microsoft JhengHei UI"), 12.0)?];
+        off.BeginDraw();
+        off.Clear(Some(&rgb(0xFFFFFF)));
+        brush.SetColor(&rgb(0xB6D7FF));
+        off.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: 200.0, bottom: 20.0 }, brush);
+        brush.SetColor(&rgb(0x1F2328));
+        for (i, row) in rows.iter().enumerate() {
+            let at = Vector2 { X: 4.0, Y: i as f32 * font_size * 2.0 };
+            off.DrawTextLayout(at, row, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+        off.EndDraw(None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx::{test_window, Gfx};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE};
+
+    /// Waits as the program does: handling the window's messages all the while.
+    fn settle(card: &mut Card) {
+        let from = Instant::now();
+        while matches!(card.state, State::Preparing(_)) {
+            let mut m = MSG::default();
+            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&m) };
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            card.poll();
+            assert!(from.elapsed() < Duration::from_secs(60), "preparation did not end");
+        }
+    }
+    fn draw(g: &mut Gfx, size: (u32, u32)) {
+        assert!(g.frame(size, 96.0, |c| c.clear(rgb(0xFFFFFF))));
+    }
+
+    #[test]
+    fn pauses() {
+        let long = QUIET;
+        assert!(idle(long, false, false, false));
+        assert!(!idle(QUIET - Duration::from_millis(1), false, false, false));
+        assert!(!idle(long, true, false, false));
+        assert!(!idle(long, false, true, false));
+        assert!(!idle(long, false, false, true));
+    }
+
+    #[test]
+    fn prepared_in_the_background_then_used_here() {
+        let hwnd = test_window(200, 100);
+        // Without a graphics card, whatever Direct2D picks stands in for one.
+        let mut moved = false;
+        for kind in [D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_DEFAULT] {
+            let mut g = Gfx::new(hwnd, 15.0).unwrap();
+            draw(&mut g, (200, 100));
+            g.card.kind = kind;
+            g.prepare_card((200, 100), 96.0, Instant::now());
+            // Zooming meanwhile does not disturb it.
+            g.set_font_size(18.0).unwrap();
+            settle(&mut g.card);
+            if !g.card.ready() {
+                continue;
+            }
+            assert!(g.switch((300, 150)));
+            assert!(g.on_card);
+            assert_eq!(g.pixel_size(), Some((300, 150)));
+            draw(&mut g, (300, 150));
+            assert!(g.on_card);
+            moved = true;
+            break;
+        }
+        assert!(moved);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn a_failing_card_is_tried_only_so_often() {
+        let hwnd = test_window(200, 100);
+        let mut g = Gfx::new(hwnd, 15.0).unwrap();
+        let mut tries = 0;
+        for i in 1..=TRIES + 2 {
+            // No window: making the target fails.
+            g.card.start(HWND::default(), (200, 100), 96.0, 15.0, Instant::now() + RETRY * 2 * i);
+            tries += g.card.waiting() as u32;
+            settle(&mut g.card);
+            assert!(!g.switch((200, 100)));
+            draw(&mut g, (200, 100));
+            assert!(!g.on_card);
+        }
+        assert_eq!(tries, TRIES);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}

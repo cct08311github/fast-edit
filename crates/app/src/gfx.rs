@@ -1,8 +1,10 @@
 //! Direct2D and DirectWrite.
+use crate::card::Card;
 use fastedit_core::pieces::{self, Piece};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -16,6 +18,10 @@ pub struct Gfx {
     shaper: Rc<Shaper>,
     hwnd: HWND,
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
+    /// What draws while the graphics card is not in use.
+    base: D2D1_RENDER_TARGET_TYPE,
+    pub card: Card,
+    pub on_card: bool,
     pub ui: IDWriteTextFormat,
     pub line_height: f32,
     pub char_width: f32,
@@ -40,7 +46,11 @@ impl Gfx {
             crate::boot::mark(crate::boot::At::DWrite);
             let (shaper, ui) = fonts(dw, font_size)?;
             let (line_height, char_width) = (shaper.line_height, shaper.char_width);
-            Ok(Gfx { d2d, shaper: Rc::new(shaper), hwnd, target: None, ui, line_height, char_width, font_size })
+            let (base, card) = (D2D1_RENDER_TARGET_TYPE_SOFTWARE, Card::new());
+            #[cfg(feature = "bench")]
+            let (base, card) = crate::boot::drawing(base, card);
+            let shaper = Rc::new(shaper);
+            Ok(Gfx { d2d, shaper, hwnd, target: None, base, card, on_card: false, ui, line_height, char_width, font_size })
         }
     }
 
@@ -63,8 +73,11 @@ impl Gfx {
 
     pub fn resize(&mut self, w: u32, h: u32) {
         if let Some((t, _)) = &self.target {
-            if unsafe { t.Resize(&D2D_SIZE_U { width: w, height: h }) }.is_err() {
+            if unsafe { t.Resize(&pixels((w, h))) }.is_err() {
                 self.target = None;
+                if self.on_card {
+                    self.leave_card();
+                }
             }
         }
     }
@@ -75,50 +88,109 @@ impl Gfx {
         self.target = None;
     }
 
-    /// Draws one frame. A lost device is rebuilt on the next frame.
-    pub fn frame(&mut self, size: (u32, u32), dpi: f32, draw: impl FnOnce(&Canvas)) -> bool {
-        unsafe {
-            if self.target.is_none() {
-                let made = (|| -> Result<_> {
-                    let kind = D2D1_RENDER_TARGET_PROPERTIES {
-                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
-                        ..Default::default()
-                    };
-                    #[cfg(feature = "bench")]
-                    let kind = crate::boot::target_kind(kind);
-                    let t = self.d2d.CreateHwndRenderTarget(
-                        &kind,
-                        &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                            hwnd: self.hwnd,
-                            pixelSize: D2D_SIZE_U { width: size.0.max(1), height: size.1.max(1) },
-                            // Do not wait for vertical sync: a key press shows as soon as it is drawn.
-                            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-                        },
-                    )?;
-                    let b = t.CreateSolidColorBrush(&rgb(0), None)?;
-                    Ok((t, b))
-                })();
-                match made {
-                    Ok(t) => self.target = Some(t),
-                    Err(_) => return false,
-                }
-                #[cfg(feature = "bench")]
-                if let Some((t, _)) = &self.target {
-                    crate::boot::mark(crate::boot::At::Target);
-                    crate::boot::drawn_by(t);
-                }
-            }
-            let (t, brush) = self.target.as_ref().unwrap();
-            t.SetDpi(dpi, dpi);
-            t.BeginDraw();
-            draw(&Canvas { rt: t.cast().unwrap(), brush });
-            crate::window::trace::mark("繪製");
-            if t.EndDraw(None, None).is_err() {
-                self.target = None;
-                return false;
-            }
-            true
+    /// Draws with the graphics card from the next frame, or no longer does.
+    #[cfg(feature = "bench")]
+    pub fn set_card(&mut self, on: bool) {
+        (self.on_card, self.target) = (on, None);
+    }
+
+    #[cfg(test)]
+    pub fn pixel_size(&self) -> Option<(u32, u32)> {
+        let s = unsafe { self.target.as_ref()?.0.GetPixelSize() };
+        Some((s.width, s.height))
+    }
+
+    /// Starts getting a target on the graphics card ready, if that is due.
+    pub fn prepare_card(&mut self, size: (u32, u32), dpi: f32, now: Instant) {
+        self.card.start(self.hwnd, size, dpi, self.font_size, now);
+    }
+
+    /// Takes over the prepared target, if there is one. What is on screen stays until
+    /// the next frame, which should be drawn at once.
+    pub fn switch(&mut self, size: (u32, u32)) -> bool {
+        let Some(set) = self.card.take() else { return false };
+        let want = pixels(size);
+        if unsafe { set.target.GetPixelSize() } != want && unsafe { set.target.Resize(&want) }.is_err() {
+            self.card.failed();
+            return false;
         }
+        self.target = Some((set.target, set.brush));
+        self.d2d = set.factory;
+        self.on_card = true;
+        self.card.active();
+        true
+    }
+
+    fn leave_card(&mut self) {
+        (self.on_card, self.target) = (false, None);
+        self.card.lost();
+    }
+
+    /// Draws one frame. If the graphics card is lost, it is drawn again in software at
+    /// once; a lost software target is rebuilt on the next frame.
+    pub fn frame(&mut self, size: (u32, u32), dpi: f32, draw: impl Fn(&Canvas)) -> bool {
+        unsafe {
+            loop {
+                if self.target.is_none() {
+                    let kind = if self.on_card { self.card.kind } else { self.base };
+                    match target(&self.d2d, self.hwnd, kind, size) {
+                        Ok(t) => self.target = Some(t),
+                        Err(_) if self.on_card => {
+                            self.leave_card();
+                            continue;
+                        }
+                        Err(_) => return false,
+                    }
+                    #[cfg(feature = "bench")]
+                    if let Some((t, _)) = &self.target {
+                        crate::boot::mark(crate::boot::At::Target);
+                        crate::boot::drawn_by(t);
+                    }
+                }
+                let (t, brush) = self.target.as_ref().unwrap();
+                t.SetDpi(dpi, dpi);
+                t.BeginDraw();
+                draw(&Canvas { rt: t.cast().unwrap(), brush });
+                crate::window::trace::mark("繪製");
+                if t.EndDraw(None, None).is_ok() {
+                    return true;
+                }
+                if !self.on_card {
+                    self.target = None;
+                    return false;
+                }
+                self.leave_card();
+            }
+        }
+    }
+}
+
+fn pixels((w, h): (u32, u32)) -> D2D_SIZE_U {
+    D2D_SIZE_U { width: w.max(1), height: h.max(1) }
+}
+
+/// A render target for the window, and its brush.
+pub fn target(
+    d2d: &ID2D1Factory,
+    hwnd: HWND,
+    r#type: D2D1_RENDER_TARGET_TYPE,
+    size: (u32, u32),
+) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
+    let kind = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type,
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
+        ..Default::default()
+    };
+    let window = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+        hwnd,
+        pixelSize: pixels(size),
+        // Do not wait for vertical sync: a key press shows as soon as it is drawn.
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    };
+    unsafe {
+        let t = d2d.CreateHwndRenderTarget(&kind, &window)?;
+        let b = t.CreateSolidColorBrush(&rgb(0), None)?;
+        Ok((t, b))
     }
 }
 
@@ -467,6 +539,29 @@ mod tests {
         draw(&mut g);
         assert_eq!(kept(&g), was);
         assert!(g.line_height > height && g.font_size == 20.0);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn a_frame_lost_on_the_card_is_drawn_again_in_software() {
+        let hwnd = test_window(200, 100);
+        let mut g = gfx();
+        g.hwnd = hwnd;
+        // Stands for having moved to the card.
+        g.card.kind = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        g.on_card = true;
+        g.card.active();
+        let drawn = std::cell::Cell::new(0);
+        assert!(g.frame((200, 100), 96.0, |c| {
+            drawn.set(drawn.get() + 1);
+            // A clip left open makes EndDraw fail, as a lost device does.
+            if drawn.get() == 1 {
+                let r = D2D_RECT_F { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 };
+                unsafe { c.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) };
+            }
+        }));
+        assert_eq!(drawn.get(), 2);
+        assert!(!g.on_card && g.target.is_some());
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 

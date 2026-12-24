@@ -1,5 +1,6 @@
 //! Everything the window shows and does. Runs on the UI thread and never waits
 //! for a disk: a command that needs a missing page stays queued until it arrives.
+use crate::card;
 use crate::files::{self, Opened, SaveError, Scan, Stamp};
 use crate::gfx::{self, rgb, Gfx};
 use crate::window::{post, watch};
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 
@@ -183,6 +184,7 @@ pub struct App {
     /// For the scroll bar: position, page and range.
     pub scroll: (u64, u64, u64),
     pub stats: Stats,
+    born: Instant,
 }
 
 fn empty() -> (Document, Arc<Source>) {
@@ -241,6 +243,7 @@ impl App {
             quit: false,
             scroll: (0, 1, 1),
             stats: Stats::default(),
+            born: Instant::now(),
         })
     }
 
@@ -259,6 +262,30 @@ impl App {
     }
     fn enc(&self) -> Enc {
         self.snap().enc
+    }
+
+    /// Gets a target on the graphics card ready after the first frame, and moves to it
+    /// once the person pauses. Returns (moved, something still under way).
+    pub fn card_tick(&mut self, quiet: Duration, dragging: bool) -> (bool, bool) {
+        // Not while the first file is still being opened, unless that takes long.
+        let shown = self.stats.complete && (self.opening == 0 || self.path.is_some());
+        if !self.quit && (shown || self.born.elapsed() > Duration::from_secs(5)) {
+            self.gfx.prepare_card(self.size, self.dpi, Instant::now());
+        }
+        self.gfx.card.poll();
+        let pause = card::idle(quiet, self.comp.is_some(), !self.queue.is_empty(), dragging);
+        let moved = pause && self.gfx.card.ready() && {
+            mark("換卡");
+            self.gfx.switch(self.size)
+        };
+        (moved, self.gfx.card.waiting())
+    }
+
+    pub fn zoom(&mut self, d: f32) {
+        let size = (self.gfx.font_size + d).clamp(8.0, 40.0);
+        if self.gfx.set_font_size(size).is_ok() {
+            self.clear_texts();
+        }
     }
 
     // ---- Opening -------------------------------------------------------------------

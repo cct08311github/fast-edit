@@ -1,0 +1,2 @@
+# The same bytes on every system: CI compares this file with a freshly written one.
+THIRD-PARTY-LICENSES.txt -text

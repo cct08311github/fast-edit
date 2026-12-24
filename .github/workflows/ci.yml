@@ -26,6 +26,10 @@ jobs:
         with: { persist-credentials: false }
       - run: cargo +stable install --locked cargo-deny@0.22.3
       - run: cargo deny --locked check
+      # THIRD-PARTY-LICENSES.txt must be what the dependencies and the toolchain give now.
+      - run: cargo fetch --locked
+      - run: python3 -m unittest discover -s tools
+      - run: python3 tools/licences.py --check
 
   # Builds what people download. No third-party program runs in this job.
   build:
@@ -41,7 +45,7 @@ jobs:
       - run: python tools/check_exe.py target/release/fastedit.exe
       - run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/fastedit.exe, target/fastedit-bench.exe, docs/*.txt dist
+          Copy-Item target/release/fastedit.exe, target/fastedit-bench.exe, docs/*.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
           Get-FileHash dist/*.exe | Format-List Path, Hash
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

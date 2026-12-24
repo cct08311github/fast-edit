@@ -6,8 +6,8 @@ high contrast. Colours, fonts and sizes come from `fast-look`; high contrast use
 system's colours.
 
 State and layout are plain Rust. A widget takes an `Event`, returns what happened and
-paints into a `Painter` as a list of shapes. Only the `d2d` module calls Windows: it
-measures text and draws the shapes with Direct2D and DirectWrite.
+paints into a `Painter` as a list of shapes. Only the `d2d` module and the Windows half of `ime` call Windows.
+`d2d` measures text and draws the shapes with Direct2D and DirectWrite.
 
 ## Examples
 
@@ -57,6 +57,53 @@ Clearing drops references only; **it does not wipe memory**.
 Outside text needs no preparation: bidirectional and control characters are drawn as visible marks and overlong text
 ends in an ellipsis. Set `Row::middle` to keep the end of a file name in sight.
 
+## Input methods
+
+`ime` handles input methods for text the program draws itself (a system EDIT control needs none of this). Unlike the widgets, `ime` takes positions in client pixels, as in mouse messages, not DIPs; the process should be per monitor DPI aware.
+
+```rust,ignore
+use fast_ui::ime::{Event, Finish, Ime};
+thread_local!(static IME: Ime = const { Ime::new() });   // one per window
+
+// First in the window procedure, for every message:
+if let Some(reply) = IME.with(|i| i.message(hwnd, msg, wparam, lparam)) {
+    for event in reply.events {
+        match event {
+            Event::Started => {}
+            Event::Updated(c) => { /* draw c.text at the caret: c.segments, c.cursor */ }
+            Event::Committed(text) => { /* drop the composed text, insert this */ }
+            Event::Cancelled => { /* drop the composed text */ }
+            _ => {}
+        }
+    }
+    return LRESULT(reply.result);
+}
+
+IME.with(|i| i.place(hwnd, caret_rect));   // after every drawing
+
+// Before a shortcut, a click, SetFocus, another document or closing. Hold no borrow:
+// the result arrives during the call and belongs to the document still shown.
+let how = IME.with(|i| i.commit(hwnd));
+if !IME.with(Ime::composing) { /* drop the composed text still shown */ }
+if how == Finish::GivenUp { /* the result may come late, for this document */ }
+
+// A password field takes the keyboard.
+if !IME.with(|i| i.disable(hwnd)) { /* accept no input in the field */ }
+/* drop the composed text still shown */
+// And gives it up.
+if !IME.with(|i| i.enable(hwnd)) { /* only typing without composing is left */ }
+```
+
+- Other messages, other `WM_IME_*` included, go to `DefWindowProc`; keep handling `WM_CHAR`.
+- Create a system caret on `WM_SETFOCUS` and destroy it on `WM_KILLFOCUS`.
+- While composing, ignore `VK_PROCESSKEY`. Do not wait for `WM_KILLFOCUS` to commit.
+- `commit`, `cancel`, `disable`, `enable` and `place` can have messages sent to the window during the call.
+- A result that cannot be read from the input method is lost.
+- Secret fields must not use composition, as the input method may keep what was typed. Disabling applies to the whole window and does not cover the touch keyboard and its predictions, handwriting, the clipboard or programs that watch the keyboard.
+- Not covered: reconversion, the Text Services Framework, text layout and clause boundaries.
+
+The gallery has a small text area to try it.
+
 ## Limits
 
 Known: a row with `middle` is measured many times per paint; a tooltip wider than a very narrow window can reach
@@ -64,5 +111,8 @@ past it; a disabled field that is `filled` without `shown` or `masked` looks emp
 extension of a middle-elided name is cut too.
 
 No multiple selection, varying row heights, column headers, horizontal scrolling, trees or UI Automation, and no
-detection of zero-width or look-alike characters. Also none of: text input and IME (the EDIT control does that),
+detection of zero-width or look-alike characters. Also none of:
 menus, toggles, check boxes, segmented controls, progress bars, animation, shadows, right-to-left layout.
+
+Single line fields leave typing and input methods to the system EDIT control; `ime` serves text the program draws
+itself, without reconversion, the Text Services Framework or clause boundaries.

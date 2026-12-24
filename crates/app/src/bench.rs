@@ -2,6 +2,7 @@
 use crate::app::{App, Cmd, Move, State};
 use crate::boot;
 use crate::files::{self, wide};
+use crate::modules;
 use crate::window::{message, pick_file, pick_folder, post};
 use fastedit_core::Enc;
 use std::fs::{File, OpenOptions};
@@ -135,6 +136,12 @@ fn start(p: Plan) {
                 let _ = std::fs::remove_file(dir.join(f));
             }
             let _ = std::fs::remove_dir(&dir);
+        }
+        // Last, so that it can be left out of a photo of the report.
+        r.head("啟動時載入的模組");
+        let at = boot::own();
+        for l in modules::report(at[boot::At::Main as usize], at[boot::At::Frame as usize]) {
+            r.line(&l);
         }
         r.line(&format!("\r\n未達標或未完成的項目：{}", r.bad));
         let _ = File::create_new(&out).and_then(|mut f| f.write_all(format!("\u{FEFF}{}", r.text).as_bytes()));

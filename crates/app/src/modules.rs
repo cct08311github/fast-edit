@@ -1,0 +1,126 @@
+//! Which modules Windows had loaded on entering main and by the first complete frame.
+//! Only file names are ever written, never paths.
+use crate::files::wide;
+use std::path::Path;
+use std::sync::OnceLock;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows::Win32::System::ProcessStatus::K32EnumProcessModules;
+use windows::Win32::System::Threading::GetCurrentProcess;
+
+static AT_MAIN: OnceLock<Vec<isize>> = OnceLock::new();
+/// Full paths: loaded on entering main, and added up to the first frame.
+static SEEN: OnceLock<[Vec<String>; 2]> = OnceLock::new();
+
+/// The K32 form is part of kernel32, so asking loads nothing.
+fn loaded() -> Vec<isize> {
+    let mut m = [HMODULE::default(); 1024];
+    let mut needed = 0;
+    let ok = unsafe { K32EnumProcessModules(GetCurrentProcess(), m.as_mut_ptr(), size_of_val(&m) as u32, &mut needed) };
+    let n = if ok.as_bool() { (needed as usize / size_of::<HMODULE>()).min(m.len()) } else { 0 };
+    m[..n].iter().map(|m| m.0 as isize).collect()
+}
+fn path(m: HMODULE) -> String {
+    let mut b = vec![0u16; 32768];
+    let n = unsafe { GetModuleFileNameW(Some(m), &mut b) } as usize;
+    String::from_utf16_lossy(&b[..n.min(b.len())])
+}
+/// Call first thing in main.
+pub fn enter() {
+    let _ = AT_MAIN.set(loaded());
+}
+/// Call once the time of the first frame has been taken.
+pub fn first_frame() {
+    let now = loaded();
+    let before = AT_MAIN.get().map_or(&[][..], |v| v);
+    let paths = |v: &mut dyn Iterator<Item = &isize>| v.map(|&m| path(HMODULE(m as _))).collect();
+    let _ = SEEN.set([paths(&mut before.iter()), paths(&mut now.iter().filter(|m| !before.contains(m)))]);
+}
+
+/// What a version block holds under `key`, as UTF-16 units; `unit` is the bytes per
+/// counted item. `None` unless all of it lies inside the block.
+fn query(block: &[u8], key: &str, unit: usize) -> Option<Vec<u16>> {
+    let key = wide(key);
+    let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+    let ok = unsafe { VerQueryValueW(block.as_ptr().cast(), PCWSTR(key.as_ptr()), &mut p, &mut len) };
+    if !ok.as_bool() || p.is_null() {
+        return None;
+    }
+    let at = (p as usize).checked_sub(block.as_ptr() as usize)?;
+    let end = at.checked_add((len as usize).checked_mul(unit)?)?;
+    Some(block.get(at..end)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+}
+/// The company a file says made it.
+fn company(path: &str) -> Option<String> {
+    let path = wide(path);
+    let n = unsafe { GetFileVersionInfoSizeW(PCWSTR(path.as_ptr()), None) };
+    if n == 0 {
+        return None;
+    }
+    let mut block = vec![0u8; n as usize];
+    unsafe { GetFileVersionInfoW(PCWSTR(path.as_ptr()), None, n, block.as_mut_ptr().cast()) }.ok()?;
+    // (language, code page) pairs; some files name none that matches, so usual ones follow.
+    let mut languages = query(&block, "\\VarFileInfo\\Translation", 1).unwrap_or_default();
+    languages.extend([0x409, 1200, 0x409, 1252]);
+    languages.chunks_exact(2).find_map(|l| {
+        let s = query(&block, &format!("\\StringFileInfo\\{:04x}{:04x}\\CompanyName", l[0], l[1]), 2)?;
+        let n = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        Some(String::from_utf16_lossy(&s[..n]))
+    })
+}
+
+fn name(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(|| "（不明）".into(), |n| n.to_string_lossy().into_owned())
+}
+/// File names of those not from Microsoft, by their own account, this program aside.
+fn others(seen: &[Vec<String>; 2]) -> Vec<String> {
+    let own = unsafe { GetModuleHandleW(None) }.map(|m| path(m)).unwrap_or_default();
+    let all = seen.iter().flatten().filter(|p| **p != own);
+    all.filter(|p| !company(p).is_some_and(|c| c.starts_with("Microsoft"))).map(|p| name(p)).collect()
+}
+fn names(paths: &[String]) -> Vec<String> {
+    paths.iter().map(|p| name(p)).collect()
+}
+
+/// Lines for the result file of one start.
+pub fn lines() -> String {
+    let Some(seen) = SEEN.get() else { return String::new() };
+    let row = |title: &str, v: Vec<String>| format!("{title}\t{}\t{}\r\n", v.len(), v.join(", "));
+    row("模組：進入 main 時", names(&seen[0])) + &row("模組：到第一個畫面新增", names(&seen[1])) + &row("非 Microsoft 的模組", others(seen))
+}
+
+/// File names separated by commas, in lines of about 100 characters.
+fn wrap(names: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = vec![];
+    for n in names {
+        match lines.last_mut() {
+            Some(l) if l.len() + n.len() < 100 => *l += &format!(", {n}"),
+            _ => lines.push(format!("    {n}")),
+        }
+    }
+    lines
+}
+
+/// The section of the report. `main` and `frame` are when those happened, in
+/// milliseconds after the process was created.
+pub fn report(main: Option<f64>, frame: Option<f64>) -> Vec<String> {
+    let Some(seen) = SEEN.get() else { return vec!["未記錄".into()] };
+    let (first, added) = (seen[0].len(), seen[1].len());
+    let mut r = vec![format!("進入 main 時：{first} 個")];
+    r.extend(wrap(&names(&seen[0])));
+    r.push(format!("到第一個完整畫面之間新增：{added} 個"));
+    r.extend(wrap(&names(&seen[1])));
+    let others = others(seen);
+    r.push(format!("非 Microsoft 的模組（依檔案自述的公司名稱判斷，不是簽章驗證；含讀不到版本資訊者）：{} 個", others.len()));
+    r.extend(wrap(&others));
+    let each = |title: &str, ms: Option<f64>, n: usize| match ms {
+        Some(ms) if n > 0 => format!("參考  {title}：{ms:.1} 毫秒 ÷ {n} 個 = {:.1} 毫秒", ms / n as f64),
+        _ => format!("參考  {title}：—"),
+    };
+    r.push(each("進入 main 前的時間 ÷ 模組數", main, first));
+    r.push(each("main 到第一個畫面的時間 ÷ 新增模組數", frame.zip(main).map(|(f, m)| f - m), added));
+    r.push(format!("對照  只啟動就結束（--bench-exit）停在進入 main：載入 {first} 個模組"));
+    r
+}

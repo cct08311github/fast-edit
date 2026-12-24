@@ -9,6 +9,8 @@ mod boot;
 mod files;
 #[cfg(windows)]
 mod gfx;
+#[cfg(all(windows, feature = "bench"))]
+mod modules;
 #[cfg(windows)]
 mod window;
 
@@ -20,7 +22,10 @@ fn main() {
         return;
     }
     #[cfg(feature = "bench")]
-    boot::mark(boot::At::Main);
+    {
+        boot::mark(boot::At::Main);
+        modules::enter();
+    }
     window::run();
 }
 #[cfg(not(windows))]

@@ -114,9 +114,11 @@ pub fn frame(has_file: bool, pending: usize) -> bool {
         return false;
     }
     mark(At::Frame);
+    crate::modules::first_frame();
     let Some(out) = OUT.get() else { return false };
     let mut text: String = NAMES.iter().zip(own()).filter_map(|(n, ms)| Some(format!("{n}\t{:.3}\r\n", ms?))).collect();
     text += &format!("{DRAWN_BY}\t{}\r\n", renderer());
+    text += &crate::modules::lines();
     let _ = std::fs::File::create_new(out).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
     true
 }

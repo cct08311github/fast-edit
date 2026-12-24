@@ -1,0 +1,91 @@
+//! The keys and the menu are as they were, plus the other Notepad++ keys for the same commands.
+use super::*;
+use crate::edit::editing_key;
+use fastedit_core::keys::{Chord, Mods, DEFAULTS};
+
+#[test]
+fn names_and_numbers_are_unique() {
+    for (i, c) in COMMANDS.iter().enumerate() {
+        assert!(COMMANDS[i + 1..].iter().all(|d| d.name != c.name && d.id != c.id), "{}", c.name);
+    }
+}
+
+#[test]
+fn every_shortcut_has_its_command() {
+    for b in DEFAULTS {
+        assert!(by_name(b.command).is_some(), "{}", b.command);
+    }
+}
+
+#[test]
+fn shortcuts_run_their_commands() {
+    const C: u8 = 1;
+    const S: u8 = 2;
+    const A: u8 = 4;
+    let id = |vk: VIRTUAL_KEY, held: u8| {
+        let mods = Mods { ctrl: held & C != 0, shift: held & S != 0, alt: held & A != 0 };
+        for_keys(Chord { mods, key: vk.0 }).map(|c| c.id)
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    // The numbers are the ones the menu has always sent.
+    let table = [
+        (VK_N, C, 1), (VK_O, C, 2), (VK_F5, 0, 3), (VK_R, C, 3), (VK_S, C, 4), (VK_S, C | S, 4), (VK_S, C | A, 5), (VK_S, C | A | S, 5),
+        (VK_Z, C, 10), (VK_BACK, A, 10), (VK_Z, C | S, 11), (VK_Y, C, 11), (VK_X, C, 12), (VK_DELETE, S, 12), (VK_C, C, 13), (VK_INSERT, C, 13),
+        (VK_V, C, 14), (VK_INSERT, S, 14), (VK_A, C, 15), (VK_F, C, 20), (VK_F3, 0, 21), (VK_F3, C, 21), (VK_F3, S, 22),
+        (VK_G, C, 23), (VK_OEM_PLUS, C, 30), (VK_OEM_PLUS, C | S, 30), (VK_ADD, C, 30), (VK_OEM_MINUS, C, 31),
+        (VK_SUBTRACT, C, 31), (VK_DELETE, 0, 16), (VK_DELETE, A, 16),
+    ];
+    for (vk, held, want) in table {
+        assert_eq!(id(vk, held), Some(want), "key {:#04X} modifiers {held}", vk.0);
+    }
+    // Ctrl+Alt is AltGr and types characters; plain letters and Alt+F4 are left to Windows.
+    for (vk, held) in [
+        (VK_N, C | A), (VK_O, C | A), (VK_Z, C | A), (VK_C, C | A), (VK_V, C | A), (VK_A, C | A), (VK_OEM_PLUS, C | A),
+        (VK_DELETE, C), (VK_R, C | S), (VK_BACK, 0), (VK_BACK, C), (VK_S, 0), (VK_S, S), (VK_S, A), (VK_F4, A), (VK_INSERT, 0), (VK_PROCESSKEY, C), (VK_RETURN, 0),
+    ] {
+        assert_eq!(id(vk, held), None, "key {:#04X} modifiers {held}", vk.0);
+    }
+}
+
+#[test]
+fn scrolling_stays_an_editing_key() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
+    for (vk, by) in [(VK_UP, -1), (VK_DOWN, 1)] {
+        assert!(matches!(editing_key(vk, true, false), Some(Cmd::Scroll(n)) if n == by));
+        assert!(matches!(editing_key(vk, false, true), Some(Cmd::Move(_, true))));
+    }
+}
+
+/// Reads back one popup menu: each entry's number and text, a separator being (0, "").
+fn entries(m: HMENU) -> Vec<(u32, String)> {
+    (0..unsafe { GetMenuItemCount(Some(m)) })
+        .map(|i| {
+            let mut b = [0u16; 128];
+            let n = unsafe { GetMenuStringW(m, i as u32, Some(&mut b), MF_BYPOSITION) } as usize;
+            (unsafe { GetMenuItemID(m, i) }, String::from_utf16_lossy(&b[..n]))
+        })
+        .collect()
+}
+
+#[test]
+fn the_menu_is_as_before_and_every_item_is_a_command() {
+    let bar = menus().unwrap();
+    let got: Vec<(String, Vec<(u32, String)>)> = entries(bar).into_iter().enumerate().map(|(i, (_, title))| (title, entries(unsafe { GetSubMenu(bar, i as i32) }))).collect();
+    for (id, text) in got.iter().flat_map(|m| &m.1).filter(|e| !e.1.is_empty()) {
+        let c = by_id(*id as usize).expect(text);
+        assert!(*text == label(c) && c.group != Group::Keys);
+    }
+    let enc: Vec<String> = Enc::ALL.iter().map(|e| e.name().into()).collect();
+    let line = "";
+    let mut want: Vec<(&str, Vec<&str>)> = vec![
+        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "結束\tAlt+F4"]),
+        ("編輯(&E)", vec!["復原\tCtrl+Z", "重做\tCtrl+Y", line, "剪下\tCtrl+X", "複製\tCtrl+C", "貼上\tCtrl+V", line, "全選\tCtrl+A"]),
+        ("搜尋(&S)", vec!["尋找…\tCtrl+F", "下一筆\tF3", "上一筆\tShift+F3", line, "跳到行號…\tCtrl+G"]),
+        ("檢視(&V)", vec!["放大\tCtrl+滾輪", "縮小"]),
+        ("編碼(&N)", enc.iter().map(String::as_str).collect()),
+    ];
+    want.push(if cfg!(feature = "bench") { ("量測(&T)", vec!["執行速度量測…", line, "關於試作版"]) } else { ("說明(&H)", vec!["關於試作版"]) });
+    let texts: Vec<(&str, Vec<&str>)> = got.iter().map(|(t, m)| (t.as_str(), m.iter().map(|e| e.1.as_str()).collect())).collect();
+    assert_eq!(texts, want);
+    unsafe { DestroyMenu(bar) }.unwrap();
+}

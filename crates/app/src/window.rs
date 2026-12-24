@@ -1,11 +1,13 @@
 //! The Win32 window: messages, menus, dialogs, input method and clipboard.
 use crate::app::{deliver, App, Ask};
+use crate::commands;
 use crate::card::Card;
-use crate::edit::{Cmd, Move};
+use crate::edit::{editing_key, Cmd};
 use crate::files::{wide, Stamp};
-use crate::tab::{After, State, Version};
+use crate::tab::{After, Version};
 use crate::text::plain;
-use fastedit_core::{EditKind, Enc};
+use fastedit_core::keys::{Chord, Mods};
+use fastedit_core::EditKind;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -99,7 +101,7 @@ fn jobs() {
 fn invalidate(h: HWND) {
     let _ = unsafe { InvalidateRect(Some(h), None, false) };
 }
-fn act(h: HWND, f: impl FnOnce(&mut App)) {
+pub fn act(h: HWND, f: impl FnOnce(&mut App)) {
     with(f);
     invalidate(h);
     modals(h);
@@ -241,7 +243,7 @@ pub fn set_clipboard(h: HWND, text: &[u16]) -> bool {
     }
 }
 const PASTE_MAX: usize = 200 * 1024 * 1024;
-fn clipboard(h: HWND) -> Option<String> {
+pub fn clipboard(h: HWND) -> Option<String> {
     unsafe {
         OpenClipboard(Some(h)).ok()?;
         let s = GetClipboardData(13).ok().and_then(|d| {
@@ -265,63 +267,12 @@ fn clipboard(h: HWND) -> Option<String> {
     }
 }
 
-const NEW: usize = 1;
-const OPEN: usize = 2;
-const RELOAD: usize = 3;
-const SAVE: usize = 4;
-const SAVE_AS: usize = 5;
-const QUIT: usize = 6;
-const UNDO: usize = 10;
-const REDO: usize = 11;
-const CUT: usize = 12;
-const COPY: usize = 13;
-const PASTE: usize = 14;
-const ALL: usize = 15;
-const FIND_BAR: usize = 20;
-const NEXT: usize = 21;
-const PREV: usize = 22;
-const GOTO: usize = 23;
-const BIGGER: usize = 30;
-const SMALLER: usize = 31;
-#[cfg(feature = "bench")]
-const BENCH: usize = 40;
-const ABOUT: usize = 41;
-const ENC0: usize = 50;
-
-fn menus() -> windows::core::Result<HMENU> {
-    let enc: Vec<(usize, &str)> = Enc::ALL.iter().enumerate().map(|(i, e)| (ENC0 + i, e.name())).collect();
-    let groups: [(&str, &[(usize, &str)]); 6] = [
-        ("檔案(&F)", &[(NEW, "開新檔案\tCtrl+N"), (OPEN, "開啟…\tCtrl+O"), (RELOAD, "重新載入\tF5"), (0, ""), (SAVE, "儲存\tCtrl+S"), (SAVE_AS, "另存新檔…\tCtrl+Alt+S"), (0, ""), (QUIT, "結束\tAlt+F4")]),
-        ("編輯(&E)", &[(UNDO, "復原\tCtrl+Z"), (REDO, "重做\tCtrl+Y"), (0, ""), (CUT, "剪下\tCtrl+X"), (COPY, "複製\tCtrl+C"), (PASTE, "貼上\tCtrl+V"), (0, ""), (ALL, "全選\tCtrl+A")]),
-        ("搜尋(&S)", &[(FIND_BAR, "尋找…\tCtrl+F"), (NEXT, "下一筆\tF3"), (PREV, "上一筆\tShift+F3"), (0, ""), (GOTO, "跳到行號…\tCtrl+G")]),
-        ("檢視(&V)", &[(BIGGER, "放大\tCtrl+滾輪"), (SMALLER, "縮小")]),
-        ("編碼(&N)", &enc),
-        #[cfg(feature = "bench")]
-        ("量測(&T)", &[(BENCH, "執行速度量測…"), (0, ""), (ABOUT, "關於試作版")]),
-        #[cfg(not(feature = "bench"))]
-        ("說明(&H)", &[(ABOUT, "關於試作版")]),
-    ];
-    unsafe {
-        let bar = CreateMenu()?;
-        for (title, items) in groups {
-            let m = CreatePopupMenu()?;
-            for (id, text) in items {
-                let t = wide(text);
-                AppendMenuW(m, if *id == 0 { MF_SEPARATOR } else { MF_STRING }, *id, PCWSTR(t.as_ptr()))?;
-            }
-            let t = wide(title);
-            AppendMenuW(bar, MF_POPUP, m.0 as usize, PCWSTR(t.as_ptr()))?;
-        }
-        Ok(bar)
-    }
-}
-
 fn find_text() -> String {
     let mut b = [0u16; 1024];
     let n = unsafe { GetWindowTextW(FIND.get(), &mut b) };
     String::from_utf16_lossy(&b[..n as usize])
 }
-fn show_find(h: HWND, goto: Option<bool>) {
+pub fn show_find(h: HWND, goto: Option<bool>) {
     act(h, |a| a.find_open = goto);
     unsafe {
         let e = FIND.get();
@@ -340,7 +291,7 @@ fn place_find(h: HWND) {
     let s = |v: i32| v * unsafe { GetDpiForWindow(h) } as i32 / 96;
     let _ = unsafe { MoveWindow(FIND.get(), s(8), s(7), s(310), s(24), true) };
 }
-fn find(h: HWND, back: bool) {
+pub fn find(h: HWND, back: bool) {
     let t = find_text();
     match with(|a| a.find_open).flatten() {
         Some(true) => {
@@ -358,120 +309,20 @@ fn find(h: HWND, back: bool) {
     }
 }
 
-fn command(h: HWND, id: usize) {
-    match id {
-        NEW => act(h, |a| a.leave(a.id(), After::New)),
-        OPEN => {
-            // The dialog is for the tab that was on screen when it was asked for.
-            let tab = with(|a| a.id());
-            if let (Some(tab), Some(p)) = (tab, pick_file(h, false)) {
-                act(h, |a| a.leave(tab, After::Open(p)));
-            }
-        }
-        RELOAD => act(h, |a| {
-            if let Some(p) = a.tab().buf.path.clone() {
-                a.leave(a.id(), After::Open(p))
-            }
-        }),
-        SAVE => act(h, |a| a.save(a.id(), None, false, false)),
-        SAVE_AS => act(h, |a| a.ask(a.id(), Ask::SaveAs)),
-        QUIT => act(h, |a| a.leave(a.id(), After::Quit)),
-        UNDO => act(h, |a| a.push(Cmd::Undo)),
-        REDO => act(h, |a| a.push(Cmd::Redo)),
-        CUT => act(h, |a| a.push(Cmd::Copy { cut: true })),
-        COPY => act(h, |a| a.push(Cmd::Copy { cut: false })),
-        PASTE => {
-            if let Some(t) = clipboard(h) {
-                act(h, |a| a.push(Cmd::Insert(t, EditKind::Single)));
-            }
-        }
-        ALL => act(h, |a| a.push(Cmd::SelectAll)),
-        FIND_BAR => show_find(h, Some(false)),
-        NEXT => find(h, false),
-        PREV => find(h, true),
-        GOTO => show_find(h, Some(true)),
-        BIGGER => zoom(h, 1.0),
-        SMALLER => zoom(h, -1.0),
-        #[cfg(feature = "bench")]
-        BENCH => crate::bench::ask(h),
-        ABOUT => {
-            let t = format!(
-                "FastEdit 試作版 {}\n\n用來驗證速度與中文輸入，請先不要拿來編輯重要檔案。\n\n不連網、不自動更新、不收集資料。",
-                env!("CARGO_PKG_VERSION")
-            );
-            message(h, &t, MB_ICONINFORMATION);
-        }
-        id if (ENC0..ENC0 + Enc::ALL.len()).contains(&id) => act(h, |a| {
-            let tab = a.tab_mut();
-            if tab.buf.state != State::Loading {
-                tab.set_encoding(Enc::ALL[id - ENC0])
-            }
-        }),
-        _ => {}
-    }
-}
-fn zoom(h: HWND, d: f32) {
+pub fn zoom(h: HWND, d: f32) {
     act(h, |a| a.zoom(d));
 }
 
 fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
-    let m = match (vk, ctrl) {
-        (VK_LEFT, false) => Some(Move::Left),
-        (VK_LEFT, true) => Some(Move::WordLeft),
-        (VK_RIGHT, false) => Some(Move::Right),
-        (VK_RIGHT, true) => Some(Move::WordRight),
-        (VK_UP, false) => Some(Move::Up),
-        (VK_DOWN, false) => Some(Move::Down),
-        (VK_PRIOR, _) => Some(Move::PageUp),
-        (VK_NEXT, _) => Some(Move::PageDown),
-        (VK_HOME, false) => Some(Move::Home),
-        (VK_END, false) => Some(Move::End),
-        (VK_HOME, true) => Some(Move::DocHome),
-        (VK_END, true) => Some(Move::DocEnd),
-        _ => None,
-    };
-    if let Some(m) = m {
-        act(h, |a| a.push(Cmd::Move(m, shift)));
+    if let Some(c) = editing_key(vk, ctrl, shift) {
+        act(h, |a| a.push(c));
         return true;
     }
-    let id = match (vk, ctrl, alt) {
-        (VK_UP, true, _) => {
-            act(h, |a| a.push(Cmd::Scroll(-1)));
-            return true;
-        }
-        (VK_DOWN, true, _) => {
-            act(h, |a| a.push(Cmd::Scroll(1)));
-            return true;
-        }
-        (VK_DELETE, false, _) if !shift => {
-            act(h, |a| a.push(Cmd::Delete));
-            return true;
-        }
-        (VK_DELETE, false, _) => CUT,
-        (VK_INSERT, true, _) => COPY,
-        (VK_INSERT, false, _) if shift => PASTE,
-        (VK_F3, _, _) => if shift { PREV } else { NEXT },
-        (VK_F5, _, _) => RELOAD,
-        (VK_S, true, true) => SAVE_AS,
-        (_, true, true) => return false, // AltGr types characters.
-        (VK_N, true, _) => NEW,
-        (VK_O, true, _) => OPEN,
-        (VK_S, true, _) => SAVE,
-        (VK_Z, true, _) => if shift { REDO } else { UNDO },
-        (VK_Y, true, _) => REDO,
-        (VK_X, true, _) => CUT,
-        (VK_C, true, _) => COPY,
-        (VK_V, true, _) => PASTE,
-        (VK_A, true, _) => ALL,
-        (VK_F, true, _) => FIND_BAR,
-        (VK_G, true, _) => GOTO,
-        (VK_OEM_PLUS | VK_ADD, true, _) => BIGGER,
-        (VK_OEM_MINUS | VK_SUBTRACT, true, _) => SMALLER,
-        _ => return false,
-    };
-    command(h, id);
+    let mods = Mods { ctrl, shift, alt };
+    let Some(c) = commands::for_keys(Chord { mods, key: vk.0 }) else { return false };
+    commands::invoke(h, c);
     true
 }
 
@@ -640,13 +491,21 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             with(|a| a.focused = on);
             invalidate(h);
         }
-        WM_COMMAND if l.0 == 0 => command(h, w.0 & 0xFFFF),
+        WM_COMMAND if l.0 == 0 => {
+            if let Some(c) = commands::by_id(w.0 & 0xFFFF) {
+                commands::invoke(h, c);
+            }
+        }
         WM_COMMAND => return None,
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if !key(h, VIRTUAL_KEY(w.0 as u16)) {
+            let vk = VIRTUAL_KEY(w.0 as u16);
+            // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.
+            if !key(h, vk) || (m == WM_SYSKEYDOWN && vk == VK_BACK) {
                 return None;
             }
         }
+        // The character of Alt+Backspace, which would only beep.
+        WM_SYSCHAR if w.0 == 8 => {}
         WM_CHAR => {
             let c = w.0 as u16;
             with(|a| {
@@ -905,7 +764,7 @@ fn start() -> windows::core::Result<()> {
             ..Default::default()
         });
         let style = WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN;
-        let (d, menu) = (CW_USEDEFAULT, menus()?);
+        let (d, menu) = (CW_USEDEFAULT, commands::menus()?);
         // Takes dropped files without DragAcceptFiles, which would load shell32 now.
         let h = CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("FastEdit"), style, d, d, d, d, None, Some(menu), Some(inst), None)?;
         MAIN.store(h.0 as isize, Ordering::Relaxed);

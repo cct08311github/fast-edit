@@ -82,7 +82,7 @@ $planted = (Resolve-Path planted).Path
 $p = Start-Process "$planted\fastedit.exe" -PassThru
 try {
     $main = Appears $p 'FastEditMain' ([IntPtr]::Zero)
-    # WM_COMMAND with OPEN = 2, from crates/app/src/window.rs. Posted, not sent: the
+    # WM_COMMAND with OPEN = 2, from crates/app/src/commands.rs. Posted, not sent: the
     # dialog does not return until it is closed.
     [Win]::PostMessage($main, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
     $dialog = Appears $p '#32770' $main

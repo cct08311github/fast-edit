@@ -8,6 +8,8 @@ mod boot;
 #[cfg(windows)]
 mod card;
 #[cfg(windows)]
+mod commands;
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 mod edit;

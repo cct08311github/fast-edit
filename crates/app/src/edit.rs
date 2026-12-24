@@ -4,6 +4,7 @@ use crate::tab::{State, Version};
 use crate::text::class;
 use crate::view::{Pane, UI};
 use fastedit_core::EditKind;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Clipboard limit; more would need several times this much memory.
 const COPY_MAX: u64 = 100 * 1024 * 1024;
@@ -39,6 +40,29 @@ pub enum Cmd {
     Scroll(i64),
     ScrollTo(f64),
     Copy { cut: bool },
+}
+
+/// The keys that are part of editing rather than commands: moving the caret, selecting
+/// with shift, and scrolling.
+pub fn editing_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Cmd> {
+    let m = match (vk, ctrl) {
+        (VK_UP, true) => return Some(Cmd::Scroll(-1)),
+        (VK_DOWN, true) => return Some(Cmd::Scroll(1)),
+        (VK_LEFT, false) => Move::Left,
+        (VK_LEFT, true) => Move::WordLeft,
+        (VK_RIGHT, false) => Move::Right,
+        (VK_RIGHT, true) => Move::WordRight,
+        (VK_UP, false) => Move::Up,
+        (VK_DOWN, false) => Move::Down,
+        (VK_PRIOR, _) => Move::PageUp,
+        (VK_NEXT, _) => Move::PageDown,
+        (VK_HOME, false) => Move::Home,
+        (VK_END, false) => Move::End,
+        (VK_HOME, true) => Move::DocHome,
+        (VK_END, true) => Move::DocEnd,
+        _ => return None,
+    };
+    Some(Cmd::Move(m, shift))
 }
 
 impl Pane<'_> {

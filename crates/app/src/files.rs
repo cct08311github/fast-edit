@@ -96,6 +96,10 @@ pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8)
 }
+/// Indexing leaves one core to the screen.
+fn index_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, 8)
+}
 
 /// The full path, if it can only be a file on a disk or a share: no devices, pipes or streams.
 pub fn disk_path(p: &Path) -> io::Result<PathBuf> {
@@ -156,7 +160,7 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
             return Scan::Failed;
         }
     }
-    if !o.source.build_index(o.enc, threads(), cancel, progress) {
+    if !o.source.build_index(o.enc, index_threads(), cancel, progress) {
         return Scan::Failed;
     }
     let Some(at) = o.source.not_utf8().filter(|_| o.enc == Enc::Utf8) else {
@@ -240,7 +244,7 @@ pub fn local_copy(
     }
     let copy = Source::from_file(&path, f, src.len(), on_page);
     // Counted from the copy itself: the original may have changed while it was read.
-    if !copy.build_index(enc, threads(), cancel, &|_| {}) {
+    if !copy.build_index(enc, index_threads(), cancel, &|_| {}) {
         return Err(io::ErrorKind::Interrupted.into());
     }
     Ok(copy)

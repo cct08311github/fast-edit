@@ -17,6 +17,8 @@ pub const PAGE: usize = 256 * 1024;
 pub const SMALL_FILE: u64 = 256 * 1024 * 1024;
 const CACHE_PAGES: usize = 96;
 const RETRY: Duration = Duration::from_secs(1);
+/// The longest one indexing job waits for the screen's pages.
+const YIELD_LIMIT: Duration = Duration::from_secs(1);
 
 /// Whether a read may wait for the disk. The UI thread always uses `Cached`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -313,6 +315,20 @@ impl Source {
         Ok(())
     }
 
+    // Background scans must not queue their reads ahead of a page the screen is waiting for.
+    fn yield_to_screen(&self, cancel: &AtomicBool) {
+        let Some(p) = &self.pager else { return };
+        let start = Instant::now();
+        while !self.in_memory() && !cancel.load(Ordering::Relaxed) && start.elapsed() < YIELD_LIMIT {
+            // A statement of its own, so the lock is gone before sleeping.
+            let idle = p.cache.lock().unwrap().pending.is_empty();
+            if idle {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Counts newlines per page on `threads` threads. Returns false if cancelled or unreadable.
     pub fn build_index(
         &self,
@@ -336,6 +352,7 @@ impl Source {
                     }
                     let off = (first * PAGE) as u64;
                     let n = (self.len - off).min((PER_JOB * PAGE) as u64) as usize;
+                    self.yield_to_screen(cancel);
                     if cancel.load(Ordering::Relaxed) || self.read_at(off, &mut buf[..n]).is_err() {
                         ok.store(false, Ordering::Relaxed);
                         return;
@@ -405,5 +422,106 @@ impl LineIndex {
             .collect();
         before.shrink_to_fit();
         LineIndex { before, total }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A paged source over a temporary file, removed again on drop.
+    struct Temp {
+        src: Arc<Source>,
+        path: PathBuf,
+        lines: u64,
+    }
+    impl Temp {
+        fn new(name: &str, len: usize) -> Temp {
+            let path = std::env::temp_dir().join(format!("fastedit-source-{}-{name}.tmp", std::process::id()));
+            let bytes: Vec<u8> = (0..len).map(|i| if i % 37 == 36 { b'\n' } else { b'a' }).collect();
+            std::fs::write(&path, &bytes).unwrap();
+            let src = Source::from_file(&path, open_shared(&path).unwrap(), len as u64, Arc::new(|| {}));
+            Temp { src, path, lines: (len / 37) as u64 }
+        }
+        fn pending(&self) -> std::sync::MutexGuard<'_, PageCache> {
+            self.src.pager.as_ref().unwrap().cache.lock().unwrap()
+        }
+        fn build(&self, cancel: &AtomicBool) -> bool {
+            self.src.build_index(Enc::Utf8, 2, cancel, &|_| {})
+        }
+        fn total(&self) -> u64 {
+            self.src.index().unwrap().total
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn indexing_waits_for_a_pending_page() {
+        let t = Temp::new("waits", 2 * PAGE);
+        t.pending().pending.insert(0);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                t.pending().pending.remove(&0);
+            });
+            assert!(t.build(&AtomicBool::new(false)));
+            assert!(start.elapsed() >= Duration::from_millis(100));
+        });
+        assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn a_stuck_page_does_not_stop_indexing() {
+        let t = Temp::new("stuck", 2 * PAGE);
+        t.pending().pending.insert(0);
+        let start = Instant::now();
+        assert!(t.build(&AtomicBool::new(false)));
+        assert!(start.elapsed() >= YIELD_LIMIT);
+        assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn cancel_ends_the_wait() {
+        let t = Temp::new("cancel", 2 * PAGE);
+        t.pending().pending.insert(0);
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert!(!t.build(&cancel));
+        });
+        assert!(start.elapsed() < YIELD_LIMIT);
+        assert!(t.src.index().is_none());
+    }
+
+    #[test]
+    fn indexing_while_the_screen_asks_for_pages() {
+        // More pages than the cache holds, so requests keep coming.
+        let pages = CACHE_PAGES + 16;
+        let t = Temp::new("screen", pages * PAGE + 123);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut page = 0;
+                while !done.load(Ordering::Relaxed) {
+                    t.src.chunk((page * PAGE) as u64, Access::Cached);
+                    page = (page + 7) % pages;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let ok = t.build(&AtomicBool::new(false));
+            done.store(true, Ordering::Relaxed);
+            assert!(ok);
+        });
+        assert_eq!(t.total(), t.lines);
+        assert_eq!(t.src.read_failures(), 0);
     }
 }

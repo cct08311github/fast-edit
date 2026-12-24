@@ -1,0 +1,49 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: cargo test --locked --release -p fastedit-core
+        env: { FASTEDIT_EDITS: 300000, FASTEDIT_ROUNDS: 20000 }
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: cargo install --locked cargo-deny@0.18.5
+      - run: cargo deny --locked check
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: cargo test --locked --release -p fastedit -- --test-threads=1
+      - run: cargo build --locked --release -p fastedit
+      - name: Check what was built
+        shell: pwsh
+        run: tools/check-exe.ps1 target/release/fastedit.exe
+      - name: Measure on this machine
+        shell: pwsh
+        run: tools/bench-ci.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fastedit
+          path: |
+            target/release/fastedit.exe
+            out/

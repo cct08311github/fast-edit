@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Editor engine with no UI or Win32 dependency, so it can be tested anywhere.
 pub mod document;
 pub mod encoding;

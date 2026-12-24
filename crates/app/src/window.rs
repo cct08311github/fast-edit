@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::*;
@@ -89,6 +90,7 @@ fn modals(h: HWND) {
                 IDNO => {
                     with(|a| {
                         a.after = Some(after);
+                        a.abandon = true;
                         a.finish()
                     });
                 }
@@ -104,10 +106,10 @@ fn modals(h: HWND) {
                     with(|a| a.after = None);
                 }
             }
-            Modal::SaveInPlace(e) => {
+            Modal::SaveInPlace(path, e) => {
                 let t = format!("這個資料夾不能建立新檔（{e}），無法用安全的方式存檔。\n\n要直接覆寫原檔嗎？覆寫中途若斷線，原檔可能不完整，但完整內容會保留在這台電腦。");
                 if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    with(|a| a.save(None, true, true));
+                    with(|a| a.save(Some(path), false, true));
                 } else {
                     with(|a| a.after = None);
                 }
@@ -526,7 +528,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
     let shift = || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     match m {
         WM_APP => {
-            loop {
+            // A job must never be lost: while the app is busy, it waits for the next message.
+            while with(|_| ()).is_some() {
                 let job = JOBS.lock().unwrap().pop_front();
                 let Some(job) = job else { break };
                 with(job);
@@ -678,6 +681,17 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             act(h, |a| a.leave(After::Open(PathBuf::from(String::from_utf16_lossy(&b[..n])))));
         }
         WM_CLOSE => act(h, |a| a.leave(After::Quit)),
+        WM_QUERYENDSESSION => {
+            // Signing out must not throw away changes or stop in the middle of a save.
+            let unsaved = with(|a| a.doc.dirty() || a.busy_saving()) != Some(false);
+            if unsaved {
+                let _ = unsafe { ShutdownBlockReasonCreate(h, w!("還有內容沒有存檔")) };
+            }
+            return Some(!unsaved as isize);
+        }
+        WM_ENDSESSION => {
+            let _ = unsafe { ShutdownBlockReasonDestroy(h) };
+        }
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ => return None,
     }

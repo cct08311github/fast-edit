@@ -10,8 +10,10 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HANDLE;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{LocalFree, FILETIME, HANDLE, HLOCAL};
+use windows::Win32::Security::Authorization::*;
+use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::*;
 
 /// What tells one version of a file from another.
@@ -162,8 +164,79 @@ fn write_all(s: &Snapshot, f: &mut File) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Writes a new file beside the target, then swaps it in with ReplaceFile, which keeps
-/// permissions, attributes and creation time. `expect` is the version that was opened.
+/// The access list of a file in text form, without the flags that only say how it was inherited.
+pub fn access_list(p: &Path) -> io::Result<String> {
+    let w = wide(p);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        let e = GetNamedSecurityInfoW(PCWSTR(w.as_ptr()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, None, None, &mut sd);
+        if e.is_err() {
+            return Err(io::Error::from_raw_os_error(e.0 as i32));
+        }
+        let mut t = PWSTR::null();
+        let r = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut t, None);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        r?;
+        let s = t.to_string().unwrap_or_default();
+        let _ = LocalFree(Some(HLOCAL(t.0 as _)));
+        let (flags, list) = s.split_at(s.find('(').unwrap_or(s.len()));
+        Ok(format!("{}{list}", if flags.contains('P') { "P" } else { "" }))
+    }
+}
+fn copy_access(from: &Path, to: &Path) -> io::Result<()> {
+    let want = access_list(from)?;
+    if access_list(to)? == want {
+        return Ok(());
+    }
+    let (f, t) = (wide(from), wide(to));
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut acl = std::ptr::null_mut();
+    let inherit = if want.starts_with('P') { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+    unsafe {
+        let what = DACL_SECURITY_INFORMATION;
+        let e = GetNamedSecurityInfoW(PCWSTR(f.as_ptr()), SE_FILE_OBJECT, what, None, None, Some(&mut acl), None, &mut sd);
+        if e.is_err() {
+            return Err(io::Error::from_raw_os_error(e.0 as i32));
+        }
+        let e = SetNamedSecurityInfoW(PCWSTR(t.as_ptr()), SE_FILE_OBJECT, what | inherit, None, None, Some(acl), None);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        if e.is_err() {
+            return Err(io::Error::from_raw_os_error(e.0 as i32));
+        }
+    }
+    if access_list(to)? == want { Ok(()) } else { Err(io::Error::other("無法保留檔案的存取權限")) }
+}
+/// Named streams, such as the mark Windows puts on downloaded files.
+fn copy_streams(from: &Path, to: &Path) -> io::Result<()> {
+    let w = wide(from);
+    let mut d = WIN32_FIND_STREAM_DATA::default();
+    let Ok(h) = (unsafe { FindFirstStreamW(PCWSTR(w.as_ptr()), FindStreamInfoStandard, &mut d as *mut _ as _, None) }) else {
+        return Ok(()); // This file system has none.
+    };
+    let mut names = vec![];
+    loop {
+        let n = d.cStreamName.iter().position(|&c| c == 0).unwrap_or(d.cStreamName.len());
+        names.push(String::from_utf16_lossy(&d.cStreamName[..n]));
+        if unsafe { FindNextStreamW(h, &mut d as *mut _ as _) }.is_err() {
+            break;
+        }
+    }
+    let _ = unsafe { FindClose(h) };
+    for n in names.iter().filter(|n| *n != "::$DATA") {
+        let of = |p: &Path| {
+            let mut s = p.as_os_str().to_owned();
+            s.push(n);
+            s
+        };
+        io::copy(&mut open_shared(Path::new(&of(from)))?, &mut File::create(of(to))?)?;
+    }
+    Ok(())
+}
+
+/// Writes a complete new file beside the target, gives it the target's permissions, streams,
+/// attributes and creation time, and only then puts it in the target's place in one step.
+/// (ReplaceFile keeps those by itself, but for a moment there is no file under the name.)
+/// `expect` is the version that was opened.
 pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) -> Result<Stamp, SaveError> {
     // Write through a link to the real file instead of replacing the link.
     let real = match std::fs::symlink_metadata(path) {
@@ -171,48 +244,97 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
         _ => path.to_owned(),
     };
     let path = real.as_path();
-    let current = match Stamp::of_path(path) {
-        Ok(c) => Some(c),
+    let old = match open_shared(path) {
+        Ok(f) => Some(f),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    if expect.is_some() && current != expect {
-        return Err(SaveError::Changed);
-    }
+    let unchanged = || -> Result<(), SaveError> {
+        let now = match Stamp::of_path(path) {
+            Ok(n) => Some(n),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if expect.is_some() && now != expect { Err(SaveError::Changed) } else { Ok(()) }
+    };
+    unchanged()?;
     if in_place {
         return overwrite(s, path);
     }
+    let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
+    if meta.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(SaveError::Io("這不是一般檔案".into()));
+    }
+    if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err(SaveError::Io("這個檔案設為唯讀".into()));
+    }
+    if let Some(f) = &old {
+        let mut i = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.is_ok() && i.nNumberOfLinks > 1 {
+            return Err(SaveError::NoTemp(io::Error::other("這個檔案有多個名稱（硬式連結）")));
+        }
+    }
+    drop(old);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!("~{name}.{}.fastedit-tmp", std::process::id()));
-    // Nobody else can open the new file while it is written; it only gets the target's
-    // permissions when it is swapped in.
-    let mut f = match OpenOptions::new().write(true).create_new(true).share_mode(0).open(&tmp) {
+    let attributes = meta.as_ref().map_or(0, |m| m.file_attributes());
+    // Nobody else can open the new file while it is written.
+    let mut f = match OpenOptions::new()
+        .access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ).0)
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .attributes(attributes & FILE_ATTRIBUTE_ENCRYPTED.0)
+        .open(&tmp)
+    {
         Ok(f) => f,
-        Err(e) if current.is_some() => return Err(SaveError::NoTemp(e)),
+        Err(e) if meta.is_some() => return Err(SaveError::NoTemp(e)),
         Err(e) => return Err(e.into()),
     };
-    if let Err(e) = write_all(s, &mut f) {
+    let fail = |f: Option<File>, e: SaveError| {
         drop(f);
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
+        Err(e)
+    };
+    if meta.is_some() {
+        // Before any content goes in, so it is never readable by more people than the original.
+        if let Err(e) = copy_access(path, &tmp) {
+            return fail(Some(f), SaveError::NoTemp(e));
+        }
+        if attributes & FILE_ATTRIBUTE_ENCRYPTED.0 & !f.metadata()?.file_attributes() != 0 {
+            return fail(Some(f), SaveError::Io("無法維持這個檔案的加密".into()));
+        }
+    }
+    if let Err(e) = write_all(s, &mut f) {
+        return fail(Some(f), e.into());
+    }
+    if let Some(m) = &meta {
+        let t = m.creation_time();
+        let t = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+        let _ = unsafe { SetFileTime(HANDLE(f.as_raw_handle()), Some(&t), None, None) };
     }
     drop(f);
-    let done = if current.is_some() {
-        let (to, from) = (wide(path), wide(&tmp));
-        unsafe {
-            ReplaceFileW(PCWSTR(to.as_ptr()), PCWSTR(from.as_ptr()), PCWSTR::null(), REPLACE_FILE_FLAGS(0), None, None)
+    if meta.is_some() {
+        if let Err(e) = copy_streams(path, &tmp) {
+            return fail(None, e.into());
         }
-        .map_err(|e| e.message().to_string())
-    } else {
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
-    };
-    if let Err(e) = done {
-        // Never delete the only good copy.
-        if path.exists() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(SaveError::Io(e));
+        let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        let w = wide(&tmp);
+        let a = FILE_FLAGS_AND_ATTRIBUTES(attributes & keep.0);
+        let a = if a.0 == 0 { FILE_ATTRIBUTE_NORMAL } else { a };
+        let _ = unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), a) };
+    }
+    // Writing may have taken minutes; look again right before the switch.
+    if let Err(e) = unchanged() {
+        return fail(None, e);
+    }
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(&tmp, path) {
+        tries += 1;
+        if tries == 10 {
+            return fail(None, SaveError::Io(format!("{e}（檔案可能正被其他程式使用）")));
         }
-        return Err(SaveError::Io(format!("{e}\n\n內容已保留在：{}", tmp.display())));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Ok(Stamp::of_path(path)?)
 }
@@ -245,4 +367,121 @@ fn overwrite(s: &Snapshot, path: &Path) -> Result<Stamp, SaveError> {
     }
     let _ = std::fs::remove_file(&local);
     Ok(Stamp::of_path(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::Duration;
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fastedit-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn text(c: char) -> Vec<u8> {
+        c.to_string().repeat(3_000_000).into_bytes()
+    }
+    fn snap(b: Vec<u8>) -> Snapshot {
+        Snapshot::from_source(Source::from_bytes(b, Enc::Utf8), Enc::Utf8)
+    }
+
+    /// Not a test by itself: the process that gets killed below.
+    #[test]
+    fn save_forever() {
+        let Some(p) = std::env::var_os("FASTEDIT_VICTIM") else { return };
+        loop {
+            for c in ['A', 'B'] {
+                let _ = save(&snap(text(c)), Path::new(&p), None, false);
+            }
+        }
+    }
+    #[test]
+    fn a_killed_save_leaves_a_whole_file() {
+        let d = folder("kill");
+        let p = d.join("target.txt");
+        std::fs::write(&p, text('A')).unwrap();
+        let mut seen = [0, 0];
+        for i in 0..60u64 {
+            let mut c = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "files::tests::save_forever", "--test-threads=1"])
+                .env("FASTEDIT_VICTIM", &p)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(40 + i * 7 % 90));
+            c.kill().unwrap();
+            c.wait().unwrap();
+            let now = std::fs::read(&p).expect("the file must always exist");
+            assert!(now == text('A') || now == text('B'), "round {i}: {} bytes", now.len());
+            seen[(now[0] == b'B') as usize] += 1;
+        }
+        println!("ended with A, B: {seen:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_that_cannot_read_its_source_changes_nothing() {
+        let d = folder("source");
+        let (p, q) = (d.join("source.txt"), d.join("target.txt"));
+        std::fs::write(&p, text('S')).unwrap();
+        std::fs::write(&q, "old").unwrap();
+        let s = Source::from_file(&p, open_shared(&p).unwrap(), 3_000_000, Arc::new(|| {}));
+        OpenOptions::new().write(true).open(&p).unwrap().set_len(10).unwrap();
+        assert!(save(&Snapshot::from_source(s, Enc::Utf8), &q, None, false).is_err());
+        assert_eq!(std::fs::read(&q).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_keeps_what_belongs_to_the_file() {
+        let d = folder("keep");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "old").unwrap();
+        let icacls = Command::new("icacls").arg(&p).args(["/inheritance:r", "/grant", "*S-1-1-0:F", "/deny", "*S-1-5-7:R"]).output();
+        // Under Wine there are no real permissions, streams or creation times.
+        let wine = unsafe {
+            use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+            GetProcAddress(GetModuleHandleW(windows::core::w!("ntdll.dll")).unwrap(), windows::core::s!("wine_get_version")).is_some()
+        };
+        let real = !wine;
+        assert!(wine || icacls.unwrap().status.success());
+        let mark = d.join("a.txt:Zone.Identifier");
+        if real {
+            std::fs::write(&mark, "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        }
+        unsafe { SetFileAttributesW(PCWSTR(wide(&p).as_ptr()), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE) }.unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let look = || std::fs::metadata(&p).map(|m| (m.creation_time(), m.file_attributes())).unwrap();
+        let (before, acl) = (look(), access_list(&p).unwrap());
+        save(&snap(b"new".to_vec()), &p, Some(Stamp::of_path(&p).unwrap()), false).ok().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert_eq!(access_list(&p).unwrap(), acl);
+        if real {
+            assert_eq!(look(), before);
+            assert!(acl.starts_with('P') && acl.contains(";AN)"), "{acl}");
+            assert!(std::fs::read_to_string(&mark).unwrap().contains("ZoneId=3"));
+        }
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        println!("checked with real permissions and streams: {real}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn someone_elses_change_is_not_overwritten() {
+        let d = folder("changed");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "one").unwrap();
+        let was = Stamp::of_path(&p).unwrap();
+        std::fs::write(&p, "theirs").unwrap();
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false), Err(SaveError::Changed)));
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), true), Err(SaveError::Changed)));
+        assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
+        // Deleted in the meantime counts as changed too.
+        std::fs::remove_file(&p).unwrap();
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false), Err(SaveError::Changed)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

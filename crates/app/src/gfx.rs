@@ -113,24 +113,52 @@ pub fn width(l: &IDWriteTextLayout) -> f32 {
     let _ = unsafe { l.GetMetrics(&mut m) };
     m.widthIncludingTrailingWhitespace
 }
+/// Clusters as (first unit, units, x, width), left to right. Used where hit testing is not available.
+fn clusters(l: &IDWriteTextLayout) -> Vec<(usize, usize, f32, f32)> {
+    let mut n = 0;
+    let _ = unsafe { l.GetClusterMetrics(None, &mut n) };
+    let mut v = vec![DWRITE_CLUSTER_METRICS::default(); n as usize];
+    if unsafe { l.GetClusterMetrics(Some(&mut v), &mut n) }.is_err() {
+        return vec![];
+    }
+    let (mut at, mut x) = (0, 0.0);
+    v.iter()
+        .map(|c| {
+            let r = (at, c.length as usize, x, c.width);
+            at += c.length as usize;
+            x += c.width;
+            r
+        })
+        .collect()
+}
+fn locate(l: &IDWriteTextLayout, unit: usize) -> (f32, usize, usize) {
+    let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+    if unsafe { l.HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut m) }.is_ok() {
+        return (x, m.textPosition as usize, (m.length as usize).max(1));
+    }
+    let all = clusters(l);
+    match all.iter().find(|c| unit < c.0 + c.1) {
+        Some(c) => (c.2, c.0, c.1.max(1)),
+        None => (all.last().map_or(0.0, |c| c.2 + c.3), unit, 1),
+    }
+}
 /// X of a text position.
 pub fn x_of(l: &IDWriteTextLayout, unit: usize) -> f32 {
-    let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
-    let _ = unsafe { l.HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut m) };
-    x
+    locate(l, unit).0
 }
 /// The cluster (start, length) at a text position.
 pub fn cluster(l: &IDWriteTextLayout, unit: usize) -> (usize, usize) {
-    let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
-    let _ = unsafe { l.HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut m) };
-    (m.textPosition as usize, (m.length as usize).max(1))
+    let (_, a, n) = locate(l, unit);
+    (a, n)
 }
 /// The caret position nearest to `x`.
 pub fn unit_at(l: &IDWriteTextLayout, x: f32) -> usize {
     let (mut trailing, mut inside) = Default::default();
     let mut m = DWRITE_HIT_TEST_METRICS::default();
-    let _ = unsafe { l.HitTestPoint(x, 1.0, &mut trailing, &mut inside, &mut m) };
-    m.textPosition as usize + if trailing.as_bool() { m.length as usize } else { 0 }
+    if unsafe { l.HitTestPoint(x, 1.0, &mut trailing, &mut inside, &mut m) }.is_ok() {
+        return m.textPosition as usize + if trailing.as_bool() { m.length as usize } else { 0 };
+    }
+    clusters(l).iter().take_while(|c| c.2 + c.3 / 2.0 <= x).last().map_or(0, |c| c.0 + c.1)
 }
 
 pub struct Canvas<'a> {

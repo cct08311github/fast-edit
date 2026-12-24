@@ -61,7 +61,7 @@ pub enum Modal {
     AskCopy,
     AskDirty(After),
     SaveChanged,
-    SaveInPlace(String),
+    SaveInPlace(PathBuf, String),
     SaveAs,
 }
 #[derive(Clone)]
@@ -135,6 +135,8 @@ pub struct App {
     pub stamp: Option<Stamp>,
     pub state: State,
     pub token: u64,
+    /// The latest request to open a file; the current one stays usable until it succeeds.
+    opening: u64,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
     start: u64,
@@ -160,6 +162,8 @@ pub struct App {
     find_cancel: Arc<AtomicBool>,
     find_note: String,
     saving: bool,
+    /// The person chose to drop unsaved changes.
+    pub abandon: bool,
     pub after: Option<After>,
     pub modals: VecDeque<Modal>,
     pub quit: bool,
@@ -190,6 +194,7 @@ impl App {
             stamp: None,
             state: State::Ready,
             token: 0,
+            opening: 0,
             cancel: Default::default(),
             progress: Default::default(),
             start: 0,
@@ -215,6 +220,7 @@ impl App {
             find_cancel: Default::default(),
             find_note: String::new(),
             saving: false,
+            abandon: false,
             after: None,
             modals: VecDeque::new(),
             quit: false,
@@ -226,6 +232,9 @@ impl App {
     pub fn title(&self) -> String {
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         format!("{}{} - FastEdit", if self.doc.dirty() { "*" } else { "" }, name.unwrap_or("未命名".into()))
+    }
+    pub fn busy_saving(&self) -> bool {
+        self.saving
     }
     fn snap(&self) -> &Snapshot {
         self.doc.snapshot()
@@ -263,16 +272,18 @@ impl App {
     /// `keep` restores the caret, for reloading.
     pub fn open(&mut self, path: PathBuf, keep: bool) {
         let at = if keep { (self.top, self.caret) } else { (0, 0) };
-        self.token += 1;
-        let token = self.token;
+        self.opening += 1;
+        let opening = self.opening;
         self.message = "正在開啟…".into();
         std::thread::spawn(move || {
             let r = files::open(&path, repaint_later());
             post(move |a| {
-                if a.token != token {
+                if a.opening != opening {
                     return;
                 }
                 match r {
+                    // Something was typed while the file was being opened: ask again.
+                    Ok(_) if a.doc.dirty() && !keep => a.leave(After::Open(path)),
                     Ok(o) => a.opened(o, at),
                     Err(e) => {
                         a.message.clear();
@@ -409,6 +420,9 @@ impl App {
             post(move |a| {
                 a.saving = false;
                 a.message.clear();
+                if a.abandon {
+                    return a.finish();
+                }
                 if a.token != token {
                     return;
                 }
@@ -420,10 +434,13 @@ impl App {
                         a.external = None;
                         a.message = "已存檔".into();
                         watch(Some((a.token, path, stamp)));
-                        a.finish();
+                        // Typing during the save leaves changes that are not on disk.
+                        if let Some(next) = a.after.take() {
+                            a.leave(next);
+                        }
                     }
                     Err(SaveError::Changed) => a.modals.push_back(Modal::SaveChanged),
-                    Err(SaveError::NoTemp(e)) => a.modals.push_back(Modal::SaveInPlace(e.to_string())),
+                    Err(SaveError::NoTemp(e)) => a.modals.push_back(Modal::SaveInPlace(path, e.to_string())),
                     Err(SaveError::Io(e)) => {
                         a.after = None;
                         a.modals.push_back(Modal::Error(format!("存檔失敗，您的內容仍在編輯器中\n\n{e}")));
@@ -442,6 +459,11 @@ impl App {
         }
     }
     pub fn finish(&mut self) {
+        if self.saving {
+            // Never stop in the middle of writing a file; the save calls this again.
+            return;
+        }
+        self.abandon = false;
         match self.after.take() {
             Some(After::Quit) => self.quit = true,
             Some(After::New) => self.new_file(),

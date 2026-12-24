@@ -12,10 +12,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Security::Authorization::*;
-use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::SystemInformation::*;
@@ -366,22 +364,6 @@ fn sharing(r: &mut Report, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn sddl(p: &Path) -> String {
-    unsafe {
-        let w = wide(p);
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        let info = DACL_SECURITY_INFORMATION;
-        if GetNamedSecurityInfoW(PCWSTR(w.as_ptr()), SE_FILE_OBJECT, info, None, None, None, None, &mut sd).is_err() {
-            return "?".into();
-        }
-        let mut s = PWSTR::null();
-        let _ = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, info, &mut s, None);
-        let out = s.to_string().unwrap_or_default();
-        let _ = LocalFree(Some(HLOCAL(s.0 as _)));
-        let _ = LocalFree(Some(HLOCAL(sd.0)));
-        out
-    }
-}
 fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     r.head("存檔");
     let e = |e: std::io::Error| e.to_string();
@@ -391,7 +373,7 @@ fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     let _ = Command::new("icacls").arg(&p).args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
     std::thread::sleep(Duration::from_millis(50));
     let look = |p: &Path| std::fs::metadata(p).map(|m| (m.creation_time(), m.file_attributes())).map_err(e);
-    let (before, acl) = (look(&p)?, sddl(&p));
+    let (before, acl) = (look(&p)?, files::access_list(&p).ok());
     open(&p)?;
     wait("載入", LIMIT, |a| a.state == State::Ready)?;
     call(|a| {
@@ -401,7 +383,7 @@ fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     wait("存檔", LIMIT, |a| !a.doc.dirty())?;
     r.fact("內容正確", std::fs::read(&p).map_err(e)? == "新增 原始內容\r\n".as_bytes());
     r.fact("建立時間與屬性不變", look(&p)? == before);
-    r.fact("存取權限不變", sddl(&p) == acl && acl != "?");
+    r.fact("存取權限不變", files::access_list(&p).ok() == acl && acl.is_some());
     let left = std::fs::read_dir(dir).map_err(e)?.flatten().any(|f| f.file_name().to_string_lossy().starts_with('~'));
     r.fact("沒有留下暫存檔", !left);
     Ok(())

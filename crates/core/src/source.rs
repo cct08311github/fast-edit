@@ -54,7 +54,7 @@ struct PageCache {
 
 struct Pager {
     path: PathBuf,
-    file: RwLock<Arc<File>>,
+    file: RwLock<Option<Arc<File>>>,
     cache: Mutex<PageCache>,
     requests: Mutex<Option<Sender<u64>>>,
 }
@@ -149,7 +149,7 @@ impl Source {
             mem: OnceLock::new(),
             pager: Some(Pager {
                 path: path.to_owned(),
-                file: RwLock::new(Arc::new(file)),
+                file: RwLock::new(Some(Arc::new(file))),
                 cache: Mutex::new(PageCache {
                     map: HashMap::new(),
                     clock: 0,
@@ -271,7 +271,7 @@ impl Source {
             return Ok(());
         }
         let p = self.pager.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        let file = p.file.read().unwrap().clone();
+        let file = p.file.read().unwrap().clone().ok_or(io::ErrorKind::NotFound)?;
         let Err(e) = read_full_at(&file, off, buf) else { return Ok(()) };
         self.failures.fetch_add(1, Ordering::Relaxed);
         // A handle to a share is dead after a disconnect. Reopen only if it is
@@ -284,7 +284,7 @@ impl Source {
                     _ => false,
                 };
                 if same && read_full_at(&f, off, buf).is_ok() {
-                    *p.file.write().unwrap() = Arc::new(f);
+                    *p.file.write().unwrap() = Some(Arc::new(f));
                     return Ok(());
                 }
             }
@@ -307,6 +307,8 @@ impl Source {
         let _ = self.mem.set(Arc::new(v));
         if let Some(p) = &self.pager {
             p.cache.lock().unwrap().map.clear();
+            // Let go of the file, so nothing of ours stands in the way of replacing it.
+            *p.file.write().unwrap() = None;
         }
         Ok(())
     }

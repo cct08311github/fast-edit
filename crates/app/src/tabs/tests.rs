@@ -204,3 +204,45 @@ fn an_edge_of_the_rows_scrolls_only_when_there_is_more() {
     assert_eq!(a.strip.edge, -1);
     assert!(a.strip.cancel_drag() && a.strip.edge == 0);
 }
+
+#[test]
+fn a_single_row_scrolls_to_the_tab_shown_and_ends_with_the_list() {
+    let mut a = app(40);
+    a.toggle_rows();
+    a.lay_strip();
+    assert_eq!(a.strip.height(), ROW);
+    let view = 800.0 - LIST;
+    for i in [39, 0, 20] {
+        a.activate_at(i);
+        a.lay_strip();
+        let (x, _, w) = a.strip.rect_of(a.id()).expect("in sight");
+        assert!(x >= 0.0 && x + w <= view + 0.5, "{i}: {x} {w}");
+        assert_eq!(a.strip.hit(x + 10.0, 14.0), Some(Hit::Tab(a.id())));
+    }
+    assert_eq!(a.strip.hit(view + 2.0, 14.0), Some(Hit::List));
+    // The wheel moves the row and leaves the tab where it is.
+    a.strip.scroll(-1000);
+    a.lay_strip();
+    assert!(a.strip.rect_of(a.id()).is_none() && a.strip.rect_of(a.tabs[0].id).is_some());
+    // A dragged tab held at the right end scrolls on.
+    let first = a.tabs[0].id;
+    a.strip.drag.press(first, middle(&a, 0));
+    a.strip.drag.motion((view as i32 - 2, 14), (4, 4));
+    a.lay_strip();
+    assert!(a.strip.edge == 1 && a.strip.has_drop());
+    a.strip.cancel_drag();
+    a.toggle_rows();
+    a.lay_strip();
+    assert!(a.strip.height() > ROW);
+}
+
+#[test]
+fn the_list_names_every_tab_and_ticks_the_one_shown() {
+    let mut a = app(3);
+    a.tabs[1].buf.path = Some("R&D.txt".into());
+    a.toggle_pin(a.tabs[0].id);
+    let list = a.tab_list();
+    assert_eq!(list.len(), 3);
+    assert!(list[0].1.ends_with("（釘選）") && list[1].1 == "R&&D.txt");
+    assert_eq!(list.iter().map(|t| t.2).collect::<Vec<_>>(), [true, false, false]);
+}

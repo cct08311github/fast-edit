@@ -100,7 +100,7 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
         ("頁籤(&B)", vec![
             "下一個頁籤\tCtrl+PageDown", "上一個頁籤\tCtrl+PageUp", "切換到最近用過的頁籤\tCtrl+Tab", "反向切換\tCtrl+Shift+Tab", line,
             "第一個頁籤", "最後一個頁籤", line, "頁籤往後移\tCtrl+Shift+PageDown", "頁籤往前移\tCtrl+Shift+PageUp", "頁籤移到最前", "頁籤移到最後", line, "釘選頁籤", line,
-            "標色 1（橘）", "標色 2（綠）", "標色 3（青）", "標色 4（紫）", "標色 5（桃紅）", "移除顏色",
+            "標色 1（橘）", "標色 2（綠）", "標色 3（青）", "標色 4（紫）", "標色 5（桃紅）", "移除顏色", line, "多列顯示頁籤", "全部頁籤…",
         ]),
     ];
     want.push(if cfg!(feature = "bench") { ("量測(&T)", vec!["執行速度量測…", line, "關於試作版"]) } else { ("說明(&H)", vec!["關於試作版"]) });

@@ -236,3 +236,21 @@ fn the_edges_of_the_tabs_scroll_them() {
     // A band too short for both edges is split between them.
     assert_eq!([2.0, 6.0].map(|y| edge(y, 10.0, 8.0)), [-1, 1]);
 }
+
+#[test]
+fn a_single_row_scrolls_just_far_enough() {
+    // 1,000 long, 300 shown.
+    let show = |offset, x| reveal_offset(offset, x, 100.0, 1000.0, 300.0);
+    assert_eq!((show(0.0, 0.0), show(0.0, 150.0), show(0.0, 250.0), show(0.0, 900.0)), (0.0, 0.0, 50.0, 700.0));
+    assert_eq!((show(500.0, 200.0), show(500.0, 600.0)), (200.0, 500.0));
+    // Wider than what shows: its start.
+    assert_eq!(reveal_offset(0.0, 200.0, 100.0, 1000.0, 50.0), 200.0);
+    assert_eq!((clamp_offset(-5.0, 1000.0, 300.0), clamp_offset(900.0, 1000.0, 300.0), clamp_offset(40.0, 100.0, 300.0)), (0.0, 700.0, 0.0));
+}
+
+#[test]
+fn menu_text_is_shortened_and_keeps_its_ampersands() {
+    assert_eq!(menu_text("R&D.txt", 40), "R&&D.txt");
+    let long = menu_text(&format!("X:\\{}\\end.txt", "資料".repeat(60)), 30);
+    assert!(long.chars().count() <= 30 && long.starts_with("X:\\") && long.ends_with("end.txt"), "{long}");
+}

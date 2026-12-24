@@ -162,6 +162,11 @@ pub fn down(h: HWND, l: LPARAM, double: bool) -> bool {
     };
     hide_tip(h);
     finish_composition(h);
+    if on == Hit::List {
+        lost(h);
+        list_tabs(h);
+        return true;
+    }
     unsafe {
         let _ = SetFocus(Some(h));
         SetCapture(h);
@@ -275,21 +280,53 @@ pub fn wheel(h: HWND, keys: usize, turned: i16, l: LPARAM) -> bool {
     true
 }
 
+/// Where a point given in DIPs of the window's inside is on the screen.
+fn on_screen(h: HWND, (x, y): (f32, f32), dpi: f32) -> (i32, i32) {
+    let px = |v: f32| (v * dpi / 96.0) as i32;
+    let mut p = POINT { x: px(x), y: px(y) };
+    let _ = unsafe { ClientToScreen(h, &mut p) };
+    (p.x, p.y)
+}
+
+/// Offers every tab by name, below the row of tabs.
+pub fn list_tabs(h: HWND) {
+    finish_composition(h);
+    hide_tip(h);
+    let Some((tabs, at, dpi)) = with(|a| {
+        let x = if a.strip.single { (a.size.0 as f32 * 96.0 / a.dpi - crate::tabs::LIST).max(0.0) } else { 0.0 };
+        (a.tab_list(), (x, a.strip.height()), a.dpi)
+    }) else {
+        return;
+    };
+    let (x, y) = on_screen(h, at, dpi);
+    let chosen = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, (_, text, shown)) in tabs.iter().enumerate() {
+            let text = crate::files::wide(text);
+            let tick = if *shown { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | tick, i + 1, PCWSTR(text.as_ptr()));
+        }
+        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, h, None).0;
+        let _ = DestroyMenu(menu);
+        (id as usize).checked_sub(1).and_then(|i| tabs.get(i))
+    };
+    if let Some(&(tab, ..)) = chosen {
+        act(h, |a| a.activate(tab));
+    }
+}
+
 /// The menu of a tab: at the pointer, or by keyboard under the tab on screen.
 pub fn context_menu(h: HWND, l: LPARAM) -> bool {
     let (at, on) = if l.0 == -1 {
         let Some(on) = with(|a| a.id()) else { return false };
-        let Some((x, y)) = with(|a| {
+        let Some((at, dpi)) = with(|a| {
             let (x, y, _) = a.strip.rect_of(a.id())?;
-            let px = |v: f32| (v * a.dpi / 96.0) as i32;
-            Some((px(x), px(y + crate::tabs::ROW)))
+            Some(((x.max(0.0), y + crate::tabs::ROW), a.dpi))
         })
         .flatten() else {
             return false;
         };
-        let mut p = POINT { x, y };
-        let _ = unsafe { ClientToScreen(h, &mut p) };
-        ((p.x, p.y), on)
+        (on_screen(h, at, dpi), on)
     } else {
         let at = point(l);
         let Some(tab) = hit(inside(h, at)).and_then(Hit::tab) else { return false };

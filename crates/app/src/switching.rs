@@ -1,10 +1,14 @@
 //! Which tab is on screen, and the order of the tabs.
 use crate::app::App;
 use crate::background;
+use crate::tab::Tab;
 use crate::watch;
 use fastedit_core::tabs::{moved, neighbour, zone, Shift, COLORS};
-use fastedit_core::tabstrip::dropped;
+use fastedit_core::tabstrip::{dropped, menu_text};
 use std::sync::atomic::Ordering;
+
+/// Characters of a path in the list of all tabs.
+const LISTED_WIDTH: usize = 90;
 
 impl App {
     /// Shows a tab because the person asked for it.
@@ -80,6 +84,21 @@ impl App {
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
         self.active = self.at(shown).unwrap_or(0);
+    }
+
+    /// Several rows of tabs, or one that scrolls.
+    pub fn toggle_rows(&mut self) {
+        self.strip.set_single(!self.strip.single);
+    }
+
+    /// The list of all tabs: which, what it says, and whether it is the one on screen.
+    pub fn tab_list(&self) -> Vec<(u64, String, bool)> {
+        let text = |t: &Tab| {
+            let dirty = if t.buf.doc.dirty() { "* " } else { "" };
+            let pinned = if t.mark.pinned { "（釘選）" } else { "" };
+            format!("{dirty}{}{pinned}", menu_text(&t.full_name(), LISTED_WIDTH))
+        };
+        self.tabs.iter().enumerate().map(|(i, t)| (t.id, text(t), i == self.active)).collect()
     }
 
     /// Puts a dragged tab into the gap before the tab at `gap`, without letting it pass

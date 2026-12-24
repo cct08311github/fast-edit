@@ -22,20 +22,26 @@ const NARROWEST: f32 = 64.0;
 const WIDEST: f32 = 240.0;
 /// Kept free at the right for the mark that says there are more rows.
 const MORE: f32 = 8.0;
-/// This near its top or bottom, a dragged tab scrolls the row of tabs.
+/// This near an edge, a dragged tab scrolls the tabs.
 const EDGE: f32 = 8.0;
+/// The button at the end of a single row that lists all tabs.
+pub const LIST: f32 = 24.0;
+/// How far a step of the wheel or a drag takes a single row.
+const STEP: f32 = 64.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     Tab(u64),
     Close(u64),
+    /// The list of all tabs.
+    List,
     Blank,
 }
 impl Hit {
     pub fn tab(self) -> Option<u64> {
         match self {
             Hit::Tab(t) | Hit::Close(t) => Some(t),
-            Hit::Blank => None,
+            Hit::List | Hit::Blank => None,
         }
     }
 }
@@ -78,6 +84,10 @@ pub struct Strip {
     /// Laid out labels by name and folder.
     cache: HashMap<(String, Option<String>), (IDWriteTextLayout, f32)>,
     first: usize,
+    /// All tabs in one row that scrolls sideways, instead of as many as it takes.
+    pub single: bool,
+    /// How far that row is scrolled.
+    offset: f32,
     /// Rows the window has room for.
     most: usize,
     /// Counts layouts, and with it the tab last scrolled to.
@@ -112,6 +122,20 @@ impl Strip {
         self.items.last().map_or(0, |i| i.place.row + 1)
     }
 
+    pub fn set_single(&mut self, single: bool) {
+        (self.single, self.first, self.offset) = (single, 0, 0.0);
+        // Everything is placed anew.
+        self.names.clear();
+    }
+    /// The width the tabs of a single row show in.
+    fn view(&self) -> f32 {
+        (self.width - LIST).max(1.0)
+    }
+    /// The length of a single row.
+    fn total(&self) -> f32 {
+        self.items.last().map_or(0.0, |i| i.place.x + i.place.width)
+    }
+
     /// Lays out again if anything that decides places has changed, and keeps the tab on
     /// screen in sight when it or the layout changes. Scrolling by wheel is left alone.
     pub fn update(&mut self, tabs: &[Tab], active: usize, width: f32, most: usize, gfx: &Gfx) {
@@ -123,11 +147,15 @@ impl Strip {
             self.relayout(tabs, width, gfx);
         }
         self.first = tabstrip::clamp_scroll(self.first, self.rows(), self.shown());
+        self.offset = tabstrip::clamp_offset(self.offset, self.total(), self.view());
         let shown = (tabs[active].id, self.version, self.most);
         if self.revealed != shown {
             self.revealed = shown;
             if let Some(i) = self.items.get(active) {
                 self.first = tabstrip::reveal(self.first, i.place.row, self.rows(), self.shown());
+                if self.single {
+                    self.offset = tabstrip::reveal_offset(self.offset, i.place.x, i.place.width, self.total(), self.view());
+                }
             }
         }
     }
@@ -163,7 +191,7 @@ impl Strip {
             texts.push((t.id, layout, wide));
         }
         let widths: Vec<f32> = texts.iter().map(|t| t.2).collect();
-        let places = tabstrip::layout(&widths, width - MORE);
+        let places = tabstrip::layout(&widths, if self.single { f32::MAX } else { width - MORE });
         self.items = texts.into_iter().zip(places).map(|((id, text, _), place)| Item { id, place, text }).collect();
     }
 
@@ -180,11 +208,14 @@ impl Strip {
         if x < 0.0 || x >= self.width || y < 0.0 || y >= height + EDGE {
             return;
         }
-        self.edge = match tabstrip::edge(y, height, EDGE) {
-            -1 if self.first > 0 => -1,
-            1 if self.first + self.shown() < self.rows() => 1,
-            _ => 0,
+        // A single row scrolls at its ends, several rows at the top and bottom.
+        let (way, back, on) = if self.single {
+            (tabstrip::edge(x, self.view(), 3.0 * EDGE), self.offset > 0.0, self.offset < self.total() - self.view())
+        } else {
+            (tabstrip::edge(y, height, EDGE), self.first > 0, self.first + self.shown() < self.rows())
         };
+        self.edge = if (way < 0 && back) || (way > 0 && on) { way } else { 0 };
+        let x = if self.single { x.min(self.view()) + self.offset } else { x };
         let places: Vec<Place> = self.items.iter().map(|i| i.place).collect();
         let pinned = tabs.iter().filter(|t| t.mark.pinned).count();
         let row = self.first + (y.min(height - 1.0) / ROW) as usize;
@@ -208,6 +239,9 @@ impl Strip {
 
     /// Scrolls the rows themselves.
     pub fn scroll(&mut self, by: i64) {
+        if self.single {
+            self.offset = tabstrip::clamp_offset(self.offset + by as f32 * STEP, self.total(), self.view());
+        }
         self.first = tabstrip::clamp_scroll((self.first as i64 + by).max(0) as usize, self.rows(), self.shown());
     }
 
@@ -215,7 +249,11 @@ impl Strip {
     pub fn rect_of(&self, tab: u64) -> Option<(f32, f32, f32)> {
         let p = self.items.iter().find(|i| i.id == tab)?.place;
         let row = p.row.checked_sub(self.first).filter(|&r| r < self.shown())?;
-        Some((p.x, row as f32 * ROW, p.width))
+        let x = p.x - self.offset;
+        if self.single && (x + p.width <= 0.0 || x >= self.view()) {
+            return None;
+        }
+        Some((x, row as f32 * ROW, p.width))
     }
 
     /// What is at a point in DIPs; `None` below or beside the row of tabs.
@@ -223,6 +261,10 @@ impl Strip {
         if x < 0.0 || y < 0.0 || y >= self.height() || x >= self.width {
             return None;
         }
+        if self.single && x >= self.view() {
+            return Some(Hit::List);
+        }
+        let x = x + self.offset;
         let row = self.first + (y / ROW) as usize;
         let Some(i) = self.items.iter().find(|i| i.place.row == row && x >= i.place.x && x < i.place.x + i.place.width) else {
             return Some(Hit::Blank);
@@ -256,9 +298,52 @@ impl Strip {
         let (width, height) = (self.width.max(1.0), self.height());
         c.rect(0.0, 0.0, width + MORE, height, rgb(COLOR.strip));
         c.rect(0.0, height - 1.0, width + MORE, 1.0, rgb(COLOR.border));
+        let view = if self.single { self.view() } else { width + MORE };
+        c.clip(0.0, 0.0, view, height, || self.draw_tabs(c, tabs, active, focused));
+        if self.single {
+            self.draw_list_button(c);
+        }
+        if let Some(g) = self.drop {
+            if let Some(row) = g.row.checked_sub(self.first).filter(|&r| r < self.shown()) {
+                // A line between the two tabs, with a head at each end.
+                let (x, y) = ((g.x - self.offset).clamp(2.0, view.min(width) - 2.0), row as f32 * ROW);
+                let color = rgb(COLOR.ink);
+                c.rect(x - 1.0, y, 2.0, ROW, color);
+                c.rect(x - 4.0, y, 8.0, 3.0, color);
+                c.rect(x - 4.0, y + ROW - 3.0, 8.0, 3.0, color);
+            }
+        }
+        // Where the view is among what there is.
+        let rows = self.rows();
+        if rows > self.shown() {
+            let each = height / rows as f32;
+            c.rect(width - 6.0, self.first as f32 * each, 4.0, self.shown() as f32 * each, rgb(COLOR.mark));
+        }
+        if self.single && self.total() > view {
+            let each = view / self.total();
+            c.rect(self.offset * each, height - 2.0, view * each, 2.0, rgb(COLOR.mark));
+        }
+    }
+
+    fn draw_list_button(&self, c: &Canvas) {
+        let x = self.view();
+        let over = self.hover == Some(Hit::List);
+        c.rect(x, 0.0, LIST, ROW - 1.0, rgb(if over { COLOR.tab_hover } else { COLOR.tab }));
+        c.rect(x, 0.0, 1.0, ROW, rgb(COLOR.border));
+        // A triangle pointing down.
+        for k in 0..5 {
+            let k = k as f32;
+            c.rect(x + LIST / 2.0 - 5.0 + k, ROW / 2.0 - 2.0 + k, 10.0 - 2.0 * k, 1.0, rgb(COLOR.mark));
+        }
+    }
+
+    fn draw_tabs(&self, c: &Canvas, tabs: &[Tab], active: usize, focused: bool) {
         for (i, (item, tab)) in self.items.iter().zip(tabs).enumerate() {
             let Some(row) = item.place.row.checked_sub(self.first).filter(|&r| r < self.shown()) else { continue };
-            let (x, y, w) = (item.place.x, row as f32 * ROW, item.place.width);
+            let (x, y, w) = (item.place.x - self.offset, row as f32 * ROW, item.place.width);
+            if self.single && (x + w <= 0.0 || x >= self.view()) {
+                continue;
+            }
             let shown = i == active;
             let over = self.hover.and_then(Hit::tab) == Some(item.id);
             let held = self.pressed.held() == Some(Hit::Tab(item.id));
@@ -323,21 +408,6 @@ impl Strip {
                     c.stroke((cx - r, cy + r), (cx + r, cy - r), rgb(COLOR.mark), 1.4);
                 }
             }
-        }
-        if let Some(g) = self.drop {
-            if let Some(row) = g.row.checked_sub(self.first).filter(|&r| r < self.shown()) {
-                // A line between the two tabs, with a head at each end.
-                let (x, y) = (g.x.clamp(2.0, width - 2.0), row as f32 * ROW);
-                let color = rgb(COLOR.ink);
-                c.rect(x - 1.0, y, 2.0, ROW, color);
-                c.rect(x - 4.0, y, 8.0, 3.0, color);
-                c.rect(x - 4.0, y + ROW - 3.0, 8.0, 3.0, color);
-            }
-        }
-        let rows = self.rows();
-        if rows > self.shown() {
-            let each = height / rows as f32;
-            c.rect(width - 6.0, self.first as f32 * each, 4.0, self.shown() as f32 * each, rgb(COLOR.mark));
         }
     }
 

@@ -171,6 +171,8 @@ pub const COMMANDS: &[Command] = &[
     checked(|a| a.tab().mark.color == 4, tab_command(104, "tab.color_4", "標色 4（紫）", |h| color(h, 4))),
     checked(|a| a.tab().mark.color == 5, tab_command(105, "tab.color_5", "標色 5（桃紅）", |h| color(h, 5))),
     when(|a| a.tab().mark.color != 0, tab_command(106, "tab.color_none", "移除顏色", |h| color(h, 0))),
+    first(checked(|a| !a.strip.single, tab_command(107, "tab.multi_row", "多列顯示頁籤", |h| act(h, |a| a.toggle_rows())))),
+    tab_command(108, "tab.list", "全部頁籤…", |h| crate::mouse::list_tabs(h)),
     nth(81, "tab.1", "第 1 個頁籤", |h| act(h, |a| a.activate_at(0))),
     nth(82, "tab.2", "第 2 個頁籤", |h| act(h, |a| a.activate_at(1))),
     nth(83, "tab.3", "第 3 個頁籤", |h| act(h, |a| a.activate_at(2))),

@@ -216,3 +216,19 @@ pub fn edge(at: f32, length: f32, near: f32) -> i64 {
         (at >= length - near.min(length / 2.0)) as i64
     }
 }
+
+/// The sideways scroll of a single row `total` long of which `view` shows.
+pub fn clamp_offset(offset: f32, total: f32, view: f32) -> f32 {
+    offset.min(total - view).max(0.0)
+}
+/// The scroll that shows what lies at `x`, `width` wide, moving as little as possible.
+/// Its start matters most, should it not fit.
+pub fn reveal_offset(offset: f32, x: f32, width: f32, total: f32, view: f32) -> f32 {
+    clamp_offset(offset.max(x + width - view).min(x), total, view)
+}
+
+/// Text as a menu takes it: cut in the middle to `most` characters, and with `&`, which
+/// would underline the next one, doubled.
+pub fn menu_text(s: &str, most: usize) -> String {
+    elide(s, most as f32, &|s| s.chars().count() as f32).replace('&', "&&")
+}

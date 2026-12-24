@@ -195,3 +195,35 @@ fn several_failures_to_open_share_one_box() {
     a.open_failed("late.txt".into(), "no".into());
     assert!(matches!(&a.modals[0].ask, Ask::Error(t) if t.contains("late.txt") && !t.contains("gone00")));
 }
+
+#[test]
+fn a_built_in_text_is_read_only_and_never_asks_to_be_saved() {
+    use crate::edit::Cmd;
+    let mut a = app();
+    let blank = a.id();
+    a.show_builtin("notices", "one\ntwo\n");
+    assert_eq!((a.tabs.len(), a.id(), a.tab().name().as_str()), (1, blank, "notices"));
+    assert_eq!((a.tab().view.selection(), a.tab().buf.doc.snapshot().len()), ((0, 0), 8));
+    for c in [Cmd::Insert("x".into(), EditKind::Single), Cmd::Delete, Cmd::Backspace, Cmd::Undo, Cmd::SelectAll, Cmd::Delete, Cmd::Copy { cut: true }] {
+        // Cutting all of it would otherwise go to the clipboard first and then remove it.
+        a.push(c);
+    }
+    a.save(blank, None, false, false);
+    a.save(blank, Some(path("copy.txt")), true, false);
+    assert_eq!((a.tab().buf.doc.snapshot().len(), a.tab().buf.doc.dirty(), a.tab().buf.saving), (8, false, false));
+    assert!(a.tab().buf.path.is_none() && a.modals.is_empty() && !a.unsaved());
+    assert!(!crate::commands::by_name("encoding.read_big5").is_some_and(|c| (c.enabled)(&a)));
+    // It keeps its tab: a new tab and an opened file go elsewhere, and asking again returns.
+    a.new_tab();
+    assert_eq!(a.tab().name(), "未命名 1");
+    a.open_file("a.txt".into());
+    a.show_builtin("notices", "one\ntwo\n");
+    assert_eq!((a.tabs.len(), a.id()), (2, blank));
+    // Closing asks nothing and keeps nothing to bring back.
+    a.close_tab(blank);
+    assert!(a.at(blank).is_none() && a.closed.is_empty() && a.modals.is_empty());
+    a.show_builtin("notices", "again");
+    assert_eq!(a.tabs.len(), 2);
+    a.quit_asked();
+    assert!(a.quit && a.modals.is_empty());
+}

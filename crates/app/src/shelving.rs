@@ -99,7 +99,7 @@ impl App {
             Some(b) => self.remove_tabs(&[b], id),
             None => self.activate(id),
         }
-        let taken = self.tabs.iter().any(|t| t.id != id && t.file().is_none() && t.buf.untitled == g.untitled);
+        let taken = self.tabs.iter().any(|t| t.id != id && t.file().is_none() && t.buf.fixed.is_none() && t.buf.untitled == g.untitled);
         let number = if taken { self.free_number(id) } else { g.untitled };
         let Some(n) = self.at(id) else { return };
         self.tabs[n].buf.untitled = number;

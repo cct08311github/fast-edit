@@ -176,7 +176,7 @@ impl App {
 
     /// The smallest number no other unnamed tab has.
     pub fn free_number(&self, but: u64) -> u32 {
-        let taken: std::collections::HashSet<u32> = self.tabs.iter().filter(|t| t.id != but && t.file().is_none()).map(|t| t.buf.untitled).collect();
+        let taken: std::collections::HashSet<u32> = self.tabs.iter().filter(|t| t.id != but && t.file().is_none() && t.buf.fixed.is_none()).map(|t| t.buf.untitled).collect();
         (1..).find(|n| !taken.contains(n)).unwrap_or(1)
     }
     /// An empty tab at the end of the row, not yet shown.

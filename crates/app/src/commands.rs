@@ -34,6 +34,18 @@ pub enum Group {
     Keys,
 }
 
+/// The licences of what is built into the program: the tab's name and its text.
+pub const NOTICES: (&str, &str) = ("第三方授權", include_str!("../../../THIRD-PARTY-LICENSES.txt"));
+
+pub fn about_text() -> String {
+    format!(
+        "FastEdit 試作版 {}\n\n用來驗證速度與中文輸入，請先不要拿來編輯重要檔案。\n不連網、不自動更新、不收集資料。\n\n第三方元件的授權全文見「{}」。\n\n{}",
+        env!("CARGO_PKG_VERSION"),
+        NOTICES.0,
+        include_str!("../../../LICENSE"),
+    )
+}
+
 /// Characters of a path in the recent menu.
 const RECENT_WIDTH: usize = 80;
 
@@ -83,7 +95,7 @@ const fn keyed(shown: &'static str, c: Command) -> Command {
     Command { shown: Some(shown), ..c }
 }
 const fn encoding(id: u16, name: &'static str, text: &'static str, run: fn(HWND)) -> Command {
-    when(|a| a.tab().buf.state != State::Loading, command(id, name, Group::Encoding, text, run))
+    when(|a| a.tab().buf.state != State::Loading && a.tab().buf.fixed.is_none(), command(id, name, Group::Encoding, text, run))
 }
 const fn tab_command(id: u16, name: &'static str, text: &'static str, run: fn(HWND)) -> Command {
     command(id, name, Group::Tabs, text, run)
@@ -227,13 +239,10 @@ pub const COMMANDS: &[Command] = &[
     nth(89, "tab.9", "第 9 個頁籤", |h| act(h, |a| a.activate_at(8))),
     #[cfg(feature = "bench")]
     command(40, "tools.bench", Group::Help, "執行速度量測…", |h| crate::bench::ask(h)),
-    first(command(41, "help.about", Group::Help, "關於試作版", |h| {
-        let t = format!(
-            "FastEdit 試作版 {}\n\n用來驗證速度與中文輸入，請先不要拿來編輯重要檔案。\n\n不連網、不自動更新、不收集資料。",
-            env!("CARGO_PKG_VERSION")
-        );
-        message(h, &t, MB_ICONINFORMATION);
+    first(command(41, "help.about", Group::Help, "關於 FastEdit", |h| {
+        message(h, &about_text(), MB_ICONINFORMATION);
     })),
+    command(42, "help.licences", Group::Help, NOTICES.0, |h| act(h, |a| a.show_builtin(NOTICES.0, NOTICES.1))),
     command(16, "edit.delete", Group::Keys, "刪除", |h| act(h, |a| a.push(Cmd::Delete))),
 ];
 

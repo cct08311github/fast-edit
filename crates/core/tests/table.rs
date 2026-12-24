@@ -616,3 +616,132 @@ mod statistics {
         assert!(duplicates(&t, all(), &[0], 1 << 24, &job).unwrap().is_none());
     }
 }
+
+mod output {
+    use super::common::*;
+    use fastedit_core::table::*;
+    use fastedit_core::Enc;
+
+    fn written(t: &Table, rows: Rows, options: &Export) -> (Vec<u8>, Exported) {
+        let mut out = Vec::new();
+        let done = with_job(|job| export(t, rows, options, &mut out, job)).unwrap().unwrap();
+        (out, done)
+    }
+    const PLAIN: Export = Export { cols: None, header: None, delimiter: ',', guard_formulas: false, bom: false };
+
+    #[test]
+    fn chosen_rows_and_columns_as_written() {
+        let t = build(b"id,name,amount\n007,\"a,b\",1.50\n008,c\"d,2\n009\n", Enc::Utf8, ',', true, Limits::default());
+        let header = t.header_cells(Some(&[2, 0])).unwrap();
+        let options = Export { cols: Some(&[2, 0]), header: header.as_ref(), ..PLAIN };
+        let (out, done) = written(&t, Rows::List(&[1, 0, 2]), &options);
+        assert_eq!(out, b"amount,id\r\n2,008\r\n1.50,007\r\n,009\r\n");
+        assert_eq!(done, Exported { rows: 3, guarded: 0 });
+        // Quotes only where needed; an uneven row stays uneven.
+        let (out, _) = written(&t, Rows::Range(0..3), &PLAIN);
+        assert_eq!(out, b"007,\"a,b\",1.50\r\n008,\"c\"\"d\",2\r\n009\r\n");
+        let (out, _) = written(&t, Rows::Range(0..1), &Export { delimiter: '\t', bom: true, ..PLAIN });
+        assert_eq!(out, b"\xEF\xBB\xBF007\ta,b\t1.50\r\n");
+    }
+
+    #[test]
+    fn a_mark_in_the_text_is_not_taken_for_a_byte_order_mark() {
+        let t = build("\u{FEFF}\u{FEFF}x,y\n".as_bytes(), Enc::Utf8, ',', false, Limits::default());
+        let (out, _) = written(&t, Rows::Range(0..1), &PLAIN);
+        assert_eq!(out, "\"\u{FEFF}x\",y\r\n".as_bytes());
+    }
+
+    #[test]
+    fn formulas_are_guarded_and_counted() {
+        let cells = ["=1+1", "+886", "-2+3", "-", "@x", "\tx", "\rx", "-12", "-1,234.50", "-007", "a=b", " =1", ""];
+        let text = cells.map(|c| format!("\"{c}\"")).join(",") + "\n";
+        for enc in [Enc::Utf8, Enc::Utf16Le] {
+            let t = build(&encode(enc, &text), enc, ',', false, Limits::default());
+            let (out, done) = written(&t, Rows::Range(0..1), &Export { guard_formulas: true, ..PLAIN });
+            let expected = "'=1+1,'+886,'-2+3,'-,'@x,'\tx,\"'\rx\",-12,\"-1,234.50\",-007,a=b, =1,\r\n";
+            assert_eq!(out, encode(enc, expected), "{enc:?}");
+            assert_eq!(done.guarded, 7);
+        }
+    }
+
+    #[test]
+    fn random_tables_survive_writing_and_reading() {
+        let mut r = Random(42);
+        let pieces = ["a", "0", ",", "\t", "|", ";", "\"", "\r", "\n", " ", "功", "許", "育", "中", "=", "¦"];
+        for round in 0..400 {
+            let enc = [Enc::Utf8, Enc::Big5, Enc::Utf16Le, Enc::Utf16Be, Enc::Gb18030][round % 5];
+            let delimiters: &[char] = if matches!(enc, Enc::Big5) { &[',', '|', '\t', ';'] } else { &[',', '|', '\t', '¦'] };
+            let columns = 1 + r.below(5);
+            let cells: Vec<Vec<String>> = (0..1 + r.below(8))
+                .map(|_| {
+                    (0..columns)
+                        .map(|_| (0..r.below(6)).map(|_| pieces[r.below(pieces.len() - (enc == Enc::Big5) as usize)]).collect())
+                        .collect()
+                })
+                .collect();
+            // Written by hand with every field quoted, then twice through `export`.
+            let (from, to) = (delimiters[r.below(4)], delimiters[r.below(4)]);
+            let quoted: String = cells
+                .iter()
+                .map(|row| row.iter().map(|c| format!("\"{}\"", c.replace('"', "\"\""))).collect::<Vec<_>>().join(&from.to_string()) + "\n")
+                .collect();
+            let t = build(&encode(enc, &quoted), enc, from, false, Limits::default());
+            assert_eq!(all(&t), cells, "{enc:?} {from:?}");
+            let (out, _) = written(&t, Rows::Range(0..t.rows()), &Export { delimiter: to, ..PLAIN });
+            let back = build(&out, enc, to, false, Limits { chunk: 16, ..Limits::default() });
+            assert_eq!(all(&back), cells, "{enc:?} {from:?} {to:?}");
+            assert_eq!(back.flagged_rows(), 0);
+        }
+    }
+
+    #[test]
+    fn bytes_are_not_reinterpreted() {
+        // Invalid in every sense, and still copied as it was.
+        let bytes = b"\x81,\xFF\xFE,ok\n";
+        for enc in [Enc::Utf8, Enc::Big5] {
+            let t = build(bytes, enc, ';', false, Limits::default());
+            let (out, _) = written(&t, Rows::Range(0..1), &Export { delimiter: ';', ..PLAIN });
+            assert_eq!(out, b"\x81,\xFF\xFE,ok\r\n");
+        }
+    }
+
+    #[test]
+    fn a_row_too_long_to_read_stops_the_export() {
+        let t = build(b"a\nbbbbbbbbbbbb\n", Enc::Utf8, ',', false, Limits { max_row: 5, ..Limits::default() });
+        let e = with_job(|job| export(&t, Rows::Range(0..2), &PLAIN, &mut Vec::new(), job)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        let e = with_job(|job| export(&t, Rows::Range(0..1), &Export { delimiter: '"', ..PLAIN }, &mut Vec::new(), job));
+        assert_eq!(e.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_failing_destination_is_reported() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let t = csv(&"abcdefgh\n".repeat(20_000));
+        let e = with_job(|job| export(&t, Rows::Range(0..t.rows()), &PLAIN, &mut Full, job)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn sql_lists_in_batches() {
+        let t = build(&encode(Enc::Big5, "001\nO'Brien\n\n功能\n-5\n"), Enc::Big5, ',', false, Limits::default());
+        let mut out = Vec::new();
+        let done = with_job(|job| sql_lists(&t, Rows::Range(0..5), 0, "NULL", 2, &mut out, job)).unwrap().unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "('001','O''Brien')\n(NULL,'功能')\n('-5')\n");
+        assert_eq!(done, SqlLists { values: 5, batches: 3 });
+        let mut out = Vec::new();
+        with_job(|job| sql_lists(&t, Rows::Range(0..0), 0, "NULL", 1000, &mut out, job)).unwrap().unwrap();
+        assert!(out.is_empty());
+        let bad = build(b"\xFF\n", Enc::Utf8, ',', false, Limits::default());
+        let e = with_job(|job| sql_lists(&bad, Rows::Range(0..1), 0, "NULL", 10, &mut Vec::new(), job)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    }
+}

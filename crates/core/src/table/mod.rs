@@ -4,6 +4,7 @@
 //! Cells are handed around as bytes in the source's encoding, so that a value is never
 //! altered by being read; they are decoded only to be compared or shown.
 mod detect;
+mod export;
 mod index;
 mod parse;
 mod query;
@@ -11,6 +12,7 @@ mod stats;
 mod value;
 
 pub use detect::{column_types, detect, ColumnType, Guess};
+pub use export::{export, sql_lists, Export, Exported, SqlLists};
 pub use index::{Indexed, Limits, RowFlags, Table};
 pub use query::{filter, sort, Filter, Filtered, SortKey, Test};
 pub use stats::{column_stats, duplicates, ColumnStats, Duplicates};

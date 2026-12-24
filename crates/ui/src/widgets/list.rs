@@ -11,7 +11,10 @@ const TALL: f32 = 44.0;
 const ACTION: f32 = 160.0;
 
 /// What a row shows. The list asks only for rows on screen.
+///
+/// Make one with [`Row::new`] and the methods that follow it.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct Row {
     /// The main text.
     pub text: String,
@@ -39,11 +42,54 @@ impl std::fmt::Debug for Row {
     }
 }
 
+impl Row {
+    /// A row of this text and nothing else.
+    pub fn new(text: impl Into<String>) -> Row {
+        Row { text: text.into(), ..Row::default() }
+    }
+    /// Sets [`Row::detail`].
+    pub fn detail(mut self, detail: impl Into<String>) -> Row {
+        self.detail = detail.into();
+        self
+    }
+    /// Sets [`Row::trailing`].
+    pub fn trailing(mut self, trailing: impl Into<String>) -> Row {
+        self.trailing = trailing.into();
+        self
+    }
+    /// Sets [`Row::matched`].
+    pub fn matched(mut self, matched: Vec<Range<usize>>) -> Row {
+        self.matched = matched;
+        self
+    }
+    /// Sets [`Row::icon`].
+    pub fn icon(mut self, icon: Icon) -> Row {
+        self.icon = Some(icon);
+        self
+    }
+    /// Sets [`Row::middle`].
+    pub fn middle(mut self) -> Row {
+        self.middle = true;
+        self
+    }
+    /// Sets [`Row::mono`].
+    pub fn mono(mut self) -> Row {
+        self.mono = true;
+        self
+    }
+    /// Sets [`Row::sensitive`].
+    pub fn sensitive(mut self) -> Row {
+        self.sensitive = true;
+        self
+    }
+}
+
 /// The data a list shows, held by the caller and asked for by index only as needed.
 pub trait Items {
     /// How many there are.
     fn count(&self) -> usize;
-    /// What stays the same for an item while others come and go around it.
+    /// What stays the same for an item while others come and go around it. No two
+    /// items may share one; a debug build checks this on every update.
     fn id(&self, index: usize) -> u64;
     /// How an item looks.
     fn row(&self, index: usize) -> Row;
@@ -59,11 +105,12 @@ pub trait Items {
 
 /// What happened to a list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum ListAction {
-    /// The item at this index was selected, by a click or a key.
-    Selected(usize),
-    /// Open the item at this index: a double click or Enter.
-    Activated(usize),
+    /// The item at this index, with this id, was selected by a click or a key.
+    Selected(usize, u64),
+    /// Open the item at this index, with this id: a double click or Enter.
+    Activated(usize, u64),
     /// The button of the empty list was pressed.
     EmptyAction,
 }
@@ -207,7 +254,8 @@ impl List {
 
     /// Forgets selection and scrolling: for a list opened again or given other data.
     pub fn reset(&mut self) {
-        (self.count, self.selected, self.press) = (0, None, Press::default());
+        (self.count, self.selected) = (0, None);
+        self.release();
         self.bar = Scrollbar::default();
         self.layout();
     }
@@ -220,7 +268,13 @@ impl List {
         // With nothing selected yet, choose by what is at the top now.
         let shown = was.is_none_or(|s| self.in_view(s.0));
         let top = (self.bar.offset() / f64::from(self.row_height)) as usize;
-        self.count = items.count();
+        let count = items.count();
+        // What was held belonged to the other of the two faces of the list.
+        if (count == 0) != (self.count == 0) {
+            self.release();
+        }
+        debug_assert!(unique(items, count), "Items::id must be unique");
+        self.count = count;
         self.layout();
         let kept = was.and_then(|(_, id)| items.position(id)).filter(|&i| i < self.count && items.enabled(i));
         let found = kept.or_else(|| self.nearest(items, was.map_or(top, |s| s.0)));
@@ -229,6 +283,13 @@ impl List {
             self.reveal(i);
         }
         self.rehover(items);
+    }
+
+    fn release(&mut self) {
+        self.press = Press::default();
+        if let Some(b) = &mut self.action {
+            b.release();
+        }
     }
 
     /// Updates if the data no longer match what is held. True if that left another item
@@ -247,6 +308,11 @@ impl List {
     /// The index of the selected item, as of the last update, event or painting.
     pub fn selected(&self) -> Option<usize> {
         self.selected.map(|s| s.0)
+    }
+
+    /// The id of the selected item.
+    pub fn selected_id(&self) -> Option<u64> {
+        self.selected.map(|s| s.1)
     }
 
     /// Selects an item and scrolls it into sight; one that is not there is ignored.
@@ -351,13 +417,13 @@ impl List {
     }
 
     fn key(&mut self, key: Key, items: &dyn Items) -> Option<ListAction> {
-        let Some((at, _)) = self.selected else {
+        let Some((at, id)) = self.selected else {
             self.scroll_key(key);
             return None;
         };
         let page = self.page();
         let to = match key {
-            Key::Enter => return Some(ListAction::Activated(at)),
+            Key::Enter => return Some(ListAction::Activated(at, id)),
             Key::Up => at.checked_sub(1).and_then(|i| self.scan(items, i, true)),
             Key::Down => self.scan(items, at + 1, false),
             Key::Home => self.scan(items, 0, false),
@@ -378,7 +444,7 @@ impl List {
             return None;
         };
         self.select(to, items);
-        Some(ListAction::Selected(to))
+        Some(ListAction::Selected(to, self.selected?.1))
     }
 
     /// Follows the mouse, the wheel and the keys.
@@ -386,6 +452,8 @@ impl List {
         if !event.is_finite() {
             return None;
         }
+        // What was selected when the person last saw the list.
+        let before = self.selected_id();
         let replaced = self.follow(items);
         match *event {
             Event::Move(x, y) | Event::Down(x, y) | Event::DoubleClick(x, y) | Event::Up(x, y) => {
@@ -437,10 +505,14 @@ impl List {
             self.press = Press::default();
             return None;
         }
+        // Only the item the first click selected is opened; where another has taken its
+        // place in between, this is one more press.
         if let Event::DoubleClick(x, y) = *event {
-            let index = self.item_at(x, y, items)?;
-            self.select(index, items);
-            return Some(ListAction::Activated(index));
+            let hit = self.item_at(x, y, items).map(|i| (i, items.id(i)));
+            if let Some((index, id)) = hit.filter(|h| Some(h.1) == before) {
+                self.select(index, items);
+                return Some(ListAction::Activated(index, id));
+            }
         }
         let mut press = self.press;
         let clicked = press.pointer(event, |x, y| self.item_at(x, y, items).map(|i| items.id(i)));
@@ -448,7 +520,7 @@ impl List {
         let id = clicked?;
         let index = items.position(id).filter(|&i| i < self.count && items.enabled(i))?;
         self.select(index, items);
-        Some(ListAction::Selected(index))
+        Some(ListAction::Selected(index, id))
     }
 
     /// Draws the rows on screen, or the guidance of an empty list.
@@ -559,6 +631,11 @@ impl List {
             }
         }
     }
+}
+
+fn unique(items: &dyn Items, count: usize) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    (0..count).all(|i| seen.insert(items.id(i)))
 }
 
 /// The longest ending kept of a shortened name, and the longest extension looked for.

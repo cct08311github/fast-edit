@@ -24,7 +24,7 @@ fn main() -> windows::core::Result<()> {
             (Some("--png"), _) => png = Some(PathBuf::from(&value)),
             (Some("--theme"), Some("dark")) => theme = DARK,
             (Some("--theme"), Some("light")) => theme = LIGHT,
-            (Some("--theme"), Some("contrast")) => theme = Theme::high_contrast(scene::CONTRAST),
+            (Some("--theme"), Some("contrast")) => theme = Theme::high_contrast(scene::contrast_colors()),
             (Some("--scale"), Some(s)) => scale = s.parse().ok().filter(|s| (0.5..=4.0).contains(s)).unwrap_or(1.0),
             _ => panic!("usage: gallery [--theme light|dark|contrast] [--scale 1.5] [--png out.png]"),
         }

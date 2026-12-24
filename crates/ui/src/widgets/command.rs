@@ -11,9 +11,10 @@ const INPUT: f32 = CONTROL + 4.0 * GAP;
 
 /// What happened to a command list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum CommandAction {
     /// The item at this index was chosen: clicked, Enter or Tab.
-    Picked(usize),
+    Picked(usize, u64),
     /// Escape.
     Dismissed,
     /// The button in the input box was pressed.
@@ -104,6 +105,11 @@ impl CommandList {
         self.list.selected()
     }
 
+    /// The id of the selected result.
+    pub fn selected_id(&self) -> Option<u64> {
+        self.list.selected_id()
+    }
+
     /// Follows the mouse, the wheel and the keys.
     ///
     /// A double click is swallowed: the first click has picked. The caller that closed
@@ -129,9 +135,9 @@ impl CommandList {
             _ => self.list.event(event, items),
         };
         match action? {
-            ListAction::Activated(i) => Some(CommandAction::Picked(i)),
+            ListAction::Activated(i, id) => Some(CommandAction::Picked(i, id)),
             // A key only moves the selection; a click picks.
-            ListAction::Selected(i) => (!matches!(event, Event::Key(_))).then_some(CommandAction::Picked(i)),
+            ListAction::Selected(i, id) => (!matches!(event, Event::Key(_))).then_some(CommandAction::Picked(i, id)),
             ListAction::EmptyAction => None,
         }
     }
@@ -164,12 +170,12 @@ mod tests {
         l.update(&items);
         let key = |l: &mut CommandList, k| l.event(&Event::Key(k), &items);
         assert_eq!(key(&mut l, Key::Down), None);
-        assert_eq!(key(&mut l, Key::Enter), Some(CommandAction::Picked(1)));
-        assert_eq!(key(&mut l, Key::Tab), Some(CommandAction::Picked(1)));
+        assert_eq!(key(&mut l, Key::Enter), Some(CommandAction::Picked(1, items.id(1))));
+        assert_eq!(key(&mut l, Key::Tab), Some(CommandAction::Picked(1, items.id(1))));
         assert_eq!(key(&mut l, Key::Escape), Some(CommandAction::Dismissed));
         let (x, y) = (20.0, PAD + 2.5 * ROW);
         assert_eq!(l.event(&Event::Down(x, y), &items), None);
-        assert_eq!(l.event(&Event::Up(x, y), &items), Some(CommandAction::Picked(2)));
+        assert_eq!(l.event(&Event::Up(x, y), &items), Some(CommandAction::Picked(2, items.id(2))));
         // A double click: down, up, double click, up.
         assert_eq!(l.event(&Event::DoubleClick(x, y), &items), None);
         assert_eq!(l.event(&Event::Up(x, y), &items), None);

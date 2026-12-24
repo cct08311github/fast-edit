@@ -26,6 +26,7 @@ use crate::paint::{Painter, Rect};
 
 /// Whether a control has the keyboard, and whether to show it.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[non_exhaustive]
 pub enum Focus {
     /// Not focused.
     #[default]

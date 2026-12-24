@@ -24,7 +24,7 @@ impl Items for Notes {
         index as u64
     }
     fn row(&self, index: usize) -> Row {
-        Row { text: self.0[index].clone(), ..Row::default() }
+        Row::new(self.0[index].clone())
     }
 }
 

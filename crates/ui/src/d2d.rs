@@ -67,8 +67,23 @@ fn rect(r: Rect) -> D2D_RECT_F {
 }
 
 fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
-    let radius = radius.clamp(0.0, r.w.min(r.h) / 2.0);
+    // Not `clamp`, which panics on a bound that is negative or no number.
+    let radius = radius.max(0.0).min((r.w.min(r.h) / 2.0).max(0.0));
     D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }
+}
+
+/// Whether a shape, which may be made by hand, has numbers Direct2D can take.
+fn sound(shape: &Shape) -> bool {
+    match shape {
+        Shape::Fill { rect, radius, .. } => rect.is_drawable() && radius.is_finite(),
+        Shape::Frame { rect, radius, width, .. } => {
+            rect.is_drawable() && radius.is_finite() && width.is_finite() && *width >= 0.0
+        }
+        Shape::Icon { x, y, .. } => x.is_finite() && y.is_finite(),
+        Shape::Text(t) => t.rect().is_drawable(),
+        Shape::Clip(r) => r.is_drawable(),
+        Shape::Unclip => true,
+    }
 }
 
 /// A family that is installed: its name, null-terminated, and its regular face.
@@ -298,6 +313,10 @@ impl Renderer {
     /// Draws one frame's shapes. Call it between `BeginDraw` and `EndDraw`, with the
     /// target's DPI set to match the painter's scale.
     ///
+    /// Shapes with numbers that are not finite or a negative size are left out.
+    ///
+    /// Call `EndDraw` even when this returns an error.
+    ///
     /// A text that cannot be laid out is left out and the rest is drawn; the first such
     /// error is returned. Every clip is popped again in any case.
     pub fn draw(&self, target: &ID2D1RenderTarget, shapes: &[Shape]) -> Result<()> {
@@ -317,6 +336,14 @@ impl Renderer {
             let round = target.GetFactory()?.CreateStrokeStyle(&round, None)?;
             let mut clips = 0;
             for shape in shapes {
+                if !sound(shape) {
+                    // An empty clip, so that its `Unclip` still has a partner.
+                    if matches!(shape, Shape::Clip(_)) {
+                        target.PushAxisAlignedClip(&rect(Rect::default()), D2D1_ANTIALIAS_MODE_ALIASED);
+                        clips += 1;
+                    }
+                    continue;
+                }
                 match shape {
                     Shape::Fill { rect: r, radius, color: c } => {
                         brush.SetColor(&color(*c));
@@ -447,7 +474,8 @@ pub struct EditStyle {
 }
 
 impl EditStyle {
-    /// Gives the control its font and, where the program's manifest asks for the
+    /// For an EDIT control only: the messages sent mean something else to other
+    /// windows. Gives the control its font and, where the program's manifest asks for the
     /// common controls of version 6, its hint in the system's grey.
     pub fn apply(&self, edit: HWND, hint: &str) {
         let hint: Vec<u16> = hint.encode_utf16().chain([0]).collect();
@@ -493,13 +521,13 @@ pub fn system_theme() -> Option<Theme> {
     }
     // SAFETY: no pointers.
     let get = |i| unsafe { GetSysColor(i) }.swap_bytes() >> 8;
-    Some(Theme::high_contrast(SystemColors {
-        window: get(COLOR_WINDOW),
-        text: get(COLOR_WINDOWTEXT),
-        highlight: get(COLOR_HIGHLIGHT),
-        highlight_text: get(COLOR_HIGHLIGHTTEXT),
-        gray_text: get(COLOR_GRAYTEXT),
-    }))
+    Some(Theme::high_contrast(SystemColors::new(
+        get(COLOR_WINDOW),
+        get(COLOR_WINDOWTEXT),
+        get(COLOR_HIGHLIGHT),
+        get(COLOR_HIGHLIGHTTEXT),
+        get(COLOR_GRAYTEXT),
+    )))
 }
 
 /// How far a notch of the wheel is to scroll, as the person set it. Ask again on
@@ -524,4 +552,29 @@ pub fn notification_time() -> Option<Duration> {
     // SAFETY: as above.
     unsafe { SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, at, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.ok()?;
     (seconds > 0).then(|| Duration::from_secs(seconds.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_radius_never_panics() {
+        for n in [-5.0, 0.0, f32::NAN, f32::INFINITY] {
+            rounded(Rect { x: 0.0, y: 0.0, w: n, h: n }, 4.0);
+            rounded(Rect::new(0.0, 0.0, 10.0, 10.0), n);
+        }
+    }
+
+    #[test]
+    fn sensitive_text_is_never_cached() {
+        let renderer = Renderer::new().unwrap();
+        let secret = Text::new(Rect::new(0.0, 0.0, 100.0, 20.0), "秘密", Font::Body, 0).sensitive();
+        renderer.layout(&secret).unwrap();
+        renderer.measure_sensitive("秘密", Font::Body, None);
+        renderer.measure_sensitive("秘密", Font::Small, Some(50.0));
+        assert_eq!(renderer.cache.borrow().len(), 0);
+        renderer.measure("公開", Font::Body, None);
+        assert_eq!(renderer.cache.borrow().len(), 1);
+    }
 }

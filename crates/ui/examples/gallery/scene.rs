@@ -12,8 +12,9 @@ const LEFT: f32 = 24.0;
 
 /// A high contrast scheme made up to stand in for the system's, so that the picture of
 /// it is the same on every machine.
-pub const CONTRAST: SystemColors =
-    SystemColors { window: 0, text: 0xFFFFFF, highlight: 0x1AEBFF, highlight_text: 0, gray_text: 0x3FF23F };
+pub fn contrast_colors() -> SystemColors {
+    SystemColors::new(0, 0xFFFFFF, 0x1AEBFF, 0, 0x3FF23F)
+}
 
 /// Results made up for the gallery.
 pub struct Sample(pub Vec<(u64, Row, bool)>);
@@ -35,14 +36,8 @@ impl Items for Sample {
 
 fn entry(id: u64, icon: Icon, text: &str, detail: &str, trailing: &str, matched: &str) -> (u64, Row, bool) {
     let found = text.find(matched).filter(|_| !matched.is_empty()).map(|at| at..at + matched.len());
-    let row = Row {
-        text: text.into(),
-        detail: detail.into(),
-        trailing: trailing.into(),
-        matched: found.into_iter().collect(),
-        icon: Some(icon),
-        ..Row::default()
-    };
+    let matched = found.into_iter().collect();
+    let row = Row::new(text).detail(detail).trailing(trailing).matched(matched).icon(icon);
     (id, row, true)
 }
 

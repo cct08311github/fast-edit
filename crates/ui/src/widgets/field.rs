@@ -9,6 +9,7 @@ const DOTS: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2
 
 /// What happened to a field.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum FieldAction {
     /// The box was pressed: show the edit control and give it the focus.
     Focus,
@@ -266,5 +267,16 @@ mod tests {
         assert!(!format!("{f:?}").contains("hunter2"));
         f.masked = false;
         assert_eq!(words(&f), ["hunter2"]);
+    }
+
+    #[test]
+    fn what_is_shown_is_not_remembered() {
+        let mut f = Field::new("密碼");
+        f.place(0.0, 0.0, 200.0, &Fake);
+        (f.filled, f.shown) = (true, Some("hunter2".into()));
+        let mut p = Painter::new(LIGHT, 1.0, &Fake);
+        f.paint(&mut p);
+        let shapes = p.finish();
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.text() == "hunter2" && t.is_sensitive())));
     }
 }

@@ -35,6 +35,11 @@ impl Rect {
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
+    /// Whether it can be drawn: finite, also at its far edges, and not inside out.
+    pub(crate) fn is_drawable(&self) -> bool {
+        self.is_finite() && self.w >= 0.0 && self.h >= 0.0 && self.right().is_finite() && self.bottom().is_finite()
+    }
+
     pub(crate) fn is_finite(&self) -> bool {
         [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite())
     }
@@ -118,7 +123,12 @@ fn shown(c: char, next: Option<char>, wrap: bool) -> Option<char> {
         '\r' if wrap && next == Some('\n') => return None,
         '\n' | '\u{2028}' | '\u{2029}' => '\u{23CE}',
         // Bidirectional controls.
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' => '\u{FFFD}',
+        '\u{202A}'..='\u{202E}'
+        | '\u{206A}'..='\u{206F}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{061C}' => '\u{FFFD}',
         // The control pictures.
         '\0'..='\u{1F}' => char::from_u32(0x2400 + c as u32).unwrap_or('\u{FFFD}'),
         '\u{7F}' => '\u{2421}',
@@ -333,6 +343,13 @@ impl<'a> Painter<'a> {
         Rect::new(x, y, self.at(r.right()) - x, self.at(r.bottom()) - y)
     }
 
+    /// The rectangle on whole pixels, if both it and they can be drawn. It is checked
+    /// as given: snapping turns a size that is no number into none.
+    fn placed(&self, r: Rect) -> Option<Rect> {
+        let snapped = self.snap(r);
+        (r.is_drawable() && snapped.is_drawable()).then_some(snapped)
+    }
+
     /// A line width of `dips` as whole device pixels, never none.
     pub fn line_width(&self, dips: f32) -> f32 {
         // The small addition keeps 1.999999 from becoming one pixel.
@@ -341,28 +358,40 @@ impl<'a> Painter<'a> {
 
     /// A background.
     pub fn fill(&mut self, rect: Rect, radius: f32, color: u32) {
-        let rect = self.snap(rect);
-        self.shapes.push(Shape::Fill { rect, radius, color });
+        if let Some(rect) = self.placed(rect) {
+            let radius = if radius.is_finite() { radius } else { 0.0 };
+            self.shapes.push(Shape::Fill { rect, radius, color });
+        }
     }
 
     /// A filled shape that carries meaning, such as a thumb or a selection bar.
     pub fn mark(&mut self, rect: Rect, radius: f32, color: u32) {
         #[cfg(test)]
-        self.marks.push(self.shapes.len());
+        let before = self.shapes.len();
         self.fill(rect, radius, color);
+        #[cfg(test)]
+        if self.shapes.len() > before {
+            self.marks.push(before);
+        }
     }
 
     /// A decorative separator one DIP thick, rounded down to whole pixels.
     pub fn hairline(&mut self, x: f32, y: f32, w: f32) {
         let h = self.line_width(1.0);
         let rect = Rect { h, ..self.snap(Rect::new(x, y, w, 0.0)) };
-        self.shapes.push(Shape::Fill { rect, radius: 0.0, color: self.theme.line });
+        if rect.is_drawable() && [x, y, w].iter().all(|v| v.is_finite()) && w >= 0.0 {
+            self.shapes.push(Shape::Fill { rect, radius: 0.0, color: self.theme.line });
+        }
     }
 
     /// An outline of `width` DIPs just inside `rect`.
     pub fn frame(&mut self, rect: Rect, radius: f32, width: f32, color: u32) {
-        let (rect, width) = (self.snap(rect), self.line_width(width));
-        self.shapes.push(Shape::Frame { rect, radius, color, width });
+        let (Some(rect), true) = (self.placed(rect), width.is_finite()) else { return };
+        let width = self.line_width(width);
+        {
+            let radius = if radius.is_finite() { radius } else { 0.0 };
+            self.shapes.push(Shape::Frame { rect, radius, color, width });
+        }
     }
 
     /// The keyboard focus ring, one DIP clear of the control.
@@ -374,21 +403,26 @@ impl<'a> Painter<'a> {
     pub fn icon(&mut self, rect: Rect, icon: Icon, color: u32) {
         let x = self.at(rect.x + (rect.w - icons::SIZE) / 2.0);
         let y = self.at(rect.y + (rect.h - icons::SIZE) / 2.0);
-        self.shapes.push(Shape::Icon { x, y, icon, color });
+        if x.is_finite() && y.is_finite() {
+            self.shapes.push(Shape::Icon { x, y, icon, color });
+        }
     }
 
     /// Text, unless there is nothing to show or no room for it.
     pub fn text(&mut self, mut text: Text) {
-        if !text.text.is_empty() && text.rect.w > 0.0 && text.rect.h > 0.0 {
+        if !text.text.is_empty() && text.rect.is_drawable() && text.rect.w > 0.0 && text.rect.h > 0.0 {
             // Only the corner moves: a width rounded down would cut measured text.
             (text.rect.x, text.rect.y) = (self.at(text.rect.x), self.at(text.rect.y));
-            self.shapes.push(Shape::Text(text));
+            if text.rect.is_drawable() {
+                self.shapes.push(Shape::Text(text));
+            }
         }
     }
 
-    /// Keeps what `draw` adds inside `rect`.
+    /// Keeps what `draw` adds inside `rect`. For a rectangle that cannot be drawn
+    /// nothing is added and `draw` is not called.
     pub fn clip(&mut self, rect: Rect, draw: impl FnOnce(&mut Painter<'a>)) {
-        let rect = self.snap(rect);
+        let Some(rect) = self.placed(rect) else { return };
         self.shapes.push(Shape::Clip(rect));
         draw(self);
         self.shapes.push(Shape::Unclip);
@@ -470,5 +504,33 @@ mod tests {
             p.fill(Rect::new(1.0, 2.0, 3.0, 4.0), 0.0, 0);
             assert!(matches!(p.finish()[..], [Shape::Fill { rect, .. }] if rect == Rect::new(1.0, 2.0, 3.0, 4.0)));
         }
+    }
+
+    #[test]
+    fn what_is_no_number_is_not_drawn() {
+        let mut p = Painter::new(LIGHT, 1.5, &Fake);
+        let good = Rect::new(0.0, 0.0, 10.0, 10.0);
+        for n in [f32::NAN, f32::INFINITY, f32::MAX, -f32::MAX] {
+            for bad in [Rect::new(n, 0.0, 5.0, 5.0), Rect { x: 0.0, y: 0.0, w: n, h: -1.0 }] {
+                p.fill(bad, 2.0, 0);
+                p.mark(bad, 2.0, 0);
+                p.frame(bad, 2.0, 1.0, 0);
+                p.icon(bad, Icon::Plus, 0);
+                p.text(Text::new(bad, "a", Font::Body, 0));
+                p.clip(bad, |p| p.fill(good, 0.0, 0));
+                p.hairline(bad.x, bad.y, bad.w);
+            }
+        }
+        p.frame(good, 0.0, f32::INFINITY, 0);
+        for shape in p.finish() {
+            // An icon centred in a huge but finite place is the one thing left.
+            assert!(matches!(shape, Shape::Icon { x, y, .. } if x.is_finite() && y.is_finite()), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn deprecated_format_controls_show_too() {
+        let t = Text::new(Rect::default(), "a\u{206A}\u{206F}", Font::Body, 0);
+        assert_eq!(t.text, "a\u{FFFD}\u{FFFD}");
     }
 }

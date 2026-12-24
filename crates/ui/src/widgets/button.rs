@@ -92,9 +92,6 @@ impl Button {
         if !event.is_finite() {
             return false;
         }
-        if self.disabled {
-            self.press = Press { held: None, ..self.press };
-        }
         let rect = self.rect;
         let hit = |x, y| rect.contains(x, y).then_some(());
         // A click keeps the focus but puts the ring away; a key brings it back.
@@ -103,11 +100,20 @@ impl Button {
             self.focus = Focus::Pointer;
         }
         let clicked = self.press.pointer(event, hit).is_some();
+        // Nothing gets held while disabled, to fire once enabled again.
+        if self.disabled {
+            self.press.held = None;
+        }
         let keyed = matches!(event, Event::Key(Key::Enter | Key::Space)) && self.focus != Focus::None;
         if keyed && self.focus == Focus::Pointer {
             self.focus = Focus::Keyboard;
         }
         !self.disabled && (clicked || keyed)
+    }
+
+    /// Forgets the pointer.
+    pub(crate) fn release(&mut self) {
+        self.press = Press::default();
     }
 
     /// Draws it.
@@ -235,5 +241,14 @@ mod tests {
         assert!(framed(&b));
         b.disabled = true;
         assert!(!framed(&b));
+    }
+
+    #[test]
+    fn a_press_while_disabled_never_fires() {
+        let mut b = button();
+        b.disabled = true;
+        b.event(&Event::Down(4.0, 4.0));
+        b.disabled = false;
+        assert!(!b.event(&Event::Up(4.0, 4.0)));
     }
 }

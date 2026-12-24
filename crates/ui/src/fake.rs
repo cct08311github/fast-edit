@@ -11,3 +11,16 @@ impl Measure for Fake {
         (wrap.map_or(w, |room| w.min(room)), lines * font.line())
     }
 }
+
+/// Fails a test that hands a secret to the measurement that may remember it.
+pub(crate) struct NoMemory;
+
+impl Measure for NoMemory {
+    fn measure(&self, text: &str, _: Font, _: Option<f32>) -> (f32, f32) {
+        assert!(!text.contains('秘'), "a secret was measured to be remembered");
+        (10.0, 18.0)
+    }
+    fn measure_sensitive(&self, text: &str, font: Font, wrap: Option<f32>) -> (f32, f32) {
+        Fake.measure(text, font, wrap)
+    }
+}

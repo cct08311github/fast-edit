@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 /// How long a message stays, and how long one with an action does.
 const SHORT: Duration = Duration::from_secs(4);
 const LONG: Duration = Duration::from_secs(8);
+const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const WIDEST: f32 = 480.0;
 
 /// A short status message at the bottom of the window, with at most one action such as
@@ -21,6 +22,8 @@ pub struct Toast {
     rect: Rect,
     words: Rect,
     hover: bool,
+    /// The message must not be remembered.
+    secret: bool,
     /// The caller's times in place of [`SHORT`] and [`LONG`].
     stay: Option<(Duration, Duration)>,
 }
@@ -33,8 +36,16 @@ impl std::fmt::Debug for Toast {
 }
 
 impl Toast {
+    /// The same for a message that holds something secret, which the renderer then
+    /// does not remember. The words of the action are not protected.
+    pub fn show_sensitive(&mut self, message: &str, action: Option<&str>, now: Instant) {
+        self.show(message, action, now);
+        self.secret = true;
+    }
+
     /// Shows a message in place of any other. Call [`Toast::place`] after.
     pub fn show(&mut self, message: &str, action: Option<&str>, now: Instant) {
+        self.secret = false;
         self.message = message.into();
         self.action = action.map(|a| Button::new(a, ButtonKind::Normal));
         self.hover = false;
@@ -49,11 +60,9 @@ impl Toast {
 
     fn stay(&self) -> Duration {
         let (plain, with_action) = self.stay.unwrap_or((SHORT, LONG));
-        if self.action.is_some() {
-            with_action
-        } else {
-            plain
-        }
+        // A time too far to add to the clock would hide the message at once.
+        let wanted = if self.action.is_some() { with_action } else { plain };
+        wanted.min(LONGEST)
     }
 
     /// Takes the action from the keyboard, as for the shortcut that offers it: true if
@@ -83,7 +92,11 @@ impl Toast {
         let button = self.action.as_ref().map_or(0.0, |b| b.width(m));
         let gap = if button > 0.0 { pad } else { 0.0 };
         let widest = (bounds.w - 4.0 * GAP).clamp(0.0, WIDEST);
-        let words = m.measure(&self.message, Font::Body, None).0.ceil();
+        let measured = match self.secret {
+            true => m.measure_sensitive(&self.message, Font::Body, None),
+            false => m.measure(&self.message, Font::Body, None),
+        };
+        let words = measured.0.ceil();
         let w = (words + button + gap + 2.0 * pad).min(widest);
         let h = CONTROL + 4.0 * GAP;
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
@@ -145,7 +158,8 @@ impl Toast {
         let t = p.theme;
         p.fill(self.rect, CORNER, t.surface);
         p.frame(self.rect, CORNER, 1.0, t.border);
-        p.text(Text::new(self.words, &self.message, Font::Body, t.text));
+        let words = Text::new(self.words, &self.message, Font::Body, t.text);
+        p.text(if self.secret { words.sensitive() } else { words });
         if let Some(b) = &self.action {
             b.paint(p);
         }
@@ -214,5 +228,14 @@ mod tests {
         // Forever is not a panic.
         t.set_stay(Duration::MAX, Duration::MAX);
         t.show("一直", None, now);
+    }
+
+    #[test]
+    fn staying_for_good_still_shows() {
+        let now = Instant::now();
+        let mut t = Toast::default();
+        t.set_stay(Duration::MAX, Duration::MAX);
+        t.show("一直", None, now);
+        assert!(t.is_open() && !t.tick(now + Duration::from_secs(3600)));
     }
 }

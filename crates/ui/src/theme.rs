@@ -12,6 +12,7 @@ pub const COMPACT: f32 = 24.0;
 
 /// Every colour a widget draws with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct Theme {
     /// The window behind everything.
     pub bg: u32,
@@ -107,6 +108,7 @@ pub const DARK: Theme = Theme::of(&fast_look::DARK);
 
 /// The colours a high contrast scheme of the system provides.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct SystemColors {
     /// Window background.
     pub window: u32,
@@ -118,6 +120,13 @@ pub struct SystemColors {
     pub highlight_text: u32,
     /// Disabled text.
     pub gray_text: u32,
+}
+
+impl SystemColors {
+    /// The five colours, in the order of the fields.
+    pub fn new(window: u32, text: u32, highlight: u32, highlight_text: u32, gray_text: u32) -> SystemColors {
+        SystemColors { window, text, highlight, highlight_text, gray_text }
+    }
 }
 
 impl Theme {

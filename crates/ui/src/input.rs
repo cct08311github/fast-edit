@@ -59,6 +59,7 @@ impl Event {
 /// How far one notch of the wheel moves a list: the system's setting, which
 /// `d2d::wheel_step` reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum WheelStep {
     /// So many rows.
     Rows(u32),

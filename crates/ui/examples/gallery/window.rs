@@ -240,7 +240,7 @@ impl App {
 
     fn listed(&mut self, action: Option<ListAction>) {
         match action {
-            Some(ListAction::Activated(i)) => {
+            Some(ListAction::Activated(i, _)) => {
                 let name = self.notes.0.get(i).map_or(String::new(), |r| r.1.text.clone());
                 self.done(&format!("開啟「{name}」"), false);
             }
@@ -248,7 +248,7 @@ impl App {
                 self.notes = notes();
                 self.list.update(&self.notes);
             }
-            Some(ListAction::Selected(_)) | None => {}
+            Some(_) | None => {}
         }
     }
 
@@ -313,9 +313,9 @@ impl App {
             return false;
         };
         match action {
-            Some(CommandAction::Picked(i)) => self.picked(palette, i),
+            Some(CommandAction::Picked(i, _)) => self.picked(palette, i),
             Some(CommandAction::Dismissed) => self.close_lists(),
-            Some(CommandAction::InputButton) | None => {}
+            Some(_) | None => {}
         }
         true
     }
@@ -349,7 +349,7 @@ impl App {
         match self.field.event(&event) {
             Some(FieldAction::Focus) => self.edit_note(),
             Some(FieldAction::Button) => self.clear_note(),
-            None => {}
+            Some(_) | None => {}
         }
         let mut clicked = None;
         for (i, b) in self.toolbar.iter_mut().enumerate() {

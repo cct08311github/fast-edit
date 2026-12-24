@@ -13,6 +13,8 @@ const WIDEST: f32 = 320.0;
 pub struct Tooltip {
     /// Anchor, words and when to show.
     target: Option<(Rect, String, Instant)>,
+    /// The words must not be remembered.
+    secret: bool,
 }
 
 /// The words stay out: they may be someone's.
@@ -26,6 +28,7 @@ impl Tooltip {
     /// Says what the pointer is over now, `None` for nothing that has a note. Moving
     /// within one target does not start the wait again.
     pub fn over(&mut self, target: Option<(Rect, &str)>, now: Instant) {
+        self.secret = false;
         let same = match (&self.target, target) {
             (Some((r, s, _)), Some((anchor, text))) => *r == anchor && s == text,
             (None, None) => true,
@@ -34,6 +37,13 @@ impl Tooltip {
         if !same {
             self.target = target.filter(|t| !t.1.is_empty()).map(|(r, s)| (r, s.into(), now + DELAY));
         }
+    }
+
+    /// The same for words that hold something secret, which the renderer then does not
+    /// remember.
+    pub fn over_sensitive(&mut self, target: Option<(Rect, &str)>, now: Instant) {
+        self.over(target, now);
+        self.secret = true;
     }
 
     /// Takes it away, as on a click or a key, and lets go of its words.
@@ -56,7 +66,10 @@ impl Tooltip {
         let Some((anchor, text, _)) = self.target.as_ref().filter(|_| self.visible(now)) else { return };
         let t = p.theme;
         let room = (bounds.w - 4.0 * GAP).clamp(1.0, WIDEST);
-        let (tw, th) = p.measure(text, Font::Small, Some(room));
+        let (tw, th) = match self.secret {
+            true => p.measure_sensitive(text, Font::Small, Some(room)),
+            false => p.measure(text, Font::Small, Some(room)),
+        };
         // Never larger than what it has to stay inside.
         let (w, h) = (tw.ceil().min(room) + 4.0 * GAP, (th.ceil() + 2.0 * GAP).min(bounds.h));
         let x = anchor.x.min(bounds.right() - w).max(bounds.x);
@@ -72,7 +85,8 @@ impl Tooltip {
             p.frame(r, CORNER, 1.0, t.on_tip);
         }
         let words = Rect::new(r.x + 2.0 * GAP, r.y + GAP, w - 4.0 * GAP, th.ceil());
-        p.clip(r, |p| p.text(Text::wrapped(words, text, Font::Small, t.on_tip)));
+        let shown = Text::wrapped(words, text, Font::Small, t.on_tip);
+        p.clip(r, |p| p.text(if self.secret { shown.sensitive() } else { shown }));
     }
 }
 

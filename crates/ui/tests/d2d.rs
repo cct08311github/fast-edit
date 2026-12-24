@@ -89,21 +89,22 @@ fn colours_places_and_clips_are_exact() {
 }
 
 #[test]
-fn a_text_that_fails_leaves_the_rest_drawn() {
+fn shapes_that_cannot_be_drawn_are_left_out() {
     offscreen::com().unwrap();
     let renderer = Renderer::new().unwrap();
-    // DirectWrite refuses a negative width, which only a hand-made rectangle can have.
-    let bad = Rect { x: 0.0, y: 0.0, w: -1.0, h: 20.0 };
+    let bad = Rect { x: 0.0, y: 0.0, w: -1.0, h: f32::NAN };
     let shapes = [
-        Shape::Clip(Rect::new(0.0, 0.0, 8.0, 8.0)),
+        Shape::Fill { rect: bad, radius: 3.0, color: 0 },
+        Shape::Frame { rect: bad, radius: 3.0, color: 0, width: 1.0 },
         Shape::Text(Text::new(bad, "字", Font::Body, 0)),
-        filled(0.0, 0.0, 8.0, 8.0, 0xFF0000),
+        Shape::Clip(bad),
+        filled(0.0, 0.0, 8.0, 8.0, 0x00FF00),
         Shape::Unclip,
+        filled(0.0, 0.0, 8.0, 8.0, 0xFF0000),
     ];
-    let mut drawn = Ok(());
-    let image = offscreen::render((8, 8), 96.0, |t| drawn = renderer.draw(t, &shapes)).unwrap();
-    assert!(drawn.is_err());
-    assert_eq!(pixel(&offscreen::pixels(&image).unwrap().0, 8, 4, 4), [0, 0, 255]);
+    // The fill inside the unusable clip stays out; the one after it is drawn.
+    let out = draw(&renderer, &shapes, (8, 8), 96.0);
+    assert_eq!(pixel(&out, 8, 4, 4), [0, 0, 255]);
 }
 
 #[test]

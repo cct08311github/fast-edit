@@ -71,9 +71,8 @@ fn light_and_dark() {
 
 #[test]
 fn high_contrast_schemes() {
-    let white =
-        SystemColors { window: 0xFFFFFF, text: 0, highlight: 0x37006E, highlight_text: 0xFFFFFF, gray_text: 0x600000 };
-    for colors in [scene::CONTRAST, white] {
+    let white = SystemColors::new(0xFFFFFF, 0, 0x37006E, 0xFFFFFF, 0x600000);
+    for colors in [scene::contrast_colors(), white] {
         check(Theme::high_contrast(colors), 1.0);
     }
 }
@@ -159,7 +158,7 @@ fn all_differ(what: &str, states: &[(&str, Vec<Shape>)]) {
 fn every_state_can_be_told_apart_in_high_contrast() {
     use crate::icons::Icon;
     use crate::widgets::*;
-    let theme = Theme::high_contrast(scene::CONTRAST);
+    let theme = Theme::high_contrast(scene::contrast_colors());
     let mid = (40.0, 14.0);
     let (over, down) = (Event::Move(mid.0, mid.1), Event::Down(mid.0, mid.1));
 

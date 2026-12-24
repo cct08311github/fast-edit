@@ -63,7 +63,7 @@ fn empty_and_single() {
     l.update(&one);
     assert_eq!((l.selected(), l.visible()), (Some(0), 0..1));
     assert_eq!(key(&mut l, &one, Key::Down), None);
-    assert_eq!(key(&mut l, &one, Key::Enter), Some(ListAction::Activated(0)));
+    assert_eq!(key(&mut l, &one, Key::Enter), Some(ListAction::Activated(0, one.id(0))));
     assert_eq!(key(&mut l, &one, Key::Tab), None);
     assert_eq!(click(&mut l, &one, row(3)), None);
 }
@@ -73,11 +73,11 @@ fn a_click_selects_and_a_double_click_opens() {
     let items = ids(10);
     let mut l = list(&items);
     l.focus = Focus::Keyboard;
-    assert_eq!(click(&mut l, &items, row(2)), Some(ListAction::Selected(2)));
+    assert_eq!(click(&mut l, &items, row(2)), Some(ListAction::Selected(2, items.id(2))));
     assert_eq!(l.focus, Focus::Pointer);
-    assert_eq!(l.event(&Event::DoubleClick(row(2).0, row(2).1), &items), Some(ListAction::Activated(2)));
+    assert_eq!(l.event(&Event::DoubleClick(row(2).0, row(2).1), &items), Some(ListAction::Activated(2, items.id(2))));
     assert_eq!(l.event(&up(row(2)), &items), None);
-    assert_eq!(key(&mut l, &items, Key::Down), Some(ListAction::Selected(3)));
+    assert_eq!(key(&mut l, &items, Key::Down), Some(ListAction::Selected(3, items.id(3))));
     assert_eq!(l.focus, Focus::Keyboard);
 }
 
@@ -96,7 +96,7 @@ fn the_button_of_an_empty_list() {
     // With items again, the button is not there to press.
     let some = ids(10);
     l.update(&some);
-    assert_eq!(click(&mut l, &some, at), Some(ListAction::Selected(1)));
+    assert_eq!(click(&mut l, &some, at), Some(ListAction::Selected(1, some.id(1))));
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn a_million_rows() {
     assert_eq!(key(&mut l, &items, Key::Up), None);
     key(&mut l, &items, Key::PageDown);
     assert_eq!((l.selected(), l.visible()), (Some(10), 1..11));
-    assert_eq!(click(&mut l, &items, row(2)), Some(ListAction::Selected(3)));
+    assert_eq!(click(&mut l, &items, row(2)), Some(ListAction::Selected(3, items.id(3))));
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn a_vanished_item_leaves_place_and_view() {
 
 #[test]
 fn with_nothing_to_select_keys_scroll_and_focus_shows() {
-    let items = Ids(vec![1000; 40]);
+    let items = Ids((0..40).map(|i| 1000 + 2000 * i).collect());
     let mut l = list(&items);
     l.focus = Focus::Keyboard;
     let top = |l: &mut List, k| {
@@ -327,7 +327,7 @@ fn random_use_never_reaches_past_the_data() {
                 0 => {
                     let n = [0, 1, 2, 9, 30, 200][next(6) as usize];
                     let base = next(50);
-                    items = Ids((base..base + n).map(|i| if next(4) == 0 { 1000 } else { i }).collect());
+                    items = Ids((base..base + n).map(|i| if next(4) == 0 { 1000 + 2000 * i } else { i }).collect());
                 }
                 1 => l.update(&items),
                 2 => l.set_rect(Rect::new(0.0, 0.0, x, y)),
@@ -420,4 +420,81 @@ fn a_sensitive_row_is_marked_so_and_stays_out_of_debug() {
     let button = Button::new("秘密", ButtonKind::Normal);
     let all = format!("{:?}{card:?}{toast:?}{tip:?}{button:?}{l:?}", Secret.row(0));
     assert!(!all.contains('秘'), "{all}");
+}
+
+#[test]
+fn a_secret_is_never_measured_or_drawn_to_be_remembered() {
+    use crate::fake::NoMemory;
+    let drawn = |shapes: Vec<Shape>| {
+        let secret = |s: &Shape| matches!(s, Shape::Text(t) if t.text().contains('秘'));
+        assert!(shapes.iter().any(secret));
+        assert!(shapes.iter().all(|s| !matches!(s, Shape::Text(t) if t.text().contains('秘') && !t.is_sensitive())));
+    };
+    struct Long;
+    impl Items for Long {
+        fn count(&self) -> usize {
+            1
+        }
+        fn id(&self, _: usize) -> u64 {
+            1
+        }
+        fn row(&self, _: usize) -> Row {
+            Row::new("秘".repeat(80)).detail("秘密").trailing("秘密").middle().sensitive()
+        }
+    }
+    let now = std::time::Instant::now();
+    let bounds = Rect::new(0.0, 0.0, 300.0, 200.0);
+
+    let mut p = Painter::new(LIGHT, 1.0, &NoMemory);
+    let mut l = List::new("");
+    l.set_rect(bounds);
+    l.paint(&mut p, &Long);
+    drawn(p.finish());
+
+    let mut p = Painter::new(LIGHT, 1.0, &NoMemory);
+    let mut toast = crate::widgets::Toast::default();
+    toast.show_sensitive("秘密", None, now);
+    toast.place(bounds, &NoMemory);
+    toast.paint(&mut p);
+    drawn(p.finish());
+
+    let mut p = Painter::new(LIGHT, 1.0, &NoMemory);
+    let mut tip = crate::widgets::Tooltip::default();
+    tip.over_sensitive(Some((Rect::default(), "秘密")), now);
+    tip.paint(&mut p, bounds, now + std::time::Duration::from_secs(1));
+    drawn(p.finish());
+}
+
+#[test]
+fn a_double_click_opens_only_what_the_first_click_selected() {
+    let mut items = ids(5);
+    let mut l = list(&items);
+    click(&mut l, &items, row(2));
+    // Other data take the rows before the second click lands.
+    items.0.iter_mut().for_each(|i| *i += 100);
+    assert_eq!(l.event(&Event::DoubleClick(row(2).0, row(2).1), &items), None);
+    let picked = l.event(&Event::Up(row(2).0, row(2).1), &items);
+    assert!(matches!(picked, Some(ListAction::Selected(2, id)) if id == items.id(2)), "{picked:?}");
+    assert_eq!(l.selected_id(), Some(items.id(2)));
+}
+
+#[test]
+fn a_press_does_not_outlive_emptiness() {
+    let (none, some) = (ids(0), ids(3));
+    let mut l = list(&none);
+    l.set_empty("", Some("新增"));
+    let button = (160.0, 20.0 + 8.0 + ROW + 4.0);
+    l.event(&Event::Down(button.0, button.1), &none);
+    l.update(&some);
+    l.update(&none);
+    assert_eq!(l.event(&Event::Up(button.0, button.1), &none), None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "unique")]
+fn shared_ids_are_caught() {
+    let mut items = ids(3);
+    items.0[2] = items.0[0];
+    list(&items);
 }

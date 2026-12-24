@@ -239,8 +239,9 @@ impl App {
         let Tab { id: tab, buf, view } = &mut self.tabs[i];
         match r {
             Ok(copy) => {
-                buf.doc = Document::new(Snapshot::from_source(copy.clone(), buf.doc.snapshot().enc));
-                buf.source = copy;
+                let doc = Document::new(Snapshot::from_source(copy.clone(), buf.doc.snapshot().enc));
+                // The last handle of the original may be among these, on a share.
+                background::release((std::mem::replace(&mut buf.doc, doc), std::mem::replace(&mut buf.source, copy)));
                 buf.doc.index_ready();
                 let len = buf.doc.snapshot().len();
                 view.caret = view.caret.min(len);

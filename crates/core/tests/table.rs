@@ -519,3 +519,34 @@ mod queries {
         assert!(filter(&t, Rows::Range(0..t.rows()), &Filter::All(vec![]), &job).unwrap().is_none());
     }
 }
+
+mod detection {
+    use super::common::*;
+    use fastedit_core::table::*;
+    use fastedit_core::Enc;
+
+    #[test]
+    fn guesses_delimiter_header_and_types() {
+        let text = "帳號;戶名;金額;日期;備註\n0012345;甲,乙;1,200.50;2024-01-02;\n0099999;丙;-3;2024/1/3;x|y\n1234567890123456789;丁;0;20240104;z\n".repeat(1)
+            + &"0000001;戊;5;2024-01-05;w\n".repeat(20);
+        for enc in [Enc::Utf8, Enc::Big5, Enc::Utf16Le] {
+            let s = snap(&encode(enc, &text), enc);
+            let g = detect(&s).unwrap();
+            assert_eq!((g.delimiter, g.header), (';', true), "{enc:?}");
+            assert!(g.delimiter_confidence > 0.9 && g.header_confidence > 0.8);
+            let t = build(&encode(enc, &text), enc, g.delimiter, g.header, Limits::default());
+            let types: Vec<Kind> = column_types(&t).unwrap().iter().map(|c| c.kind).collect();
+            assert_eq!(types, [Kind::Text, Kind::Text, Kind::Decimal, Kind::Date, Kind::Text]);
+        }
+        let guess = |s: &str| detect(&snap(s.as_bytes(), Enc::Utf8)).unwrap();
+        assert_eq!(guess("1\t2\n3\t4\n").delimiter, '\t');
+        assert!(!guess("1\t2\n3\t4\n").header);
+        assert_eq!(guess("a|b\nc|d\n").delimiter, '|');
+        let one = guess("just a line\nand another\n");
+        assert_eq!((one.delimiter, one.delimiter_confidence), (',', 0.0));
+        assert_eq!(guess("").delimiter, ',');
+        // Nine in ten numbers make a number column, with less certainty.
+        let t = csv(&("1\n".repeat(19) + "n/a\n"));
+        assert_eq!(column_types(&t).unwrap(), [ColumnType { kind: Kind::Integer, confidence: 0.95 }]);
+    }
+}

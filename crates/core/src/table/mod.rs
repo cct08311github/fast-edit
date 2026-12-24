@@ -7,11 +7,13 @@ mod detect;
 mod index;
 mod parse;
 mod query;
+mod stats;
 mod value;
 
 pub use detect::{column_types, detect, ColumnType, Guess};
 pub use index::{Indexed, Limits, RowFlags, Table};
 pub use query::{filter, sort, Filter, Filtered, SortKey, Test};
+pub use stats::{column_stats, duplicates, ColumnStats, Duplicates};
 pub use value::{kind_of, Date, Decimal, Kind, TEXT_DIGITS};
 
 use crate::encoding::Enc;

@@ -550,3 +550,69 @@ mod detection {
         assert_eq!(column_types(&t).unwrap(), [ColumnType { kind: Kind::Integer, confidence: 0.95 }]);
     }
 }
+
+mod statistics {
+    use super::common::*;
+    use fastedit_core::table::*;
+    use fastedit_core::Enc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn statistics() {
+        let t = csv("\"1,000.25\",a\n(0.25),b\n-10,a\n007,a\nn/a,\n  ,c\n2024-01-01,c\n1234567890123456,a\n");
+        let s = with_job(|job| column_stats(&t, Rows::Range(0..t.rows()), &[0, 1, 5], 1000, job)).unwrap().unwrap();
+        let n = &s[0];
+        assert_eq!((n.rows, n.blank, n.distinct, n.exact), (8, 1, 7, true));
+        assert_eq!((n.numbers, n.long_numbers, n.non_numeric, n.overflow), (4, 1, 3, false));
+        assert_eq!(n.sum.as_deref(), Some("1234567890124446.00"));
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(n.number_range, pair("-10", "1234567890123456"));
+        assert_eq!(n.date_range, pair("2024-01-01", "2024-01-01"));
+        assert_eq!(n.text_range, pair("007", "n/a"));
+        assert_eq!(s[1].top, [("a".into(), 4), ("c".into(), 2), ("b".into(), 1)]);
+        assert_eq!((s[2].rows, s[2].blank, s[2].distinct, s[2].sum.clone()), (8, 8, 0, None));
+    }
+
+    #[test]
+    fn sums_on_many_rows_match_and_overflow_is_told() {
+        let mut r = Random(3);
+        let cents: Vec<i64> = (0..50_000).map(|_| r.below(2_000_000_000) as i64 - 1_000_000_000).collect();
+        let text: String = cents.iter().map(|c| format!("{}{}.{:02}\n", if *c < 0 { "-" } else { "" }, c.abs() / 100, c.abs() % 100)).collect();
+        let t = csv(&text);
+        let s = with_job(|job| column_stats(&t, Rows::Range(0..t.rows()), &[0], 100, job)).unwrap().unwrap().remove(0);
+        let total: i64 = cents.iter().sum();
+        assert_eq!(s.sum, Some(format!("{}{}.{:02}", if total < 0 { "-" } else { "" }, total.abs() / 100, total.abs() % 100)));
+        // Too many to tell apart: a lower bound, and said to be one.
+        assert!(!s.exact && s.distinct >= 100 && s.distinct < 50_000);
+        let t = csv(&format!("{0}\n{0}\n", "9".repeat(38)));
+        let s = with_job(|job| column_stats(&t, Rows::Range(0..2), &[0], 100, job)).unwrap().unwrap().remove(0);
+        assert!(s.overflow && s.sum.is_none() && s.numbers == 2);
+    }
+
+    #[test]
+    fn duplicate_keys() {
+        let t = csv("001,a,x\n1,a,y\n001,\"a\",z\nb,c,\n1,a,w\n001a,,\n001,a\n");
+        let d = with_job(|job| duplicates(&t, Rows::Range(0..t.rows()), &[0, 1], 1 << 20, job)).unwrap().unwrap();
+        assert_eq!(d.groups, [vec![0, 2, 6], vec![1, 4]]);
+        let order = [4, 6, 1, 0];
+        let d = with_job(|job| duplicates(&t, Rows::List(&order), &[0, 1], 1 << 20, job)).unwrap().unwrap();
+        assert_eq!(d.groups, [vec![4, 1], vec![6, 0]]);
+    }
+
+    #[test]
+    fn long_rows_memory_limits_and_cancel() {
+        let text = "a,1\n".repeat(20_000) + &format!("{},2\n", "z".repeat(100));
+        let t = build(text.as_bytes(), Enc::Utf8, ',', false, Limits { max_row: 50, ..Limits::default() });
+        let all = || Rows::Range(0..t.rows());
+        with_job(|job| {
+            assert_eq!(column_stats(&t, all(), &[1], 10, job).unwrap().unwrap()[0].skipped, 1);
+            assert_eq!(duplicates(&t, all(), &[0], 1 << 24, job).unwrap().unwrap().skipped, 1);
+            let e = duplicates(&t, all(), &[0], 1000, job).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+        });
+        let cancel = AtomicBool::new(true);
+        let job = Job { threads: 2, cancel: &cancel, progress: &|_| {} };
+        assert!(column_stats(&t, all(), &[0], 10, &job).unwrap().is_none());
+        assert!(duplicates(&t, all(), &[0], 1 << 24, &job).unwrap().is_none());
+    }
+}

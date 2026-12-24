@@ -45,6 +45,8 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, IntPtr extra);
     // The first visible window of this class that the process has, with this owner.
     public static IntPtr Find(int process, string name, IntPtr owner) {
@@ -87,20 +89,44 @@ function Run($id) { [Win]::PostMessage($main, 0x111, [IntPtr]$id, [IntPtr]::Zero
 # table, 81 up choosing a tab by its place, 100 pinning and 101 up colouring.
 foreach ($i in 0, 1) { Run (81 + $i); Run 100 }
 foreach ($i in 1..5) { Run (82 + $i); Run (100 + $i) }
-# A tab held in the second row and taken along it, to show where it would go.
-[Win]::SetForegroundWindow($main) | Out-Null
-$at = New-Object Win+Point
-[Win]::ClientToScreen($main, [ref]$at) | Out-Null
-[Win]::SetCursorPos($at.X + 40, $at.Y + 42) | Out-Null
-Start-Sleep -Milliseconds 200
-[Win]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
-foreach ($x in 100, 250, 400) { Start-Sleep -Milliseconds 100; [Win]::SetCursorPos($at.X + $x, $at.Y + 42) | Out-Null }
-Start-Sleep 1
-Shot 'tabs'
-# Escape gives the drag up, so letting go moves nothing.
-[Win]::PostMessage($main, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
-Start-Sleep -Milliseconds 200
-[Win]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+# A tab held in the second row and taken along it, to show where it would go. The button
+# goes down only over the program's own window, comes up whatever happens, and the
+# pointer is put back where it was so that nothing measured later sees it.
+$was = New-Object Win+Point
+[Win]::GetCursorPos([ref]$was) | Out-Null
+$held = $false
+try {
+    [Win]::SetForegroundWindow($main) | Out-Null
+    $at = New-Object Win+Point
+    if (-not [Win]::ClientToScreen($main, [ref]$at)) { throw 'the window has no place on the screen' }
+    [Win]::SetCursorPos($at.X + 40, $at.Y + 42) | Out-Null
+    Start-Sleep -Milliseconds 200
+    $under = New-Object Win+Point
+    $under.X = $at.X + 40
+    $under.Y = $at.Y + 42
+    if ([Win]::WindowFromPoint($under) -ne $main) { throw 'another window is where the button would go down' }
+    [Win]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+    $held = $true
+    foreach ($x in 100, 250, 400) {
+        Start-Sleep -Milliseconds 100
+        if (-not [Win]::SetCursorPos($at.X + $x, $at.Y + 42)) { throw 'the pointer cannot be moved' }
+    }
+    Start-Sleep 1
+}
+catch {
+    # Said out loud: a picture without the line must not pass for one with it.
+    "::warning::tabs picture shows no drag: $($_.Exception.Message)"
+}
+finally {
+    Shot 'tabs'
+    if ($held) {
+        # Escape gives the drag up, so letting go moves nothing.
+        [Win]::PostMessage($main, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
+        Start-Sleep -Milliseconds 200
+        [Win]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+    }
+    [Win]::SetCursorPos($was.X, $was.Y) | Out-Null
+}
 if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
 $closed = $p.HasExited
 if (-not $closed) { $p.Kill() }

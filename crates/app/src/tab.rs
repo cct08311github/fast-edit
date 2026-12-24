@@ -51,6 +51,8 @@ pub struct Buffer {
     pub reloading: bool,
     /// The number an unnamed document is called by.
     pub untitled: u32,
+    /// The name of a built-in text: shown read-only, with no file, never to be saved.
+    pub fixed: Option<&'static str>,
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<AtomicU64>,
     /// Where the text starts, after a byte order mark.
@@ -123,6 +125,7 @@ impl Tab {
             wanted: None,
             reloading: false,
             untitled: 1,
+            fixed: None,
             cancel: Default::default(),
             progress: Default::default(),
             start: 0,
@@ -144,6 +147,9 @@ impl Tab {
     }
     /// The short name, as shown on the tab and the window.
     pub fn name(&self) -> String {
+        if let Some(n) = self.buf.fixed {
+            return n.into();
+        }
         match self.file().and_then(|p| p.file_name()) {
             Some(n) => plain(&n.to_string_lossy()),
             None => format!("未命名 {}", self.buf.untitled),
@@ -179,6 +185,7 @@ impl Tab {
         b.start = 0;
         b.external = None;
         b.locked = false;
+        b.fixed = None;
         b.message.clear();
         self.view.reset();
     }
@@ -271,6 +278,10 @@ impl App {
         let Some(i) = self.at(tab) else { return };
         let buf = &mut self.tabs[i].buf;
         if buf.saving {
+            return;
+        }
+        if let Some(name) = buf.fixed {
+            buf.message = format!("「{name}」是唯讀內容，不能存檔");
             return;
         }
         // Nothing to write while the file is still on its way.

@@ -113,8 +113,15 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
             "標色 1（橘）", "標色 2（綠）", "標色 3（青）", "標色 4（紫）", "標色 5（桃紅）", "移除顏色", line, "多列顯示頁籤", "全部頁籤…", line, "複製完整路徑", "複製檔名", "複製資料夾路徑",
         ]),
     ];
-    want.push(if cfg!(feature = "bench") { ("量測(&T)", vec!["執行速度量測…", line, "關於試作版"]) } else { ("說明(&H)", vec!["關於試作版"]) });
+    want.push(if cfg!(feature = "bench") { ("量測(&T)", vec!["執行速度量測…", line, "關於 FastEdit", "第三方授權"]) } else { ("說明(&H)", vec!["關於 FastEdit", "第三方授權"]) });
     let texts: Vec<(&str, Vec<&str>)> = got.iter().map(|(t, m)| (t.as_str(), m.iter().map(|e| e.1.as_str()).collect())).collect();
     assert_eq!(texts, want);
     unsafe { DestroyMenu(bar) }.unwrap();
+}
+
+#[test]
+fn about_shows_the_version_and_the_licence() {
+    let t = about_text();
+    assert!(t.contains(env!("CARGO_PKG_VERSION")) && t.contains("MIT License") && t.contains("WITHOUT WARRANTY"));
+    assert!(NOTICES.1.starts_with("FastEdit 第三方授權") && NOTICES.1.contains("## 授權全文"));
 }

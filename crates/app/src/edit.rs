@@ -104,6 +104,10 @@ impl Pane<'_> {
 
     /// Whether the content may be changed now. `None` = still loading, try again.
     fn may_edit(&mut self) -> Option<bool> {
+        if let Some(name) = self.buf.fixed {
+            self.buf.message = format!("「{name}」是唯讀內容");
+            return Some(false);
+        }
         match self.buf.state {
             State::Ready => Some(true),
             State::Loading | State::Copying => None,

@@ -11,7 +11,7 @@ use crate::view::UI;
 use crate::watch;
 use fastedit_core::filelist::same_path;
 use fastedit_core::tabs::ASK_ABOVE;
-use fastedit_core::{Document, Snapshot, SMALL_FILE};
+use fastedit_core::{Document, Enc, Snapshot, Source, SMALL_FILE};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -84,6 +84,22 @@ impl App {
         let tab = if made { self.add_tab() } else { self.id() };
         self.activate(tab);
         self.load(tab, path, false, Load::Asked { made });
+    }
+
+    /// Shows a text that comes with the program in a read-only tab, the one that already
+    /// has it if there is one. Nothing is read from disk.
+    pub fn show_builtin(&mut self, name: &'static str, text: &str) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.buf.fixed == Some(name)).map(|t| t.id) {
+            return self.activate(tab);
+        }
+        let tab = if self.tab().buf.is_blank() { self.id() } else { self.add_tab() };
+        self.activate(tab);
+        let Some(i) = self.at(tab) else { return };
+        let source = Source::from_bytes(text.as_bytes().to_vec(), Enc::Utf8);
+        let t = &mut self.tabs[i];
+        t.reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        t.buf.doc.index_ready();
+        (t.buf.fixed, t.buf.locked, t.buf.crlf) = (Some(name), true, false);
     }
 
     /// Puts the file in this tab. `keep` restores the caret, for reloading.

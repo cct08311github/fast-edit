@@ -80,7 +80,7 @@ pub struct Strip {
     items: Vec<Item>,
     width: f32,
     /// What the items were laid out from.
-    names: Vec<(u64, Option<PathBuf>, u32)>,
+    names: Vec<(u64, Option<PathBuf>, u32, Option<&'static str>)>,
     /// Laid out labels by name and folder.
     cache: HashMap<(String, Option<String>), (IDWriteTextLayout, f32)>,
     first: usize,
@@ -148,7 +148,7 @@ impl Strip {
         self.most = most;
         let same = self.width == width
             && self.names.len() == tabs.len()
-            && self.names.iter().zip(tabs).all(|(n, t)| n.0 == t.id && n.1.as_ref() == t.file() && n.2 == t.buf.untitled);
+            && self.names.iter().zip(tabs).all(|(n, t)| n.0 == t.id && n.1.as_ref() == t.file() && n.2 == t.buf.untitled && n.3 == t.buf.fixed);
         if !same {
             self.relayout(tabs, width, gfx);
         }
@@ -169,7 +169,7 @@ impl Strip {
     fn relayout(&mut self, tabs: &[Tab], width: f32, gfx: &Gfx) {
         self.width = width;
         self.version += 1;
-        self.names = tabs.iter().map(|t| (t.id, t.file().cloned(), t.buf.untitled)).collect();
+        self.names = tabs.iter().map(|t| (t.id, t.file().cloned(), t.buf.untitled, t.buf.fixed)).collect();
         #[cfg(feature = "bench")]
         {
             self.layouts_made += 1;

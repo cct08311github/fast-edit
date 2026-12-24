@@ -193,6 +193,9 @@ impl Pane<'_> {
             State::ReadOnly => left.push("大型檔案，唯讀檢視".into()),
             _ => {}
         }
+        if self.buf.fixed.is_some() {
+            left.push("唯讀".into());
+        }
         if !self.buf.message.is_empty() {
             left.push(self.buf.message.clone());
         } else if let Some(k) = kept {

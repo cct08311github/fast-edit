@@ -334,20 +334,24 @@ fn typing(r: &mut Report) -> Result<(), String> {
         a.hwnd.0 as isize
     });
     wait("跳到中間", LIMIT, |a| a.pending() == 0 && a.stats.complete)?;
-    call(|a| a.stats.latencies.clear());
+    call(|a| {
+        a.stats.latencies.clear();
+        a.stats.stall = 0.0;
+    });
     for i in 0..1000u32 {
         let c = if i % 50 == 49 { 13 } else { ['a', '中', ' ', 'z'][i as usize % 4] as usize };
         let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_CHAR, WPARAM(c), LPARAM(0)) };
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(200));
-    let (mut v, typed) = call(|a| (std::mem::take(&mut a.stats.latencies), a.doc.dirty()));
+    let (mut v, typed, stall) = call(|a| (std::mem::take(&mut a.stats.latencies), a.doc.dirty(), a.stats.stall));
     v.sort_by(f32::total_cmp);
     if !typed || v.len() < 100 {
         return Err("輸入測試沒有完成".into());
     }
     r.check(&format!("檔案中段輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", v.len()), v[v.len() * 99 / 100] as f64, "毫秒", 16.0);
     r.line(&format!("參考  反應時間中位數 {:.1}，最長 {:.1} 毫秒", v[v.len() / 2], v[v.len() - 1]));
+    r.check("輸入期間畫面最長停頓", stall as f64, "毫秒", 50.0);
     Ok(())
 }
 

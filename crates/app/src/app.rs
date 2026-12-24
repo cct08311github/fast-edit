@@ -15,6 +15,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_TEXT_RANGE};
 
 const UI: Access = Access::Cached;
+const PAGE: u64 = fastedit_core::source::PAGE as u64;
 pub const STATUS_H: f32 = 26.0;
 pub const FIND_H: f32 = 38.0;
 const PAD: f32 = 8.0;
@@ -1102,6 +1103,13 @@ impl App {
             }
             if let Some(t) = self.stats.key_at.take() {
                 self.stats.latencies.push((now - t).as_secs_f32() * 1e3);
+            }
+            // Fetch the neighbouring pages now, so scrolling or typing into them
+            // does not wait for a busy disk.
+            for p in [self.top.checked_sub(PAGE), Some(bottom + PAGE), Some(bottom + 2 * PAGE)].into_iter().flatten() {
+                if p < len {
+                    let _ = self.snap().read(p, p + 1, UI);
+                }
             }
         }
         let px = |v: f32| (v * dpi / 96.0) as i32;

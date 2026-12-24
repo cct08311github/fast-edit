@@ -4,6 +4,8 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
+#[cfg(windows)]
+pub mod d2d;
 pub mod icons;
 pub mod input;
 pub mod paint;

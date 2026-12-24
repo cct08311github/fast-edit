@@ -6,7 +6,7 @@ ALLOWED = {
     "advapi32.dll", "ntdll.dll", "d2d1.dll", "dwrite.dll", "version.dll", "psapi.dll", "bcryptprimitives.dll",
     "combase.dll", "oleaut32.dll",
 }
-# Not needed to show the first screen, so never loaded with the program.
+# Must not be in the static import table: delay-loaded, or loaded by name.
 DEFERRED = {
     "shell32.dll", "comdlg32.dll", "ole32.dll", "oleaut32.dll", "combase.dll", "advapi32.dll", "psapi.dll", "version.dll",
 }
@@ -51,10 +51,10 @@ for w in (b"--bench", b"icacls"):
 # Import descriptors, and delay load descriptors: size of one entry, offset of the name.
 static = set(imports(1, 20, 12))
 delayed = set(imports(13, 32, 4))
-print("loaded with the program:", ", ".join(sorted(static)))
-print("loaded at first use:", ", ".join(sorted(delayed)))
+print("static import table:", ", ".join(sorted(static)))
+print("delay import table:", ", ".join(sorted(delayed)))
 found = sorted(static | delayed)
-bad += [n + " is loaded with the program" for n in sorted(static & DEFERRED)]
+bad += [n + " is in the static import table" for n in sorted(static & DEFERRED)]
 bad += [n for n in found if n not in ALLOWED and not n.startswith("api-ms-win-")]
 bad += [n for n in found if n.startswith("api-ms-win-") and not n.startswith(("api-ms-win-core-", "api-ms-win-crt-"))]
 for w in ("ws2_32.dll", "winhttp.dll", "wininet.dll", "urlmon.dll"):

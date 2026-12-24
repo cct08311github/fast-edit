@@ -40,8 +40,10 @@ foreach ($n in $names) {
 Opens (Resolve-Path planted/fastedit.exe).Path 'planted'
 
 # Some libraries are only loaded when first needed, the file dialog's among them. The
-# planted files are not libraries: had one been chosen, loading it would have failed,
-# so a dialog that appears is itself a sign that none was.
+# planted files are not libraries, and some components carry on when a library fails to
+# load, so a dialog that appears proves little. What the program holds with the dialog
+# open is therefore compared with a run from a folder that has nothing planted: a listed
+# library that is loaded there but not beside the planted files was tried there and refused.
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -78,22 +80,59 @@ function Appears($p, $class, $owner) {
     }
     throw "planted dialog: no $class window (program exited: $($p.HasExited))"
 }
+# The modules of a process, once two looks in a row agree. Loading goes on for a while
+# after the dialog shows; after the limit, the last look has to do.
+function Settled($p) {
+    $end = (Get-Date).AddSeconds(30)
+    $last = @()
+    while ($true) {
+        $p.Refresh()
+        $now = @($p.Modules | ForEach-Object FileName | Sort-Object)
+        if ($now.Count -gt 0 -and ($now -join '|') -eq ($last -join '|')) { return $now }
+        if ((Get-Date) -ge $end) { return $now }
+        $last = $now
+        Start-Sleep 1
+    }
+}
+# One run of the program in $folder, up to the open file dialog: the modules it then holds,
+# without the program itself. Only those are returned, so other output goes to the host.
+function Dialog($folder, $picture) {
+    $p = Start-Process "$folder\fastedit.exe" -PassThru
+    try {
+        $main = Appears $p 'FastEditMain' ([IntPtr]::Zero)
+        # WM_COMMAND with OPEN = 2, from crates/app/src/commands.rs. Posted, not sent: the
+        # dialog does not return until it is closed.
+        [Win]::PostMessage($main, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
+        $dialog = Appears $p '#32770' $main
+        Start-Sleep 3
+        if ($picture) { Shot $picture | Out-Host }
+        $modules = @(Settled $p)
+        $own = $p.MainModule.FileName
+        # WM_CLOSE, to the dialog and then to the program.
+        [Win]::PostMessage($dialog, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        Start-Sleep 1
+        [Win]::PostMessage($main, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        if (-not $p.WaitForExit(10000)) { throw 'planted dialog: the program did not close' }
+        $modules | Where-Object { $_ -ne $own }
+    } finally {
+        if (-not $p.HasExited) { $p.Kill() }
+    }
+}
 $planted = (Resolve-Path planted).Path
-$p = Start-Process "$planted\fastedit.exe" -PassThru
-try {
-    $main = Appears $p 'FastEditMain' ([IntPtr]::Zero)
-    # WM_COMMAND with OPEN = 2, from crates/app/src/commands.rs. Posted, not sent: the
-    # dialog does not return until it is closed.
-    [Win]::PostMessage($main, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
-    $dialog = Appears $p '#32770' $main
-    Start-Sleep 3
-    Shot 'planted-dialog'
-    $p.Refresh()
-    $own = $p.MainModule.FileName
-    $modules = @($p.Modules | ForEach-Object FileName)
-    $system = "$env:SystemRoot\System32\", "$env:SystemRoot\WinSxS\"
+New-Item -ItemType Directory clean | Out-Null
+Copy-Item $exe clean/fastedit.exe
+$clean = (Resolve-Path clean).Path
+$system = "$env:SystemRoot\System32\", "$env:SystemRoot\WinSxS\"
+# Two runs of each, taken in turn, since what else a dialog brings in can differ from run
+# to run: a library counts as expected only if both clean runs had it, and as missing only
+# if neither planted run did. The other checks apply to every planted run.
+$expected = $null
+$seen = @()
+foreach ($run in 1, 2) {
+    $names1 = @(Dialog $clean | ForEach-Object { Split-Path $_ -Leaf })
+    if ($run -eq 1) { $expected = $names1 } else { $expected = @($expected | Where-Object { $_ -in $names1 }) }
+    $modules = @(Dialog $planted $(if ($run -eq 1) { 'planted-dialog' }))
     foreach ($m in $modules) {
-        if ($m -eq $own) { continue }
         if ($m.StartsWith("$planted\", 'OrdinalIgnoreCase')) { throw "planted dialog: loaded $m" }
         if ((Split-Path $m -Leaf) -replace '\.dll$' -in $names -and
             -not ($system | Where-Object { $m.StartsWith($_, 'OrdinalIgnoreCase') })) { throw "planted dialog: loaded $m" }
@@ -101,15 +140,11 @@ try {
     foreach ($n in 'comdlg32.dll', 'shell32.dll') {
         if (-not ($modules | Where-Object { (Split-Path $_ -Leaf) -eq $n })) { throw "planted dialog: $n was not loaded" }
     }
-    "planted dialog : opened, $($modules.Count) modules, none from the planted folder"
-    # WM_CLOSE, to the dialog and then to the program.
-    [Win]::PostMessage($dialog, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-    Start-Sleep 1
-    [Win]::PostMessage($main, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-    if (-not $p.WaitForExit(10000)) { throw 'planted dialog: the program did not close' }
-} finally {
-    if (-not $p.HasExited) { $p.Kill() }
+    $seen += @($modules | ForEach-Object { Split-Path $_ -Leaf })
+    "planted dialog : run $run opened, $($modules.Count) modules, none from the planted folder"
 }
+$missing = @($expected | Where-Object { ($_ -replace '\.dll$') -in $names -and $_ -notin $seen } | Sort-Object -Unique)
+if ($missing) { throw "planted dialog: loaded from a clean folder but not beside the planted files: $($missing -join ', ')" }
 $p = Start-Process $bench "--bench `"$dir`" 1" -PassThru
 $done = $p.WaitForExit(900000)
 Shot 'after-bench'

@@ -24,7 +24,7 @@ pub enum At {
     Frame,
 }
 pub const NAMES: [&str; 11] = [
-    "進入 main", "前置工作（清理暫存）", "建立主視窗", "尋找欄與空白文件", "Direct2D 工廠", "DirectWrite 工廠",
+    "進入 main", "前置工作（元件路徑與錯誤處理）", "建立主視窗", "尋找欄與空白文件", "Direct2D 工廠", "DirectWrite 工廠",
     "文字格式", "第一次字寬量測", "ShowWindow", "建立繪圖目標", "第一個完整畫面",
 ];
 /// Name of the line in a result file that says what drew the window.

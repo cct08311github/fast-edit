@@ -167,6 +167,9 @@ pub struct App {
     pub comp: Option<(Vec<u16>, usize)>,
     pub external: Option<&'static str>,
     pub message: String,
+    /// Where content that could not be saved was kept. Shown whenever there is no
+    /// message, so that opening a file cannot clear it away unread.
+    pub kept: Option<String>,
     pub find_open: Option<bool>,
     pub match_case: bool,
     find_cancel: Arc<AtomicBool>,
@@ -226,6 +229,7 @@ impl App {
             comp: None,
             external: None,
             message: String::new(),
+            kept: None,
             find_open: None,
             match_case: false,
             find_cancel: Default::default(),
@@ -1145,6 +1149,10 @@ impl App {
             if crate::boot::frame(self.path.is_some(), self.queue.len()) {
                 self.quit = true;
             }
+            // Not while the first file is still being opened.
+            if self.opening == 0 || self.path.is_some() {
+                crate::window::tidy_once();
+            }
             if self.stats.want.is_some_and(|f| f(self)) {
                 self.stats.want = None;
                 self.stats.shown = Some(now);
@@ -1178,6 +1186,8 @@ impl App {
         }
         if !self.message.is_empty() {
             left.push(self.message.clone());
+        } else if let Some(k) = &self.kept {
+            left.push(k.clone());
         }
         let line = self.snap().line_of(self.caret, UI);
         let col = line.and_then(|n| self.snap().line_start(n, UI)).map(|s| self.caret.saturating_sub(s) / self.enc().unit() as u64);

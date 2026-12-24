@@ -5,7 +5,7 @@ use fastedit_core::{EditKind, Enc};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
@@ -820,6 +820,20 @@ fn watcher() {
     }
 }
 
+/// Clears away old private copies, once and off the UI thread: after the first complete
+/// frame, or some seconds after the window if that one does not come.
+pub fn tidy_once() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        if let Some(kept) = crate::files::tidy() {
+            post(move |a| a.kept = Some(format!("先前沒有存成的內容保留在 {}", kept.display())));
+        }
+    });
+}
+
 pub fn run() {
     std::panic::set_hook(Box::new(|i| {
         // Only where in the program it happened: never any content.
@@ -830,9 +844,6 @@ pub fn run() {
         let t = wide(format!("程式發生錯誤，必須關閉，沒有存檔的內容無法保留。磁碟上的檔案不受影響。\n\n錯誤位置：{at}"));
         unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
     }));
-    if let Some(kept) = crate::files::tidy() {
-        post(move |a| a.message = format!("先前沒有存成的內容保留在 {}", kept.display()));
-    }
     #[cfg(feature = "bench")]
     crate::boot::mark(crate::boot::At::Ready);
     if let Err(e) = start() {
@@ -892,6 +903,10 @@ fn start() -> windows::core::Result<()> {
             with(|a| a.open(PathBuf::from(p), false));
         }
         std::thread::spawn(watcher);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            tidy_once();
+        });
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {

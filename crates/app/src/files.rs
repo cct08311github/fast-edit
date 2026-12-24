@@ -662,6 +662,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Tidying runs while the program is in use, so it must pass by every copy in use.
+    #[test]
+    fn tidying_never_removes_a_copy_in_use() {
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = data_dir().unwrap().join("copies");
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = private("copies", ".tmp");
+        let stale = dir.join(format!("{}-stale.tmp", unique()));
+        std::fs::write(&stale, "left by a crash").unwrap();
+        let body = b"still in use\n".repeat(10_000);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    tidy();
+                }
+            });
+            // Also stops the other thread when an assertion fails.
+            let _stop = Stop(&done);
+            let mut held = vec![];
+            for n in 1..=30 {
+                held.push(copy_of(&body, false).unwrap());
+                let mut now = private("copies", ".tmp");
+                now.retain(|p| *p != stale && !before.contains(p));
+                assert_eq!(now.len(), n);
+                // Read back from disk, not from what may still be in memory.
+                for p in now {
+                    let mut got = vec![];
+                    open_shared(&p).unwrap().read_to_end(&mut got).unwrap();
+                    assert!(got == body, "{}", p.display());
+                }
+            }
+        });
+        tidy();
+        assert!(!stale.exists());
+    }
+
     #[test]
     fn private_folders_are_closed_to_others() {
         let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());

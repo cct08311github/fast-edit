@@ -65,8 +65,12 @@ impl Button {
         ((w / SPACE).ceil() * SPACE).max(18.0 * SPACE)
     }
 
-    /// Returns true when the button is activated: clicked, or Enter or Space.
+    /// Returns true when the button is activated: clicked, or Enter or Space while it
+    /// has the focus.
     pub fn event(&mut self, event: &Event) -> bool {
+        if !event.is_finite() {
+            return false;
+        }
         if self.disabled {
             self.press = Press { held: None, ..self.press };
         }
@@ -78,7 +82,7 @@ impl Button {
             self.focus = Focus::Pointer;
         }
         let clicked = self.press.pointer(event, hit).is_some();
-        let keyed = matches!(event, Event::Key(Key::Enter | Key::Space));
+        let keyed = matches!(event, Event::Key(Key::Enter | Key::Space)) && self.focus != Focus::None;
         if keyed && self.focus == Focus::Pointer {
             self.focus = Focus::Keyboard;
         }
@@ -132,5 +136,42 @@ impl Button {
         if self.focus == Focus::Keyboard && !self.disabled {
             p.focus_ring(r, RADIUS);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn button() -> Button {
+        let mut b = Button::new("儲存", ButtonKind::Primary);
+        b.rect = Rect::new(0.0, 0.0, 80.0, HEIGHT);
+        b
+    }
+
+    #[test]
+    fn keys_work_only_with_the_focus() {
+        let mut b = button();
+        for key in [Key::Enter, Key::Space] {
+            assert!(!b.event(&Event::Key(key)));
+        }
+        b.focus = Focus::Keyboard;
+        assert!(b.event(&Event::Key(Key::Enter)) && b.event(&Event::Key(Key::Space)));
+        assert!(!b.event(&Event::Key(Key::Tab)));
+        b.disabled = true;
+        assert!(!b.event(&Event::Key(Key::Enter)));
+    }
+
+    #[test]
+    fn a_click_needs_both_ends_inside_and_numbers() {
+        let mut b = button();
+        assert!(!b.event(&Event::Down(5.0, 5.0)));
+        assert!(!b.event(&Event::Up(500.0, 5.0)));
+        b.event(&Event::Down(5.0, 5.0));
+        assert!(!b.event(&Event::Up(f32::NAN, 5.0)));
+        assert!(b.event(&Event::Up(5.0, 5.0)));
+        b.event(&Event::Down(5.0, 5.0));
+        b.event(&Event::CaptureLost);
+        assert!(!b.event(&Event::Up(5.0, 5.0)));
     }
 }

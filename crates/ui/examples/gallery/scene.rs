@@ -138,7 +138,8 @@ fn scrollbars(p: &mut Painter, y: &mut f32) {
                 Axis::Horizontal => Rect::new(x + 32.0, *y + 66.0, 200.0, Scrollbar::WIDTH),
             };
             let mut bar = Scrollbar::new(axis);
-            (bar.rect, bar.content, bar.view) = (rect, 1000.0, 300.0);
+            bar.rect = rect;
+            bar.set_range(1000.0, 300.0);
             bar.scroll_to(200.0);
             let t = bar.thumb().unwrap_or_default();
             let (mx, my) = (t.x + t.w / 2.0, t.y + t.h / 2.0);

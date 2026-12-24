@@ -34,6 +34,9 @@ impl Rect {
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
+    pub(crate) fn is_finite(&self) -> bool {
+        [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite())
+    }
     /// Shrunk by `d` on every side, or grown if `d` is negative.
     pub fn inset(&self, d: f32) -> Rect {
         Rect::new(self.x + d, self.y + d, self.w - 2.0 * d, self.h - 2.0 * d)
@@ -191,7 +194,8 @@ pub struct Painter<'a> {
 impl<'a> Painter<'a> {
     /// `scale` is device pixels per DIP: the window's DPI divided by 96.
     pub fn new(theme: Theme, scale: f32, measure: &'a dyn Measure) -> Painter<'a> {
-        Painter { theme, scale: if scale > 0.0 { scale } else { 1.0 }, measure, shapes: vec![] }
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        Painter { theme, scale, measure, shapes: vec![] }
     }
 
     /// The shapes collected, in drawing order.

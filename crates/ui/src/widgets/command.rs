@@ -1,6 +1,6 @@
 use super::{Field, FieldAction, Items, List, ListAction};
 use crate::icons::Icon;
-use crate::input::{Event, Key};
+use crate::input::{Event, Key, WheelStep};
 use crate::paint::{Painter, Rect};
 use crate::theme::{HEIGHT, RADIUS, SPACE};
 
@@ -79,6 +79,16 @@ impl CommandList {
         self.input.as_ref().map(Field::edit_rect)
     }
 
+    /// Changes what it says without results.
+    pub fn set_empty(&mut self, words: &str) {
+        self.list.set_empty(words, None);
+    }
+
+    /// What a notch of the wheel moves.
+    pub fn set_wheel(&mut self, step: WheelStep) {
+        self.list.wheel = step;
+    }
+
     /// See [`List::reset`].
     pub fn reset(&mut self) {
         self.list.reset();
@@ -95,7 +105,13 @@ impl CommandList {
     }
 
     /// Follows the mouse, the wheel and the keys.
+    ///
+    /// A double click is swallowed: the first click has picked. The caller that closed
+    /// the panel on that click has to swallow the rest of the same clicks itself.
     pub fn event(&mut self, event: &Event, items: &dyn Items) -> Option<CommandAction> {
+        if !event.is_finite() {
+            return None;
+        }
         if let Some(input) = &mut self.input {
             if input.event(event) == Some(FieldAction::Button) {
                 return Some(CommandAction::InputButton);
@@ -104,8 +120,12 @@ impl CommandList {
         let action = match *event {
             Event::Key(Key::Escape) => return Some(CommandAction::Dismissed),
             Event::Key(Key::Tab) => self.list.event(&Event::Key(Key::Enter), items),
-            // The first click has picked already.
-            Event::DoubleClick(x, y) => self.list.event(&Event::Down(x, y), items),
+            // Nothing stays held, so the release after it picks nothing again. On the
+            // scrollbar it is one more press.
+            Event::DoubleClick(x, y) if !self.list.on_bar(x, y) => {
+                self.list.cancel_press();
+                return None;
+            }
             _ => self.list.event(event, items),
         };
         match action? {
@@ -117,7 +137,7 @@ impl CommandList {
     }
 
     /// Draws the panel, the input box and the rows on screen.
-    pub fn paint(&self, p: &mut Painter, items: &dyn Items) {
+    pub fn paint(&mut self, p: &mut Painter, items: &dyn Items) {
         let t = p.theme;
         p.fill(self.rect, RADIUS, t.surface);
         p.clip(self.rect, |p| {
@@ -150,7 +170,9 @@ mod tests {
         let (x, y) = (20.0, PAD + 2.5 * HEIGHT);
         assert_eq!(l.event(&Event::Down(x, y), &items), None);
         assert_eq!(l.event(&Event::Up(x, y), &items), Some(CommandAction::Picked(2)));
+        // A double click: down, up, double click, up.
         assert_eq!(l.event(&Event::DoubleClick(x, y), &items), None);
+        assert_eq!(l.event(&Event::Up(x, y), &items), None);
         assert_eq!(l.selected(), Some(2));
     }
 

@@ -1,12 +1,10 @@
 use super::{outline_if_alike, Button, ButtonKind, Focus, Press, Scrollbar, Visual};
 use crate::icons::{self, Icon};
-use crate::input::{Event, Key};
+use crate::input::{Event, Key, WheelStep};
 use crate::paint::{Font, Painter, Rect, Text};
 use crate::theme::{HEIGHT, RADIUS, SPACE};
 use std::ops::Range;
 
-/// Rows per wheel notch.
-const WHEEL: f64 = 3.0;
 /// Height of a row with a second line.
 const TALL: f32 = 44.0;
 /// Width of the button of an empty list.
@@ -58,12 +56,15 @@ pub enum ListAction {
 
 /// A list of any length with one item selected. Only rows on screen cost anything.
 ///
-/// The selection belongs to an item, not to a place: call [`List::update`] whenever
-/// the data change.
+/// The selection belongs to an item, not to a place. Call [`List::update`] when the data
+/// change. A count or a selected item that no longer matches is noticed by itself at the
+/// next event or painting, so no order of calls reaches past the data.
 #[derive(Clone, Debug)]
 pub struct List {
     /// Keyboard focus, set by the caller. A floating list is left without.
     pub focus: Focus,
+    /// What a notch of the wheel moves.
+    pub wheel: WheelStep,
     /// Words of guidance while there is nothing to show.
     empty: String,
     /// Offered under those words.
@@ -75,6 +76,8 @@ pub struct List {
     selected: Option<(usize, u64)>,
     /// By id.
     press: Press<u64>,
+    /// Where the mouse was last seen over the window.
+    pointer: Option<(f32, f32)>,
     bar: Scrollbar,
 }
 
@@ -83,6 +86,7 @@ impl List {
     pub fn new(empty: &str) -> List {
         List {
             focus: Focus::None,
+            wheel: WheelStep::default(),
             empty: empty.into(),
             action: None,
             row_height: HEIGHT,
@@ -90,6 +94,7 @@ impl List {
             count: 0,
             selected: None,
             press: Press::default(),
+            pointer: None,
             bar: Scrollbar::default(),
         }
     }
@@ -102,7 +107,16 @@ impl List {
     /// Puts a button under the words of the empty list.
     pub fn with_action(mut self, label: &str) -> List {
         self.action = Some(Button::new(label, ButtonKind::Normal));
+        self.layout();
         self
+    }
+
+    /// Changes the words of the empty list and its button, as for an empty folder, no
+    /// results, or still loading.
+    pub fn set_empty(&mut self, words: &str, action: Option<&str>) {
+        self.empty = words.into();
+        self.action = action.map(|a| Button::new(a, ButtonKind::Normal));
+        self.layout();
     }
 
     /// Height of one row.
@@ -110,11 +124,16 @@ impl List {
         self.row_height
     }
 
-    /// Places the list.
+    /// Places the list. A selected row that showed still shows afterwards; scrolled
+    /// away from, it stays away.
     pub fn set_rect(&mut self, rect: Rect) {
+        if !rect.is_finite() {
+            return;
+        }
+        let shown = self.selected.filter(|s| self.in_view(s.0));
         self.rect = rect;
         self.layout();
-        if let Some((i, _)) = self.selected {
+        if let Some((i, _)) = shown {
             self.reveal(i);
         }
     }
@@ -128,9 +147,7 @@ impl List {
         let r = self.rect;
         let w = Scrollbar::WIDTH.min(r.w);
         self.bar.rect = Rect::new(r.right() - w, r.y, w, r.h);
-        self.bar.content = self.count as f64 * f64::from(self.row_height);
-        self.bar.view = f64::from(r.h);
-        self.bar.scroll_to(self.bar.offset);
+        self.bar.set_range(self.count as f64 * f64::from(self.row_height), f64::from(r.h));
         if let Some(b) = &mut self.action {
             let width = ACTION.min(r.w);
             let y = r.y + 2.0 * SPACE + HEIGHT;
@@ -138,11 +155,32 @@ impl List {
         }
     }
 
-    fn reveal(&mut self, index: usize) {
+    /// The offset nearest to the present one that shows a row. In a list lower than a
+    /// row, its top wins.
+    fn revealing(&self, index: usize) -> f64 {
         let h = f64::from(self.row_height);
         let top = index as f64 * h;
-        // In a list lower than a row, its top wins.
-        self.bar.scroll_to(self.bar.offset.max(top + h - self.bar.view).min(top));
+        self.bar.offset().max(top + h - self.bar.view()).min(top)
+    }
+
+    /// Whether a row shows whole. Before the list has a size, every row counts as shown.
+    fn in_view(&self, index: usize) -> bool {
+        self.bar.view() <= 0.0 || self.revealing(index) == self.bar.offset()
+    }
+
+    fn reveal(&mut self, index: usize) {
+        self.bar.scroll_to(self.revealing(index));
+    }
+
+    /// The scroll position, in DIPs from the top of the first row.
+    pub fn offset(&self) -> f64 {
+        self.bar.offset()
+    }
+
+    /// Scrolls, as to restore a position; kept within the data of the last update.
+    pub fn scroll_to(&mut self, offset: f64) {
+        self.bar.scroll_to(offset);
+        self.press.hover = None;
     }
 
     /// Forgets selection and scrolling: for a list opened again or given other data.
@@ -153,30 +191,48 @@ impl List {
     }
 
     /// Takes changed data. The selected item stays selected wherever it now is; if it
-    /// has gone, the first that can be chosen is.
+    /// has gone, the one nearest its place is. The view moves only if the selected row
+    /// was showing, so what the person scrolled to stays.
     pub fn update(&mut self, items: &dyn Items) {
+        let was = self.selected;
+        // With nothing selected yet, choose by what is at the top now.
+        let shown = was.is_none_or(|s| self.in_view(s.0));
+        let top = (self.bar.offset() / f64::from(self.row_height)) as usize;
         self.count = items.count();
         self.layout();
-        match self.selected.and_then(|(_, id)| items.position(id)).filter(|&i| items.enabled(i)) {
-            Some(i) => self.select(i, items),
-            None => {
-                self.selected = None;
-                self.bar.scroll_to(0.0);
-                if let Some(i) = self.scan(items, 0, false) {
-                    self.select(i, items);
-                }
-            }
+        let kept = was
+            .and_then(|(_, id)| items.position(id))
+            .filter(|&i| i < self.count && items.enabled(i));
+        let found = kept.or_else(|| self.nearest(items, was.map_or(top, |s| s.0)));
+        self.selected = found.map(|i| (i, items.id(i)));
+        if let Some(i) = found.filter(|_| shown) {
+            self.reveal(i);
         }
+        self.rehover(items);
     }
 
-    /// The index of the selected item.
+    /// Updates if the data no longer match what is held. True if that left another item
+    /// selected than before.
+    fn follow(&mut self, items: &dyn Items) -> bool {
+        let count = items.count();
+        let gone = |(i, id): (usize, u64)| i >= count || items.id(i) != id || !items.enabled(i);
+        if count == self.count && !self.selected.is_some_and(gone) {
+            return false;
+        }
+        let was = self.selected.map(|s| s.1);
+        self.update(items);
+        was != self.selected.map(|s| s.1)
+    }
+
+    /// The index of the selected item, as of the last update, event or painting.
     pub fn selected(&self) -> Option<usize> {
         self.selected.map(|s| s.0)
     }
 
     /// Selects an item and scrolls it into sight; one that is not there is ignored.
     pub fn select(&mut self, index: usize, items: &dyn Items) {
-        if index < self.count && index < items.count() && items.enabled(index) {
+        self.follow(items);
+        if index < self.count && items.enabled(index) {
             self.selected = Some((index, items.id(index)));
             self.reveal(index);
         }
@@ -191,45 +247,97 @@ impl List {
         }
     }
 
+    /// The enabled item closest to a place; the one after wins a tie.
+    fn nearest(&self, items: &dyn Items, at: usize) -> Option<usize> {
+        let at = at.min(self.count.checked_sub(1)?);
+        let after = self.scan(items, at, false);
+        let before = at.checked_sub(1).and_then(|i| self.scan(items, i, true));
+        match (before, after) {
+            (Some(b), Some(a)) => Some(if at - b < a - at { b } else { a }),
+            (b, a) => a.or(b),
+        }
+    }
+
     /// The rows that show, wholly or in part.
     fn visible(&self) -> Range<usize> {
-        if self.bar.view <= 0.0 {
+        if self.bar.view() <= 0.0 {
             return 0..0;
         }
         let h = f64::from(self.row_height);
-        let first = (self.bar.offset / h) as usize;
-        let end = ((self.bar.offset + self.bar.view) / h).ceil() as usize;
+        let first = (self.bar.offset() / h) as usize;
+        let end = ((self.bar.offset() + self.bar.view()) / h).ceil() as usize;
         first.min(self.count)..end.min(self.count)
     }
 
-    fn row_rect(&self, index: usize) -> Rect {
-        let y = (index as f64 * f64::from(self.row_height) - self.bar.offset) as f32;
+    /// Where a row is, also one scrolled out of sight; `None` for a row that is not
+    /// there.
+    pub fn row_rect(&self, index: usize) -> Option<Rect> {
+        (index < self.count).then(|| self.place_of(index))
+    }
+
+    fn place_of(&self, index: usize) -> Rect {
+        let y = (index as f64 * f64::from(self.row_height) - self.bar.offset()) as f32;
         let w = self.rect.w - if self.bar.needed() { Scrollbar::WIDTH } else { 0.0 };
         Rect::new(self.rect.x, self.rect.y + y, w, self.row_height)
     }
 
-    fn row_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.rect.contains(x, y) || (self.bar.needed() && x >= self.bar.rect.x) {
+    /// The row at a point, enabled or not, as for a context menu.
+    pub fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.rect.contains(x, y) || self.on_bar(x, y) {
             return None;
         }
-        let row = ((f64::from(y - self.rect.y) + self.bar.offset) / f64::from(self.row_height)) as usize;
+        let row = ((f64::from(y - self.rect.y) + self.bar.offset()) / f64::from(self.row_height)) as usize;
         (row < self.count).then_some(row)
+    }
+
+    pub(crate) fn on_bar(&self, x: f32, y: f32) -> bool {
+        self.bar.needed() && self.bar.rect.contains(x, y)
+    }
+
+    /// Lets go of whatever is held.
+    pub(crate) fn cancel_press(&mut self) {
+        self.press.held = None;
     }
 
     /// The enabled item at a point.
     fn item_at(&self, x: f32, y: f32, items: &dyn Items) -> Option<usize> {
-        self.row_at(x, y).filter(|&i| i < items.count() && items.enabled(i))
+        self.row_at(x, y).filter(|&i| items.enabled(i))
+    }
+
+    /// What is under the pointer after the rows have moved under it.
+    fn rehover(&mut self, items: &dyn Items) {
+        let at = self.pointer.and_then(|(x, y)| self.item_at(x, y, items));
+        self.press.hover = at.map(|i| items.id(i));
+    }
+
+    /// Rows that fit, never none.
+    fn page(&self) -> usize {
+        ((self.bar.view() / f64::from(self.row_height)) as usize).max(1)
+    }
+
+    /// Keys while nothing can be selected: they scroll.
+    fn scroll_key(&mut self, key: Key) {
+        let (h, page) = (f64::from(self.row_height), self.page() as f64);
+        let to = match key {
+            Key::Up => self.bar.offset() - h,
+            Key::Down => self.bar.offset() + h,
+            Key::PageUp => self.bar.offset() - page * h,
+            Key::PageDown => self.bar.offset() + page * h,
+            Key::Home => 0.0,
+            Key::End => self.bar.max(),
+            _ => return,
+        };
+        self.bar.scroll_to(to);
     }
 
     fn key(&mut self, key: Key, items: &dyn Items) -> Option<ListAction> {
-        let (at, id) = self.selected?;
-        let page = ((self.bar.view / f64::from(self.row_height)) as usize).max(1);
+        let Some((at, _)) = self.selected else {
+            self.scroll_key(key);
+            return None;
+        };
+        let page = self.page();
         let to = match key {
-            // Never an item other than the one that is shown as selected.
-            Key::Enter => {
-                let same = at < items.count() && items.id(at) == id && items.enabled(at);
-                return same.then_some(ListAction::Activated(at));
-            }
+            Key::Enter => return Some(ListAction::Activated(at)),
             Key::Up => at.checked_sub(1).and_then(|i| self.scan(items, i, true)),
             Key::Down => self.scan(items, at + 1, false),
             Key::Home => self.scan(items, 0, false),
@@ -242,7 +350,7 @@ impl List {
                 let i = at.saturating_add(page).min(self.count.saturating_sub(1));
                 self.scan(items, i, false).or_else(|| self.scan(items, i, true))
             }
-            Key::Tab | Key::Space | Key::Escape => return None,
+            _ => return None,
         };
         // At an end, stay, but bring the selection back into sight.
         let Some(to) = to.filter(|&to| to != at) else {
@@ -255,22 +363,45 @@ impl List {
 
     /// Follows the mouse, the wheel and the keys.
     pub fn event(&mut self, event: &Event, items: &dyn Items) -> Option<ListAction> {
+        if !event.is_finite() {
+            return None;
+        }
+        let replaced = self.follow(items);
+        match *event {
+            Event::Move(x, y) | Event::Down(x, y) | Event::DoubleClick(x, y) | Event::Up(x, y) => {
+                self.pointer = Some((x, y));
+            }
+            Event::Leave => self.pointer = None,
+            _ => {}
+        }
         if self.count == 0 {
             let button = self.action.as_mut()?;
-            return button.event(event).then_some(ListAction::EmptyAction);
+            button.focus = self.focus;
+            let pressed = button.event(event);
+            self.focus = button.focus;
+            return pressed.then_some(ListAction::EmptyAction);
         }
         match *event {
             Event::Key(key) => {
                 if self.focus == Focus::Pointer {
                     self.focus = Focus::Keyboard;
                 }
-                return self.key(key, items);
+                // Never open an item that has not been shown as the selected one.
+                if replaced && key == Key::Enter {
+                    return None;
+                }
+                let action = self.key(key, items);
+                self.rehover(items);
+                return action;
             }
             Event::Wheel(notches) => {
-                let by = f64::from(notches) * WHEEL * f64::from(self.row_height);
-                self.bar.scroll_to(self.bar.offset + by);
-                // What is under the pointer has changed; the next move says what it is.
-                self.press.hover = None;
+                let rows = match self.wheel {
+                    WheelStep::Rows(n) => f64::from(n),
+                    WheelStep::Page => self.page() as f64,
+                };
+                let by = f64::from(notches) * rows * f64::from(self.row_height);
+                self.bar.scroll_to(self.bar.offset() - by);
+                self.rehover(items);
                 return None;
             }
             Event::Down(x, y) | Event::DoubleClick(x, y)
@@ -294,13 +425,15 @@ impl List {
         let mut press = self.press;
         let clicked = press.pointer(event, |x, y| self.item_at(x, y, items).map(|i| items.id(i)));
         self.press = press;
-        let index = items.position(clicked?)?;
+        let id = clicked?;
+        let index = items.position(id).filter(|&i| i < self.count && items.enabled(i))?;
         self.select(index, items);
         Some(ListAction::Selected(index))
     }
 
     /// Draws the rows on screen, or the guidance of an empty list.
-    pub fn paint(&self, p: &mut Painter, items: &dyn Items) {
+    pub fn paint(&mut self, p: &mut Painter, items: &dyn Items) {
+        self.follow(items);
         let t = p.theme;
         p.fill(self.rect, 0.0, t.surface);
         p.clip(self.rect, |p| {
@@ -315,17 +448,20 @@ impl List {
                 return;
             }
             for i in self.visible() {
-                if i < items.count() {
-                    self.paint_row(p, i, items);
-                }
+                self.paint_row(p, i, items);
             }
             self.bar.paint(p);
         });
+        // Without a selected row or a button to carry it, the list itself shows focus.
+        let carried = if self.count == 0 { self.action.is_some() } else { self.selected.is_some() };
+        if self.focus == Focus::Keyboard && !carried {
+            p.frame(self.rect, RADIUS, 2.0, t.accent);
+        }
     }
 
     fn paint_row(&self, p: &mut Painter, i: usize, items: &dyn Items) {
         let t = p.theme;
-        let r = self.row_rect(i);
+        let r = self.place_of(i);
         let row = items.row(i);
         let (id, enabled) = (items.id(i), items.enabled(i));
         let selected = self.selected.is_some_and(|s| s.1 == id);

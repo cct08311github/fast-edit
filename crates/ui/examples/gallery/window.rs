@@ -438,7 +438,7 @@ impl App {
         }
     }
 
-    fn frame(&self, now: Instant) -> Vec<fast_ui::paint::Shape> {
+    fn frame(&mut self, now: Instant) -> Vec<fast_ui::paint::Shape> {
         let t = self.theme;
         let bounds = self.size();
         let mut p = Painter::new(t, self.scale, &self.renderer);
@@ -452,7 +452,7 @@ impl App {
         let view = Rect::new(520.0, 128.0, 228.0, 160.0);
         p.fill(view, 0.0, t.surface);
         p.clip(view, |p| {
-            let (x, y) = (self.bars[1].offset as f32, self.bars[0].offset as f32);
+            let (x, y) = (self.bars[1].offset() as f32, self.bars[0].offset() as f32);
             for i in 0..40 {
                 let r = Rect::new(view.x + 8.0 - x, view.y + i as f32 * 20.0 - y, 560.0, 20.0);
                 let line = format!("第 {} 列：直向與橫向捲軸示範內容，可以拖曳滑塊或點軌道。", i + 1);
@@ -468,7 +468,8 @@ impl App {
             self.palette.paint(&mut p, &self.found);
         }
         if self.mention_open {
-            self.mention.paint(&mut p, &self.mention_results());
+            let found = self.mention_results();
+            self.mention.paint(&mut p, &found);
         }
         p.finish()
     }
@@ -595,10 +596,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         0x02A3 => update(|app| app.mouse(Event::Leave)),
         WM_CAPTURECHANGED => update(|app| app.mouse(Event::CaptureLost)),
         WM_MOUSEWHEEL => update(|app| {
-            let notches = -f32::from((wparam.0 >> 16) as u16 as i16) / 120.0;
+            let notches = f32::from((wparam.0 >> 16) as u16 as i16) / 120.0;
             if !app.to_list(&Event::Wheel(notches)) {
                 let bar = &mut app.bars[0];
-                bar.scroll_to(bar.offset + f64::from(notches) * 60.0);
+                bar.scroll_to(bar.offset() - f64::from(notches) * 60.0);
             }
         }),
         WM_TIMER => update(|app| {
@@ -693,8 +694,8 @@ pub fn run(theme: Theme) -> Result<()> {
         let mut list = List::two_line("還沒有任何筆記").with_action("新增筆記");
         list.update(&notes());
         let mut bars = [Scrollbar::new(Axis::Vertical), Scrollbar::new(Axis::Horizontal)];
-        (bars[0].content, bars[0].view) = (800.0, 160.0);
-        (bars[1].content, bars[1].view) = (576.0, 228.0);
+        bars[0].set_range(800.0, 160.0);
+        bars[1].set_range(576.0, 228.0);
         let mut app = App {
             hwnd,
             renderer,

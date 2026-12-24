@@ -99,7 +99,8 @@ fn tiny_and_overlong_do_not_panic() {
         button.paint(&mut p);
 
         let mut bar = Scrollbar::new(Axis::Horizontal);
-        (bar.rect, bar.content, bar.view) = (bounds, 1e9, size.into());
+        bar.rect = bounds;
+        bar.set_range(1e9, size.into());
         bar.event(&Event::Down(0.0, 0.0));
         bar.paint(&mut p);
 

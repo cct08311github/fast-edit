@@ -69,6 +69,9 @@ impl<T: Copy + PartialEq> Press<T> {
     /// Follows a pointer event, with `hit` naming the part at a point. Returns the
     /// part that was clicked.
     pub fn pointer(&mut self, event: &Event, hit: impl Fn(f32, f32) -> Option<T>) -> Option<T> {
+        if !event.is_finite() {
+            return None;
+        }
         match *event {
             Event::Move(x, y) => self.hover = hit(x, y),
             Event::Down(x, y) | Event::DoubleClick(x, y) => {

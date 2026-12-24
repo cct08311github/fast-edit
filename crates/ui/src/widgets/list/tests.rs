@@ -1,4 +1,7 @@
 use super::*;
+use crate::fake::Fake;
+use crate::paint::{Painter, Shape};
+use crate::theme::LIGHT;
 
 /// Ids in order; odd multiples of 1000 cannot be chosen.
 pub(crate) struct Ids(pub Vec<u64>);
@@ -85,6 +88,9 @@ fn the_button_of_an_empty_list() {
     l.update(&none);
     let at = (150.0, 8.0 + HEIGHT + 10.0);
     assert_eq!(click(&mut l, &none, at), Some(ListAction::EmptyAction));
+    // Keys reach the button only while the list has the focus.
+    assert_eq!(key(&mut l, &none, Key::Enter), None);
+    l.focus = Focus::Keyboard;
     assert_eq!(key(&mut l, &none, Key::Enter), Some(ListAction::EmptyAction));
     // With items again, the button is not there to press.
     let some = ids(10);
@@ -145,8 +151,9 @@ fn the_selection_follows_its_item() {
     l.update(&grown);
     assert_eq!(l.selected(), Some(60));
     assert!(l.visible().contains(&60));
+    // Gone: the item now nearest its place.
     l.update(&Ids(vec![5, 6]));
-    assert_eq!(l.selected(), Some(0));
+    assert_eq!(l.selected(), Some(1));
     l.reset();
     l.update(&moved);
     assert_eq!(l.selected(), Some(0));
@@ -157,6 +164,7 @@ fn stale_data_choose_nothing_else() {
     let mut l = list(&ids(5));
     let changed = Ids(vec![9, 8]);
     assert_eq!(key(&mut l, &changed, Key::Enter), None);
+    let mut l = list(&ids(5));
     // Pressed on one item, released after another took its place.
     l.event(&down(row(0)), &ids(5));
     l.update(&changed);
@@ -178,9 +186,10 @@ fn moving_away_or_losing_the_capture_selects_nothing() {
 fn wheel_low_flat_and_tall_rows() {
     let items = ids(100);
     let mut l = list(&items);
-    l.event(&Event::Wheel(1.0), &items);
+    // Positive is away from the person: towards the start, as Windows has it.
+    l.event(&Event::Wheel(-1.0), &items);
     assert_eq!(l.visible(), 3..13);
-    l.event(&Event::Wheel(-99.0), &items);
+    l.event(&Event::Wheel(99.0), &items);
     assert_eq!(l.visible(), 0..10);
     l.set_rect(Rect::new(0.0, 0.0, 200.0, 5.0));
     assert_eq!(l.visible(), 0..1);
@@ -193,4 +202,153 @@ fn wheel_low_flat_and_tall_rows() {
     two.set_rect(Rect::new(0.0, 0.0, 200.0, 440.0));
     two.update(&items);
     assert_eq!((two.row_height(), two.visible()), (TALL, 0..10));
+}
+
+/// Data that shrank without a word: the old code indexed past its end.
+#[test]
+fn data_changed_without_update_are_noticed() {
+    for k in [Key::Down, Key::Up, Key::End, Key::PageDown, Key::PageUp, Key::Home, Key::Enter] {
+        let mut l = list(&ids(100));
+        l.select(90, &ids(100));
+        key(&mut l, &ids(3), k);
+        assert!(l.selected().is_some_and(|i| i < 3));
+    }
+    let mut l = list(&ids(100));
+    l.select(90, &ids(100));
+    let mut p = Painter::new(LIGHT, 1.0, &Fake);
+    l.paint(&mut p, &ids(3));
+    assert_eq!((l.selected(), l.offset()), (Some(2), 0.0));
+    l.paint(&mut p, &ids(0));
+    assert_eq!(l.selected(), None);
+}
+
+#[test]
+fn update_and_resize_leave_a_scrolled_view_alone() {
+    let items = ids(100);
+    let mut l = list(&items);
+    l.scroll_to(50.0 * f64::from(HEIGHT));
+    l.update(&items);
+    l.set_rect(Rect::new(10.0, 20.0, 300.0, 8.0 * HEIGHT));
+    assert_eq!(l.visible(), 50..58);
+    // A selected row that shows is kept showing.
+    l.select(57, &items);
+    l.set_rect(Rect::new(10.0, 20.0, 300.0, 4.0 * HEIGHT));
+    assert_eq!(l.visible(), 54..58);
+}
+
+#[test]
+fn a_vanished_item_leaves_place_and_view() {
+    let mut l = list(&ids(100));
+    l.scroll_to(40.0 * f64::from(HEIGHT));
+    l.select(45, &ids(100));
+    let without = Ids((1..=100).filter(|&i| i != 46).collect());
+    l.update(&without);
+    assert_eq!((l.selected(), l.visible()), (Some(45), 40..50));
+    // The one after cannot be chosen: the one before is nearest.
+    let mut off = Ids((1..=45).collect());
+    off.0.push(1000);
+    l.update(&off);
+    assert_eq!(l.selected(), Some(44));
+}
+
+#[test]
+fn with_nothing_to_select_keys_scroll_and_focus_shows() {
+    let items = Ids(vec![1000; 40]);
+    let mut l = list(&items);
+    l.focus = Focus::Keyboard;
+    let top = |l: &mut List, k| {
+        assert_eq!(key(l, &items, k), None);
+        l.visible().start
+    };
+    assert_eq!(top(&mut l, Key::Down), 1);
+    assert_eq!(top(&mut l, Key::PageDown), 11);
+    assert_eq!(top(&mut l, Key::End), 30);
+    assert_eq!(top(&mut l, Key::PageUp), 20);
+    assert_eq!(top(&mut l, Key::Up), 19);
+    assert_eq!(top(&mut l, Key::Home), 0);
+    let mut p = Painter::new(LIGHT, 1.0, &Fake);
+    l.paint(&mut p, &items);
+    let ringed = |s: &Shape| matches!(s, Shape::Frame { rect, .. } if *rect == l.rect());
+    assert!(p.finish().iter().any(ringed));
+}
+
+#[test]
+fn wheel_step_hover_and_nonsense() {
+    let items = ids(100);
+    let mut l = list(&items);
+    l.event(&Event::Move(row(2).0, row(2).1), &items);
+    l.wheel = WheelStep::Rows(5);
+    l.event(&Event::Wheel(-1.0), &items);
+    assert_eq!((l.visible().start, l.press.hover), (5, Some(8)));
+    l.wheel = WheelStep::Page;
+    l.event(&Event::Wheel(-1.0), &items);
+    assert_eq!(l.visible().start, 15);
+    for n in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for e in [Event::Wheel(n), Event::Move(n, 0.0), Event::Down(0.0, n)] {
+            assert_eq!(l.event(&e, &items), None);
+        }
+        l.set_rect(Rect { x: n, y: 0.0, w: 10.0, h: 10.0 });
+    }
+    assert_eq!((l.visible().start, l.press.hover, l.rect().h), (15, Some(18), 10.0 * HEIGHT));
+}
+
+#[test]
+fn rows_points_and_offset_are_open_to_the_caller() {
+    let items = ids(100);
+    let mut l = list(&items);
+    l.scroll_to(2.0 * f64::from(HEIGHT));
+    assert_eq!(l.offset(), 2.0 * f64::from(HEIGHT));
+    assert_eq!(l.row_at(row(0).0, row(0).1), Some(2));
+    assert_eq!(l.row_rect(2).map(|r| (r.y, r.h)), Some((20.0, HEIGHT)));
+    assert_eq!((l.row_rect(100), l.row_at(0.0, 0.0)), (None, None));
+    l.set_empty("讀取中", None);
+    l.set_empty("沒有結果", Some("清除搜尋"));
+}
+
+/// Any event, any change of the data with or without saying so, any size, any order.
+/// Indexing past the end of `Ids` panics.
+#[test]
+fn random_use_never_reaches_past_the_data() {
+    for seed in 1..=60u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut items = ids(20);
+        let mut l = if seed % 2 == 0 { List::new("") } else { List::two_line("").with_action("新增") };
+        let coords = [-5.0, 0.0, 15.0, 40.0, 100.0, 299.0, 5000.0, f32::NAN, f32::INFINITY];
+        let keys = [Key::Up, Key::Down, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Enter, Key::Tab];
+        let mut p = Painter::new(LIGHT, 1.0, &Fake);
+        for _ in 0..600 {
+            let (x, y) = (coords[next(9) as usize], coords[next(9) as usize]);
+            match next(16) {
+                0 => {
+                    let n = [0, 1, 2, 9, 30, 200][next(6) as usize];
+                    let base = next(50);
+                    items = Ids((base..base + n).map(|i| if next(4) == 0 { 1000 } else { i }).collect());
+                }
+                1 => l.update(&items),
+                2 => l.set_rect(Rect::new(0.0, 0.0, x, y)),
+                3 => drop(l.event(&Event::Move(x, y), &items)),
+                4 => drop(l.event(&Event::Down(x, y), &items)),
+                5 => drop(l.event(&Event::DoubleClick(x, y), &items)),
+                6 => drop(l.event(&Event::Up(x, y), &items)),
+                7 => drop(l.event(&Event::Wheel(x - 40.0), &items)),
+                8 | 9 => drop(l.event(&Event::Key(keys[next(8) as usize]), &items)),
+                10 => drop(l.event(&Event::CaptureLost, &items)),
+                11 => drop(l.event(&Event::Leave, &items)),
+                12 => l.select(next(300) as usize, &items),
+                13 => l.scroll_to(f64::from(x) * 7.0),
+                14 => l.reset(),
+                _ => {
+                    l.paint(&mut p, &items);
+                    assert!(l.selected().is_none_or(|i| i < items.count()));
+                    assert!(l.offset() >= 0.0 && l.offset().is_finite());
+                }
+            }
+        }
+    }
 }

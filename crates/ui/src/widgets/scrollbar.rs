@@ -20,12 +20,9 @@ pub struct Scrollbar {
     pub axis: Axis,
     /// The track, set by the caller.
     pub rect: Rect,
-    /// Size of everything there is, along the axis.
-    pub content: f64,
-    /// Size of what shows.
-    pub view: f64,
-    /// How far it is scrolled.
-    pub offset: f64,
+    content: f64,
+    view: f64,
+    offset: f64,
     /// Where the thumb was caught, past its start, while dragging.
     drag: Option<f32>,
     hover: bool,
@@ -40,6 +37,30 @@ impl Scrollbar {
         Scrollbar { axis, ..Scrollbar::default() }
     }
 
+    /// Says how much there is and how much of it shows, along the axis. A number that
+    /// is not one changes nothing.
+    pub fn set_range(&mut self, content: f64, view: f64) {
+        if content.is_finite() && view.is_finite() {
+            (self.content, self.view) = (content.max(0.0), view.max(0.0));
+            self.scroll_to(self.offset);
+        }
+    }
+
+    /// Size of everything there is.
+    pub fn content(&self) -> f64 {
+        self.content
+    }
+
+    /// Size of what shows.
+    pub fn view(&self) -> f64 {
+        self.view
+    }
+
+    /// How far it is scrolled, never past either end.
+    pub fn offset(&self) -> f64 {
+        self.offset
+    }
+
     /// The furthest it can scroll.
     pub fn max(&self) -> f64 {
         (self.content - self.view).max(0.0)
@@ -52,7 +73,9 @@ impl Scrollbar {
 
     /// Scrolls to an offset, kept within range.
     pub fn scroll_to(&mut self, offset: f64) {
-        self.offset = if offset.is_finite() { offset.clamp(0.0, self.max()) } else { 0.0 };
+        if offset.is_finite() {
+            self.offset = offset.clamp(0.0, self.max());
+        }
     }
 
     /// Start and length of the track along the axis.
@@ -89,6 +112,9 @@ impl Scrollbar {
     /// is the owner's to route, through [`Scrollbar::scroll_to`].
     pub fn event(&mut self, event: &Event) -> bool {
         let before = self.offset;
+        if !event.is_finite() {
+            return false;
+        }
         match *event {
             Event::Down(x, y) | Event::DoubleClick(x, y) if self.rect.contains(x, y) => {
                 if let Some(t) = self.thumb() {
@@ -129,7 +155,12 @@ impl Scrollbar {
         let Some(t) = self.thumb() else { return };
         let active = self.hover || self.drag.is_some();
         let color = if active { p.theme.text_dim } else { p.theme.border };
-        let side = if active { 2.0 } else { 3.0 };
+        // Three widths, so that the states differ where colours do not.
+        let side = match () {
+            _ if self.drag.is_some() => 1.0,
+            _ if self.hover => 2.0,
+            _ => 3.0,
+        };
         let thumb = match self.axis {
             Axis::Vertical => Rect::new(t.x + side, t.y + 2.0, t.w - 2.0 * side, t.h - 4.0),
             Axis::Horizontal => Rect::new(t.x + 2.0, t.y + side, t.w - 4.0, t.h - 2.0 * side),
@@ -184,9 +215,13 @@ mod tests {
     fn huge_content_and_tiny_track() {
         for axis in [Axis::Vertical, Axis::Horizontal] {
             let mut b = bar(axis, 1e12);
-            b.scroll_to(f64::INFINITY);
-            assert_eq!(b.offset, 0.0);
             b.scroll_to(1e13);
+            for nonsense in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                b.scroll_to(nonsense);
+                b.set_range(nonsense, 200.0);
+                assert_eq!((b.offset(), b.content()), (1e12 - 200.0, 1e12));
+            }
+            assert!(!b.event(&Event::Down(f32::NAN, f32::NAN)));
             let t = b.thumb().unwrap();
             assert_eq!((b.along(t.w, t.h), b.along(t.right(), t.bottom())), (SHORTEST, 300.0));
             b.rect = Rect::new(0.0, 0.0, 3.0, 3.0);

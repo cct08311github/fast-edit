@@ -6,6 +6,8 @@
 
 #[cfg(windows)]
 pub mod d2d;
+#[cfg(test)]
+mod fake;
 pub mod icons;
 pub mod input;
 pub mod paint;

@@ -107,16 +107,30 @@ function Appears($p, $class, $owner) {
     throw "planted dialog: no $class window (program exited: $($p.HasExited))"
 }
 # The modules of a process, once two looks in a row agree. Loading goes on for a while
-# after the dialog shows; after the limit, the last look has to do.
+# after the dialog shows; after the limit, the last look that worked has to do.
 function Settled($p) {
     $end = (Get-Date).AddSeconds(30)
     $last = @()
+    $failure = 'the list was empty'
     while ($true) {
         $p.Refresh()
-        $now = @($p.Modules | ForEach-Object FileName | Sort-Object)
-        if ($now.Count -gt 0 -and ($now -join '|') -eq ($last -join '|')) { return $now }
-        if ((Get-Date) -ge $end) { return $now }
-        $last = $now
+        $now = @()
+        try {
+            # Called as a method: a property that throws would merely read as empty.
+            $now = @($p.get_Modules() | ForEach-Object FileName | Sort-Object)
+        } catch {
+            # A list that changes while it is read can be read only in part. Not settled yet.
+            if ($_.Exception.GetBaseException() -isnot [System.ComponentModel.Win32Exception]) { throw }
+            $failure = $_.Exception.GetBaseException().Message
+        }
+        if ($now.Count -gt 0) {
+            if (($now -join '|') -eq ($last -join '|')) { return $now }
+            $last = $now
+        }
+        if ((Get-Date) -ge $end) {
+            if ($last.Count -eq 0) { throw "planted dialog: the modules could not be listed: $failure" }
+            return $last
+        }
         Start-Sleep 1
     }
 }

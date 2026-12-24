@@ -24,6 +24,8 @@ pub struct Stamp {
     pub len: u64,
     pub modified: u64,
     pub id: (u32, u64),
+    /// EFS encryption; whatever is written from this file must be encrypted too.
+    pub encrypted: bool,
 }
 impl Stamp {
     pub fn of(f: &File) -> io::Result<Stamp> {
@@ -33,11 +35,50 @@ impl Stamp {
             Ok(()) => (i.dwVolumeSerialNumber, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64),
             Err(_) => (0, 0),
         };
-        Ok(Stamp { len: m.len(), modified: m.last_write_time(), id })
+        Ok(Stamp { len: m.len(), modified: m.last_write_time(), id, encrypted: is_encrypted(&m) })
     }
     pub fn of_path(p: &Path) -> io::Result<Stamp> {
         Stamp::of(&open_shared(p)?)
     }
+}
+
+fn is_encrypted(m: &std::fs::Metadata) -> bool {
+    m.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED.0 != 0
+}
+
+/// Opens a new file (`o` must say `create_new`). If it has to be encrypted, that is
+/// confirmed before anything is written; otherwise the empty file is removed again.
+fn create(o: &mut OpenOptions, p: &Path, encrypted: bool) -> io::Result<File> {
+    #[cfg(not(test))]
+    let ask = encrypted;
+    // Tests stand in for a system that silently ignores the request.
+    #[cfg(test)]
+    let ask = encrypted && !tests::IGNORE_ENCRYPTION.get();
+    if ask {
+        o.attributes(FILE_ATTRIBUTE_ENCRYPTED.0);
+    }
+    let f = match o.open(p) {
+        Err(e) if encrypted && e.kind() != io::ErrorKind::PermissionDenied => {
+            return Err(io::Error::new(e.kind(), format!("這份內容來自加密的檔案，但無法建立加密的檔案：{e}")));
+        }
+        r => r?,
+    };
+    if encrypted && !f.metadata().is_ok_and(|m| is_encrypted(&m)) {
+        drop(f);
+        let _ = std::fs::remove_file(p);
+        return Err(io::Error::other("這份內容來自加密的檔案，但這個位置無法建立加密的檔案，已停止以免內容以未加密的方式留在磁碟"));
+    }
+    Ok(f)
+}
+
+/// Whether a private copy has to be encrypted: the file may have been encrypted after it
+/// was opened. If it is gone by now, what was seen when it was opened still counts.
+pub fn must_encrypt(opened: Option<Stamp>, path: Option<&Path>) -> io::Result<bool> {
+    let now = match path.map(Stamp::of_path) {
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        r => r.and_then(Result::ok),
+    };
+    Ok([opened, now].into_iter().flatten().any(|s| s.encrypted))
 }
 
 pub struct Opened {
@@ -168,17 +209,18 @@ pub fn local_copy(
     cancel: &AtomicBool,
     progress: &dyn Fn(u64),
     on_page: Arc<dyn Fn() + Send + Sync>,
+    encrypted: bool,
 ) -> io::Result<Arc<Source>> {
     let dir = data_dir()?.join("copies");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.tmp", unique()));
-    let mut f = OpenOptions::new()
-        .read(true)
+    let mut o = OpenOptions::new();
+    o.read(true)
         .write(true)
         .create_new(true)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
-        .open(&path)?;
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
+    let mut f = create(&mut o, &path, encrypted)?;
     f.set_len(src.len())?; // Fails now, not halfway, when the disk is too full.
     let mut buf = vec![0; 4 << 20];
     let mut at = 0;
@@ -300,8 +342,9 @@ fn copy_streams(from: &Path, to: &Path) -> io::Result<()> {
 /// Writes a complete new file beside the target, gives it the target's permissions, streams,
 /// attributes and creation time, and only then puts it in the target's place in one step.
 /// (ReplaceFile keeps those by itself, but for a moment there is no file under the name.)
-/// `expect` is the version that was opened.
-pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) -> Result<Stamp, SaveError> {
+/// `expect` is the version that was opened. `keep_encrypted` says the content came from an
+/// encrypted file, so wherever it is saved it has to be encrypted.
+pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool, keep_encrypted: bool) -> Result<Stamp, SaveError> {
     let path = &disk_path(path)?;
     // Write through a link to the real file instead of replacing the link.
     let real = match std::fs::symlink_metadata(path) {
@@ -327,8 +370,9 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
         return Err(SaveError::Io("這個檔案設為唯讀".into()));
     }
     unchanged()?;
+    let encrypted = keep_encrypted || meta.as_ref().is_some_and(is_encrypted);
     if in_place {
-        return overwrite(s, path, &unchanged);
+        return overwrite(s, path, &unchanged, encrypted);
     }
     if let Some(f) = &old {
         let mut i = BY_HANDLE_FILE_INFORMATION::default();
@@ -341,14 +385,9 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
     let tmp = path.with_file_name(format!("~{name}.{}.fastedit-tmp", unique()));
     let attributes = meta.as_ref().map_or(0, |m| m.file_attributes());
     // Nobody else can open the new file while it is written.
-    let mut f = match OpenOptions::new()
-        .access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ).0)
-        .create_new(true)
-        .write(true)
-        .share_mode(0)
-        .attributes(attributes & FILE_ATTRIBUTE_ENCRYPTED.0)
-        .open(&tmp)
-    {
+    let mut o = OpenOptions::new();
+    o.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ).0).create_new(true).write(true).share_mode(0);
+    let mut f = match create(&mut o, &tmp, encrypted) {
         Ok(f) => f,
         Err(e) if meta.is_some() && e.kind() == io::ErrorKind::PermissionDenied => return Err(SaveError::NoTemp(e)),
         Err(e) => return Err(e.into()),
@@ -362,9 +401,6 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
         // Before any content goes in, so it is never readable by more people than the original.
         if let Err(e) = copy_access(path, &tmp) {
             return fail(Some(f), SaveError::NoTemp(e));
-        }
-        if attributes & FILE_ATTRIBUTE_ENCRYPTED.0 & !f.metadata().map_or(0, |m| m.file_attributes()) != 0 {
-            return fail(Some(f), SaveError::Io("無法維持這個檔案的加密".into()));
         }
     }
     if let Err(e) = write_all(s, &mut f) {
@@ -403,12 +439,18 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool) ->
 
 /// For folders where no new file may be created. Goes through a local copy, so the
 /// target is only touched once the complete content is known to be readable.
-fn overwrite(s: &Snapshot, path: &Path, unchanged: &dyn Fn() -> Result<(), SaveError>) -> Result<Stamp, SaveError> {
+fn overwrite(s: &Snapshot, path: &Path, unchanged: &dyn Fn() -> Result<(), SaveError>, encrypted: bool) -> Result<Stamp, SaveError> {
     let dir = data_dir()?.join("saves");
     std::fs::create_dir_all(&dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let local = dir.join(format!("{}-{name}", unique()));
-    let mut l = OpenOptions::new().read(true).write(true).create_new(true).open(&local)?;
+    let mut l = create(OpenOptions::new().read(true).write(true).create_new(true), &local, encrypted).map_err(|e| {
+        if encrypted && e.kind() == io::ErrorKind::PermissionDenied {
+            SaveError::Io(format!("這份內容來自加密的檔案，但無法建立加密的中繼副本，已停止：{e}"))
+        } else {
+            e.into()
+        }
+    })?;
     // The copy may have taken minutes; look again before touching the target.
     if let Err(e) = write_all(s, &mut l).map_err(SaveError::from).and_then(|_| unchanged()) {
         drop(l);
@@ -418,6 +460,9 @@ fn overwrite(s: &Snapshot, path: &Path, unchanged: &dyn Fn() -> Result<(), SaveE
     l.seek(SeekFrom::Start(0))?;
     let mut go = || -> io::Result<()> {
         let mut t = OpenOptions::new().write(true).open(path)?;
+        if encrypted && !is_encrypted(&t.metadata()?) {
+            return Err(io::Error::other("目標檔案沒有加密，已停止以免內容以未加密的方式寫入"));
+        }
         let mut buf = vec![0; 1 << 20];
         loop {
             let n = l.read(&mut buf)?;
@@ -441,7 +486,14 @@ fn overwrite(s: &Snapshot, path: &Path, unchanged: &dyn Fn() -> Result<(), SaveE
 mod tests {
     use super::*;
     use std::process::Command;
+    use std::sync::Mutex;
     use std::time::Duration;
+
+    thread_local! {
+        pub(super) static IGNORE_ENCRYPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// Held by tests that look at or add to the private folders.
+    static PRIVATE: Mutex<()> = Mutex::new(());
 
     fn folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("fastedit-test-{name}-{}", std::process::id()));
@@ -454,6 +506,185 @@ mod tests {
     fn snap(b: Vec<u8>) -> Snapshot {
         Snapshot::from_source(Source::from_bytes(b, Enc::Utf8), Enc::Utf8)
     }
+    fn wine() -> bool {
+        unsafe {
+            use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+            GetProcAddress(GetModuleHandleW(windows::core::w!("ntdll.dll")).unwrap(), windows::core::s!("wine_get_version")).is_some()
+        }
+    }
+    fn files_in(d: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect()
+    }
+    /// What this process has in a private folder under a name ending in `end`.
+    fn private(kind: &str, end: &str) -> Vec<PathBuf> {
+        let start = format!("{:x}-", std::process::id());
+        let mut v = files_in(&data_dir().unwrap().join(kind));
+        v.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&start) && n.to_string_lossy().ends_with(end)));
+        v.sort();
+        v
+    }
+    fn copy_of(b: &[u8], encrypted: bool) -> io::Result<Arc<Source>> {
+        let src = Source::from_bytes(b.to_vec(), Enc::Utf8);
+        local_copy(&src, Enc::Utf8, &AtomicBool::new(false), &|_| {}, Arc::new(|| {}), encrypted)
+    }
+    fn encrypted(p: &Path) -> bool {
+        is_encrypted(&std::fs::metadata(p).unwrap())
+    }
+
+    #[test]
+    fn nothing_is_written_when_encryption_is_ignored() {
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let d = folder("ignored");
+        let name = format!("ignored-{}.txt", std::process::id());
+        let p = d.join(&name);
+        std::fs::write(&p, "old").unwrap();
+        let (copies, saves) = (private("copies", ".tmp"), private("saves", &name));
+        IGNORE_ENCRYPTION.set(true);
+        let copy = copy_of(b"secret", true);
+        let beside = save(&snap(b"secret".to_vec()), &p, None, false, true);
+        let in_place = save(&snap(b"secret".to_vec()), &p, None, true, true);
+        let elsewhere = save(&snap(b"secret".to_vec()), &d.join("new.txt"), None, false, true);
+        IGNORE_ENCRYPTION.set(false);
+        // The reason must be this one, not some other failure.
+        let why = "無法建立加密的檔案";
+        assert!(copy.err().is_some_and(|e| e.to_string().contains(why)));
+        for r in [beside, in_place, elsewhere] {
+            assert!(matches!(r, Err(SaveError::Io(e)) if e.contains(why)));
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), b"old");
+        assert_eq!(files_in(&d), [p]);
+        assert_eq!(private("copies", ".tmp"), copies);
+        assert_eq!(private("saves", &name), saves);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_missing_file_keeps_what_was_seen_when_opened() {
+        let gone = folder("gone").join("gone.txt");
+        for encrypted in [true, false] {
+            let opened = Stamp { len: 0, modified: 0, id: (0, 0), encrypted };
+            assert_eq!(must_encrypt(Some(opened), Some(&gone)).unwrap(), encrypted);
+        }
+        let _ = std::fs::remove_dir_all(gone.parent().unwrap());
+    }
+
+    #[test]
+    fn an_encrypted_file_stays_encrypted() {
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let d = folder("efs");
+        let name = format!("efs-{}.txt", std::process::id());
+        let p = d.join(&name);
+        std::fs::write(&p, "old").unwrap();
+        let plain = Stamp::of_path(&p).unwrap();
+        // Written straight to stderr, so it shows even when the test passes.
+        let say = |s: String| writeln!(io::stderr(), "{s}").unwrap();
+        if let Err(e) = unsafe { EncryptFileW(PCWSTR(wide(&p).as_ptr())) } {
+            say(format!("EFS not available: {e}"));
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        // Wine claims success without doing anything.
+        if wine() && !encrypted(&p) {
+            say("EFS not available: Wine".into());
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        say("EFS available".into());
+        let was = open(&p, Arc::new(|| {})).unwrap().stamp;
+        assert!(was.encrypted);
+        // Encrypted after it was opened.
+        assert!(!plain.encrypted && must_encrypt(Some(plain), Some(&p)).unwrap());
+
+        let before = private("copies", ".tmp");
+        let copy = copy_of(b"secret", true).unwrap();
+        let mut new = private("copies", ".tmp");
+        new.retain(|f| !before.contains(f));
+        assert_eq!(new.len(), 1);
+        assert!(encrypted(&new[0]));
+        drop(copy);
+
+        // Without `keep_encrypted` the target's own attribute decides.
+        for (content, in_place, keep) in [("one", false, false), ("two", true, false), ("beside", false, true), ("in place", true, true)] {
+            let now = Stamp::of_path(&p).unwrap();
+            save(&snap(content.into()), &p, Some(now), in_place, keep).ok().unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), content.as_bytes());
+            assert!(encrypted(&p), "{content}");
+        }
+
+        let mark = d.join(format!("{name}:mark"));
+        std::fs::write(&mark, "stream").unwrap();
+        save(&snap(b"in place".to_vec()), &p, None, false, false).ok().unwrap();
+        assert_eq!(std::fs::read(&mark).unwrap(), b"stream");
+        assert!(encrypted(&p));
+
+        let other = d.join("new.txt");
+        save(&snap(b"elsewhere".to_vec()), &other, None, false, true).ok().unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"elsewhere");
+        assert!(encrypted(&other));
+
+        // Writing into a file that is not encrypted must not happen.
+        let bare_name = format!("bare-{}.txt", std::process::id());
+        let bare = d.join(&bare_name);
+        std::fs::write(&bare, "bare").unwrap();
+        let before = private("saves", &bare_name);
+        let refused = save(&snap(b"secret".to_vec()), &bare, None, true, true);
+        let mut left = private("saves", &bare_name);
+        left.retain(|f| !before.contains(f));
+        for f in &left {
+            std::fs::remove_file(f).unwrap();
+        }
+        assert!(matches!(refused, Err(SaveError::Io(e)) if e.contains("目標檔案沒有加密")));
+        assert_eq!(left.len(), 1);
+        assert_eq!(std::fs::read(&bare).unwrap(), b"bare");
+
+        // A handle that lets others only read makes the write fail, so the copy is kept.
+        let saves = private("saves", &name);
+        let hold = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&p).unwrap();
+        let failed = save(&snap(b"kept".to_vec()), &p, None, true, true);
+        drop(hold);
+        assert!(matches!(failed, Err(SaveError::Io(_))));
+        let mut kept = private("saves", &name);
+        kept.retain(|f| !saves.contains(f));
+        assert_eq!(kept.len(), 1);
+        let protected = encrypted(&kept[0]);
+        std::fs::remove_file(&kept[0]).unwrap();
+        assert!(protected);
+        assert_eq!(std::fs::read(&p).unwrap(), b"in place");
+
+        // Saving by force after the original was deleted.
+        std::fs::remove_file(&p).unwrap();
+        save(&snap(b"again".to_vec()), &p, None, false, true).ok().unwrap();
+        assert!(encrypted(&p));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn private_folders_are_closed_to_others() {
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let real = !wine();
+        for kind in ["copies", "saves"] {
+            let dir = data_dir().unwrap().join(kind);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("{}-access-test.tmp", unique()));
+            std::fs::write(&file, "x").unwrap();
+            let lists = [access_list(&dir), access_list(&file)];
+            std::fs::remove_file(&file).unwrap();
+            for (what, list) in ["folder", "file"].iter().zip(lists) {
+                let list = list.unwrap();
+                writeln!(io::stderr(), "{kind} {what}: {list}").unwrap();
+                if !real {
+                    continue;
+                }
+                // No list at all would let everyone in.
+                assert!(list.contains('('), "{kind} {what}: {list}");
+                for ace in list.split('(').skip(1) {
+                    let field: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
+                    let allows = ["A", "OA", "XA", "ZA"].contains(&field[0]);
+                    assert!(!allows || !["WD", "BU", "AU", "AN", "BG", "IU"].contains(&field[5]), "{kind} {what}: {list}");
+                }
+            }
+        }
+    }
 
     /// Not a test by itself: the process that gets killed below.
     #[test]
@@ -461,7 +692,7 @@ mod tests {
         let Some(p) = std::env::var_os("FASTEDIT_VICTIM") else { return };
         loop {
             for c in ['A', 'B'] {
-                let _ = save(&snap(text(c)), Path::new(&p), None, false);
+                let _ = save(&snap(text(c)), Path::new(&p), None, false, false);
             }
         }
     }
@@ -497,7 +728,7 @@ mod tests {
         std::fs::write(&q, "old").unwrap();
         let s = Source::from_file(&p, open_shared(&p).unwrap(), 3_000_000, Arc::new(|| {}));
         OpenOptions::new().write(true).open(&p).unwrap().set_len(10).unwrap();
-        assert!(save(&Snapshot::from_source(s, Enc::Utf8), &q, None, false).is_err());
+        assert!(save(&Snapshot::from_source(s, Enc::Utf8), &q, None, false, false).is_err());
         assert_eq!(std::fs::read(&q).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&d);
@@ -510,10 +741,7 @@ mod tests {
         std::fs::write(&p, "old").unwrap();
         let icacls = Command::new("icacls").arg(&p).args(["/inheritance:r", "/grant", "*S-1-1-0:F", "/deny", "*S-1-5-7:R"]).output();
         // Under Wine there are no real permissions, streams or creation times.
-        let wine = unsafe {
-            use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-            GetProcAddress(GetModuleHandleW(windows::core::w!("ntdll.dll")).unwrap(), windows::core::s!("wine_get_version")).is_some()
-        };
+        let wine = wine();
         let real = !wine;
         assert!(wine || icacls.unwrap().status.success());
         let mark = d.join("a.txt:Zone.Identifier");
@@ -524,7 +752,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         let look = || std::fs::metadata(&p).map(|m| (m.creation_time(), m.file_attributes())).unwrap();
         let (before, acl) = (look(), access_list(&p).unwrap());
-        save(&snap(b"new".to_vec()), &p, Some(Stamp::of_path(&p).unwrap()), false).ok().unwrap();
+        save(&snap(b"new".to_vec()), &p, Some(Stamp::of_path(&p).unwrap()), false, false).ok().unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"new");
         assert_eq!(access_list(&p).unwrap(), acl);
         if real {
@@ -542,7 +770,7 @@ mod tests {
         for bad in [r"\\.\pipe\x", r"\\localhost\pipe\x", r"\\.\C:", r"\\?\GLOBALROOT\Device\Null", "COM1", "NUL", r"C:\a.txt:hidden"] {
             assert!(disk_path(Path::new(bad)).is_err(), "{bad}");
             assert!(open(Path::new(bad), Arc::new(|| {})).is_err(), "{bad}");
-            assert!(save(&snap(b"x".to_vec()), Path::new(bad), None, false).is_err(), "{bad}");
+            assert!(save(&snap(b"x".to_vec()), Path::new(bad), None, false, false).is_err(), "{bad}");
         }
         for good in ["a.txt", r"C:\a b\c.txt", r"\\server\share\x.log", r"\\?\C:\x"] {
             assert!(disk_path(Path::new(good)).is_ok(), "{good}");
@@ -556,7 +784,7 @@ mod tests {
         let p = d.join("a.txt");
         std::fs::write(&p, "a longer old content").unwrap();
         let was = Stamp::of_path(&p).unwrap();
-        save(&snap(b"new".to_vec()), &p, Some(was), true).ok().unwrap();
+        save(&snap(b"new".to_vec()), &p, Some(was), true, false).ok().unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"new");
         assert_eq!(Stamp::of_path(&p).unwrap().id, was.id);
         let _ = std::fs::remove_dir_all(&d);
@@ -569,12 +797,12 @@ mod tests {
         std::fs::write(&p, "one").unwrap();
         let was = Stamp::of_path(&p).unwrap();
         std::fs::write(&p, "theirs").unwrap();
-        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false), Err(SaveError::Changed)));
-        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), true), Err(SaveError::Changed)));
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false, false), Err(SaveError::Changed)));
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), true, false), Err(SaveError::Changed)));
         assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
         // Deleted in the meantime counts as changed too.
         std::fs::remove_file(&p).unwrap();
-        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false), Err(SaveError::Changed)));
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false, false), Err(SaveError::Changed)));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

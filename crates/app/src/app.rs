@@ -379,7 +379,9 @@ impl App {
         let (token, cancel, progress) = (self.token, self.cancel.clone(), self.progress.clone());
         let (src, path, stamp, enc) = (self.source.clone(), self.path.clone(), self.stamp, self.enc());
         std::thread::spawn(move || {
-            let r = files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later());
+            let r = files::must_encrypt(stamp, path.as_deref()).and_then(|encrypted| {
+                files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later(), encrypted)
+            });
             let same = path.and_then(|p| Stamp::of_path(&p).ok()) == stamp;
             post(move |a| {
                 if a.token != token {
@@ -427,9 +429,14 @@ impl App {
         self.saving = true;
         self.message = "正在存檔…".into();
         let expect = if same && !force { self.stamp } else { None };
+        let (opened, own) = (self.stamp, self.path.clone());
         let (snap, id, token) = (self.snap().clone(), self.doc.revision(), self.token);
         std::thread::spawn(move || {
-            let r = files::save(&snap, &path, expect, in_place);
+            // Encryption follows the content, under whatever name it is saved. If the original
+            // cannot be reached (a dropped share), saving elsewhere must still work, so what
+            // was seen when it was opened has to do.
+            let keep_encrypted = files::must_encrypt(opened, own.as_deref()).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
+            let r = files::save(&snap, &path, expect, in_place, keep_encrypted);
             post(move |a| {
                 a.saving = false;
                 a.message.clear();

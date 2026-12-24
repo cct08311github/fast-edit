@@ -38,35 +38,18 @@ impl Gfx {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             #[cfg(feature = "bench")]
             crate::boot::mark(crate::boot::At::DWrite);
-            let format = |name, size| {
-                dw.CreateTextFormat(
-                    name,
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("zh-TW"),
-                )
-            };
-            let text = format(w!("Consolas"), font_size)?;
-            text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            // One fixed height, so rows with Chinese do not jump.
-            let line_height = (font_size * 1.4).round();
-            text.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, line_height * 0.78)?;
-            let ui = format(w!("Microsoft JhengHei UI"), 12.0)?;
-            ui.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            ui.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            #[cfg(feature = "bench")]
-            crate::boot::mark(crate::boot::At::Formats);
-            let mut shaper = Shaper { dw, text, line_height, char_width: 8.0, widths: Default::default() };
-            shaper.char_width = width(&shaper.layout(&[b'0' as u16; 10])?) / 10.0;
-            #[cfg(feature = "bench")]
-            crate::boot::mark(crate::boot::At::Measured);
-            shaper.text.SetIncrementalTabStop(shaper.char_width * 4.0)?;
-            let char_width = shaper.char_width;
+            let (shaper, ui) = fonts(dw, font_size)?;
+            let (line_height, char_width) = (shaper.line_height, shaper.char_width);
             Ok(Gfx { d2d, shaper: Rc::new(shaper), hwnd, target: None, ui, line_height, char_width, font_size })
         }
+    }
+
+    /// Changes only what depends on the size: the factory and the target stay.
+    pub fn set_font_size(&mut self, font_size: f32) -> Result<()> {
+        let (shaper, ui) = fonts(self.shaper.dw.clone(), font_size)?;
+        (self.line_height, self.char_width, self.font_size) = (shaper.line_height, shaper.char_width, font_size);
+        (self.shaper, self.ui) = (Rc::new(shaper), ui);
+        Ok(())
     }
 
     pub fn layout(&self, text: &[u16]) -> Result<IDWriteTextLayout> {
@@ -136,6 +119,39 @@ impl Gfx {
             }
             true
         }
+    }
+}
+
+/// The text formats for a font size, with the widths that go with them.
+fn fonts(dw: IDWriteFactory, font_size: f32) -> Result<(Shaper, IDWriteTextFormat)> {
+    unsafe {
+        let format = |name, size| {
+            dw.CreateTextFormat(
+                name,
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("zh-TW"),
+            )
+        };
+        let text = format(w!("Consolas"), font_size)?;
+        text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        // One fixed height, so rows with Chinese do not jump.
+        let line_height = (font_size * 1.4).round();
+        text.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, line_height * 0.78)?;
+        let ui = format(w!("Microsoft JhengHei UI"), 12.0)?;
+        ui.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        ui.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Formats);
+        let mut shaper = Shaper { dw, text, line_height, char_width: 8.0, widths: Default::default() };
+        shaper.char_width = width(&shaper.layout(&[b'0' as u16; 10])?) / 10.0;
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Measured);
+        shaper.text.SetIncrementalTabStop(shaper.char_width * 4.0)?;
+        Ok((shaper, ui))
     }
 }
 
@@ -384,10 +400,19 @@ impl Canvas<'_> {
     }
 }
 
+/// A hidden window to draw into.
+#[cfg(test)]
+pub fn test_window(w: i32, h: i32) -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+    let (ex, class) = (WINDOW_EX_STYLE(0), w!("STATIC"));
+    unsafe { CreateWindowExW(ex, class, None, WS_POPUP, 0, 0, w, h, None, None, None, None) }.unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fastedit_core::pieces::WHOLE;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
     fn gfx() -> Gfx {
         Gfx::new(HWND::default(), 15.0).unwrap()
@@ -427,6 +452,22 @@ mod tests {
             rows.push(s.encode_utf16().collect());
         }
         rows
+    }
+
+    #[test]
+    fn another_font_size_keeps_the_target() {
+        let hwnd = test_window(200, 100);
+        let mut g = gfx();
+        g.hwnd = hwnd;
+        let draw = |g: &mut Gfx| assert!(g.frame((200, 100), 96.0, |c| c.clear(rgb(0xFFFFFF))));
+        draw(&mut g);
+        let kept = |g: &Gfx| (g.d2d.as_raw(), g.target.as_ref().unwrap().0.as_raw());
+        let (was, height) = (kept(&g), g.line_height);
+        g.set_font_size(20.0).unwrap();
+        draw(&mut g);
+        assert_eq!(kept(&g), was);
+        assert!(g.line_height > height && g.font_size == 20.0);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
     #[test]

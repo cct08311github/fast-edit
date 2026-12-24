@@ -372,8 +372,7 @@ fn command(h: HWND, id: usize) {
 fn zoom(h: HWND, d: f32) {
     act(h, |a| {
         let size = (a.gfx.font_size + d).clamp(8.0, 40.0);
-        if let Ok(g) = crate::gfx::Gfx::new(a.hwnd, size) {
-            a.gfx = g;
+        if a.gfx.set_font_size(size).is_ok() {
             a.clear_texts();
         }
     });

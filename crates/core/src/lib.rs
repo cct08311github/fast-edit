@@ -3,6 +3,7 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("offsets are 64-bit; only 64-bit systems are supported");
 
+pub mod diff;
 pub mod document;
 pub mod encoding;
 pub mod filelist;

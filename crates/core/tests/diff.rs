@@ -133,7 +133,9 @@ fn mutate(r: &mut Rng, v: &mut Vec<String>) {
     }
 }
 fn encoded(v: &[String], enc: Enc) -> Vec<u8> {
-    enc.encode(&v.concat().replace('é', if enc == Enc::Big5 { "e" } else { "é" })).unwrap()
+    let text = v.concat();
+    // Big5 has no accented Latin letters.
+    enc.encode(&if enc == Enc::Big5 { text.replace(['é', 'É'], "e") } else { text }).unwrap()
 }
 /// Overwrites, removes or adds a few raw bytes, and maybe drops the last newline.
 fn damage(r: &mut Rng, b: &mut Vec<u8>) {
@@ -183,10 +185,32 @@ fn small_limits_give_coarse_but_correct_results() {
 }
 
 #[test]
+fn long_documents_with_equal_ends_rebuild() {
+    let mut r = Rng(41);
+    for round in 0..600 {
+        let enc = Enc::ALL[round % 5];
+        let mut v: Vec<String> = (0..150 + r.below(300)).map(|i| format!("{}{i}\n", random_line(&mut r))).collect();
+        let mut a = encoded(&v, enc);
+        mutate(&mut r, &mut v);
+        let mut b = encoded(&v, enc);
+        if round % 3 == 0 {
+            damage(&mut r, &mut a);
+            damage(&mut r, &mut b);
+        }
+        let mut o = options(r.below(16));
+        if round % 4 == 0 {
+            o.limits.units = 2 + r.below(300) as usize;
+        }
+        check(&a, &b, enc, &o);
+        check(&a, &b, enc, &exact());
+    }
+}
+
+#[test]
 fn as_good_as_the_best_answer_on_small_inputs() {
     let mut r = Rng(7);
     for _ in 0..3000 {
-        let mut doc = |r: &mut Rng| -> Vec<&str> { (0..r.below(14)).map(|_| r.pick(&["a\n", "b\n", "c\n", "\n"])).collect() };
+        let doc = |r: &mut Rng| -> Vec<&str> { (0..r.below(14)).map(|_| r.pick(&["a\n", "b\n", "c\n", "\n"])).collect() };
         let (a, b) = (doc(&mut r), doc(&mut r));
         let mut best = vec![vec![0usize; b.len() + 1]; a.len() + 1];
         for i in (0..a.len()).rev() {
@@ -322,11 +346,20 @@ fn words_never_split_a_character() {
             damage(&mut r, &mut b);
         }
         let Some(p) = words(&a, enc, &b, enc, &options(r.below(16))) else { continue };
+        // Character starts, walked from the front so broken bytes have one answer.
+        let starts = |x: &[u8]| {
+            let mut v = vec![0];
+            while v[v.len() - 1] < x.len() {
+                v.push(v[v.len() - 1] + enc.char_len(&x[v[v.len() - 1]..]).0);
+            }
+            v
+        };
+        let (sa, sb) = (starts(&a), starts(&b));
         let (mut at, mut bt) = (0, 0);
         for p in p {
             assert_eq!((p.old.start, p.new.start), (at, bt));
             (at, bt) = (p.old.end, p.new.end);
-            assert!(enc.is_boundary(&a, at) && enc.is_boundary(&b, bt));
+            assert!(sa.contains(&at) && sb.contains(&bt));
         }
         assert_eq!((at, bt), (a.len(), b.len()));
     }

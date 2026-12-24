@@ -132,6 +132,7 @@ pub const DEFAULTS: &[Binding] = &[
     bind("file.save_as", "Ctrl+Alt+S", SHIFT),
     bind("file.close", "Ctrl+W", NONE),
     bind("file.close_all", "Ctrl+Shift+W", NONE),
+    bind("file.reopen", "Ctrl+Shift+T", NONE),
     bind("tab.next", "Ctrl+PageDown", NONE),
     bind("tab.prev", "Ctrl+PageUp", NONE),
     bind("tab.move_next", "Ctrl+Shift+PageDown", NONE),

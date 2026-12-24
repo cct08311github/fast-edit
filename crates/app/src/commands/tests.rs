@@ -34,7 +34,7 @@ fn shortcuts_run_their_commands() {
         (VK_V, C, 14), (VK_INSERT, S, 14), (VK_A, C, 15), (VK_F, C, 20), (VK_F3, 0, 21), (VK_F3, C, 21), (VK_F3, S, 22),
         (VK_G, C, 23), (VK_OEM_PLUS, C, 30), (VK_OEM_PLUS, C | S, 30), (VK_ADD, C, 30), (VK_OEM_MINUS, C, 31),
         (VK_SUBTRACT, C, 31), (VK_DELETE, 0, 16), (VK_DELETE, A, 16),
-        (VK_W, C, 60), (VK_W, C | S, 61), (VK_NEXT, C, 70), (VK_PRIOR, C, 71), (VK_TAB, C, 72), (VK_TAB, C | S, 73),
+        (VK_W, C, 60), (VK_W, C | S, 61), (VK_T, C | S, 7), (VK_NEXT, C, 70), (VK_PRIOR, C, 71), (VK_TAB, C, 72), (VK_TAB, C | S, 73),
         (VK_NEXT, C | S, 76), (VK_PRIOR, C | S, 77), (VK_NUMPAD1, C, 81), (VK_NUMPAD9, C, 89),
     ];
     for (vk, held, want) in table {
@@ -44,7 +44,7 @@ fn shortcuts_run_their_commands() {
     for (vk, held) in [
         (VK_N, C | A), (VK_O, C | A), (VK_Z, C | A), (VK_C, C | A), (VK_V, C | A), (VK_A, C | A), (VK_OEM_PLUS, C | A),
         (VK_DELETE, C), (VK_R, C | S), (VK_BACK, 0), (VK_BACK, C), (VK_S, 0), (VK_S, S), (VK_S, A), (VK_F4, A), (VK_INSERT, 0), (VK_PROCESSKEY, C), (VK_RETURN, 0),
-        (VK_W, 0), (VK_W, C | A), (VK_TAB, 0), (VK_TAB, S), (VK_1, C), (VK_NUMPAD1, 0), (VK_NEXT, 0), (VK_PRIOR, S),
+        (VK_W, 0), (VK_W, C | A), (VK_T, C), (VK_T, C | S | A), (VK_TAB, 0), (VK_TAB, S), (VK_1, C), (VK_NUMPAD1, 0), (VK_NEXT, 0), (VK_PRIOR, S),
     ] {
         assert_eq!(id(vk, held), None, "key {:#04X} modifiers {held}", vk.0);
     }
@@ -85,14 +85,24 @@ fn entries(m: HMENU) -> Vec<(u32, String)> {
 fn the_menu_is_as_before_and_every_item_is_a_command() {
     let bar = menus().unwrap();
     let got: Vec<(String, Vec<(u32, String)>)> = entries(bar).into_iter().enumerate().map(|(i, (_, title))| (title, entries(unsafe { GetSubMenu(bar, i as i32) }))).collect();
-    for (id, text) in got.iter().flat_map(|m| &m.1).filter(|e| !e.1.is_empty()) {
+    // A menu within a menu has no number; its own entries are commands.
+    let recent: Vec<(u32, String)> = (0..unsafe { GetMenuItemCount(Some(bar)) })
+        .flat_map(|i| {
+            let m = unsafe { GetSubMenu(bar, i) };
+            (0..unsafe { GetMenuItemCount(Some(m)) }).map(move |k| unsafe { GetSubMenu(m, k) })
+        })
+        .filter(|m| !m.is_invalid())
+        .flat_map(entries)
+        .collect();
+    assert_eq!(recent.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["全部開啟", "清空清單", "停用最近開啟清單"]);
+    for (id, text) in got.iter().flat_map(|m| &m.1).chain(&recent).filter(|e| !e.1.is_empty() && e.1 != RECENT_MENU) {
         let c = by_id(*id as usize).expect(text);
         assert!(*text == label(c) && c.group != Group::Keys);
     }
     let enc: Vec<String> = Enc::ALL.iter().map(|e| e.name().into()).collect();
     let line = "";
     let mut want: Vec<(&str, Vec<&str>)> = vec![
-        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", "關閉釘選以外的頁籤", line, "結束\tAlt+F4"]),
+        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", "關閉釘選以外的頁籤", line, "復原關閉的頁籤\tCtrl+Shift+T", "最近開啟", line, "結束\tAlt+F4"]),
         ("編輯(&E)", vec!["復原\tCtrl+Z", "重做\tCtrl+Y", line, "剪下\tCtrl+X", "複製\tCtrl+C", "貼上\tCtrl+V", line, "全選\tCtrl+A"]),
         ("搜尋(&S)", vec!["尋找…\tCtrl+F", "下一筆\tF3", "上一筆\tShift+F3", line, "跳到行號…\tCtrl+G"]),
         ("檢視(&V)", vec!["放大\tCtrl+滾輪", "縮小"]),
@@ -100,7 +110,7 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
         ("頁籤(&B)", vec![
             "下一個頁籤\tCtrl+PageDown", "上一個頁籤\tCtrl+PageUp", "切換到最近用過的頁籤\tCtrl+Tab", "反向切換\tCtrl+Shift+Tab", line,
             "第一個頁籤", "最後一個頁籤", line, "頁籤往後移\tCtrl+Shift+PageDown", "頁籤往前移\tCtrl+Shift+PageUp", "頁籤移到最前", "頁籤移到最後", line, "釘選頁籤", line,
-            "標色 1（橘）", "標色 2（綠）", "標色 3（青）", "標色 4（紫）", "標色 5（桃紅）", "移除顏色", line, "多列顯示頁籤", "全部頁籤…",
+            "標色 1（橘）", "標色 2（綠）", "標色 3（青）", "標色 4（紫）", "標色 5（桃紅）", "移除顏色", line, "多列顯示頁籤", "全部頁籤…", line, "複製完整路徑", "複製檔名", "複製資料夾路徑",
         ]),
     ];
     want.push(if cfg!(feature = "bench") { ("量測(&T)", vec!["執行速度量測…", line, "關於試作版"]) } else { ("說明(&H)", vec!["關於試作版"]) });

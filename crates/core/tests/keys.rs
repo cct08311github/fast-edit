@@ -94,6 +94,7 @@ fn changed(key: u16, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str>
     Some(match (key, ctrl, shift, alt) {
         (0x57, true, false, false) => "file.close",
         (0x57, true, true, false) => "file.close_all",
+        (0x54, true, true, false) => "file.reopen",
         (0x09, true, false, false) => "tab.switch_next",
         (0x09, true, true, false) => "tab.switch_prev",
         (0x22, true, false, false) => "tab.next",

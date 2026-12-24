@@ -5,9 +5,14 @@ use crate::app::{App, Ask};
 use crate::edit::Cmd;
 use crate::files::wide;
 use crate::tab::{After, State};
-use crate::window::{act, clipboard, find, finish_composition, invalidate, message, pick_files, show_find, with, zoom};
+use crate::text::plain;
+use crate::window::{act, clipboard, find, finish_composition, invalidate, message, pick_files, set_clipboard, show_find, with, zoom};
 use fastedit_core::tabs::{Shift, Which};
+use fastedit_core::tabstrip::menu_text;
 use fastedit_core::{keys, EditKind, Enc};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
@@ -21,11 +26,16 @@ pub enum Group {
     View,
     Encoding,
     Tabs,
+    /// A menu within the file menu, which also lists the files.
+    Recent,
     /// The last menu: help, and measurements in builds that have them.
     Help,
     /// Reached by keys only.
     Keys,
 }
+
+/// Characters of a path in the recent menu.
+const RECENT_WIDTH: usize = 80;
 
 /// The menus, in the order of the menu bar.
 const MENUS: [(Group, &str); 7] = [
@@ -82,6 +92,22 @@ const fn tab_command(id: u16, name: &'static str, text: &'static str, run: fn(HW
 const fn nth(id: u16, name: &'static str, text: &'static str, run: fn(HWND)) -> Command {
     command(id, name, Group::Keys, text, run)
 }
+/// An entry of the recent list, which its menu writes for itself.
+const fn recent(id: u16, name: &'static str, run: fn(HWND)) -> Command {
+    command(id, name, Group::Keys, "最近開啟的檔案", run)
+}
+fn has_file(a: &App) -> bool {
+    a.tab().file().is_some()
+}
+/// Puts a part of the current tab's path on the clipboard, exactly as it is.
+fn copy(h: HWND, part: fn(&Path) -> Option<&OsStr>) {
+    let text: Option<Vec<u16>> = with(|a| a.tab().file().and_then(|p| part(p)).map(|s| s.encode_wide().collect())).flatten();
+    if let Some(t) = text {
+        if !set_clipboard(h, &t) {
+            message(h, "無法寫入剪貼簿", MB_ICONWARNING);
+        }
+    }
+}
 fn close(h: HWND, which: Which) {
     act(h, |a| a.close(which));
 }
@@ -131,6 +157,20 @@ pub const COMMANDS: &[Command] = &[
     command(64, "file.close_right", Group::File, "關閉右側頁籤", |h| close(h, Which::Right)),
     command(65, "file.close_unchanged", Group::File, "關閉未變更的頁籤", |h| close(h, Which::Unchanged)),
     command(66, "file.close_unpinned", Group::File, "關閉釘選以外的頁籤", |h| close(h, Which::Unpinned)),
+    first(when(|a| !a.closed.is_empty(), command(7, "file.reopen", Group::File, "復原關閉的頁籤", |h| act(h, |a| a.reopen())))),
+    when(|a| !a.recent_files.files.is_empty(), command(120, "recent.open_all", Group::Recent, "全部開啟", |h| act(h, |a| a.open_all_recent()))),
+    when(|a| !a.recent_files.files.is_empty(), command(121, "recent.clear", Group::Recent, "清空清單", |h| act(h, |a| a.recent_files.files.clear()))),
+    checked(|a| !a.recent_files.on, command(122, "recent.toggle", Group::Recent, "停用最近開啟清單", |h| act(h, |a| a.recent_files.set_on(!a.recent_files.on)))),
+    recent(1001, "recent.1", |h| act(h, |a| a.open_recent(0))),
+    recent(1002, "recent.2", |h| act(h, |a| a.open_recent(1))),
+    recent(1003, "recent.3", |h| act(h, |a| a.open_recent(2))),
+    recent(1004, "recent.4", |h| act(h, |a| a.open_recent(3))),
+    recent(1005, "recent.5", |h| act(h, |a| a.open_recent(4))),
+    recent(1006, "recent.6", |h| act(h, |a| a.open_recent(5))),
+    recent(1007, "recent.7", |h| act(h, |a| a.open_recent(6))),
+    recent(1008, "recent.8", |h| act(h, |a| a.open_recent(7))),
+    recent(1009, "recent.9", |h| act(h, |a| a.open_recent(8))),
+    recent(1010, "recent.10", |h| act(h, |a| a.open_recent(9))),
     // Alt+F4 is Windows' own way of closing a window.
     first(keyed("Alt+F4", command(6, "app.exit", Group::File, "結束", |h| act(h, |a| a.quit_asked())))),
     command(10, "edit.undo", Group::Edit, "復原", |h| act(h, |a| a.push(Cmd::Undo))),
@@ -173,6 +213,9 @@ pub const COMMANDS: &[Command] = &[
     when(|a| a.tab().mark.color != 0, tab_command(106, "tab.color_none", "移除顏色", |h| color(h, 0))),
     first(checked(|a| !a.strip.single, tab_command(107, "tab.multi_row", "多列顯示頁籤", |h| act(h, |a| a.toggle_rows())))),
     tab_command(108, "tab.list", "全部頁籤…", |h| crate::mouse::list_tabs(h)),
+    first(when(has_file, tab_command(110, "copy.path", "複製完整路徑", |h| copy(h, |p| Some(p.as_os_str()))))),
+    when(has_file, tab_command(111, "copy.name", "複製檔名", |h| copy(h, |p| p.file_name()))),
+    when(has_file, tab_command(112, "copy.folder", "複製資料夾路徑", |h| copy(h, |p| p.parent().map(Path::as_os_str)))),
     nth(81, "tab.1", "第 1 個頁籤", |h| act(h, |a| a.activate_at(0))),
     nth(82, "tab.2", "第 2 個頁籤", |h| act(h, |a| a.activate_at(1))),
     nth(83, "tab.3", "第 3 個頁籤", |h| act(h, |a| a.activate_at(2))),
@@ -228,14 +271,67 @@ pub fn label(c: &Command) -> String {
         _ => c.text.into(),
     }
 }
-/// Ticks what is so now, in a menu about to be shown.
-pub fn tick(menu: HMENU) {
+/// Brings a menu about to be shown up to date: the recent files, and the ticks.
+pub fn about_to_show(menu: HMENU) {
+    // Only the menu that holds the recent list's own commands, not one above it.
+    let clear = by_name("recent.clear").map(|c| c.id as u32);
+    if (0..unsafe { GetMenuItemCount(Some(menu)) }).any(|i| Some(unsafe { GetMenuItemID(menu, i) }) == clear) {
+        fill_recent(menu);
+    }
     for c in COMMANDS {
         let on = with(|a| (c.checked)(a)) == Some(true);
         // Does nothing for a command that is not in this menu.
         let _ = unsafe { CheckMenuItem(menu, c.id as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0) };
     }
 }
+/// Writes the recent menu anew: the files, then its commands. Text only; no file is
+/// looked at.
+fn fill_recent(menu: HMENU) {
+    let Some(files) = with(|a| {
+        a.recent_shown = a.recent_files.files.clone();
+        a.recent_shown.clone()
+    }) else {
+        return;
+    };
+    unsafe {
+        while GetMenuItemCount(Some(menu)) > 0 {
+            if DeleteMenu(menu, 0, MF_BYPOSITION).is_err() {
+                return;
+            }
+        }
+        for (i, (p, c)) in files.iter().zip(COMMANDS.iter().filter(|c| c.name.starts_with("recent.") && c.group == Group::Keys)).enumerate() {
+            let t = wide(format!("&{} {}", (i + 1) % 10, menu_text(&plain(&p.to_string_lossy()), RECENT_WIDTH)));
+            let _ = AppendMenuW(menu, MF_STRING, c.id as usize, PCWSTR(t.as_ptr()));
+        }
+        if !files.is_empty() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        for c in COMMANDS.iter().filter(|c| c.group == Group::Recent) {
+            let off = if with(|a| (c.enabled)(a)) == Some(true) { MENU_ITEM_FLAGS(0) } else { MF_GRAYED };
+            let t = wide(label(c));
+            let _ = AppendMenuW(menu, MF_STRING | off, c.id as usize, PCWSTR(t.as_ptr()));
+        }
+    }
+}
+/// A menu of the commands of one group, or of the names given, "" being a line.
+pub fn submenu(names: impl Iterator<Item = &'static str>) -> windows::core::Result<HMENU> {
+    unsafe {
+        let m = CreatePopupMenu()?;
+        for name in names {
+            match by_name(name) {
+                Some(c) => {
+                    let off = if with(|a| (c.enabled)(a)) == Some(false) { MF_GRAYED } else { MENU_ITEM_FLAGS(0) };
+                    let t = wide(label(c));
+                    AppendMenuW(m, MF_STRING | off, c.id as usize, PCWSTR(t.as_ptr()))?;
+                }
+                None => AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?,
+            }
+        }
+        Ok(m)
+    }
+}
+/// The title of the recent files' menu, and where it hangs.
+pub const RECENT_MENU: &str = "最近開啟";
 pub fn menus() -> windows::core::Result<HMENU> {
     unsafe {
         let bar = CreateMenu()?;
@@ -247,6 +343,11 @@ pub fn menus() -> windows::core::Result<HMENU> {
                 }
                 let t = wide(label(c));
                 AppendMenuW(m, MF_STRING, c.id as usize, PCWSTR(t.as_ptr()))?;
+                if c.name == "file.reopen" {
+                    let inner = submenu(COMMANDS.iter().filter(|c| c.group == Group::Recent).map(|c| c.name))?;
+                    let t = wide(RECENT_MENU);
+                    AppendMenuW(m, MF_POPUP, inner.0 as usize, PCWSTR(t.as_ptr()))?;
+                }
             }
             let t = wide(title);
             AppendMenuW(bar, MF_POPUP, m.0 as usize, PCWSTR(t.as_ptr()))?;

@@ -378,6 +378,7 @@ impl App {
             Ok(stamp) => {
                 buf.doc.saved(id);
                 buf.path = Some(path.clone());
+                self.recent_files.add(&path);
                 buf.stamp = Some(stamp);
                 buf.external = None;
                 buf.locked = false;

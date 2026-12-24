@@ -3,6 +3,7 @@
 //! of them closes nothing.
 use crate::app::{App, Ask};
 use crate::background;
+use crate::shelving;
 use crate::tab::{After, Tab};
 use crate::watch;
 use fastedit_core::tabs::{chosen, spare_pinned, survivor, Closing, Facts, Step, Which};
@@ -177,6 +178,15 @@ impl App {
         let next = survivor(&order, home, gone);
         if next != Some(was) && !gone.contains(&was) {
             self.put_away();
+        }
+        // From the last one, so that bringing them back one by one finds their places.
+        for (i, t) in self.tabs.iter().enumerate().rev() {
+            if gone.contains(&t.id) {
+                shelving::shelve(&mut self.closed, i, t);
+                if let Some(p) = &t.buf.path {
+                    self.recent_files.add(p);
+                }
+            }
         }
         let mut bin = vec![];
         let mut kept = vec![];

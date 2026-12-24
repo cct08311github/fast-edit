@@ -636,7 +636,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_COMMAND => return None,
         WM_INITMENUPOPUP => {
-            commands::tick(HMENU(w.0 as _));
+            commands::about_to_show(HMENU(w.0 as _));
             return None;
         }
         WM_KEYUP | WM_SYSKEYUP if VIRTUAL_KEY(w.0 as u16) == VK_CONTROL => {

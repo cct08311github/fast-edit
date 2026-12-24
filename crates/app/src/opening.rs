@@ -4,6 +4,7 @@ use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
 use crate::edit::Cmd;
 use crate::files::{self, Opened, Scan};
+use crate::shelving::Back;
 use crate::tab::{State, Tab, Version};
 use crate::text::plain;
 use crate::view::UI;
@@ -23,6 +24,15 @@ pub enum Load {
     Here,
     /// The person asked for the file; `made` says the tab was added for it.
     Asked { made: bool },
+    /// Into the tab made to bring a closed one back.
+    Back(Back),
+}
+
+impl Load {
+    /// Whether the tab is there only for this file.
+    fn made(self) -> bool {
+        matches!(self, Load::Asked { made: true } | Load::Back(_))
+    }
 }
 
 /// A file that has been opened and waits for its tab.
@@ -55,14 +65,18 @@ impl App {
         }
     }
 
+    /// The tab that has, awaits or is writing this path. Only the text is compared.
+    pub fn holder(&self, name: &str) -> Option<u64> {
+        let has = |t: &&Tab| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to].into_iter().flatten().any(|p| same_path(&p.to_string_lossy(), name));
+        self.tabs.iter().find(has).map(|t| t.id)
+    }
+
     /// Goes to the tab that has the file, or opens it in a new one. An empty, unnamed tab
     /// on screen is used as it is.
     pub fn open_file(&mut self, path: PathBuf) {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
-        let name = path.to_string_lossy();
-        let has = |t: &&Tab| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to].into_iter().flatten().any(|p| same_path(&p.to_string_lossy(), &name));
-        if let Some(tab) = self.tabs.iter().find(has).map(|t| t.id) {
+        if let Some(tab) = self.holder(&path.to_string_lossy()) {
             self.activate(tab);
             return;
         }
@@ -77,7 +91,7 @@ impl App {
         self.load(tab, path, keep, Load::Here);
     }
 
-    fn load(&mut self, tab: u64, path: PathBuf, keep: bool, how: Load) {
+    pub(crate) fn load(&mut self, tab: u64, path: PathBuf, keep: bool, how: Load) {
         let Some(i) = self.at(tab) else { return };
         let Tab { buf, view, .. } = &mut self.tabs[i];
         let seen = buf.doc.revision();
@@ -112,7 +126,7 @@ impl App {
                 let shown = self.active == i;
                 // A background result never takes the screen from someone who is composing.
                 let composing = self.tab().view.comp.is_some();
-                let unused = how == Load::Asked { made: true } && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
+                let unused = how.made() && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
                 self.tabs[i].buf.message.clear();
                 if unused && !(shown && composing) {
                     let back = if shown { self.recent.previous(tab).unwrap_or(tab) } else { self.id() };
@@ -166,7 +180,7 @@ impl App {
         let shown = self.active == i;
         // A background result never takes the screen from someone who is composing.
         let composing = self.tab().view.comp.is_some();
-        let unused = how == Load::Asked { made: true } && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
+        let unused = how.made() && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
         if let Some(other) = found {
             self.tabs[i].buf.message.clear();
             // Its handles may take a while to close.
@@ -191,6 +205,9 @@ impl App {
         self.opened(n, o, at);
         if let Some(note) = note {
             self.tabs[n].buf.message = note;
+        }
+        if let Load::Back(back) = how {
+            self.restored(n, back);
         }
         if taken && shown && !composing {
             self.activate(to);
@@ -249,6 +266,7 @@ impl App {
         let Tab { id: tab, buf, view, .. } = t;
         let tab = *tab;
         buf.path = Some(o.path.clone());
+        self.recent_files.add(&o.path);
         buf.stamp = Some(o.stamp);
         buf.locked = o.readonly;
         buf.state = State::Loading;

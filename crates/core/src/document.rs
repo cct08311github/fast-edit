@@ -44,6 +44,11 @@ impl Document {
     pub fn dirty(&self) -> bool {
         self.id != self.saved_id
     }
+    /// The content is not what any file holds: it stays unsaved, undone or not, until
+    /// it is written somewhere.
+    pub fn unsaved(&mut self) {
+        self.saved_id = u64::MAX;
+    }
     /// The next edit starts a new undo step.
     pub fn break_group(&mut self) {
         self.group = None;

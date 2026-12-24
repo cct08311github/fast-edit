@@ -13,6 +13,8 @@ use crate::view::STATUS_H;
 use crate::tab::{After, Tab, Version};
 use crate::view::{Pane, FIND_H};
 use crate::window::post;
+use crate::shelving::Gone;
+use fastedit_core::shelf::{RecentFiles, Shelf};
 use fastedit_core::tabs::Recent;
 use fastedit_core::tabstrip;
 use std::collections::VecDeque;
@@ -105,6 +107,11 @@ pub struct App {
     pub strip: Strip,
     /// For Ctrl+Tab.
     pub recent: Recent,
+    /// Closed tabs that can be brought back.
+    pub closed: Shelf<Gone>,
+    pub recent_files: RecentFiles,
+    /// The recent list as its menu last showed it.
+    pub recent_shown: Vec<PathBuf>,
     /// Tabs being closed, or the program being left.
     pub round: Option<Round>,
     /// The tab in which text is being selected with the mouse.
@@ -144,6 +151,9 @@ impl App {
             active: 0,
             strip: Strip::default(),
             recent,
+            closed: Default::default(),
+            recent_files: Default::default(),
+            recent_shown: vec![],
             round: None,
             selecting: None,
             blink: true,

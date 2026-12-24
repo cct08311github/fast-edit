@@ -342,26 +342,93 @@ pub fn context_menu(h: HWND, l: LPARAM) -> bool {
     true
 }
 
-const MENU: [&str; 10] =
-    ["file.close", "file.close_others", "file.close_left", "file.close_right", "file.close_unchanged", "", "file.reload", "", "file.save", "file.save_as"];
+/// The menu of a tab. "" is a line; an entry starting with `>` opens a menu of the
+/// names that follow its title, separated by spaces.
+const MENU: [&str; 25] = [
+    "file.close",
+    "file.close_others",
+    "file.close_left",
+    "file.close_right",
+    "file.close_unchanged",
+    "file.close_unpinned",
+    "file.reopen",
+    "",
+    "tab.pin",
+    ">標色 tab.color_1 tab.color_2 tab.color_3 tab.color_4 tab.color_5 - tab.color_none",
+    ">移動頁籤 tab.move_first tab.move_prev tab.move_next tab.move_last",
+    "tab.multi_row",
+    "tab.list",
+    ">最近開啟 recent.open_all recent.clear recent.toggle",
+    "",
+    "copy.path",
+    "copy.name",
+    "copy.folder",
+    "",
+    "file.reload",
+    "",
+    "file.save",
+    "file.save_as",
+    "",
+    "file.close_all",
+];
 
-fn choose(h: HWND, (x, y): (i32, i32)) -> Option<&'static str> {
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for name in MENU {
-            match commands::by_name(name) {
-                Some(c) => {
-                    let off = if with(|a| (c.enabled)(a)) == Some(true) { MENU_ITEM_FLAGS(0) } else { MF_GRAYED };
-                    let text = crate::files::wide(commands::label(c));
-                    let _ = AppendMenuW(menu, MF_STRING | off, c.id as usize, PCWSTR(text.as_ptr()));
+/// The menu of a tab, ready to show.
+fn tab_menu() -> Option<HMENU> {
+    let menu = commands::submenu(std::iter::empty()).ok()?;
+    for entry in MENU {
+        let (title, names) = match entry.strip_prefix('>').and_then(|e| e.split_once(' ')) {
+            Some((title, names)) => (Some(title), names),
+            None => (None, entry),
+        };
+        unsafe {
+            match title {
+                Some(title) => {
+                    let inner = commands::submenu(names.split(' ')).ok()?;
+                    let t = crate::files::wide(title);
+                    let _ = AppendMenuW(menu, MF_POPUP, inner.0 as usize, PCWSTR(t.as_ptr()));
                 }
-                None => {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                }
+                None => match commands::by_name(names) {
+                    Some(c) => {
+                        let off = if with(|a| (c.enabled)(a)) == Some(false) { MF_GRAYED } else { MENU_ITEM_FLAGS(0) };
+                        let text = crate::files::wide(commands::label(c));
+                        let _ = AppendMenuW(menu, MF_STRING | off, c.id as usize, PCWSTR(text.as_ptr()));
+                    }
+                    None => {
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    }
+                },
             }
         }
+    }
+    Some(menu)
+}
+
+fn choose(h: HWND, (x, y): (i32, i32)) -> Option<&'static str> {
+    let menu = tab_menu()?;
+    unsafe {
         let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, h, None).0;
         let _ = DestroyMenu(menu);
         commands::by_id(id as usize).map(|c| c.name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_of_the_tab_menu_is_a_command() {
+        for entry in MENU {
+            let names = match entry.strip_prefix('>') {
+                Some(sub) => sub.split_once(' ').expect("a title and names").1,
+                None => entry,
+            };
+            for name in names.split(' ').filter(|n| !matches!(*n, "" | "-")) {
+                assert!(commands::by_name(name).is_some(), "{name}");
+            }
+        }
+        let menu = tab_menu().expect("a menu");
+        assert_eq!(unsafe { GetMenuItemCount(Some(menu)) }, MENU.len() as i32);
+        let _ = unsafe { DestroyMenu(menu) };
     }
 }

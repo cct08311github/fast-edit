@@ -12,6 +12,7 @@ pub mod pieces;
 pub mod pool;
 pub mod rows;
 pub mod search;
+pub mod shelf;
 pub mod source;
 pub mod tabs;
 pub mod tabstrip;

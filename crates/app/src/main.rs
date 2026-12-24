@@ -32,6 +32,7 @@ mod opening;
 #[cfg(all(windows, test))]
 mod resources;
 #[cfg(windows)]
+mod shelving;
 mod switching;
 #[cfg(windows)]
 mod tab;

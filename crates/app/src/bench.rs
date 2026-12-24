@@ -290,6 +290,7 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
             timed(move |a| a.push(Cmd::ScrollTo(pos)), |a| a.pending() == 0)?;
         }
         r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall) as f64, "毫秒", 50.0);
+        r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
         if len > fastedit_core::SMALL_FILE {
             r.check("記憶體", memory(unsafe { GetCurrentProcess() }), "MB", 150.0);
         }
@@ -352,6 +353,7 @@ fn typing(r: &mut Report) -> Result<(), String> {
     r.check(&format!("檔案中段輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", v.len()), v[v.len() * 99 / 100] as f64, "毫秒", 16.0);
     r.line(&format!("參考  反應時間中位數 {:.1}，最長 {:.1} 毫秒", v[v.len() / 2], v[v.len() - 1]));
     r.check("輸入期間畫面最長停頓", stall as f64, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
     Ok(())
 }
 

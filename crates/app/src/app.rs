@@ -14,6 +14,8 @@ use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_TEXT_RANGE};
 
+use crate::window::trace::mark;
+
 const UI: Access = Access::Cached;
 const PAGE: u64 = fastedit_core::source::PAGE as u64;
 pub const STATUS_H: f32 = 26.0;
@@ -121,6 +123,8 @@ pub struct Stats {
     pub key_at: Option<Instant>,
     pub latencies: Vec<f32>,
     pub stall: f32,
+    #[cfg(feature = "bench")]
+    pub stall_at: String,
     pub external_at: Option<Instant>,
 }
 
@@ -981,7 +985,9 @@ impl App {
 
     /// Returns the caret rectangle in pixels, for the input method window.
     pub fn paint(&mut self) -> Option<(i32, i32, i32)> {
+        mark("開始");
         self.pump();
+        mark("指令");
         self.frame += 1;
         let mut complete = self.queue.is_empty();
         if self.reveal && self.show_caret().is_none() {
@@ -1058,6 +1064,7 @@ impl App {
         let ui = self.gfx.ui.clone();
         let (gutter, dpi) = (self.gutter, self.dpi);
         let ink = rgb(0x1F2328);
+        mark("排版");
         let ok = self.gfx.frame(self.size, dpi, |c| {
             c.clear(rgb(0xFFFFFF));
             c.rect(0.0, y0, gutter, body, rgb(0xF6F8FA));
@@ -1095,6 +1102,7 @@ impl App {
             c.text(&right, &ui, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
         });
         let now = Instant::now();
+        mark("顯示");
         self.stats.complete = complete && ok;
         if self.stats.complete {
             if self.stats.want.is_some_and(|f| f(self)) {

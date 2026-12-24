@@ -719,14 +719,70 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
     Some(0)
 }
 
+/// Notes where the time of one message goes, so that a measured stall can be explained.
+#[cfg(feature = "bench")]
+pub mod trace {
+    use std::cell::RefCell;
+    use std::time::Instant;
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetThreadTimes};
+    thread_local! {
+        static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
+    }
+    pub fn mark(name: &'static str) {
+        STEPS.with(|s| s.borrow_mut().push((name, Instant::now())));
+    }
+    pub fn start() -> (f64, u32) {
+        STEPS.with(|s| s.borrow_mut().clear());
+        now()
+    }
+    fn now() -> (f64, u32) {
+        let [mut a, mut b, mut k, mut u] = [FILETIME::default(); 4];
+        let mut m = PROCESS_MEMORY_COUNTERS::default();
+        unsafe {
+            let _ = GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u);
+            let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size_of::<PROCESS_MEMORY_COUNTERS>() as u32);
+        }
+        ((k.dwLowDateTime.wrapping_add(u.dwLowDateTime)) as f64 / 1e4, m.PageFaultCount)
+    }
+    pub fn report(msg: u32, from: Instant, was: (f64, u32)) -> String {
+        let is = now();
+        let mut last = from;
+        let steps = STEPS.with(|s| {
+            s.borrow().iter().map(|(n, t)| {
+                let d = (*t - last).as_secs_f64() * 1e3;
+                last = *t;
+                format!(" {n} {d:.1}")
+            }).collect::<String>()
+        });
+        format!("訊息 {msg:#x}：{steps} 其餘 {:.1}，處理器 {:.0} 毫秒，分頁錯誤 {}", last.elapsed().as_secs_f64() * 1e3, is.0 - was.0, is.1 - was.1)
+    }
+}
+#[cfg(not(feature = "bench"))]
+pub mod trace {
+    pub fn mark(_: &str) {}
+}
+
 extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let outer = DEPTH.replace(DEPTH.get() + 1) == 0;
     let t = Instant::now();
+    #[cfg(feature = "bench")]
+    let was = if outer { trace::start() } else { Default::default() };
     let r = handle(h, m, w, l).map_or_else(|| unsafe { DefWindowProcW(h, m, w, l) }, LRESULT);
     DEPTH.set(DEPTH.get() - 1);
     // Menus and window dragging run their own loop inside one message; they are not stalls.
     if outer && !matches!(m, WM_SYSCOMMAND | WM_NCLBUTTONDOWN | WM_COMMAND) {
-        with(|a| a.stats.stall = a.stats.stall.max(t.elapsed().as_secs_f32() * 1e3));
+        let ms = t.elapsed().as_secs_f32() * 1e3;
+        with(|a| {
+            if ms > a.stats.stall {
+                a.stats.stall = ms;
+                #[cfg(feature = "bench")]
+                {
+                    a.stats.stall_at = trace::report(m, t, was);
+                }
+            }
+        });
     }
     r
 }

@@ -99,6 +99,7 @@ impl Gfx {
             t.SetDpi(dpi, dpi);
             t.BeginDraw();
             draw(&Canvas { rt: t.cast().unwrap(), brush });
+            crate::window::trace::mark("繪製");
             if t.EndDraw(None, None).is_err() {
                 self.target = None;
                 return false;

@@ -6,6 +6,7 @@ use crate::files::{self, wide};
 use crate::modules;
 use crate::tab::State;
 use crate::window::{message, pick_file, pick_folder, post};
+use fastedit_core::timing::median;
 use fastedit_core::Enc;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -219,10 +220,6 @@ fn open(p: &Path) -> Result<f64, String> {
     call(|a| a.new_file(a.id()));
     timed(move |a| a.open(a.id(), p, false), |a| a.tab().buf.path.is_some() && a.tab().view.pending() == 0)
 }
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
 /// Opening without buffering makes Windows drop the file from its cache.
 fn chill(p: &Path) {
     let _ = OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING.0).open(p);
@@ -323,9 +320,17 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
         jumps(r, len, far)?;
         if i < 2 {
             for q in ["不存在的字串", "elapsed=8999ms"] {
-                let secs = search(q)?;
+                // Three runs, all shown: a single slow one on a busy machine can be told
+                // from the program having become slower.
+                let mut ms = vec![];
+                for _ in 0..3 {
+                    ms.push(search(q)? * 1e3);
+                }
+                let each: Vec<String> = ms.iter().map(|v| format!("{v:.0}")).collect();
                 let name = format!("搜尋「{q}」並數完全檔");
-                if far { r.line(&format!("參考  {name}：{:.0} 毫秒", secs * 1e3)) } else { r.check(&name, secs * 1e3, "毫秒", 1000.0) }
+                r.line(&format!("參考  {name}，3 次：{} 毫秒", each.join("、")));
+                let name = format!("{name}，3 次中位數");
+                if far { r.line(&format!("參考  {name}：{:.0} 毫秒", median(ms))) } else { r.check(&name, median(ms), "毫秒", 1000.0) }
             }
         }
         if i == 0 {

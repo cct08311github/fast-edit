@@ -15,6 +15,7 @@ pub mod source;
 pub mod tabs;
 pub mod tabstrip;
 pub mod theme;
+pub mod timing;
 pub mod tree;
 pub mod watchplan;
 

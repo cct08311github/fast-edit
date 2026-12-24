@@ -2,7 +2,7 @@
 //! no input method, so no text is composed here; the message orders are tested in the
 //! crate.
 #![cfg(windows)]
-use fast_ui::ime::{Event, Ime};
+use fast_ui::ime::{Event, Finish, Ime};
 use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -73,7 +73,7 @@ fn messages_are_dispatched_with_and_without_a_context() {
     for off in [false, true] {
         if off {
             send(hwnd, WM_IME_STARTCOMPOSITION, 0);
-            IME.with(|i| i.disable(hwnd));
+            assert!(IME.with(|i| i.disable(hwnd)));
             assert!(!has_context(hwnd));
             assert!(!IME.with(Ime::composing));
             taken();
@@ -81,13 +81,14 @@ fn messages_are_dispatched_with_and_without_a_context() {
         assert!(IME.with(|i| i.message(hwnd, WM_PAINT, WPARAM(0), LPARAM(0)).is_none()));
         send(hwnd, WM_IME_SETCONTEXT, -1);
         // Nothing to finish.
-        assert!(IME.with(|i| i.commit(hwnd) && i.cancel(hwnd)));
+        assert_eq!(IME.with(|i| i.commit(hwnd)), Finish::Ended);
+        assert_eq!(IME.with(|i| i.cancel(hwnd)), Finish::Ended);
         assert_eq!(taken(), []);
 
         send(hwnd, WM_IME_STARTCOMPOSITION, 0);
         assert!(IME.with(Ime::composing));
-        // Nothing answers, and composing is over all the same.
-        assert!(IME.with(|i| i.commit(hwnd)));
+        // With no input method, composing is over all the same.
+        assert_ne!(IME.with(|i| i.commit(hwnd)), Finish::StillComposing);
         assert!(!IME.with(Ime::composing));
         send(hwnd, WM_IME_ENDCOMPOSITION, 0);
         assert_eq!(taken().first(), Some(&Event::Started));
@@ -99,8 +100,9 @@ fn messages_are_dispatched_with_and_without_a_context() {
         send(hwnd, WM_IME_COMPOSITION, 0);
         assert_eq!(taken(), [Event::Started, Event::Cancelled]);
     }
-    IME.with(|i| i.enable(hwnd));
-    assert_eq!(has_context(hwnd), at_first);
+    let enabled = IME.with(|i| i.enable(hwnd));
+    assert_eq!(enabled, has_context(hwnd));
+    assert_eq!(enabled, at_first);
     // SAFETY: a window of this thread.
     unsafe { DestroyWindow(hwnd) }.unwrap();
 }
@@ -139,6 +141,14 @@ fn the_caret_is_told_only_with_the_focus_and_when_it_moves() {
         send(hwnd, WM_IME_STARTCOMPOSITION, 0);
         place();
         assert_eq!(caret(), (10, 20));
+        // or the window moves or the input language or DPI changes,
+        for message in [WM_MOVE, WM_INPUTLANGCHANGE, WM_DPICHANGED] {
+            elsewhere();
+            // Not passed to the system, which would read a rectangle for some.
+            assert!(IME.with(|i| i.message(hwnd, message, WPARAM(0), LPARAM(0)).is_none()));
+            place();
+            assert_eq!(caret(), (10, 20));
+        }
         // or the focus comes back.
         let _ = SetFocus(None);
         let _ = SetFocus(Some(hwnd));

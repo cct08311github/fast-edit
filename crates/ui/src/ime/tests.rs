@@ -56,13 +56,13 @@ enum Step {
     Start,
     Comp(u32, &'static str, &'static str),
     End,
-    /// `commit` or `cancel`, answered during the call with these, and whether it then
-    /// says that composing is over.
-    Ask(&'static [(u32, &'static str, &'static str)], bool),
+    /// `commit` or `cancel`, answered during the call with these, and what it says.
+    Ask(&'static [(u32, &'static str, &'static str)], Finish),
 }
 
 #[test]
 fn message_orders() {
+    use Finish::{Ended, GivenUp, StillComposing};
     use Step::{Ask, Comp, End, Start};
     const MOVED: u32 = GCS_CURSORPOS;
     const ATTRIBUTES: u32 = GCS_COMPATTR;
@@ -70,107 +70,131 @@ fn message_orders() {
     let r = |result| Comp(RESULT, result, "");
     type Table = Vec<(&'static str, Vec<(Step, Vec<Event>)>)>;
     let table: Table = vec![
-        ("ordinary commit", vec![
-            (Start, vec![Started]),
-            (c("ㄓ"), vec![updated("ㄓ")]),
-            (c("中"), vec![updated("中")]),
-            (r("中"), vec![committed("中")]),
-            (End, vec![]),
-        ]),
-        ("cancel by an empty composition", vec![
-            (Start, vec![Started]),
-            (c("a"), vec![updated("a")]),
-            (c(""), vec![Cancelled]),
-            (End, vec![]),
-        ]),
-        ("cancel by no flags", vec![
-            (Start, vec![Started]),
-            (c("a"), vec![updated("a")]),
-            (Comp(0, "", ""), vec![Cancelled]),
-            (End, vec![]),
-        ]),
-        ("cancel by the end alone, as when the input method is switched", vec![
-            (Start, vec![Started]),
-            (c("a"), vec![updated("a")]),
-            (End, vec![Cancelled]),
-            (End, vec![]),
-        ]),
+        (
+            "ordinary commit",
+            vec![
+                (Start, vec![Started]),
+                (c("ㄓ"), vec![updated("ㄓ")]),
+                (c("中"), vec![updated("中")]),
+                (r("中"), vec![committed("中")]),
+                (End, vec![]),
+            ],
+        ),
+        (
+            "cancel by an empty composition",
+            vec![(Start, vec![Started]), (c("a"), vec![updated("a")]), (c(""), vec![Cancelled]), (End, vec![])],
+        ),
+        (
+            "cancel by no flags",
+            vec![
+                (Start, vec![Started]),
+                (c("a"), vec![updated("a")]),
+                (Comp(0, "", ""), vec![Cancelled]),
+                (End, vec![]),
+            ],
+        ),
+        (
+            "cancel by the end alone, as when the input method is switched",
+            vec![(Start, vec![Started]), (c("a"), vec![updated("a")]), (End, vec![Cancelled]), (End, vec![])],
+        ),
         ("start and end with nothing between", vec![(Start, vec![Started]), (End, vec![Cancelled])]),
         ("start twice", vec![(Start, vec![Started]), (Start, vec![])]),
-        ("commit and a new composition in one message", vec![
-            (Start, vec![Started]),
-            (c("zhongwen"), vec![updated("zhongwen")]),
-            (Comp(RESULT | COMP, "中", "wen"), vec![committed("中"), Started, updated("wen")]),
-            (r("文"), vec![committed("文")]),
-            (End, vec![]),
-        ]),
-        ("both at once while composing starts anew", vec![
-            (c("a"), vec![Started, updated("a")]),
-            (Comp(RESULT | COMP, "啊", "b"), vec![committed("啊"), Started, updated("b")]),
-        ]),
-        ("both at once without a start", vec![(
-            Comp(RESULT | COMP, "中", "w"),
-            vec![committed("中"), Started, updated("w")],
-        )]),
-        ("commit with an empty new composition", vec![
-            (Start, vec![Started]),
-            (Comp(RESULT | COMP, "中", ""), vec![committed("中")]),
-            (End, vec![]),
-        ]),
+        (
+            "commit and a new composition in one message",
+            vec![
+                (Start, vec![Started]),
+                (c("zhongwen"), vec![updated("zhongwen")]),
+                (Comp(RESULT | COMP, "中", "wen"), vec![committed("中"), Started, updated("wen")]),
+                (r("文"), vec![committed("文")]),
+                (End, vec![]),
+            ],
+        ),
+        (
+            "both at once while composing starts anew",
+            vec![
+                (c("a"), vec![Started, updated("a")]),
+                (Comp(RESULT | COMP, "啊", "b"), vec![committed("啊"), Started, updated("b")]),
+            ],
+        ),
+        (
+            "both at once without a start",
+            vec![(Comp(RESULT | COMP, "中", "w"), vec![committed("中"), Started, updated("w")])],
+        ),
+        (
+            "commit with an empty new composition",
+            vec![(Start, vec![Started]), (Comp(RESULT | COMP, "中", ""), vec![committed("中")]), (End, vec![])],
+        ),
         ("update without a start", vec![(c("a"), vec![Started, updated("a")]), (c("ab"), vec![updated("ab")])]),
-        ("update after the end", vec![
-            (Start, vec![Started]),
-            (End, vec![Cancelled]),
-            (c("a"), vec![Started, updated("a")]),
-        ]),
+        (
+            "update after the end",
+            vec![(Start, vec![Started]), (End, vec![Cancelled]), (c("a"), vec![Started, updated("a")])],
+        ),
         ("result with no composition, such as punctuation", vec![(r("，"), vec![committed("，")]), (End, vec![])]),
-        ("end before the result", vec![
-            (Start, vec![Started]),
-            (c("a"), vec![updated("a")]),
-            (End, vec![Cancelled]),
-            (r("啊"), vec![committed("啊")]),
-        ]),
+        (
+            "end before the result",
+            vec![
+                (Start, vec![Started]),
+                (c("a"), vec![updated("a")]),
+                (End, vec![Cancelled]),
+                (r("啊"), vec![committed("啊")]),
+            ],
+        ),
         ("empty result", vec![(Start, vec![Started]), (r(""), vec![Cancelled]), (End, vec![])]),
-        ("cursor or attributes alone read the text again", vec![
-            (c("a"), vec![Started, updated("a")]),
-            (Comp(MOVED, "", "a"), vec![updated("a")]),
-            (Comp(ATTRIBUTES, "", "a"), vec![updated("a")]),
-            (Comp(MOVED, "", ""), vec![]),
-        ]),
+        (
+            "cursor or attributes alone read the text again",
+            vec![
+                (c("a"), vec![Started, updated("a")]),
+                (Comp(MOVED, "", "a"), vec![updated("a")]),
+                (Comp(ATTRIBUTES, "", "a"), vec![updated("a")]),
+                (Comp(MOVED, "", ""), vec![]),
+            ],
+        ),
         ("cursor while not composing", vec![(Comp(MOVED | ATTRIBUTES, "", "a"), vec![])]),
         ("nothing to cancel", vec![(Comp(0, "", ""), vec![]), (c(""), vec![]), (End, vec![])]),
-        ("commit answered", vec![
-            (c("a"), vec![Started, updated("a")]),
-            (Ask(&[(RESULT, "啊", "")], true), vec![committed("啊")]),
-            (End, vec![]),
-        ]),
-        ("cancel answered", vec![
-            (c("a"), vec![Started, updated("a")]),
-            (Ask(&[(0, "", "")], true), vec![Cancelled]),
-        ]),
-        ("answered with a new composition", vec![
-            (c("ab"), vec![Started, updated("ab")]),
-            (Ask(&[(RESULT | COMP, "啊", "b")], false), vec![committed("啊"), Started, updated("b")]),
-            (Ask(&[], true), vec![]),
-        ]),
-        ("no answer, then the result comes late", vec![
-            (c("a"), vec![Started, updated("a")]),
-            (Ask(&[], true), vec![]),
-            (r("啊"), vec![committed("啊")]),
-            (End, vec![]),
-        ]),
-        ("no answer, then the end or a cancel comes late", vec![
-            (c("a"), vec![Started, updated("a")]),
-            (Ask(&[], true), vec![]),
-            (Comp(0, "", ""), vec![]),
-            (End, vec![]),
-        ]),
-        ("no answer, then composing goes on", vec![
-            (c("a"), vec![Started, updated("a")]),
-            (Ask(&[], true), vec![]),
-            (c("ab"), vec![Started, updated("ab")]),
-        ]),
-        ("commit with nothing composing", vec![(Ask(&[], true), vec![])]),
+        (
+            "commit answered",
+            vec![
+                (c("a"), vec![Started, updated("a")]),
+                (Ask(&[(RESULT, "啊", "")], Ended), vec![committed("啊")]),
+                (End, vec![]),
+            ],
+        ),
+        ("cancel answered", vec![(c("a"), vec![Started, updated("a")]), (Ask(&[(0, "", "")], Ended), vec![Cancelled])]),
+        (
+            "answered with a new composition",
+            vec![
+                (c("ab"), vec![Started, updated("ab")]),
+                (Ask(&[(RESULT | COMP, "啊", "b")], StillComposing), vec![committed("啊"), Started, updated("b")]),
+                (Ask(&[], GivenUp), vec![]),
+            ],
+        ),
+        (
+            "no answer, then the result comes late",
+            vec![
+                (c("a"), vec![Started, updated("a")]),
+                (Ask(&[], GivenUp), vec![]),
+                (r("啊"), vec![committed("啊")]),
+                (End, vec![]),
+            ],
+        ),
+        (
+            "no answer, then the end or a cancel comes late",
+            vec![
+                (c("a"), vec![Started, updated("a")]),
+                (Ask(&[], GivenUp), vec![]),
+                (Comp(0, "", ""), vec![]),
+                (End, vec![]),
+            ],
+        ),
+        (
+            "no answer, then composing goes on",
+            vec![
+                (c("a"), vec![Started, updated("a")]),
+                (Ask(&[], GivenUp), vec![]),
+                (c("ab"), vec![Started, updated("ab")]),
+            ],
+        ),
+        ("commit with nothing composing", vec![(Ask(&[], Ended), vec![])]),
     ];
     for (name, steps) in table {
         let ime = Ime::new();
@@ -179,15 +203,15 @@ fn message_orders() {
                 Start => ime.start_message().into_iter().collect(),
                 Comp(flags, result, comp) => send(&ime, flags, result, comp),
                 End => ime.end_message().into_iter().collect(),
-                Ask(answers, over) => {
+                Ask(answers, said) => {
                     let mut events = vec![];
-                    let said = ime.settle(|| {
+                    let got = ime.settle(|| {
                         for &(flags, result, comp) in answers {
                             events.extend(send(&ime, flags, result, comp));
                         }
                     });
-                    assert_eq!(said, over, "{name}, step {i}");
-                    assert_eq!(ime.composing(), !over, "{name}, step {i}");
+                    assert_eq!(got, said, "{name}, step {i}");
+                    assert_eq!(ime.composing(), said == StillComposing, "{name}, step {i}");
                     events
                 }
             };
@@ -283,80 +307,123 @@ impl Random {
     }
 
     /// A composition message with any of the flags, content that may be empty and calls
-    /// that may fail. A result that can be read is noted in `offered`, each one unlike
-    /// the others.
-    fn message(&mut self, ime: &Ime, offered: &mut Vec<String>) -> Vec<Event> {
+    /// that may fail. What the program should get of it is noted in `expected`.
+    fn message(&mut self, ime: &Ime, expected: &mut Expected) -> Vec<Event> {
         let mut flags = 0;
         for flag in [GCS_RESULTSTR, GCS_COMPSTR, GCS_COMPATTR, GCS_CURSORPOS] {
             if self.below(2) == 0 {
                 flags |= flag;
             }
         }
-        let result = if self.below(4) == 0 { String::new() } else { format!("{};", offered.len()) };
-        let comp = if self.below(4) == 0 { "" } else { "c" };
-        let held = Held { result: wide(&result), comp: wide(comp), ..Held::default() };
+        // Each result and composition is unlike all others.
+        expected.messages += 1;
+        let n = expected.messages;
+        let result = if self.below(4) == 0 { String::new() } else { format!("r{n}") };
+        let comp = if self.below(4) == 0 { String::new() } else { format!("c{n}") };
+        let cursor = self.below(8) as i32;
+        let held = Held { result: wide(&result), comp: wide(&comp), cursor, ..Held::default() };
         let fails = self.below(10) == 0;
-        if flags & GCS_RESULTSTR != 0 && !fails && !result.is_empty() {
-            offered.push(result);
+        let moved = ime.composing() && flags & (GCS_RESULTSTR | GCS_COMPSTR) == 0 && flags != 0;
+        if !fails {
+            if flags & GCS_RESULTSTR != 0 && !result.is_empty() {
+                expected.committed.push(result);
+            }
+            if (flags & GCS_COMPSTR != 0 || moved) && !comp.is_empty() {
+                let text = wide(&comp);
+                expected.updated.push(((cursor as usize).min(text.len()), text));
+            }
         }
         ime.composition(flags, |what, b| if fails { -1 } else { held.get(what, b) })
     }
 }
 
+#[derive(Default)]
+struct Expected {
+    messages: u32,
+    committed: Vec<String>,
+    updated: Vec<(usize, Vec<u16>)>,
+}
+
 #[test]
 fn any_order_of_messages_keeps_the_rules() {
     let mut random = Random(0x2545_F491_4F6C_DD1D);
+    // How often each answer of `commit` came up.
+    let mut answers_seen = [0; 3];
     for run in 0..3000 {
         let ime = Ime::new();
         // What a program that follows the events shows as being composed.
         let mut shown = false;
-        let (mut offered, mut committed) = (vec![], vec![]);
+        let mut expected = Expected::default();
+        let (mut committed, mut updated) = (vec![], vec![]);
         for step in 0..=40 {
-            let mut asked = false;
+            let at = format!("run {run}, step {step}");
+            let mut finish = None;
+            let was = shown;
             let events = match if step == 40 { 1 } else { random.below(8) } {
                 0 => ime.start_message().into_iter().collect(),
                 1 => ime.end_message().into_iter().collect(),
                 2 => {
-                    asked = true;
                     let mut events = vec![];
                     let answers = random.below(3);
-                    let over = ime.settle(|| {
+                    finish = Some(ime.settle(|| {
                         for _ in 0..answers {
-                            events.extend(random.message(&ime, &mut offered));
+                            events.extend(random.message(&ime, &mut expected));
                         }
-                    });
-                    assert_eq!(over, !ime.composing());
+                    }));
                     events
                 }
-                _ => random.message(&ime, &mut offered),
+                _ => random.message(&ime, &mut expected),
             };
+            let (mut updates, mut ends) = (0, 0);
             for event in events {
                 match event {
                     Started => {
-                        assert!(!shown, "run {run}, step {step}");
+                        assert!(!shown, "{at}");
                         shown = true;
                     }
-                    Event::Updated(_) => assert!(shown, "run {run}, step {step}"),
+                    Event::Updated(c) => {
+                        assert!(shown, "{at}");
+                        updates += 1;
+                        updated.push((c.cursor, c.text));
+                    }
                     Committed(text) => {
                         committed.push(text);
+                        ends += 1;
                         shown = false;
                     }
                     Cancelled => {
-                        assert!(shown, "run {run}, step {step}");
+                        assert!(shown, "{at}");
+                        ends += 1;
                         shown = false;
                     }
                 }
             }
-            // As `commit` says: nothing is shown once composing is over.
-            if asked && !ime.composing() {
-                shown = false;
+            match finish {
+                // The events alone have cleared what was shown.
+                Some(Finish::Ended) => {
+                    assert!(!shown && (!was || ends > 0), "{at}");
+                    answers_seen[0] += 1;
+                }
+                // Nothing ended it and nothing new came, so the program drops it.
+                Some(Finish::GivenUp) => {
+                    assert!(was && shown && updates == 0, "{at}");
+                    shown = false;
+                    answers_seen[1] += 1;
+                }
+                Some(Finish::StillComposing) => {
+                    assert!(was && shown && updates > 0, "{at}");
+                    answers_seen[2] += 1;
+                }
+                None => {}
             }
-            assert_eq!(shown, ime.composing(), "run {run}, step {step}");
+            assert_eq!(shown, ime.composing(), "{at}");
         }
         // The last step ended the composition.
         assert!(!shown);
-        assert_eq!(committed, offered, "run {run}");
+        assert_eq!(committed, expected.committed, "run {run}");
+        assert_eq!(updated, expected.updated, "run {run}");
     }
+    assert!(answers_seen.iter().all(|&n| n > 100), "{answers_seen:?}");
 }
 
 #[test]
@@ -367,8 +434,7 @@ fn failures_and_lengths_that_change() {
     ime.start_message();
     assert_eq!(ime.composition(COMP, |_, _| -1), [Cancelled]);
     // Lengths the two calls answer with, and what is kept of a content of sevens.
-    let cases: [(&[i32], usize); 6] =
-        [(&[6, 6], 6), (&[6, 2], 2), (&[2, 6], 2), (&[4, -1], 0), (&[0], 0), (&[-2], 0)];
+    let cases: [(&[i32], usize); 6] = [(&[6, 6], 6), (&[6, 2], 2), (&[2, 6], 2), (&[4, -1], 0), (&[0], 0), (&[-2], 0)];
     for (lengths, kept) in cases {
         let mut calls = lengths.iter();
         let got = read(

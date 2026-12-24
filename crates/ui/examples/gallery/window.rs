@@ -524,10 +524,16 @@ fn key_of(code: u16) -> Option<Key> {
 
 /// Finishes what is being composed. Not to be called while the app is borrowed.
 fn commit(hwnd: HWND) {
-    IME.with(|i| i.commit(hwnd));
     if !IME.with(Ime::composing) {
-        update(|app| app.typing.drop_composition());
+        return;
     }
+    let how = IME.with(|i| i.commit(hwnd));
+    update(|app| {
+        app.typing.finished = Some(how);
+        if !IME.with(Ime::composing) {
+            app.typing.drop_composition();
+        }
+    });
 }
 
 /// Keys that belong to the widgets, also while an edit control has the keyboard. While

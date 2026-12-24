@@ -18,8 +18,23 @@
 //! - While composing, ignore keys reported as `VK_PROCESSKEY`.
 //! - `commit` before acting on a shortcut or a click, and before its own `SetFocus`;
 //!   `WM_KILLFOCUS` is too late.
-//! - Never compose in a password or other secret field, as the input method may keep
-//!   what was typed: `disable` it while such a field has the keyboard.
+//!
+//! Secret fields: never compose in a password or the like, as the input method may
+//! keep what was typed. `disable` input methods while such a field has the keyboard
+//! and accept nothing if that fails. It applies to the whole window, so `enable` them
+//! again when the keyboard leaves the field, and drop any composed text still shown.
+//! It does not cover other ways in or out, such as the touch keyboard and its
+//! predictions, handwriting, the clipboard or programs that watch the keyboard.
+//!
+//! When [`Finish::GivenUp`] comes back, the result may still arrive later, as a
+//! [`Event::Committed`] that nothing tells apart. A caller about to show another
+//! document should remember the old one and give it what is committed before the next
+//! [`Event::Started`] or key press.
+//!
+//! `commit`, `cancel`, `disable`, `enable` and `place` can have messages sent to the
+//! window during the call, so hold no borrow the window procedure needs. A result that
+//! cannot be read (no context, or an IMM error) is lost: its message is consumed all
+//! the same, and Windows does not send it again.
 //!
 //! `Ime` never holds text. It takes `&self`, so it may live outside whatever the
 //! program borrows while handling messages, such as in a `thread_local!`.
@@ -112,6 +127,20 @@ impl fmt::Debug for Event {
     }
 }
 
+/// How [`Ime::commit`] or [`Ime::cancel`] ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+pub enum Finish {
+    /// Nothing is being composed: the input method ended it with its events, or
+    /// nothing was.
+    Ended,
+    /// The input method did not answer and the composition was given up. No event
+    /// came: drop the composed text shown, without inserting it.
+    GivenUp,
+    /// Still composing: the input method has started a new composition.
+    StillComposing,
+}
+
 /// The input method state of one window.
 #[derive(Debug, Default)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -154,16 +183,21 @@ impl Ime {
     /// Where it does not, as when its context is gone, the composition is given up, so
     /// that it cannot last for ever. A result that still comes later is committed as any.
     #[cfg_attr(not(windows), allow(dead_code))]
-    fn settle(&self, ask: impl FnOnce()) -> bool {
-        if self.composing.get() {
-            let updates = self.updates.get();
-            ask();
-            // An update means there is a composition, a new one perhaps.
-            if self.updates.get() == updates {
-                self.composing.set(false);
-            }
+    fn settle(&self, ask: impl FnOnce()) -> Finish {
+        if !self.composing.get() {
+            return Finish::Ended;
         }
-        !self.composing.get()
+        let updates = self.updates.get();
+        ask();
+        if !self.composing.get() {
+            Finish::Ended
+        } else if self.updates.get() != updates {
+            // An update means there is a composition, a new one perhaps.
+            Finish::StillComposing
+        } else {
+            self.composing.set(false);
+            Finish::GivenUp
+        }
     }
 
     /// One `WM_IME_COMPOSITION`. `get` is `ImmGetCompositionStringW` on the window's

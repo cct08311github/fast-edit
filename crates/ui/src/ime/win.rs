@@ -1,11 +1,11 @@
 //! The calls to Windows: the input context and the messages.
-use super::{Event, Ime};
+use super::{Event, Finish, Ime};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::Ime::{self as imm, *};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, SetCaretPos, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
-    WM_IME_STARTCOMPOSITION, WM_SETFOCUS,
+    DefWindowProcW, SetCaretPos, WM_DPICHANGED, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE, WM_MOVE, WM_SETFOCUS,
 };
 
 const _: () = assert!(
@@ -56,14 +56,15 @@ impl Drop for Context {
 impl Ime {
     /// Handles `WM_IME_SETCONTEXT`, `WM_IME_STARTCOMPOSITION`, `WM_IME_COMPOSITION` and
     /// `WM_IME_ENDCOMPOSITION`. `None` for every other message, which is the caller's;
-    /// give it those too, as it takes note of `WM_SETFOCUS`.
+    /// give it those too: after `WM_SETFOCUS`, `WM_INPUTLANGCHANGE`, `WM_DPICHANGED` and
+    /// `WM_MOVE` the next [`Ime::place`] tells the input method again.
     ///
     /// The composition window of the system is turned off and the candidate window kept,
     /// so the caller draws the composed text.
     pub fn message(&self, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Reply> {
         let mut reply = Reply::default();
         match message {
-            WM_SETFOCUS => {
+            WM_SETFOCUS | WM_INPUTLANGCHANGE | WM_DPICHANGED | WM_MOVE => {
                 self.placed.set(None);
                 return None;
             }
@@ -84,24 +85,23 @@ impl Ime {
         Some(reply)
     }
 
-    /// Has the input method commit what is being composed. Returns whether composing
-    /// is over, as it is if nothing was.
+    /// Has the input method commit what is being composed.
     ///
     /// The input method answers with messages to the window *during this call*, and
     /// their events come out of [`Ime::message`] as usual. So hold no borrow that the
     /// window procedure needs to apply them, or the text is lost. Afterwards, drop the
     /// composed text still shown if [`Ime::composing`] is false: an input method that
     /// did not answer sends no event. Do not insert it, as its result may yet come.
-    pub fn commit(&self, hwnd: HWND) -> bool {
+    pub fn commit(&self, hwnd: HWND) -> Finish {
         self.finish(hwnd, CPS_COMPLETE)
     }
 
     /// Like [`Ime::commit`], throwing the composed text away.
-    pub fn cancel(&self, hwnd: HWND) -> bool {
+    pub fn cancel(&self, hwnd: HWND) -> Finish {
         self.finish(hwnd, CPS_CANCEL)
     }
 
-    fn finish(&self, hwnd: HWND, how: NOTIFY_IME_INDEX) -> bool {
+    fn finish(&self, hwnd: HWND, how: NOTIFY_IME_INDEX) -> Finish {
         self.settle(|| {
             if let Some(c) = Context::of(hwnd) {
                 // SAFETY: a live context.
@@ -110,23 +110,30 @@ impl Ime {
         })
     }
 
-    /// Turns input methods off for the window, as for a password, cancelling what is
-    /// being composed; what is typed then comes as `WM_CHAR`. Returns false if Windows
-    /// refused. Like [`Ime::cancel`], it sends messages during the call.
+    /// Turns input methods off for the whole window, as while a password field has the
+    /// keyboard, cancelling what is being composed; what is typed then comes as
+    /// `WM_CHAR`. True if the window now has no input context. Drop any composed text
+    /// still shown, and [`Ime::enable`] when the keyboard leaves the field. See the
+    /// module documentation for what this does not cover.
+    #[must_use]
     pub fn disable(&self, hwnd: HWND) -> bool {
-        self.cancel(hwnd);
-        // The context goes, whatever the answer was.
+        // The context goes, whatever comes of this.
+        let _ = self.cancel(hwnd);
         self.composing.set(false);
-        // SAFETY: takes the context from the window; nothing is kept to destroy.
-        unsafe { ImmAssociateContextEx(hwnd, HIMC::default(), IACE_IGNORENOCONTEXT) }.as_bool()
+        // SAFETY: a null context only removes the association; the default context
+        // belongs to the system and is not destroyed.
+        unsafe { ImmAssociateContext(hwnd, HIMC::default()) };
+        Context::of(hwnd).is_none()
     }
 
-    /// Gives the window its default input context again. Returns false if Windows
-    /// refused.
+    /// Gives the window its default input context again. True if the window now has
+    /// an input context.
+    #[must_use]
     pub fn enable(&self, hwnd: HWND) -> bool {
         self.placed.set(None);
         // SAFETY: the context argument is ignored with this flag.
-        unsafe { ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT) }.as_bool()
+        let _ = unsafe { ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT) };
+        Context::of(hwnd).is_some()
     }
 
     /// Tells the input method where typing happens: `caret` is the caret's rectangle,

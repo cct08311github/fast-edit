@@ -64,10 +64,10 @@ let edit = bar.edit_rect();                        // EDIT 子視窗放這裡
 // 浮動清單：CommandList::new，位置用 place_at_caret；焦點留在原處，只轉送上下鍵、Enter、Tab、Esc。
 ```
 
-Input methods, for text the program draws itself (single line fields use the system EDIT control, which needs none of this). The `ime` module also calls Windows. Positions are client pixels as in mouse messages, not DIPs; the process should be per monitor DPI aware.
+Input methods, for text the program draws itself (a system EDIT control needs none of this). Unlike the widgets, `ime` takes positions in client pixels, as in mouse messages, not DIPs; the process should be per monitor DPI aware.
 
 ```rust,ignore
-use fast_ui::ime::{Event, Ime};
+use fast_ui::ime::{Event, Finish, Ime};
 thread_local!(static IME: Ime = const { Ime::new() });   // one per window
 
 // First in the window procedure, for every message:
@@ -87,17 +87,23 @@ IME.with(|i| i.place(hwnd, caret_rect));   // after every drawing
 
 // Before a shortcut, a click, SetFocus, another document or closing. Hold no borrow:
 // the result arrives during the call and belongs to the document still shown.
-IME.with(|i| i.commit(hwnd));
+let how = IME.with(|i| i.commit(hwnd));
 if !IME.with(Ime::composing) { /* drop the composed text still shown */ }
+if how == Finish::GivenUp { /* the result may come late, for this document */ }
 
-IME.with(|i| i.disable(hwnd));             // a secret field has the keyboard
-IME.with(|i| i.enable(hwnd));              // and no longer has it
+// A password field takes the keyboard.
+if !IME.with(|i| i.disable(hwnd)) { /* accept no input in the field */ }
+/* drop the composed text still shown */
+// And gives it up.
+if !IME.with(|i| i.enable(hwnd)) { /* only typing without composing is left */ }
 ```
 
 - Other messages, other `WM_IME_*` included, go to `DefWindowProc`; keep handling `WM_CHAR`.
 - Create a system caret on `WM_SETFOCUS` and destroy it on `WM_KILLFOCUS`.
 - While composing, ignore `VK_PROCESSKEY`. Do not wait for `WM_KILLFOCUS` to commit.
-- Password and other secret fields must not use composition: the input method may keep what was typed.
+- `commit`, `cancel`, `disable`, `enable` and `place` can have messages sent to the window during the call.
+- A result that cannot be read from the input method is lost.
+- Secret fields must not use composition, as the input method may keep what was typed. Disabling applies to the whole window and does not cover the touch keyboard and its predictions, handwriting, the clipboard or programs that watch the keyboard.
 - Not covered: reconversion, the Text Services Framework, text layout and clause boundaries.
 
 The gallery has a small text area to try it.

@@ -1,6 +1,6 @@
 //! A small text area the program draws itself, to try input methods with: typing goes
 //! here while the window itself has the keyboard.
-use fast_ui::ime::{Composition, Event, SegmentKind};
+use fast_ui::ime::{Composition, Event, Finish, SegmentKind};
 use fast_ui::paint::{Font, Painter, Rect, Text};
 use fast_ui::theme::{RADIUS, SPACE};
 
@@ -13,6 +13,8 @@ pub struct Typing {
     pub rect: Rect,
     text: String,
     composition: Option<Composition>,
+    /// How the last `commit` of a composition went, shown to check it by hand.
+    pub finished: Option<Finish>,
     /// The first half of a pair that came as two `WM_CHAR`.
     high: u16,
 }
@@ -69,7 +71,8 @@ impl Typing {
     pub fn paint(&self, p: &mut Painter, caret: bool) -> Rect {
         let (t, r) = (p.theme, self.rect);
         let label = Rect::new(r.x, r.y - Font::Body.line() - SPACE, r.w, Font::Body.line());
-        p.text(Text::new(label, "自繪文字區（試輸入法）", Font::Body, t.text));
+        let how = self.finished.map_or(String::new(), |how| format!("　上次確定：{how:?}"));
+        p.text(Text::new(label, &format!("自繪文字區（試輸入法）{how}"), Font::Body, t.text));
         p.fill(r, RADIUS, t.control);
         p.frame(r, RADIUS, 1.0, t.border);
         let mut shown = self.text.clone();

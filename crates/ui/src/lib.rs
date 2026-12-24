@@ -8,3 +8,4 @@ pub mod icons;
 pub mod input;
 pub mod paint;
 pub mod theme;
+pub mod widgets;

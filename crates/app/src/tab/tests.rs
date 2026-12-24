@@ -1,0 +1,162 @@
+//! Results and answers that arrive late: after their tab is gone, has moved on, or is
+//! no longer the one on screen.
+use super::*;
+use crate::app::Modal;
+use fastedit_core::EditKind;
+use windows::Win32::Foundation::HWND;
+
+/// Two tabs with something typed into each; the second is on screen.
+fn two() -> (App, u64, u64) {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tabs.push(Tab::new());
+    a.active = 1;
+    for (i, text) in [b"first", b"other"].iter().enumerate() {
+        a.tabs[i].buf.doc.edit(0, 0, *text, 0, EditKind::Single);
+    }
+    let (first, other) = (a.tabs[0].id, a.tabs[1].id);
+    (a, first, other)
+}
+fn content(a: &App, tab: u64) -> Vec<u8> {
+    let s = a.tabs[a.at(tab).unwrap()].buf.doc.snapshot();
+    s.read(0, s.len(), UI).unwrap()
+}
+fn untouched(a: &App, tab: u64) {
+    let t = &a.tabs[a.at(tab).unwrap()];
+    assert_eq!(content(a, tab), b"other");
+    assert!(t.buf.doc.dirty() && !t.buf.saving && !t.buf.abandon);
+    assert!(t.buf.after.is_none() && t.buf.path.is_none() && t.buf.message.is_empty());
+}
+fn ran(a: &mut App, tab: u64, of: Version) -> bool {
+    let mut ran = false;
+    a.receive(tab, of, |_, _| ran = true);
+    ran
+}
+fn asked(a: &mut App) -> Modal {
+    let m = a.modals.pop_front().expect("a question");
+    assert!(a.modals.is_empty());
+    m
+}
+const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), encrypted: false };
+
+#[test]
+fn numbers_are_not_used_twice() {
+    let (a, first, other) = two();
+    let new = Tab::new().id;
+    assert!(first != other && new != first && new != other && a.at(new).is_none());
+}
+
+#[test]
+fn nothing_reaches_a_tab_that_is_gone() {
+    let (mut a, first, other) = two();
+    a.tabs.remove(0);
+    a.active = 0;
+    assert!(!ran(&mut a, first, Version::Any));
+    // Answers to dialogs that were open for it.
+    a.save_then(first, After::New);
+    a.discard_then(first, After::Quit);
+    a.stay(first);
+    a.save(first, Some("x.txt".into()), true, false);
+    a.make_copy(first);
+    a.new_file(first);
+    a.open(first, "x.txt".into(), false);
+    assert!(a.modals.is_empty() && !a.quit);
+    untouched(&a, other);
+}
+
+#[test]
+fn an_older_version_is_dropped() {
+    let (mut a, first, _) = two();
+    let buf = &a.tabs[0].buf;
+    let opening = Version::Opening(buf.opening);
+    let held = Version::Content(buf.token);
+    let exact = Version::Revision(buf.token, buf.doc.revision());
+    assert!(ran(&mut a, first, opening) && ran(&mut a, first, held) && ran(&mut a, first, exact));
+    a.tabs[0].buf.doc.edit(0, 0, b"x", 0, EditKind::Single);
+    assert!(ran(&mut a, first, held) && !ran(&mut a, first, exact));
+    a.tabs[0].buf.opening += 1;
+    assert!(!ran(&mut a, first, opening));
+    a.new_file(first);
+    assert!(!ran(&mut a, first, held) && ran(&mut a, first, Version::Any));
+}
+
+#[test]
+fn a_result_reaches_its_tab_when_another_is_on_screen() {
+    let (mut a, first, other) = two();
+    a.receive(first, Version::Any, |a, i| a.copy_ended(i, Err(io::Error::other("full")), true));
+    assert!(a.tabs[0].buf.state == State::ReadOnly && a.tabs[1].buf.state == State::Ready);
+    assert_eq!(asked(&mut a).tab, first);
+    a.receive(first, Version::Any, |a, i| a.pane(i).push(Cmd::Select(1, 3)));
+    assert_eq!(a.tabs[0].view.selection(), (1, 3));
+    assert_eq!(a.tabs[1].view.selection(), (0, 0));
+    untouched(&a, other);
+}
+
+#[test]
+fn typing_while_opening_asks_in_that_tab() {
+    let (mut a, first, other) = two();
+    let path = PathBuf::from("late.txt");
+    let source = Source::from_bytes(b"from disk".to_vec(), Enc::Utf8);
+    let o = Opened { path: path.clone(), stamp: STAMP, source, enc: Enc::Utf8, guess: false };
+    // Revision 0 is what was there when the file was asked for.
+    a.open_ended(0, Ok(o), path, 0, (0, 0));
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Open(_))));
+    assert_eq!(content(&a, first), b"first");
+    untouched(&a, other);
+}
+
+#[test]
+fn a_dialog_answer_applies_to_the_tab_it_was_asked_for() {
+    let (mut a, first, other) = two();
+    a.save_then(first, After::New);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::SaveAs));
+    a.stay(first);
+    assert!(a.tabs[0].buf.after.is_none());
+    a.discard_then(first, After::New);
+    assert_eq!(content(&a, first), b"");
+    untouched(&a, other);
+}
+
+#[test]
+fn a_tab_is_not_left_while_it_is_being_saved() {
+    let (mut a, first, other) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.tabs[0].buf.saving = true;
+    assert!(a.unsaved());
+    a.discard_then(first, After::New);
+    assert_eq!(content(&a, first), b"first");
+    a.save_ended(0, Ok(STAMP), "a.txt".into(), false, id, token);
+    assert_eq!(content(&a, first), b"");
+    assert!(!a.tabs[0].buf.saving);
+    untouched(&a, other);
+}
+
+#[test]
+fn typing_during_a_save_is_still_unsaved() {
+    let (mut a, first, other) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.doc.edit(0, 0, b"more ", 0, EditKind::Single);
+    a.tabs[0].buf.after = Some(After::New);
+    a.save_ended(0, Ok(STAMP), "a.txt".into(), false, id, token);
+    let buf = &a.tabs[0].buf;
+    assert!(buf.doc.dirty() && buf.path == Some("a.txt".into()) && !buf.saving);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::New)));
+    assert_eq!(content(&a, first), b"more first");
+    untouched(&a, other);
+}
+
+#[test]
+fn a_failed_save_asks_in_that_tab() {
+    let (mut a, first, other) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.save_ended(0, Err(SaveError::Changed), "a.txt".into(), false, id, token);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::SaveChanged(_)));
+    a.save_ended(0, Err(SaveError::Io("full".into())), "a.txt".into(), false, id, token);
+    assert_eq!(asked(&mut a).tab, first);
+    assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
+    untouched(&a, other);
+}

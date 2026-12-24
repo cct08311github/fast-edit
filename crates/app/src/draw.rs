@@ -1,0 +1,203 @@
+//! Putting a frame together: the text, the find bar and the status line.
+use crate::app::App;
+use crate::gfx::{self, rgb};
+use crate::tab::State;
+use crate::text::{commas, composed, size};
+use crate::view::{Pane, Row, FIND_H, PAD, STATUS_H, UI};
+use crate::window::trace::mark;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
+
+const PAGE: u64 = fastedit_core::source::PAGE as u64;
+
+impl App {
+    /// Returns the caret rectangle in pixels, for the input method window.
+    /// Returns the caret rectangle in pixels, for the input method window.
+    pub fn paint(&mut self) -> Option<(i32, i32, i32)> {
+        mark("開始");
+        self.pump();
+        mark("指令");
+        let (focused, blink, find_open, match_case) = (self.focused, self.blink, self.find_open, self.match_case);
+        let kept = self.kept.clone();
+        let mut p = self.here();
+        p.view.frame += 1;
+        let mut complete = p.view.queue.is_empty();
+        if p.view.reveal && p.show_caret().is_none() {
+            complete = false;
+        }
+        let (w, h) = (p.dip(p.size.0), p.dip(p.size.1));
+        let (y0, body, lh) = (p.head, p.body(), p.gfx.line_height);
+        let lines = p.snap().newlines().unwrap_or(p.snap().len() / 40);
+        let digits = (lines + 1).max(999).to_string().len();
+        p.view.gutter = digits as f32 * p.gfx.char_width + 2.0 * PAD;
+
+        struct Line {
+            y: f32,
+            number: Option<u64>,
+            row: Row,
+        }
+        let mut out: Vec<Line> = vec![];
+        let (mut at, mut y) = (Some(p.view.top), y0);
+        let mut waiting = None;
+        while y < y0 + body {
+            let Some(start) = at else { break };
+            let Some(row) = p.row(start) else {
+                waiting = Some(y);
+                complete = false;
+                break;
+            };
+            let u = p.enc().unit() as u64;
+            let first = start == 0 || p.snap().read(start - u, start, UI).is_some_and(|b| p.enc().count_newlines(&b) == 1);
+            let number = if first { p.snap().line_of(start, UI).map(|n| n + 1) } else { None };
+            at = row.next;
+            out.push(Line { y, number, row });
+            y += lh;
+        }
+        p.view.rows = out.iter().map(|l| (l.row.start, l.y)).collect();
+        let len = p.snap().len();
+        let bottom = at.unwrap_or(len);
+        p.view.scroll = (p.view.top, bottom.saturating_sub(p.view.top).max(1), len.max(1));
+
+        let (a, b) = p.view.selection();
+        let tx = p.view.gutter + PAD - p.view.x;
+        let mut caret = None;
+        // Text being composed is drawn in place, inside a copy of its row.
+        let mut composing = None;
+        if let Some((comp, cur)) = &p.view.comp {
+            if let Some(l) = out.iter().find(|l| l.row.start <= a && a <= l.row.to && l.row.next.is_none_or(|n| a < n)) {
+                let u = l.row.unit(a);
+                let t = composed(&l.row.text.dec.text, u, comp);
+                if let Ok(layout) = p.gfx.layout(&t) {
+                    let r = DWRITE_TEXT_RANGE { startPosition: u as u32, length: comp.len() as u32 };
+                    let _ = unsafe { layout.SetUnderline(true, r) };
+                    caret = Some((tx + gfx::x_of(&layout, u + cur), l.y));
+                    composing = Some((l.row.start, layout));
+                }
+            }
+        }
+        if caret.is_none() {
+            caret = out
+                .iter()
+                .find(|l| l.row.start <= p.view.caret && l.row.next.map_or(p.view.caret <= len, |n| p.view.caret < n))
+                .map(|l| (tx + l.row.x(p.view.caret), l.y));
+        }
+        let (left, right) = p.status(kept.as_deref());
+        let wait_text = if p.buf.source.read_failures() > 0 { "目前讀不到這一段，連線恢復後會自動顯示" } else { "載入中…" };
+        let show_caret = focused && blink;
+        let find = find_open.map(|goto| {
+            if goto {
+                "輸入行號後按 Enter".to_string()
+            } else {
+                let case = if match_case { "區分大小寫" } else { "不分大小寫" };
+                format!("{}　Enter 下一筆，Shift+Enter 上一筆，Alt+C {case}", p.view.find_note)
+            }
+        });
+        let ui = p.gfx.ui.clone();
+        let (gutter, dpi) = (p.view.gutter, p.dpi);
+        let ink = rgb(0x1F2328);
+        mark("排版");
+        let ok = self.gfx.frame(self.size, dpi, |c| {
+            c.clear(rgb(0xFFFFFF));
+            c.rect(0.0, y0, gutter, body, rgb(0xF6F8FA));
+            for l in &out {
+                if let Some(n) = l.number {
+                    c.text(&n.to_string(), &ui, PAD, l.y, gutter - PAD, lh, rgb(0x8C959F));
+                }
+            }
+            c.clip(gutter, y0, w - gutter, body, || {
+                for l in &out {
+                    let r = &l.row;
+                    if a < b && a <= r.to && b > r.start && composing.is_none() {
+                        let (x1, x2) = (r.x(a.max(r.from)), r.x(b.min(r.to)));
+                        let eol = if r.next.is_some_and(|n| b >= n && n > r.to) { lh * 0.35 } else { 0.0 };
+                        c.rect(tx + x1, l.y, x2 - x1 + eol, lh, rgb(0xB6D7FF));
+                    }
+                    match &composing {
+                        Some((s, layout)) if *s == r.start => c.layout(tx, l.y, layout, ink),
+                        _ => c.line(tx, l.y, &r.text.line, ink, (gutter, w)),
+                    }
+                }
+                if let Some(y) = waiting {
+                    c.text(wait_text, &ui, gutter + PAD, y, w, lh, rgb(0x8C959F));
+                }
+                if let (Some((x, y)), true) = (caret, show_caret) {
+                    c.rect(x.max(gutter), y, 1.5, lh, ink);
+                }
+            });
+            if let Some(t) = &find {
+                c.rect(0.0, 0.0, w, FIND_H, rgb(0xEAEEF2));
+                c.text(t, &ui, 330.0, 0.0, w - 330.0, FIND_H, ink);
+            }
+            c.rect(0.0, h - STATUS_H, w, STATUS_H, rgb(0xEAEEF2));
+            c.text(&left, &ui, PAD, h - STATUS_H, w - 380.0, STATUS_H, ink);
+            c.text(&right, &ui, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
+        });
+        let now = Instant::now();
+        mark("顯示");
+        self.stats.complete = complete && ok;
+        if self.stats.complete {
+            #[cfg(feature = "bench")]
+            if crate::boot::frame(self.tab().buf.path.is_some(), self.tab().view.pending()) {
+                self.quit = true;
+            }
+            // Not while the first file is still being opened.
+            if self.tab().buf.opening == 0 || self.tab().buf.path.is_some() {
+                crate::window::tidy_once();
+            }
+            if self.stats.want.is_some_and(|f| f(self)) {
+                self.stats.want = None;
+                self.stats.shown = Some(now);
+            }
+            if let Some(t) = self.stats.key_at.take() {
+                self.stats.latencies.push((now - t).as_secs_f32() * 1e3);
+            }
+            // Fetch the neighbouring pages now, so scrolling or typing into them
+            // does not wait for a busy disk.
+            let tab = self.tab();
+            for p in [tab.view.top.checked_sub(PAGE), Some(bottom + PAGE), Some(bottom + 2 * PAGE)].into_iter().flatten() {
+                if p < len {
+                    let _ = tab.buf.doc.snapshot().read(p, p + 1, UI);
+                }
+            }
+        }
+        let px = |v: f32| (v * dpi / 96.0) as i32;
+        caret.map(|(x, y)| (px(x), px(y), px(lh)))
+    }
+}
+
+impl Pane<'_> {
+    fn status(&self, kept: Option<&str>) -> (String, String) {
+        let pct = || self.buf.progress.load(Ordering::Relaxed) * 100 / self.buf.source.len().max(1);
+        let mut left: Vec<String> = vec![];
+        if let Some(e) = self.buf.external {
+            left.push(format!("⚠ {e}，按 F5 重新載入"));
+        }
+        match self.buf.state {
+            State::Loading if self.buf.source.len() > 1 << 20 => left.push(format!("背景載入 {}%", pct())),
+            State::Copying => left.push(format!("正在建立本機副本 {}%", pct())),
+            State::ReadOnly => left.push("大型檔案，唯讀檢視".into()),
+            _ => {}
+        }
+        if !self.buf.message.is_empty() {
+            left.push(self.buf.message.clone());
+        } else if let Some(k) = kept {
+            left.push(k.to_string());
+        }
+        let line = self.snap().line_of(self.view.caret, UI);
+        let col = line.and_then(|n| self.snap().line_start(n, UI)).map(|s| self.view.caret.saturating_sub(s) / self.enc().unit() as u64);
+        let col = match (line, col) {
+            // Columns count characters; far into a huge line only the byte position is cheap.
+            (Some(n), Some(c)) if c < 1 << 16 => {
+                let b = self.snap().read(self.view.caret - c * self.enc().unit() as u64, self.view.caret, UI).unwrap_or_default();
+                format!("第 {} 行，第 {} 字", commas(n + 1), commas(self.enc().decode(&b).text.len() as u64 + 1))
+            }
+            (Some(n), _) => format!("第 {} 行", commas(n + 1)),
+            _ => format!("位置 {}", commas(self.view.caret)),
+        };
+        let (a, b) = self.view.selection();
+        let sel = if a < b { format!("（選取 {}）", size(b - a)) } else { String::new() };
+        let eol = if self.buf.crlf { "CRLF" } else { "LF" };
+        (left.join("　"), format!("{col}{sel}　{}　{}　{eol}", size(self.snap().len()), self.enc().name()))
+    }
+}

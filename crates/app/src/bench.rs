@@ -1,8 +1,10 @@
 //! Built-in measurements. They drive the real window and write one text file.
-use crate::app::{App, Cmd, Move, State};
+use crate::app::App;
 use crate::boot;
+use crate::edit::{Cmd, Move};
 use crate::files::{self, wide};
 use crate::modules;
+use crate::tab::State;
 use crate::window::{message, pick_file, pick_folder, post};
 use fastedit_core::Enc;
 use std::fs::{File, OpenOptions};
@@ -64,7 +66,7 @@ fn known() -> Vec<(String, Option<PathBuf>, Vec<&'static str>)> {
 }
 
 fn with_dirty() -> bool {
-    crate::window::with(|a| a.doc.dirty()) != Some(false)
+    crate::window::with(|a| a.tab().buf.doc.dirty()) != Some(false)
 }
 
 /// Menu entry: explains, asks where, and starts.
@@ -129,7 +131,7 @@ fn start(p: Plan) {
             r.line(&format!("\r\n量測中斷：{e}"));
             r.bad += 1;
         }
-        call(|a| a.new_file());
+        call(|a| a.new_file(a.id()));
         std::thread::sleep(Duration::from_millis(300));
         if ours {
             for f in FILES {
@@ -147,7 +149,7 @@ fn start(p: Plan) {
         let _ = File::create_new(&out).and_then(|mut f| f.write_all(format!("\u{FEFF}{}", r.text).as_bytes()));
         RUNNING.store(false, Ordering::Relaxed);
         let quit = p.quit;
-        post(move |a| if quit { a.quit = true } else { a.open(out, false) });
+        post(move |a| if quit { a.quit = true } else { a.open(a.id(), out, false) });
     });
 }
 
@@ -210,8 +212,8 @@ fn timed(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App) -> bool) -
 }
 fn open(p: &Path) -> Result<f64, String> {
     let p = p.to_owned();
-    call(|a| a.new_file());
-    timed(move |a| a.open(p, false), |a| a.path.is_some() && a.pending() == 0)
+    call(|a| a.new_file(a.id()));
+    timed(move |a| a.open(a.id(), p, false), |a| a.tab().buf.path.is_some() && a.tab().view.pending() == 0)
 }
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
@@ -300,10 +302,10 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
     let (cold, warm) = if far { (500.0, 500.0) } else { (300.0, 100.0) };
     for (i, name) in [(0, "UTF-8 記錄檔"), (1, "Big5 記錄檔"), (2, "UTF-16 記錄檔"), (3, "超長單行檔")] {
         let len = std::fs::metadata(f(i)).map_err(io)?.len();
-        r.head(&format!("{name}，{}", crate::app::size(len)));
+        r.head(&format!("{name}，{}", crate::text::size(len)));
         let mut cold_ms = vec![];
         for _ in 0..3 {
-            call(|a| a.new_file());
+            call(|a| a.new_file(a.id()));
             std::thread::sleep(Duration::from_millis(100));
             chill(&f(i));
             cold_ms.push(open(&f(i))?);
@@ -349,20 +351,20 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
 /// Jumps to the end and to 59 other places, while line numbers are still being counted.
 fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
     call(|a| a.stats.stall = 0.0);
-    let ms = timed(|a| a.push(Cmd::Move(Move::DocEnd, false)), |a| a.pending() == 0)?;
+    let ms = timed(|a| a.push(Cmd::Move(Move::DocEnd, false)), |a| a.tab().view.pending() == 0)?;
     r.check("跳到檔尾", ms, "毫秒", if far { 500.0 } else { 100.0 });
     let t = Instant::now();
-    wait("建立行號", LIMIT, |a| a.state != State::Loading)?;
+    wait("建立行號", LIMIT, |a| a.tab().buf.state != State::Loading)?;
     r.line(&format!("參考  行號全部算完：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
     for n in 1..60u32 {
         let pos = (n * 37 % 61) as f64 / 61.0;
-        timed(move |a| a.push(Cmd::ScrollTo(pos)), |a| a.pending() == 0)?;
+        timed(move |a| a.push(Cmd::ScrollTo(pos)), |a| a.tab().view.pending() == 0)?;
     }
     r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall) as f64, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
     if len > fastedit_core::SMALL_FILE {
         r.check("記憶體", own_usage().working, "MB", 150.0);
-        let (pages, (rows, units)) = call(|a| (a.source.cached_bytes(), a.layouts()));
+        let (pages, (rows, units)) = call(|a| (a.tab().buf.source.cached_bytes(), a.tab().view.layouts()));
         let u = own_usage();
         r.line(&format!(
             "參考  記憶體細目：工作集 {:.1} MB，私有 {:.1} MB，尖峰工作集 {:.1} MB，頁面快取 {pages} 位元組，排版快取 {rows} 列 {units} 字",
@@ -374,7 +376,7 @@ fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
 
 /// Lets go of one thing after another and notes how much each gave back.
 fn breakdown(r: &mut Report) -> Result<(), String> {
-    wait("讀取頁面", LIMIT, |a| !a.source.reading())?;
+    wait("讀取頁面", LIMIT, |a| !a.tab().buf.source.reading())?;
     // One job on the UI thread, so no repaint can build anything again in between.
     let v = call(|a| {
         let free = |drop: &mut dyn FnMut()| {
@@ -386,8 +388,8 @@ fn breakdown(r: &mut Report) -> Result<(), String> {
         };
         [
             own_usage(),
-            free(&mut || a.drop_layouts()),
-            free(&mut || a.source.drop_pages()),
+            free(&mut || a.tab_mut().view.drop_layouts()),
+            free(&mut || a.tab().buf.source.drop_pages()),
             free(&mut || a.gfx.release_target()),
         ]
     });
@@ -411,8 +413,8 @@ fn large(r: &mut Report, file: &Path, len: u64, far: bool) -> Result<(), String>
     r.head("超長單行檔，大視窗（2560×1360）");
     enlarged(r, |r| {
         call(|a| {
-            a.new_file();
-            a.drop_layouts();
+            a.new_file(a.id());
+            a.tab_mut().view.drop_layouts();
         });
         open(file)?;
         jumps(r, len, far)?;
@@ -449,7 +451,7 @@ fn zooming(r: &mut Report) -> Result<(), String> {
     let mut v = vec![];
     for i in 0..10 {
         let d = if i % 2 == 0 { 1.0 } else { -1.0 };
-        v.push(timed(move |a| a.zoom(d), |a| a.pending() == 0)?);
+        v.push(timed(move |a| a.zoom(d), |a| a.tab().view.pending() == 0)?);
     }
     v.sort_by(f64::total_cmp);
     r.line(&format!("參考  縮放一次到畫面更新的時間中位數：{:.1} 毫秒", v[v.len() / 2]));
@@ -537,7 +539,7 @@ fn stall() -> (f64, String) {
 }
 
 fn switch_run(r: &mut Report) -> Result<(), String> {
-    wait("開檔", LIMIT, |a| a.path.is_some() && a.stats.complete)?;
+    wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.stats.complete)?;
     let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
     let software = own_usage();
     stall();
@@ -587,33 +589,33 @@ fn switch_run(r: &mut Report) -> Result<(), String> {
 }
 
 fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
-    wait("開檔", LIMIT, |a| a.path.is_some() && a.state != State::Loading)?;
-    call(|a| a.make_copy());
-    wait("本機副本", LIMIT, |a| a.state == State::Ready)?;
+    wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.tab().buf.state != State::Loading)?;
+    call(|a| a.make_copy(a.id()));
+    wait("本機副本", LIMIT, |a| a.tab().buf.state == State::Ready)?;
     enlarged(r, |r| {
         if card {
             call(|a| a.gfx.set_card(true));
         }
-        timed(|a| a.push(Cmd::ScrollTo(0.5)), |a| a.pending() == 0)?;
+        timed(|a| a.push(Cmd::ScrollTo(0.5)), |a| a.tab().view.pending() == 0)?;
         if card && !call(|a| a.gfx.on_card) {
             r.line("    顯示卡不可用（未切換），沒有數字");
             return Ok(());
         }
         let mut scroll = vec![];
         for _ in 0..200 {
-            scroll.push(timed(|a| a.push(Cmd::Scroll(3)), |a| a.pending() == 0)?);
+            scroll.push(timed(|a| a.push(Cmd::Scroll(3)), |a| a.tab().view.pending() == 0)?);
         }
         // Puts the caret on screen, between two characters.
         let click = |a: &mut App| {
-            if let Some((row, x)) = a.hit(300, 300) {
+            if let Some((row, x)) = a.here().hit(300, 300) {
                 a.push(Cmd::Click { row, x, extend: false });
             }
         };
-        timed(click, |a| a.pending() == 0)?;
+        timed(click, |a| a.tab().view.pending() == 0)?;
         let mut typing = vec![];
         for i in 0..200 {
             let c = ["a", "中", " ", "z"][i % 4];
-            typing.push(timed(move |a| a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing)), |a| a.pending() == 0)?);
+            typing.push(timed(move |a| a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing)), |a| a.tab().view.pending() == 0)?);
         }
         for (what, mut v) in [("捲動", scroll), ("打字", typing)] {
             v.sort_by(f64::total_cmp);
@@ -763,7 +765,7 @@ fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), S
     r.line("開小檔啟動 6 次：");
     table(r, &[("第 1 次", &starts[..1]), ("後續中位數", &starts[1..])]);
 
-    let size = crate::app::size(std::fs::metadata(big).map_or(0, |m| m.len()));
+    let size = crate::text::size(std::fs::metadata(big).map_or(0, |m| m.len()));
     let ms = median(many(big, 3)?.iter().filter_map(|s| s.at[boot::At::Frame as usize]).collect());
     r.line(&format!("開 {size} 檔：呼叫到第一個完整畫面 {ms:.0} 毫秒（3 次中位數）"));
 
@@ -798,7 +800,7 @@ fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), S
 fn search(q: &str) -> Result<f64, String> {
     let q = q.to_string();
     let t = Instant::now();
-    let snap = call(|a| a.doc.snapshot().clone());
+    let snap = call(|a| a.tab().buf.doc.snapshot().clone());
     let query = fastedit_core::search::Query::new(&q, snap.enc, true).map_err(|c| c.to_string())?;
     query.count(&snap, files::threads(), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
     Ok(t.elapsed().as_secs_f64())
@@ -806,16 +808,16 @@ fn search(q: &str) -> Result<f64, String> {
 
 fn typing(r: &mut Report) -> Result<(), String> {
     let t = Instant::now();
-    call(|a| a.make_copy());
-    wait("本機副本", LIMIT, |a| matches!(a.state, State::Ready))?;
+    call(|a| a.make_copy(a.id()));
+    wait("本機副本", LIMIT, |a| matches!(a.tab().buf.state, State::Ready))?;
     r.line(&format!("參考  建立可編輯的本機副本：{:.1} 秒", t.elapsed().as_secs_f64()));
     let hwnd = call(|a| {
-        let n = a.doc.snapshot().newlines().unwrap_or(0) / 2;
+        let n = a.tab().buf.doc.snapshot().newlines().unwrap_or(0) / 2;
         a.push(Cmd::GotoLine(n));
         a.stats.latencies.clear();
         a.hwnd.0 as isize
     });
-    wait("跳到中間", LIMIT, |a| a.pending() == 0 && a.stats.complete)?;
+    wait("跳到中間", LIMIT, |a| a.tab().view.pending() == 0 && a.stats.complete)?;
     call(|a| {
         a.stats.latencies.clear();
         a.stats.stall = 0.0;
@@ -826,7 +828,7 @@ fn typing(r: &mut Report) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(200));
-    let (mut v, typed, stall) = call(|a| (std::mem::take(&mut a.stats.latencies), a.doc.dirty(), a.stats.stall));
+    let (mut v, typed, stall) = call(|a| (std::mem::take(&mut a.stats.latencies), a.tab().buf.doc.dirty(), a.stats.stall));
     v.sort_by(f32::total_cmp);
     if !typed || v.len() < 100 {
         return Err("輸入測試沒有完成".into());
@@ -844,7 +846,7 @@ fn sharing(r: &mut Report, dir: &Path) -> Result<(), String> {
     let p = dir.join(FILES[7]);
     std::fs::write(&p, "第一行\r\n".repeat(1000)).map_err(|e| e.to_string())?;
     open(&p)?;
-    wait("載入", LIMIT, |a| a.state != State::Loading)?;
+    wait("載入", LIMIT, |a| a.tab().buf.state != State::Loading)?;
     std::thread::sleep(Duration::from_millis(1100));
     let step = |name: &str, f: &dyn Fn() -> std::io::Result<()>, r: &mut Report| {
         call(|a| a.stats.external_at = None);
@@ -881,12 +883,12 @@ fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     let look = |p: &Path| std::fs::metadata(p).map(|m| (m.creation_time(), m.file_attributes())).map_err(e);
     let (before, acl) = (look(&p)?, files::access_list(&p).ok());
     open(&p)?;
-    wait("載入", LIMIT, |a| a.state == State::Ready)?;
+    wait("載入", LIMIT, |a| a.tab().buf.state == State::Ready)?;
     call(|a| {
         a.push(Cmd::Insert("新增 ".into(), fastedit_core::EditKind::Single));
-        a.save(None, false, false);
+        a.save(a.id(), None, false, false);
     });
-    wait("存檔", LIMIT, |a| !a.doc.dirty())?;
+    wait("存檔", LIMIT, |a| !a.tab().buf.doc.dirty())?;
     r.fact("內容正確", std::fs::read(&p).map_err(e)? == "新增 原始內容\r\n".as_bytes());
     r.fact("建立時間與屬性不變", look(&p)? == before);
     r.fact("存取權限不變", files::access_list(&p).ok() == acl && acl.is_some());
@@ -980,7 +982,7 @@ fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) {
     for (name, exe, args) in editors {
         let v = if name == "FastEdit" { env!("CARGO_PKG_VERSION").into() } else { version(&exe) };
         r.line(&format!("{name} {v}"));
-        for (what, file) in [("小檔案".to_string(), small), (crate::app::size(size), big)] {
+        for (what, file) in [("小檔案".to_string(), small), (crate::text::size(size), big)] {
             let mut all = vec![];
             for _ in 0..3 {
                 match launch(&exe, &args, file) {

@@ -1,7 +1,10 @@
 //! The Win32 window: messages, menus, dialogs, input method and clipboard.
-use crate::app::{plain, After, App, Cmd, Modal, Move, State};
+use crate::app::{deliver, App, Ask};
 use crate::card::Card;
+use crate::edit::{Cmd, Move};
 use crate::files::{wide, Stamp};
+use crate::tab::{After, State, Version};
+use crate::text::plain;
 use fastedit_core::{EditKind, Enc};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -26,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 type Job = Box<dyn FnOnce(&mut App) + Send>;
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static MAIN: AtomicIsize = AtomicIsize::new(0);
-type Watched = Option<(u64, PathBuf, Stamp)>;
+/// The tab, its token, and the file as it was.
+type Watched = Option<(u64, u64, PathBuf, Stamp)>;
 static WATCHED: Mutex<Watched> = Mutex::new(None);
 
 thread_local! {
@@ -113,56 +117,55 @@ fn modals(h: HWND) {
     }
     BUSY.set(true);
     while let Some(m) = with(|a| a.modals.pop_front()).flatten() {
-        match m {
-            Modal::Error(t) => {
+        let tab = m.tab;
+        // A tab that is gone has nothing left to ask about; an error is still worth reading.
+        let name = with(|a| a.at(tab).map(|i| a.tabs[i].full_name())).flatten();
+        if name.is_none() && !matches!(m.ask, Ask::Error(_)) {
+            continue;
+        }
+        match m.ask {
+            Ask::Error(t) => {
                 message(h, &t, MB_ICONERROR);
             }
-            Modal::AskCopy => {
+            Ask::Copy => {
                 let t = "這個檔案超過 256 MB，目前是唯讀檢視。\n\n要編輯的話，會先在這台電腦建立一份副本，原檔在您存檔前不會變動。要建立副本嗎？";
                 if message(h, t, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                    with(|a| a.make_copy());
+                    with(|a| a.make_copy(tab));
                 }
             }
-            Modal::AskDirty(after) => match message(h, &format!("{}\n\n內容還沒有存檔，要先存檔嗎？", with(|a| a.full_name()).unwrap_or_default()), MB_YESNOCANCEL | MB_ICONWARNING) {
+            Ask::Dirty(after) => match message(h, &format!("{}\n\n內容還沒有存檔，要先存檔嗎？", name.unwrap_or_default()), MB_YESNOCANCEL | MB_ICONWARNING) {
                 IDYES => {
-                    with(|a| {
-                        a.after = Some(after);
-                        a.save(None, false, false)
-                    });
+                    with(|a| a.save_then(tab, after));
                 }
                 IDNO => {
-                    with(|a| {
-                        a.after = Some(after);
-                        a.abandon = true;
-                        a.finish()
-                    });
+                    with(|a| a.discard_then(tab, after));
                 }
                 _ => {
-                    with(|a| a.after = None);
+                    with(|a| a.stay(tab));
                 }
             },
-            Modal::SaveChanged(path) => {
+            Ask::SaveChanged(path) => {
                 let t = format!("{}\n\n這個檔案開啟之後，已被其他程式修改或移除。\n\n仍要用目前的內容覆蓋嗎？選「否」可以改用另存新檔。", plain(&path.to_string_lossy()));
                 if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    with(|a| a.save(Some(path), true, false));
+                    with(|a| a.save(tab, Some(path), true, false));
                 } else {
-                    with(|a| a.after = None);
+                    with(|a| a.stay(tab));
                 }
             }
-            Modal::SaveInPlace { path, force, why } => {
+            Ask::SaveInPlace { path, force, why } => {
                 let t = format!("{}\n\n無法用安全的方式存檔：{why}。\n\n要直接覆寫這個檔案嗎？覆寫中途若斷線，原檔可能不完整，但完整內容會保留在這台電腦。", plain(&path.to_string_lossy()));
                 if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    with(|a| a.save(Some(path), force, true));
+                    with(|a| a.save(tab, Some(path), force, true));
                 } else {
-                    with(|a| a.after = None);
+                    with(|a| a.stay(tab));
                 }
             }
-            Modal::SaveAs => match pick_file(h, true) {
+            Ask::SaveAs => match pick_file(h, true) {
                 Some(p) => {
-                    with(|a| a.save(Some(p), false, false));
+                    with(|a| a.save(tab, Some(p), false, false));
                 }
                 None => {
-                    with(|a| a.after = None);
+                    with(|a| a.stay(tab));
                 }
             },
         }
@@ -244,7 +247,7 @@ fn clipboard(h: HWND) -> Option<String> {
         let s = GetClipboardData(13).ok().and_then(|d| {
             let m = HGLOBAL(d.0);
             if GlobalSize(m) > PASTE_MAX {
-                with(|a| a.message = "剪貼簿內容超過 200 MB，無法貼上".into());
+                with(|a| a.tab_mut().buf.message = "剪貼簿內容超過 200 MB，無法貼上".into());
                 return None;
             }
             let p = GlobalLock(m) as *const u16;
@@ -357,20 +360,22 @@ fn find(h: HWND, back: bool) {
 
 fn command(h: HWND, id: usize) {
     match id {
-        NEW => act(h, |a| a.leave(After::New)),
+        NEW => act(h, |a| a.leave(a.id(), After::New)),
         OPEN => {
-            if let Some(p) = pick_file(h, false) {
-                act(h, |a| a.leave(After::Open(p)));
+            // The dialog is for the tab that was on screen when it was asked for.
+            let tab = with(|a| a.id());
+            if let (Some(tab), Some(p)) = (tab, pick_file(h, false)) {
+                act(h, |a| a.leave(tab, After::Open(p)));
             }
         }
         RELOAD => act(h, |a| {
-            if let Some(p) = a.path.clone() {
-                a.leave(After::Open(p))
+            if let Some(p) = a.tab().buf.path.clone() {
+                a.leave(a.id(), After::Open(p))
             }
         }),
-        SAVE => act(h, |a| a.save(None, false, false)),
-        SAVE_AS => act(h, |a| a.modals.push_back(Modal::SaveAs)),
-        QUIT => act(h, |a| a.leave(After::Quit)),
+        SAVE => act(h, |a| a.save(a.id(), None, false, false)),
+        SAVE_AS => act(h, |a| a.ask(a.id(), Ask::SaveAs)),
+        QUIT => act(h, |a| a.leave(a.id(), After::Quit)),
         UNDO => act(h, |a| a.push(Cmd::Undo)),
         REDO => act(h, |a| a.push(Cmd::Redo)),
         CUT => act(h, |a| a.push(Cmd::Copy { cut: true })),
@@ -397,8 +402,9 @@ fn command(h: HWND, id: usize) {
             message(h, &t, MB_ICONINFORMATION);
         }
         id if (ENC0..ENC0 + Enc::ALL.len()).contains(&id) => act(h, |a| {
-            if a.state != State::Loading {
-                a.set_encoding(Enc::ALL[id - ENC0])
+            let tab = a.tab_mut();
+            if tab.buf.state != State::Loading {
+                tab.set_encoding(Enc::ALL[id - ENC0])
             }
         }),
         _ => {}
@@ -505,7 +511,7 @@ fn composition(h: HWND, flags: u32) {
         if flags & GCS_RESULTSTR.0 != 0 {
             let t = String::from_utf16_lossy(&ime_string(c, GCS_RESULTSTR));
             act(h, |a| {
-                a.comp = None;
+                a.tab_mut().view.comp = None;
                 a.stats.key_at.get_or_insert_with(Instant::now);
                 if !t.is_empty() {
                     a.push(Cmd::Insert(t, EditKind::Single));
@@ -517,17 +523,17 @@ fn composition(h: HWND, flags: u32) {
             let cur = ImmGetCompositionStringW(c, GCS_CURSORPOS, None, 0).max(0) as usize & 0xFFFF;
             act(h, |a| {
                 let cur = cur.min(t.len());
-                a.comp = (!t.is_empty()).then_some((t, cur));
+                a.tab_mut().view.comp = (!t.is_empty()).then_some((t, cur));
             });
         } else if flags == 0 {
-            act(h, |a| a.comp = None);
+            act(h, |a| a.tab_mut().view.comp = None);
         }
         let _ = ImmReleaseContext(h, c);
     }
 }
 /// A click elsewhere finishes what is being composed.
 fn finish_composition(h: HWND) {
-    if with(|a| a.comp.is_some()) == Some(true) {
+    if with(|a| a.tab().view.comp.is_some()) == Some(true) {
         unsafe {
             let c = ImmGetContext(h);
             let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
@@ -541,7 +547,7 @@ fn finish_composition(h: HWND) {
 fn paint(h: HWND) {
     let mut ps = PAINTSTRUCT::default();
     unsafe { BeginPaint(h, &mut ps) };
-    let r = with(|a| (a.paint(), a.title(), a.scroll));
+    let r = with(|a| (a.paint(), a.tab().title(), a.tab().view.scroll));
     let _ = unsafe { EndPaint(h, &ps) };
     let Some((caret, title, (pos, page, range))) = r else { return };
     thread_local! {
@@ -673,7 +679,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 act(h, |a| a.push(Cmd::Scroll(-(total / 120) as i64)));
             }
         }
-        WM_MOUSEHWHEEL => act(h, |a| a.pan((w.0 >> 16) as i16 as f32 / 2.0)),
+        WM_MOUSEHWHEEL => act(h, |a| a.tab_mut().view.pan((w.0 >> 16) as i16 as f32 / 2.0)),
         WM_VSCROLL => {
             let c = match SCROLLBAR_COMMAND((w.0 & 0xFFFF) as i32) {
                 SB_LINEUP => Some(Cmd::Scroll(-1)),
@@ -699,7 +705,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 SetCapture(h);
             }
             act(h, |a| {
-                if let Some((row, x)) = a.hit(x, y) {
+                if let Some((row, x)) = a.here().hit(x, y) {
                     a.push(if m == WM_LBUTTONDOWN { Cmd::Click { row, x, extend: shift() } } else { Cmd::Word { row, x } });
                 }
             });
@@ -707,11 +713,11 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_MOUSEMOVE if w.0 & 1 != 0 && unsafe { GetCapture() } == h => {
             let (x, y) = point(l);
             act(h, |a| {
-                let d = a.beyond(y);
+                let d = a.here().beyond(y);
                 if d != 0 {
                     a.push(Cmd::Scroll(d));
                 }
-                if let Some((row, x)) = a.hit(x, y) {
+                if let Some((row, x)) = a.here().hit(x, y) {
                     a.push(Cmd::Click { row, x, extend: true });
                 }
             });
@@ -730,18 +736,18 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_IME_STARTCOMPOSITION => {}
         WM_IME_COMPOSITION => composition(h, l.0 as u32),
-        WM_IME_ENDCOMPOSITION => act(h, |a| a.comp = None),
+        WM_IME_ENDCOMPOSITION => act(h, |a| a.tab_mut().view.comp = None),
         WM_DROPFILES => {
             let d = HDROP(w.0 as _);
             let mut b = vec![0u16; 32768];
             let n = unsafe { DragQueryFileW(d, 0, Some(&mut b)) } as usize;
             unsafe { DragFinish(d) };
-            act(h, |a| a.leave(After::Open(PathBuf::from(String::from_utf16_lossy(&b[..n])))));
+            act(h, |a| a.leave(a.id(), After::Open(PathBuf::from(String::from_utf16_lossy(&b[..n])))));
         }
-        WM_CLOSE => act(h, |a| a.leave(After::Quit)),
+        WM_CLOSE => act(h, |a| a.leave(a.id(), After::Quit)),
         WM_QUERYENDSESSION => {
             // Signing out must not throw away changes or stop in the middle of a save.
-            let unsaved = with(|a| a.doc.dirty() || a.busy_saving()) != Some(false);
+            let unsaved = with(|a| a.unsaved()) != Some(false);
             if unsaved {
                 let _ = unsafe { ShutdownBlockReasonCreate(h, w!("還有內容沒有存檔")) };
             }
@@ -829,7 +835,7 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 fn watcher() {
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let Some((token, path, was)) = WATCHED.lock().unwrap().clone() else { continue };
+        let Some((tab, token, path, was)) = WATCHED.lock().unwrap().clone() else { continue };
         let note = match Stamp::of_path(&path) {
             Ok(now) if now == was => None,
             Ok(now) if now.id != was.id => Some("檔案已被換成另一個新檔"),
@@ -840,12 +846,13 @@ fn watcher() {
             Err(_) => Some("目前連不上這個檔案"),
         };
         // The file may have been saved or replaced while we were looking.
-        if WATCHED.lock().unwrap().as_ref().is_none_or(|w| w.0 != token || w.2 != was) {
+        if WATCHED.lock().unwrap().as_ref().is_none_or(|w| (w.0, w.1, w.3) != (tab, token, was)) {
             continue;
         }
-        post(move |a| {
-            if a.token == token && a.stamp == Some(was) && a.external != note {
-                a.external = note;
+        deliver(tab, Version::Content(token), move |a, i| {
+            let buf = &mut a.tabs[i].buf;
+            if buf.stamp == Some(was) && buf.external != note {
+                buf.external = note;
                 a.stats.external_at = note.map(|_| Instant::now());
             }
         });
@@ -934,7 +941,7 @@ fn start() -> windows::core::Result<()> {
         #[cfg(feature = "bench")]
         let file = timed.as_ref().or(file);
         if let Some(p) = file {
-            with(|a| a.open(PathBuf::from(p), false));
+            with(|a| a.open(a.id(), PathBuf::from(p), false));
         }
         std::thread::spawn(watcher);
         std::thread::spawn(|| {

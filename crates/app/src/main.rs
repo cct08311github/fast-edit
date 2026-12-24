@@ -8,11 +8,23 @@ mod boot;
 #[cfg(windows)]
 mod card;
 #[cfg(windows)]
+mod draw;
+#[cfg(windows)]
+mod edit;
+#[cfg(windows)]
 mod files;
+#[cfg(windows)]
+mod find;
 #[cfg(windows)]
 mod gfx;
 #[cfg(all(windows, feature = "bench"))]
 mod modules;
+#[cfg(windows)]
+mod tab;
+#[cfg(windows)]
+mod text;
+#[cfg(windows)]
+mod view;
 #[cfg(windows)]
 mod window;
 

@@ -27,6 +27,10 @@ mod common {
         .unwrap();
         out
     }
+    pub fn with_job<R>(f: impl FnOnce(&Job) -> R) -> R {
+        let cancel = AtomicBool::new(false);
+        f(&Job { threads: 4, cancel: &cancel, progress: &|_| {} })
+    }
     pub struct Random(pub u64);
     impl Random {
         pub fn below(&mut self, n: usize) -> usize {
@@ -337,5 +341,181 @@ mod format {
         assert_eq!(t.text(0, 1_000_000).unwrap(), "end");
         assert_eq!(t.text(1, usize::MAX).unwrap(), "");
         assert_eq!(all(&t)[0].len(), 1_000_001);
+    }
+}
+
+mod values {
+    use fastedit_core::table::*;
+
+    fn num(s: &str) -> Decimal {
+        Decimal::parse(s).unwrap_or_else(|| panic!("{s}"))
+    }
+
+    #[test]
+    fn numbers_are_exact_or_text() {
+        for (s, shown) in [("0", "0"), ("-12.50", "-12.50"), ("+3", "3"), (".5", "0.5"), ("-0.05", "-0.05"), ("1,234,567.8", "1234567.8"), ("(1,000)", "-1000"), (" 42 ", "42")] {
+            assert_eq!(num(s).to_string(), shown);
+        }
+        for s in ["", "-", "007", "00.5", "1,23", "1234,567", ",123", "12,", "1.", "1e5", "0x1F", "1 000", "--1", "(-1)", "NaN", &"9".repeat(39)] {
+            assert!(Decimal::parse(s).is_none(), "{s}");
+        }
+        assert!(num("9007199254740993") > num("9007199254740992"));
+        assert!(num("-1.5") < num("-1.2") && num("-0.5") < num("0.5") && num("2") == num("2.00"));
+        assert!(!num("999999999999999").is_long() && num("1000000000000000").is_long());
+        let mut sum = Decimal::ZERO;
+        for _ in 0..10 {
+            sum = sum.checked_add(num("0.1")).unwrap();
+        }
+        assert_eq!(sum.to_string(), "1.0");
+        assert!(num(&"9".repeat(38)).checked_add(num(&"9".repeat(38))).is_none());
+        assert!(num(&"9".repeat(38)).checked_add(num("0.1")).is_none());
+    }
+
+    #[test]
+    fn dates() {
+        let d = |s| Date::parse(s).unwrap_or_else(|| panic!("{s}"));
+        assert!(d("2024-02-29") == d("20240229") && d("2024/2/29") == d("113/02/29"));
+        assert!(d("2024-01-01 00:00") == d("2024-01-01") && d("2024-01-01T00:00:00.001") > d("2024-01-01"));
+        assert!(d("99/12/31".replace("99", "100").as_str()) < d("101/01/01"));
+        for s in ["2023-02-29", "2024-13-01", "2024-1", "1/2/2024", "2024-01-01 24:00", "2024-01-01 1", "99/12/31", "12345678", "2024-01/01"] {
+            assert!(Date::parse(s).is_none(), "{s}");
+        }
+        for (s, kind) in [("20240101", Kind::Date), ("12345678", Kind::Integer), ("007", Kind::Text), ("1234567890123456", Kind::Text), ("-1.5", Kind::Decimal), ("  ", Kind::Blank)] {
+            assert_eq!(kind_of(s), kind, "{s}");
+        }
+    }
+}
+
+mod queries {
+    use super::common::*;
+    use fastedit_core::table::*;
+    use fastedit_core::Enc;
+    use std::sync::atomic::AtomicBool;
+
+    fn matching(t: &Table, f: Filter) -> Vec<u32> {
+        with_job(|job| filter(t, Rows::Range(0..t.rows()), &f, job)).unwrap().unwrap().rows
+    }
+    fn key(column: usize, descending: bool) -> SortKey {
+        SortKey { column, descending, as_text: false }
+    }
+    fn sorted(t: &Table, keys: &[SortKey]) -> Vec<u32> {
+        with_job(|job| sort(t, Rows::Range(0..t.rows()), keys, 1 << 30, job)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn conditions() {
+        let t = csv("apple,10,2024-01-31 23:00\nBanana,9,2024-02-01\ncherry,007,113/01/15\n  ,x,\n");
+        let cell = |c, t| Filter::Cell(c, t);
+        let s = |s: &str| s.to_string();
+        for (f, rows) in [
+            (cell(0, Test::Equals(s("apple"))), vec![0]),
+            (cell(0, Test::NotEquals(s("apple"))), vec![1, 2, 3]),
+            (cell(0, Test::Contains(s("an"))), vec![1]),
+            (cell(0, Test::StartsWith(s("b"))), vec![]),
+            (cell(0, Test::EndsWith(s("ry"))), vec![2]),
+            (cell(0, Test::Blank), vec![3]),
+            (cell(2, Test::NotBlank), vec![0, 1, 2]),
+            (cell(1, Test::Greater(s("9"))), vec![0]),
+            (cell(1, Test::Less(s("10"))), vec![1]),
+            (cell(2, Test::Less(s("2024-02-01"))), vec![0, 2]),
+            (cell(0, Test::Greater(s("b"))), vec![2]),
+            (cell(2, Test::DateBetween(Some(s("2024-01-31")), Some(s("2024-01-31")))), vec![0]),
+            (cell(2, Test::DateBetween(None, Some(s("2024-01-15")))), vec![2]),
+            (cell(0, Test::Regex(s("(?i)^b"))), vec![1]),
+            (cell(9, Test::Blank), vec![0, 1, 2, 3]),
+            (Filter::All(vec![]), vec![0, 1, 2, 3]),
+            (Filter::Any(vec![]), vec![]),
+            (Filter::Any(vec![cell(0, Test::Equals(s("apple"))), Filter::All(vec![cell(1, Test::Equals(s("9"))), cell(0, Test::NotBlank)])]), vec![0, 1]),
+            (Filter::All((0..6).map(|c| cell(c, Test::NotEquals(s("apple")))).collect()), vec![1, 2, 3]),
+        ] {
+            assert_eq!(matching(&t, f.clone()), rows, "{f:?}");
+        }
+        for bad in [Test::Regex(s("(a)\\1")), Test::Regex(s("a{1000}{1000}{1000}")), Test::DateBetween(Some(s("soon")), None)] {
+            let e = with_job(|job| filter(&t, Rows::Range(0..4), &cell(0, bad), job)).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn mixed_values_have_one_order_and_blanks_come_last() {
+        let t = csv("b\n10\n2024-01-01\n\n007\n-3\na\n9\n2023/5/5\n1234567890123456\n");
+        assert_eq!(sorted(&t, &[key(0, false)]), [5, 7, 1, 8, 2, 4, 9, 6, 0, 3]);
+        assert_eq!(sorted(&t, &[key(0, true)]), [0, 6, 9, 4, 2, 8, 1, 7, 5, 3]);
+        let text = SortKey { column: 0, descending: false, as_text: true };
+        assert_eq!(sorted(&t, &[text]), [5, 4, 1, 9, 8, 2, 7, 6, 0, 3]);
+    }
+
+    #[test]
+    fn numbers_texts_and_nul_order_correctly() {
+        let values = ["-100", "-12.5", "-12.45", "-1", "-0.001", "0", "0.00000000000000000001", "0.1", "0.11", "1", "1.5", "999999999999999"];
+        let mut r = Random(5);
+        let mut order: Vec<usize> = (0..values.len()).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, r.below(i + 1));
+        }
+        let t = csv(&order.iter().map(|&i| format!("{}\n", values[i])).collect::<String>());
+        let got: Vec<usize> = sorted(&t, &[key(0, false)]).iter().map(|&row| order[row as usize]).collect();
+        assert_eq!(got, (0..values.len()).collect::<Vec<_>>());
+        let got: Vec<usize> = sorted(&t, &[key(0, true)]).iter().map(|&row| order[row as usize]).collect();
+        assert_eq!(got, (0..values.len()).rev().collect::<Vec<_>>());
+        let t = csv("ab,1\na,1\na\0,1\na,0\n");
+        assert_eq!(sorted(&t, &[key(0, false), key(1, false)]), [3, 1, 2, 0]);
+        assert_eq!(sorted(&t, &[key(0, true), key(1, false)]), [0, 2, 3, 1]);
+    }
+
+    #[test]
+    fn several_columns_stably_on_many_rows() {
+        let mut r = Random(11);
+        let data: Vec<(u32, String)> = (0..100_000).map(|_| (r.below(50) as u32, ["x", "y", "中"][r.below(3)].to_string())).collect();
+        let t = csv(&data.iter().map(|(n, s)| format!("{n},{s}\n")).collect::<String>());
+        let mut expected: Vec<u32> = (0..data.len() as u32).collect();
+        expected.sort_by(|&a, &b| {
+            let (a, b) = (&data[a as usize], &data[b as usize]);
+            a.1.cmp(&b.1).then(b.0.cmp(&a.0))
+        });
+        assert_eq!(sorted(&t, &[key(1, false), key(0, true)]), expected);
+        // Equal keys keep the order they were given in, not that of the file.
+        let given: Vec<u32> = (0..1000).rev().collect();
+        let got = with_job(|job| sort(&t, Rows::List(&given), &[], 1 << 20, job)).unwrap().unwrap();
+        assert_eq!(got, given);
+        let found = matching(&t, Filter::Cell(0, Test::Equals("7".into())));
+        assert_eq!(found, (0..data.len() as u32).filter(|&i| data[i as usize].0 == 7).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn big5_text_is_compared_as_text() {
+        let t = build(&encode(Enc::Big5, "功能,1\n許可,2\n功,3\n"), Enc::Big5, ',', false, Limits::default());
+        assert_eq!(matching(&t, Filter::Cell(0, Test::StartsWith("功".into()))), [0, 2]);
+        // By code point.
+        assert_eq!(sorted(&t, &[key(0, false)]), [2, 0, 1]);
+    }
+
+    #[test]
+    fn memory_limits_long_rows_and_cancel() {
+        let text = "a,1\n".repeat(20_000) + &format!("{},2\n", "z".repeat(100));
+        let t = build(text.as_bytes(), Enc::Utf8, ',', false, Limits { max_row: 50, ..Limits::default() });
+        let all = || Rows::Range(0..t.rows());
+        with_job(|job| {
+            let f = filter(&t, all(), &Filter::All(vec![]), job).unwrap().unwrap();
+            assert_eq!((f.rows.len(), f.skipped), (20_000, 1));
+            assert_eq!(sort(&t, all(), &[key(0, true)], 1 << 24, job).unwrap().unwrap()[20_000], 20_000);
+            for too_little in [1000, 20_001 * 48 + 100] {
+                let e = sort(&t, all(), &[key(0, false)], too_little, job).unwrap_err();
+                assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+            }
+        });
+        let cancel = AtomicBool::new(true);
+        let job = Job { threads: 2, cancel: &cancel, progress: &|_| {} };
+        assert!(filter(&t, all(), &Filter::All(vec![]), &job).unwrap().is_none());
+        assert!(sort(&t, all(), &[key(0, false)], 1 << 24, &job).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancel_during_a_filter_stops_it() {
+        let t = csv(&"a\n".repeat(200_000));
+        let cancel = AtomicBool::new(false);
+        let progress = |_| cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let job = Job { threads: 2, cancel: &cancel, progress: &progress };
+        assert!(filter(&t, Rows::Range(0..t.rows()), &Filter::All(vec![]), &job).unwrap().is_none());
     }
 }

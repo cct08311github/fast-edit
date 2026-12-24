@@ -5,13 +5,21 @@
 //! altered by being read; they are decoded only to be compared or shown.
 mod index;
 mod parse;
+mod query;
+mod value;
 
 pub use index::{Indexed, Limits, RowFlags, Table};
+pub use query::{filter, sort, Filter, Filtered, SortKey, Test};
+pub use value::{kind_of, Date, Decimal, Kind, TEXT_DIGITS};
 
 use crate::encoding::Enc;
 use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Rows of one part of a background job.
+const PART: usize = 8192;
 
 /// Anything with rows of cells: delimited text here, spreadsheets later.
 pub trait TableSource: Sync {
@@ -94,6 +102,27 @@ impl<'a> Rows<'a> {
             Rows::List(l) => l[i] as usize,
         }
     }
+    fn slice(&self, r: Range<usize>) -> Rows<'a> {
+        match self {
+            Rows::Range(all) => Rows::Range(all.start + r.start..all.start + r.end),
+            Rows::List(l) => {
+                let l: &'a [u32] = l;
+                Rows::List(&l[r])
+            }
+        }
+    }
+}
+
+/// How a long operation runs. `progress` is told the number of rows done so far.
+pub struct Job<'a> {
+    pub threads: usize,
+    pub cancel: &'a AtomicBool,
+    pub progress: &'a (dyn Fn(usize) + Sync),
+}
+impl Job<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 /// Text of a cell. Bytes the encoding cannot read become U+FFFD.
@@ -117,4 +146,46 @@ fn decode_checked(enc: Enc, b: &[u8]) -> (Cow<'_, str>, bool) {
     };
     let (text, bad) = rs.decode_without_bom_handling(b);
     (text, !bad)
+}
+
+/// Runs `work` over `rows` in parts on several threads. The results are in row order;
+/// `None` if cancelled. `work` gets the position of its first row within `rows`.
+fn in_parts<T: Send>(
+    job: &Job,
+    rows: &Rows,
+    work: impl Fn(usize, Rows) -> io::Result<T> + Sync,
+) -> io::Result<Option<Vec<T>>> {
+    let parts = rows.len().div_ceil(PART);
+    let (next, done, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+    let run = || -> io::Result<Vec<(usize, T)>> {
+        let mut out = Vec::new();
+        loop {
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            if part >= parts || job.cancelled() || stop.load(Ordering::Relaxed) {
+                return Ok(out);
+            }
+            let range = part * PART..((part + 1) * PART).min(rows.len());
+            let n = range.len();
+            out.push((part, work(range.start, rows.slice(range)).inspect_err(|_| stop.store(true, Ordering::Relaxed))?));
+            (job.progress)(done.fetch_add(n, Ordering::Relaxed) + n);
+        }
+    };
+    let results = std::thread::scope(|s| {
+        // A thread that cannot be started leaves its share to the others.
+        let others: Vec<_> = (1..job.threads.clamp(1, parts.max(1)))
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, run).ok())
+            .collect();
+        let mut results = vec![run()];
+        results.extend(others.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))));
+        results
+    });
+    let mut all = Vec::with_capacity(parts);
+    for r in results {
+        all.extend(r?);
+    }
+    if job.cancelled() {
+        return Ok(None);
+    }
+    all.sort_unstable_by_key(|p| p.0);
+    Ok(Some(all.into_iter().map(|p| p.1).collect()))
 }

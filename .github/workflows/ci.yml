@@ -48,14 +48,23 @@ jobs:
           name: fastedit
           if-no-files-found: error
           path: dist/
-      # The widgets, and pictures of them to look at. Kept apart from what people download.
+
+  # The widgets, and pictures of them to look at. Apart from what people download, and
+  # nothing else waits for it.
+  ui:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
       - run: cargo test --locked --release -p fast-ui
       - run: |
-          foreach ($theme in 'light', 'dark') {
-            foreach ($scale in '1', '1.5') {
-              cargo run --locked --release -p fast-ui --example gallery -- --theme $theme --scale $scale --png "ui-gallery/$theme-$scale.png"
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
+          $pictures = @(
+            @('light', '1'), @('light', '1.5'), @('dark', '1'), @('dark', '1.5'), @('contrast', '1'))
+          foreach ($p in $pictures) {
+            $theme, $scale = $p
+            cargo run --locked --release -p fast-ui --example gallery -- --theme $theme --scale $scale --png "ui-gallery/$theme-$scale.png"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

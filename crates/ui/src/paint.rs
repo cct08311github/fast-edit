@@ -1,7 +1,7 @@
 //! A frame as a list of shapes. Widgets write it, `d2d` draws it, tests read it.
 //! Edges and line widths are put on whole device pixels here.
 use crate::icons::{self, Icon};
-use crate::theme::Theme;
+use crate::theme::{Theme, FOCUS};
 use std::fmt;
 use std::ops::Range;
 
@@ -62,9 +62,9 @@ impl Font {
     /// Size in DIPs.
     pub fn size(self) -> f32 {
         match self {
-            Font::Small => 12.0,
-            Font::Body | Font::Mono => 13.0,
-            Font::Title => 16.0,
+            Font::Small => fast_look::SMALL,
+            Font::Body | Font::Mono => fast_look::TEXT,
+            Font::Title => fast_look::TITLE,
         }
     }
     /// Line height in DIPs, roomy enough for Chinese.
@@ -365,9 +365,9 @@ impl<'a> Painter<'a> {
         self.shapes.push(Shape::Frame { rect, radius, color, width });
     }
 
-    /// The keyboard focus ring: 2 DIPs, one clear of the control.
+    /// The keyboard focus ring, one DIP clear of the control.
     pub fn focus_ring(&mut self, rect: Rect, radius: f32) {
-        self.frame(rect.inset(-3.0), radius + 3.0, 2.0, self.theme.accent);
+        self.frame(rect.inset(-FOCUS - 1.0), radius + FOCUS + 1.0, FOCUS, self.theme.accent);
     }
 
     /// An icon centred in `rect`.
@@ -430,7 +430,7 @@ mod tests {
         let t = Text::new(r, &long, Font::Body, 0).marked(&[0..3, 1..3, 3..9_999_999]);
         assert_eq!(t.text.chars().count(), MOST_CHARS);
         assert!(t.text.ends_with("字…"));
-        assert_eq!(t.marked, [0..3]);
+        assert_eq!(t.marked, std::slice::from_ref(&(0..3)));
         let exact = "a".repeat(MOST_CHARS);
         assert_eq!(Text::new(r, &exact, Font::Body, 0).text, exact);
         let mut p = Painter::new(LIGHT, 1.0, &Fake);
@@ -456,7 +456,10 @@ mod tests {
         }
         // Inside a character: left out.
         let inside = name.find('\u{85}').unwrap() + 1;
-        assert!(Text::new(r, name, Font::Body, 0).marked(&[inside..inside + 1]).marks().is_empty());
+        assert!(Text::new(r, name, Font::Body, 0)
+            .marked(std::slice::from_ref(&(inside..inside + 1)))
+            .marks()
+            .is_empty());
         assert!(!format!("{:?}", Text::new(r, "密碼", Font::Body, 0)).contains('密'));
     }
 

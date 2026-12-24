@@ -2,12 +2,12 @@ use super::{Field, FieldAction, Items, List, ListAction};
 use crate::icons::Icon;
 use crate::input::{Event, Key, WheelStep};
 use crate::paint::{Painter, Rect};
-use crate::theme::{HEIGHT, RADIUS, SPACE};
+use crate::theme::{CONTROL, CORNER, GAP, ROW};
 
 /// Around the rows.
-const PAD: f32 = SPACE;
+const PAD: f32 = GAP;
 /// The part of a panel that holds the input box.
-const INPUT: f32 = HEIGHT + 4.0 * SPACE;
+const INPUT: f32 = CONTROL + 4.0 * GAP;
 
 /// What happened to a command list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,7 +55,7 @@ impl CommandList {
 
     /// The height that shows `count` results, `most` rows at the most.
     pub fn height(&self, count: usize, most: usize) -> f32 {
-        self.head() + count.min(most).max(1) as f32 * HEIGHT + 2.0 * PAD
+        self.head() + count.min(most).max(1) as f32 * ROW + 2.0 * PAD
     }
 
     /// Places the panel.
@@ -63,7 +63,7 @@ impl CommandList {
         self.rect = rect;
         let head = self.head();
         if let Some(input) = &mut self.input {
-            input.place_box(Rect::new(rect.x + 2.0 * SPACE, rect.y + 2.0 * SPACE, rect.w - 4.0 * SPACE, HEIGHT));
+            input.place_box(Rect::new(rect.x + 2.0 * GAP, rect.y + 2.0 * GAP, rect.w - 4.0 * GAP, CONTROL));
         }
         let rows = Rect::new(rect.x + PAD, rect.y + head + PAD, rect.w - 2.0 * PAD, rect.h - head - 2.0 * PAD);
         self.list.set_rect(rows);
@@ -139,7 +139,7 @@ impl CommandList {
     /// Draws the panel, the input box and the rows on screen.
     pub fn paint(&mut self, p: &mut Painter, items: &dyn Items) {
         let t = p.theme;
-        p.fill(self.rect, RADIUS, t.surface);
+        p.fill(self.rect, CORNER, t.surface);
         p.clip(self.rect, |p| {
             if let Some(input) = &self.input {
                 input.paint(p);
@@ -147,7 +147,7 @@ impl CommandList {
             }
             self.list.paint(p, items);
         });
-        p.frame(self.rect, RADIUS, 1.0, t.border);
+        p.frame(self.rect, CORNER, 1.0, t.border);
     }
 }
 
@@ -167,7 +167,7 @@ mod tests {
         assert_eq!(key(&mut l, Key::Enter), Some(CommandAction::Picked(1)));
         assert_eq!(key(&mut l, Key::Tab), Some(CommandAction::Picked(1)));
         assert_eq!(key(&mut l, Key::Escape), Some(CommandAction::Dismissed));
-        let (x, y) = (20.0, PAD + 2.5 * HEIGHT);
+        let (x, y) = (20.0, PAD + 2.5 * ROW);
         assert_eq!(l.event(&Event::Down(x, y), &items), None);
         assert_eq!(l.event(&Event::Up(x, y), &items), Some(CommandAction::Picked(2)));
         // A double click: down, up, double click, up.

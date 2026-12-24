@@ -3,7 +3,7 @@
 use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
-use fast_ui::theme::{SystemColors, HEIGHT, RADIUS};
+use fast_ui::theme::{SystemColors, CONTROL, CORNER, ROW};
 use fast_ui::widgets::*;
 use std::time::{Duration, Instant};
 
@@ -117,10 +117,10 @@ fn buttons(p: &mut Painter, y: &mut f32) {
     ];
     for (row, (name, button)) in kinds.into_iter().enumerate() {
         label(p, LEFT, *y + 4.0, 100.0, name);
-        let height = if row == 4 { fast_ui::theme::COMPACT } else { HEIGHT };
+        let height = if row == 4 { fast_ui::theme::COMPACT } else { CONTROL };
         for state in 0..5 {
             let mut b = button.clone();
-            let w = if b.kind == ButtonKind::Icon { HEIGHT } else { 112.0 };
+            let w = if b.kind == ButtonKind::Icon { CONTROL } else { 112.0 };
             b.rect = Rect::new(column(state), *y, w, height);
             in_state(b, state).paint(p);
         }
@@ -151,7 +151,7 @@ fn scrollbars(p: &mut Painter, y: &mut f32) {
                 _ => {}
             }
             let track = bar.rect;
-            p.fill(track, RADIUS, p.theme.surface);
+            p.fill(track, CORNER, p.theme.surface);
             bar.paint(p);
         }
     }
@@ -161,10 +161,10 @@ fn scrollbars(p: &mut Painter, y: &mut f32) {
 fn messages(p: &mut Painter, y: &mut f32, now: Instant) {
     heading(p, y, "工具提示與狀態訊息");
     let mut anchor = Button::icon_only(Icon::Search, "搜尋");
-    anchor.rect = Rect::new(LEFT, *y, HEIGHT, HEIGHT);
+    anchor.rect = Rect::new(LEFT, *y, CONTROL, CONTROL);
     in_state(anchor.clone(), 1).paint(p);
     let mut tip = Tooltip::default();
-    tip.over(Some((anchor.rect, "萬用搜尋（Ctrl+Shift+P）")), now - Duration::from_secs(1));
+    tip.over(Some((anchor.rect, &format!("萬用搜尋（{}）", fast_look::KEY_COMMANDS))), now - Duration::from_secs(1));
     tip.paint(p, Rect::new(0.0, 0.0, WIDTH, *y + 200.0), now);
     for (i, (words, action)) in [("已儲存「工作日誌」", None), ("已刪除 3 個項目", Some("復原"))].iter().enumerate()
     {
@@ -265,10 +265,10 @@ fn general(p: &mut Painter, y: &mut f32) {
     let items = notes();
 
     let mut one = List::new("");
-    one.set_rect(Rect::new(LEFT, *y, 280.0, 4.0 * HEIGHT));
+    one.set_rect(Rect::new(LEFT, *y, 280.0, 4.0 * ROW));
     one.update(&items);
     one.focus = Focus::Keyboard;
-    one.event(&Event::Move(LEFT + 40.0, *y + 1.5 * HEIGHT), &items);
+    one.event(&Event::Move(LEFT + 40.0, *y + 1.5 * ROW), &items);
     one.paint(p, &items);
 
     let mut two = List::two_line("");
@@ -279,7 +279,7 @@ fn general(p: &mut Painter, y: &mut f32) {
 
     let none = Sample(vec![]);
     let mut empty = List::new("還沒有任何筆記").with_action("新增筆記");
-    empty.set_rect(Rect::new(LEFT + 648.0, *y, WIDTH - 2.0 * LEFT - 648.0, 4.0 * HEIGHT));
+    empty.set_rect(Rect::new(LEFT + 648.0, *y, WIDTH - 2.0 * LEFT - 648.0, 4.0 * ROW));
     empty.update(&none);
     empty.focus = Focus::Keyboard;
     empty.paint(p, &none);
@@ -300,7 +300,7 @@ fn care(p: &mut Painter, y: &mut f32) {
         file(3, "換行\n與定位\t字元.txt", "文字"),
     ]);
     let mut list = List::new("");
-    list.set_rect(Rect::new(LEFT, *y, 360.0, 3.0 * HEIGHT));
+    list.set_rect(Rect::new(LEFT, *y, 360.0, 3.0 * ROW));
     list.update(&files);
     list.paint(p, &files);
 
@@ -313,11 +313,11 @@ fn care(p: &mut Painter, y: &mut f32) {
     let mut off = notes();
     off.0.iter_mut().for_each(|n| n.2 = false);
     let mut none = List::new("");
-    none.set_rect(Rect::new(LEFT + 628.0, *y, WIDTH - 2.0 * LEFT - 628.0, 3.0 * HEIGHT));
+    none.set_rect(Rect::new(LEFT + 628.0, *y, WIDTH - 2.0 * LEFT - 628.0, 3.0 * ROW));
     none.update(&off);
     none.focus = Focus::Keyboard;
     none.paint(p, &off);
-    *y += 3.0 * HEIGHT + 24.0;
+    *y += 3.0 * ROW + 24.0;
 }
 
 fn lists(p: &mut Painter, y: &mut f32) {
@@ -328,7 +328,7 @@ fn lists(p: &mut Painter, y: &mut f32) {
     list.update(&items);
     let r = list.rect();
     // The pointer rests on the third row.
-    list.event(&Event::Move(r.x + 40.0, r.bottom() - 4.0 - 3.5 * HEIGHT), &items);
+    list.event(&Event::Move(r.x + 40.0, r.bottom() - 4.0 - 3.5 * ROW), &items);
     list.paint(p, &items);
 
     let none = Sample(vec![]);
@@ -345,7 +345,7 @@ fn lists(p: &mut Painter, y: &mut f32) {
     held.set_rect(Rect::new(608.0, *y + 96.0, WIDTH - LEFT - 608.0, held.height(found.count(), 8)));
     held.update(&found);
     let r = held.rect();
-    held.event(&Event::Down(r.x + 40.0, r.y + 4.0 + 1.5 * HEIGHT), &found);
+    held.event(&Event::Down(r.x + 40.0, r.y + 4.0 + 1.5 * ROW), &found);
     held.paint(p, &found);
     *y += list.rect().h + 24.0;
 }
@@ -353,8 +353,8 @@ fn lists(p: &mut Painter, y: &mut f32) {
 /// A window with its own background, for the widgets at work.
 fn window(p: &mut Painter, y: f32, height: f32) -> Rect {
     let r = Rect::new(LEFT, y, WIDTH - 2.0 * LEFT, height);
-    p.fill(r, RADIUS, p.theme.bg);
-    p.frame(r, RADIUS, 1.0, p.theme.border);
+    p.fill(r, CORNER, p.theme.bg);
+    p.frame(r, CORNER, 1.0, p.theme.border);
     r
 }
 

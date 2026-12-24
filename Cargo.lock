@@ -38,9 +38,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-look"
+version = "0.1.0"
+source = "git+https://github.com/cct08311github/fast-common?rev=edc7028454852cf2a468883b1db05d28df9323c5#edc7028454852cf2a468883b1db05d28df9323c5"
+
+[[package]]
 name = "fast-ui"
 version = "0.1.0"
 dependencies = [
+ "fast-look",
  "windows",
  "windows-numerics",
 ]

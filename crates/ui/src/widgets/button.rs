@@ -2,7 +2,7 @@ use super::{outline_if_alike, Focus, Press, Visual};
 use crate::icons::{self, Icon};
 use crate::input::{Event, Key};
 use crate::paint::{Font, Measure, Painter, Rect, Text};
-use crate::theme::{HEIGHT, RADIUS, SPACE};
+use crate::theme::{CONTROL, CORNER, GAP};
 
 /// What a button is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,11 +79,11 @@ impl Button {
     /// The width its content asks for, on the spacing grid.
     pub fn width(&self, m: &dyn Measure) -> f32 {
         if self.kind == ButtonKind::Icon {
-            return HEIGHT;
+            return CONTROL;
         }
-        let icon = self.mark().map_or(0.0, |_| icons::SIZE + SPACE);
-        let w = m.measure(&self.label, Font::Body, None).0 + icon + 6.0 * SPACE;
-        ((w / SPACE).ceil() * SPACE).max(18.0 * SPACE)
+        let icon = self.mark().map_or(0.0, |_| icons::SIZE + GAP);
+        let w = m.measure(&self.label, Font::Body, None).0 + icon + 6.0 * GAP;
+        ((w / GAP).ceil() * GAP).max(18.0 * GAP)
     }
 
     /// Returns true when the button is activated: clicked, or Enter or Space while it
@@ -131,13 +131,13 @@ impl Button {
         let flat = t.disabled == t.control;
         let ghost = self.kind == ButtonKind::Icon && visual == Visual::Normal;
         if !ghost {
-            p.fill(r, RADIUS, fill);
+            p.fill(r, CORNER, fill);
         }
         let hot = matches!(visual, Visual::Hover | Visual::Pressed);
         // What is disabled loses its border, so that colour is not all that says it.
         match self.kind {
-            ButtonKind::Normal if !self.disabled => p.frame(r, RADIUS, 1.0, if hot { t.accent } else { t.border }),
-            ButtonKind::Icon if ghost && flat => p.frame(r, RADIUS, 1.0, t.border),
+            ButtonKind::Normal if !self.disabled => p.frame(r, CORNER, 1.0, if hot { t.accent } else { t.border }),
+            ButtonKind::Icon if ghost && flat => p.frame(r, CORNER, 1.0, t.border),
             _ => {}
         }
         outline_if_alike(p, r, visual, fill, rest, ink);
@@ -145,21 +145,21 @@ impl Button {
             Some(icon) if self.kind == ButtonKind::Icon => p.icon(r, icon, ink),
             Some(icon) => {
                 let words = p.measure(&self.label, Font::Body, None).0;
-                let all = (icons::SIZE + SPACE + words).min((r.w - 2.0 * SPACE).max(0.0));
+                let all = (icons::SIZE + GAP + words).min((r.w - 2.0 * GAP).max(0.0));
                 let x = r.x + (r.w - all) / 2.0;
                 p.clip(r, |p| {
                     p.icon(Rect::new(x, r.y, icons::SIZE, r.h), icon, ink);
-                    let at = x + icons::SIZE + SPACE;
+                    let at = x + icons::SIZE + GAP;
                     p.text(Text::new(Rect::new(at, r.y, x + all - at, r.h), &self.label, Font::Body, ink));
                 });
             }
             None => {
-                let inner = Rect::new(r.x + SPACE, r.y, r.w - 2.0 * SPACE, r.h);
+                let inner = Rect::new(r.x + GAP, r.y, r.w - 2.0 * GAP, r.h);
                 p.text(Text::new(inner, &self.label, Font::Body, ink).centered());
             }
         }
         if self.focus == Focus::Keyboard && !self.disabled {
-            p.focus_ring(r, RADIUS);
+            p.focus_ring(r, CORNER);
         }
     }
 }
@@ -173,7 +173,7 @@ mod tests {
 
     fn button() -> Button {
         let mut b = Button::new("儲存", ButtonKind::Primary);
-        b.rect = Rect::new(0.0, 0.0, 80.0, HEIGHT);
+        b.rect = Rect::new(0.0, 0.0, 80.0, CONTROL);
         b
     }
 

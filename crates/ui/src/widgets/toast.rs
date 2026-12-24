@@ -1,7 +1,7 @@
 use super::{Button, ButtonKind};
 use crate::input::Event;
 use crate::paint::{Font, Measure, Painter, Rect, Text};
-use crate::theme::{HEIGHT, RADIUS, SPACE};
+use crate::theme::{CONTROL, CORNER, GAP};
 use std::time::{Duration, Instant};
 
 /// How long a message stays, and how long one with an action does.
@@ -79,18 +79,18 @@ impl Toast {
 
     /// Puts it at the bottom middle of `bounds`.
     pub fn place(&mut self, bounds: Rect, m: &dyn Measure) {
-        let pad = 3.0 * SPACE;
+        let pad = 3.0 * GAP;
         let button = self.action.as_ref().map_or(0.0, |b| b.width(m));
         let gap = if button > 0.0 { pad } else { 0.0 };
-        let widest = (bounds.w - 4.0 * SPACE).clamp(0.0, WIDEST);
+        let widest = (bounds.w - 4.0 * GAP).clamp(0.0, WIDEST);
         let words = m.measure(&self.message, Font::Body, None).0.ceil();
         let w = (words + button + gap + 2.0 * pad).min(widest);
-        let h = HEIGHT + 4.0 * SPACE;
+        let h = CONTROL + 4.0 * GAP;
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
-        self.rect = Rect::new(x, (bounds.bottom() - h - 4.0 * SPACE).max(bounds.y), w, h);
+        self.rect = Rect::new(x, (bounds.bottom() - h - 4.0 * GAP).max(bounds.y), w, h);
         let button = button.min((w - 2.0 * pad).max(0.0));
         if let Some(b) = &mut self.action {
-            b.rect = Rect::new(self.rect.right() - pad - button, self.rect.y + 2.0 * SPACE, button, HEIGHT);
+            b.rect = Rect::new(self.rect.right() - pad - button, self.rect.y + 2.0 * GAP, button, CONTROL);
         }
         self.words = Rect::new(x + pad, self.rect.y, w - 2.0 * pad - button - gap, h);
     }
@@ -143,8 +143,8 @@ impl Toast {
             return;
         }
         let t = p.theme;
-        p.fill(self.rect, RADIUS, t.surface);
-        p.frame(self.rect, RADIUS, 1.0, t.border);
+        p.fill(self.rect, CORNER, t.surface);
+        p.frame(self.rect, CORNER, 1.0, t.border);
         p.text(Text::new(self.words, &self.message, Font::Body, t.text));
         if let Some(b) = &self.action {
             b.paint(p);

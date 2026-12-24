@@ -2,9 +2,9 @@ use super::Button;
 use crate::icons::{self, Icon};
 use crate::input::Event;
 use crate::paint::{Font, Measure, Painter, Rect, Text};
-use crate::theme::{HEIGHT, RADIUS, SPACE};
+use crate::theme::{CONTROL, CORNER, GAP};
 
-const PAD: f32 = 4.0 * SPACE;
+const PAD: f32 = 4.0 * GAP;
 
 /// What a message card reports.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,7 +53,7 @@ impl Card {
 
     /// Lays the card out from its top left corner and returns its height.
     pub fn place(&mut self, x: f32, y: f32, width: f32, m: &dyn Measure) -> f32 {
-        let left = x + PAD + icons::SIZE + 2.0 * SPACE;
+        let left = x + PAD + icons::SIZE + 2.0 * GAP;
         let room = (x + width - PAD - left).max(1.0);
         let mut at = y + PAD;
         let mut block = |text: &str, font: Font| {
@@ -62,28 +62,28 @@ impl Card {
             }
             let h = m.measure(text, font, Some(room)).1.max(font.line());
             let r = Rect::new(left, at, room, h);
-            at = r.bottom() + SPACE;
+            at = r.bottom() + GAP;
             r
         };
         self.title_rect = block(&self.title, Font::Title);
         self.reason_rect = block(&self.reason, Font::Body);
         self.next_rect = block(&self.next, Font::Body);
         if !self.buttons.is_empty() {
-            at += 2.0 * SPACE;
+            at += 2.0 * GAP;
             // Buttons that do not fit in a row go on the next one.
             let mut bx = left;
             for b in &mut self.buttons {
                 let w = b.width(m).min(room);
                 if bx > left && bx + w > left + room {
                     bx = left;
-                    at += HEIGHT + 2.0 * SPACE;
+                    at += CONTROL + 2.0 * GAP;
                 }
-                b.rect = Rect::new(bx, at, w, HEIGHT);
-                bx += w + 2.0 * SPACE;
+                b.rect = Rect::new(bx, at, w, CONTROL);
+                bx += w + 2.0 * GAP;
             }
-            at += HEIGHT + SPACE;
+            at += CONTROL + GAP;
         }
-        self.rect = Rect::new(x, y, width, at - SPACE + PAD - y);
+        self.rect = Rect::new(x, y, width, at - GAP + PAD - y);
         self.rect.h
     }
 
@@ -110,8 +110,8 @@ impl Card {
     /// Draws it. The shape of the icon tells the kind, not only its colour.
     pub fn paint(&self, p: &mut Painter) {
         let t = p.theme;
-        p.fill(self.rect, RADIUS, t.surface);
-        p.frame(self.rect, RADIUS, 1.0, t.border);
+        p.fill(self.rect, CORNER, t.surface);
+        p.frame(self.rect, CORNER, 1.0, t.border);
         let (icon, color) = match self.kind {
             CardKind::Info => (Icon::Info, t.accent),
             CardKind::Warning => (Icon::Warning, t.warning),

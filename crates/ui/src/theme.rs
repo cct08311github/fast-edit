@@ -1,13 +1,14 @@
-//! Colours by what they are for, as 0xRRGGBB, and the few sizes every widget uses.
+//! The colours and sizes every widget uses, all taken from `fast-look`, which the Fast
+//! tools share. Only high contrast is made here, of the system's own colours.
 
-/// Height of a control and of a list row.
-pub const HEIGHT: f32 = 28.0;
-/// Height of a compact control.
+use fast_look::Palette;
+
+/// The sizes `fast-look` shares: the step of the spacing grid, the height of a list row
+/// and of a button or input box, the corner radius and the width of the focus frame.
+pub use fast_look::{CONTROL, CORNER, FOCUS, GAP, ROW};
+
+/// Height of a compact control; `fast-look` has none.
 pub const COMPACT: f32 = 24.0;
-/// Corner radius of controls and panels.
-pub const RADIUS: f32 = 4.0;
-/// The step of the spacing grid; gaps and paddings are multiples of it.
-pub const SPACE: f32 = 4.0;
 
 /// Every colour a widget draws with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,63 +65,45 @@ pub struct Theme {
     pub on_tip: u32,
 }
 
-/// The light theme.
-pub const LIGHT: Theme = Theme {
-    bg: 0xF5F6F8,
-    surface: 0xFFFFFF,
-    control: 0xFFFFFF,
-    hover: 0xEDF0F4,
-    pressed: 0xE1E6EC,
-    selected: 0xDCEAFB,
-    on_selected: 0x10233A,
-    text: 0x1C2128,
-    text_dim: 0x525C68,
-    text_disabled: 0x646D77,
-    disabled: 0xEEF0F3,
-    border: 0x838B95,
-    line: 0xDFE3E8,
-    accent: 0x0B62C4,
-    accent_hover: 0x0A56AD,
-    accent_pressed: 0x084992,
-    on_accent: 0xFFFFFF,
-    danger: 0xB92D35,
-    danger_hover: 0xA6272E,
-    danger_pressed: 0x8F2027,
-    on_danger: 0xFFFFFF,
-    error: 0xB0252D,
-    warning: 0x8A5300,
-    tip: 0x2B3038,
-    on_tip: 0xF5F6F8,
-};
+impl Theme {
+    /// What each colour of the shared palette is used for here. Its `edge` shows only
+    /// on `back`, `pane` and `head`, so what is disabled sits on one of those.
+    const fn of(p: &Palette) -> Theme {
+        Theme {
+            bg: p.back,
+            surface: p.pane,
+            control: p.pane,
+            hover: p.hover,
+            pressed: p.pressed,
+            selected: p.selected,
+            on_selected: p.ink,
+            text: p.ink,
+            text_dim: p.muted,
+            text_disabled: p.edge,
+            disabled: p.head,
+            border: p.edge,
+            line: p.line,
+            accent: p.accent,
+            accent_hover: p.accent_hover,
+            accent_pressed: p.accent_pressed,
+            on_accent: p.accent_ink,
+            danger: p.problem,
+            danger_hover: p.problem_hover,
+            danger_pressed: p.problem_pressed,
+            on_danger: p.problem_ink,
+            error: p.problem,
+            warning: p.warning,
+            tip: p.ink,
+            on_tip: p.pane,
+        }
+    }
+}
 
-/// The dark theme: layered greys rather than black, and lighter accents.
-pub const DARK: Theme = Theme {
-    bg: 0x16191E,
-    surface: 0x1E2228,
-    control: 0x252A31,
-    hover: 0x2D333B,
-    pressed: 0x363D47,
-    selected: 0x233A56,
-    on_selected: 0xEEF3F9,
-    text: 0xE2E5E9,
-    text_dim: 0xAAB3BE,
-    text_disabled: 0x929BA6,
-    disabled: 0x22262D,
-    border: 0x737D89,
-    line: 0x30353D,
-    accent: 0x6CAEF8,
-    accent_hover: 0x87BDFA,
-    accent_pressed: 0x559BEA,
-    on_accent: 0x0D1A2B,
-    danger: 0xEE868C,
-    danger_hover: 0xF39DA2,
-    danger_pressed: 0xE06F76,
-    on_danger: 0x2B0B0D,
-    error: 0xFF959B,
-    warning: 0xE3B261,
-    tip: 0xDDE1E6,
-    on_tip: 0x16191E,
-};
+/// The light theme.
+pub const LIGHT: Theme = Theme::of(&fast_look::LIGHT);
+
+/// The dark theme.
+pub const DARK: Theme = Theme::of(&fast_look::DARK);
 
 /// The colours a high contrast scheme of the system provides.
 #[derive(Clone, Copy, Debug)]
@@ -197,15 +180,5 @@ mod tests {
     fn contrast_ends() {
         assert!((contrast(0, 0xFFFFFF) - 21.0).abs() < 0.01);
         assert_eq!(contrast(0x123456, 0x123456), 1.0);
-    }
-
-    #[test]
-    fn disabled_text_is_readable_but_weaker_than_text() {
-        for t in [LIGHT, DARK] {
-            for bg in [t.disabled, t.surface, t.bg] {
-                assert!(contrast(t.text_disabled, bg) >= 4.5);
-            }
-            assert!(contrast(t.text_disabled, t.surface) < contrast(t.text, t.surface) / 1.8);
-        }
     }
 }

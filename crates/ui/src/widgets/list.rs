@@ -2,7 +2,7 @@ use super::{outline_if_alike, Button, ButtonKind, Focus, Press, Scrollbar, Visua
 use crate::icons::{self, Icon};
 use crate::input::{Event, Key, WheelStep};
 use crate::paint::{Font, Painter, Rect, Text};
-use crate::theme::{HEIGHT, RADIUS, SPACE};
+use crate::theme::{CONTROL, CORNER, FOCUS, GAP, ROW};
 use std::ops::Range;
 
 /// Height of a row with a second line.
@@ -111,7 +111,7 @@ impl List {
             wheel: WheelStep::default(),
             empty: empty.into(),
             action: None,
-            row_height: HEIGHT,
+            row_height: ROW,
             rect: Rect::default(),
             count: 0,
             selected: None,
@@ -172,8 +172,8 @@ impl List {
         self.bar.set_range(self.count as f64 * f64::from(self.row_height), f64::from(r.h));
         if let Some(b) = &mut self.action {
             let width = ACTION.min(r.w);
-            let y = r.y + 2.0 * SPACE + HEIGHT;
-            b.rect = Rect::new(r.x + ((r.w - width) / 2.0).floor(), y, width, HEIGHT);
+            let y = r.y + 2.0 * GAP + ROW;
+            b.rect = Rect::new(r.x + ((r.w - width) / 2.0).floor(), y, width, CONTROL);
         }
     }
 
@@ -459,7 +459,7 @@ impl List {
         p.clip(self.rect, |p| {
             if self.count == 0 {
                 let r = self.rect;
-                let words = Rect::new(r.x + 2.0 * SPACE, r.y, r.w - 4.0 * SPACE, HEIGHT.min(r.h));
+                let words = Rect::new(r.x + 2.0 * GAP, r.y, r.w - 4.0 * GAP, ROW.min(r.h));
                 p.text(Text::new(words, &self.empty, Font::Body, t.text_dim).centered());
                 if let Some(mut b) = self.action.clone() {
                     b.focus = self.focus;
@@ -475,7 +475,7 @@ impl List {
         // Without a selected row or a button to carry it, the list itself shows focus.
         let carried = if self.count == 0 { self.action.is_some() } else { self.selected.is_some() };
         if self.focus == Focus::Keyboard && !carried {
-            p.frame(self.rect, RADIUS, 2.0, t.accent);
+            p.frame(self.rect, CORNER, FOCUS, t.accent);
         }
     }
 
@@ -486,13 +486,13 @@ impl List {
         let (id, enabled) = (items.id(i), items.enabled(i));
         let selected = self.selected.is_some_and(|s| s.1 == id);
         if selected {
-            p.fill(r, RADIUS, t.selected);
+            p.fill(r, CORNER, t.selected);
             // A bar as well as a colour marks the selection.
             let color = if t.accent == t.selected { t.on_selected } else { t.accent };
             p.mark(Rect::new(r.x + 2.0, r.y + 6.0, 3.0, r.h - 12.0), 1.5, color);
             if self.focus == Focus::Keyboard {
                 // Inside the selection, which is what it has to stand out from.
-                p.frame(r.inset(1.0), RADIUS - 1.0, 2.0, color);
+                p.frame(r.inset(1.0), CORNER - 1.0, FOCUS, color);
             }
         } else {
             let visual = self.press.visual(id, !enabled);
@@ -503,11 +503,11 @@ impl List {
                 Visual::Normal => None,
             };
             if let Some(fill) = fill {
-                p.fill(r, RADIUS, fill);
+                p.fill(r, CORNER, fill);
                 outline_if_alike(p, r, visual, fill, t.surface, t.accent);
                 // The fills of hover and press are close: an edge says it is held.
                 if visual == Visual::Pressed && fill != t.surface {
-                    p.frame(r, RADIUS, 1.0, t.accent);
+                    p.frame(r, CORNER, 1.0, t.accent);
                 }
                 // Where the fill cannot say disabled, a dash does.
                 if visual == Visual::Disabled && fill == t.surface {
@@ -518,17 +518,19 @@ impl List {
         let (ink, dim) = match () {
             _ if selected => (t.on_selected, t.on_selected),
             _ if !enabled => (t.text_disabled, t.text_disabled),
+            // Explaining text is not promised to show on a held row.
+            _ if self.press.visual(id, false) == Visual::Pressed => (t.text, t.text),
             _ => (t.text, t.text_dim),
         };
         let tall = self.row_height >= TALL;
         // The first line: in a tall row, above the middle.
         let top = if tall { Rect::new(r.x, r.y + 3.0, r.w, Font::Body.line()) } else { r };
-        let mut x = r.x + 3.0 * SPACE;
+        let mut x = r.x + 3.0 * GAP;
         if let Some(icon) = row.icon {
             p.icon(Rect::new(x, r.y, icons::SIZE, r.h), icon, dim);
-            x += icons::SIZE + 2.0 * SPACE;
+            x += icons::SIZE + 2.0 * GAP;
         }
-        let mut end = r.right() - 2.0 * SPACE;
+        let mut end = r.right() - 2.0 * GAP;
         let keep = |t: Text| if row.sensitive { t.sensitive() } else { t };
         let measure = |p: &Painter, s: &str, font| match row.sensitive {
             true => p.measure_sensitive(s, font, None).0.ceil(),
@@ -537,7 +539,7 @@ impl List {
         if !row.trailing.is_empty() {
             let w = measure(p, &row.trailing, Font::Small).min((end - x).max(0.0) * 0.5);
             p.text(keep(Text::new(Rect::new(end - w, top.y, w, top.h), &row.trailing, Font::Small, dim).end()));
-            end -= w + 3.0 * SPACE;
+            end -= w + 3.0 * GAP;
         }
         let font = if row.mono { Font::Mono } else { Font::Body };
         let (words, matched) = if row.middle {
@@ -547,12 +549,12 @@ impl List {
         };
         p.text(keep(Text::new(Rect::new(x, top.y, end - x, top.h), &words, font, ink).marked(&matched)));
         if tall {
-            let under = Rect::new(x, top.bottom(), r.right() - 2.0 * SPACE - x, Font::Small.line());
+            let under = Rect::new(x, top.bottom(), r.right() - 2.0 * GAP - x, Font::Small.line());
             p.text(keep(Text::new(under, &row.detail, Font::Small, dim)));
         } else {
-            let after = x + measure(p, &words, font) + 3.0 * SPACE;
+            let after = x + measure(p, &words, font) + 3.0 * GAP;
             // A detail cut to a few letters says nothing.
-            if end - after >= 6.0 * SPACE {
+            if end - after >= 6.0 * GAP {
                 p.text(keep(Text::new(Rect::new(after, r.y, end - after, r.h), &row.detail, Font::Small, dim)));
             }
         }

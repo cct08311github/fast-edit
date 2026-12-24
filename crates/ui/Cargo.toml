@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+# Colours, fonts, sizes and keys that the Fast tools share. Constants only.
+[dependencies]
+fast-look = { git = "https://github.com/cct08311github/fast-common", rev = "edc7028454852cf2a468883b1db05d28df9323c5" }
+
 [target.'cfg(windows)'.dependencies]
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [

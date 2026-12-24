@@ -8,7 +8,7 @@ use fast_ui::d2d::{notification_time, system_theme, wheel_step, EditStyle, Rende
 use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Painter, Rect, Text};
-use fast_ui::theme::{Theme, DARK, HEIGHT, LIGHT};
+use fast_ui::theme::{Theme, CONTROL, DARK, LIGHT};
 use fast_ui::widgets::*;
 use std::cell::RefCell;
 use std::time::Instant;
@@ -116,7 +116,7 @@ impl App {
         let mut x = 24.0;
         for b in &mut self.toolbar {
             let w = b.width(&self.renderer);
-            b.rect = Rect::new(x, 24.0, w, HEIGHT);
+            b.rect = Rect::new(x, 24.0, w, CONTROL);
             x += w + 8.0;
         }
         self.field.place(24.0, 72.0, 420.0, &self.renderer);
@@ -303,7 +303,7 @@ impl App {
     }
 
     /// An event for whichever list is open; true if a list took it.
-    fn to_list(&mut self, event: &Event) -> bool {
+    fn forward_to_list(&mut self, event: &Event) -> bool {
         let (palette, action) = if self.palette_open {
             (true, self.palette.event(event, &self.found))
         } else if self.mention_open {
@@ -332,7 +332,7 @@ impl App {
         let list =
             if self.palette_open { Some(self.palette.rect()) } else { self.mention_open.then(|| self.mention.rect()) };
         if let Some(r) = list {
-            self.to_list(&event);
+            self.forward_to_list(&event);
             if matches!(event, Event::Up(..)) && !self.palette_open && !self.mention_open {
                 self.closed_by_click = true;
             }
@@ -580,7 +580,7 @@ fn take_key(message: &MSG) -> bool {
             let listing = app.palette_open || app.mention_open;
             let for_list = !matches!(key, Key::Home | Key::End | Key::Space);
             if listing && for_list {
-                app.to_list(&Event::Key(key));
+                app.forward_to_list(&Event::Key(key));
             } else if here || key == Key::Tab {
                 // Tab leaves the edit control too.
                 app.key(key, shift);
@@ -659,7 +659,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             // SAFETY: `at` outlives the call.
             let _ = unsafe { ScreenToClient(hwnd, &mut at) };
             let (x, y) = (at.x as f32 / app.scale, at.y as f32 / app.scale);
-            if app.to_list(&Event::Wheel(notches)) {
+            if app.forward_to_list(&Event::Wheel(notches)) {
             } else if app.list.rect().contains(x, y) {
                 app.list.event(&Event::Wheel(notches), &app.notes);
             } else {

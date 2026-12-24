@@ -121,7 +121,7 @@ fn outline_if_alike(p: &mut Painter, rect: Rect, visual: Visual, fill: u32, rest
         _ => return,
     };
     if fill == rest {
-        p.frame(rect.inset(2.0), crate::theme::RADIUS - 1.0, width, ink);
+        p.frame(rect.inset(2.0), crate::theme::CORNER - 1.0, width, ink);
     }
 }
 

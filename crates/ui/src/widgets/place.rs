@@ -1,13 +1,13 @@
 //! Where a list that floats over the window goes.
 use crate::paint::Rect;
-use crate::theme::SPACE;
+use crate::theme::GAP;
 
 /// Centred across `bounds`, with its top a sixth down so that it does not move as
 /// results come and go; cut to what fits.
 pub fn place_center(bounds: Rect, width: f32, height: f32) -> Rect {
-    let w = width.min(bounds.w - 4.0 * SPACE).max(0.0);
+    let w = width.min(bounds.w - 4.0 * GAP).max(0.0);
     let top = bounds.y + (bounds.h / 6.0).floor();
-    let h = height.min(bounds.bottom() - top - 2.0 * SPACE).max(0.0);
+    let h = height.min(bounds.bottom() - top - 2.0 * GAP).max(0.0);
     Rect::new(bounds.x + ((bounds.w - w) / 2.0).floor(), top, w, h)
 }
 
@@ -16,8 +16,8 @@ pub fn place_center(bounds: Rect, width: f32, height: f32) -> Rect {
 pub fn place_at_caret(caret: Rect, bounds: Rect, width: f32, height: f32) -> Rect {
     let w = width.min(bounds.w).max(0.0);
     let x = caret.x.min(bounds.right() - w).max(bounds.x);
-    let below = caret.bottom().max(bounds.y).min(bounds.bottom()) + SPACE;
-    let above = caret.y.max(bounds.y).min(bounds.bottom()) - SPACE;
+    let below = caret.bottom().max(bounds.y).min(bounds.bottom()) + GAP;
+    let above = caret.y.max(bounds.y).min(bounds.bottom()) - GAP;
     let (room_below, room_above) = ((bounds.bottom() - below).max(0.0), (above - bounds.y).max(0.0));
     if height <= room_below || (height > room_above && room_below >= room_above) {
         Rect::new(x, below.min(bounds.bottom()), w, height.min(room_below))

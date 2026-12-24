@@ -33,7 +33,9 @@ fn check(theme: Theme, scale: f32) -> usize {
                     Align::Center => r.x + r.w / 2.0,
                     Align::End => r.right() - 1.0,
                 };
-                (t.color(), x, r.y + r.h / 2.0, 4.5)
+                // What cannot be used is written fainter on purpose.
+                let needed = if t.color() == theme.text_disabled { 3.0 } else { 4.5 };
+                (t.color(), x, r.y + r.h / 2.0, needed)
             }
             Shape::Icon { x, y, color, .. } => (*color, x + 8.0, y + 8.0, 3.0),
             Shape::Fill { rect, color, .. } if marks.contains(&i) => {
@@ -43,6 +45,16 @@ fn check(theme: Theme, scale: f32) -> usize {
             _ => continue,
         };
         let back = behind(&shapes, i, x, y);
+        // What fast-look promises of two colours only on certain grounds.
+        let plain = [theme.bg, theme.surface, theme.disabled];
+        if theme == LIGHT || theme == DARK {
+            let grounded = match ink {
+                c if c == theme.border => plain.contains(&back),
+                c if c == theme.text_dim => [plain.as_slice(), &[theme.hover, theme.selected]].concat().contains(&back),
+                _ => true,
+            };
+            assert!(grounded, "{ink:06X} has no promise on {back:06X}: {shape:?}");
+        }
         let got = contrast(ink, back);
         assert!(got >= needed, "{got:.2} for {ink:06X} on {back:06X} at {scale}: {shape:?}");
     }

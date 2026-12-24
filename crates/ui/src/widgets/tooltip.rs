@@ -1,5 +1,5 @@
 use crate::paint::{Font, Painter, Rect, Text};
-use crate::theme::{RADIUS, SPACE};
+use crate::theme::{CORNER, GAP};
 use std::time::{Duration, Instant};
 
 /// How long the pointer rests before a tooltip shows.
@@ -55,23 +55,23 @@ impl Tooltip {
     pub fn paint(&self, p: &mut Painter, bounds: Rect, now: Instant) {
         let Some((anchor, text, _)) = self.target.as_ref().filter(|_| self.visible(now)) else { return };
         let t = p.theme;
-        let room = (bounds.w - 4.0 * SPACE).clamp(1.0, WIDEST);
+        let room = (bounds.w - 4.0 * GAP).clamp(1.0, WIDEST);
         let (tw, th) = p.measure(text, Font::Small, Some(room));
         // Never larger than what it has to stay inside.
-        let (w, h) = (tw.ceil().min(room) + 4.0 * SPACE, (th.ceil() + 2.0 * SPACE).min(bounds.h));
+        let (w, h) = (tw.ceil().min(room) + 4.0 * GAP, (th.ceil() + 2.0 * GAP).min(bounds.h));
         let x = anchor.x.min(bounds.right() - w).max(bounds.x);
-        let below = anchor.bottom() + SPACE;
-        let y = if below + h <= bounds.bottom() { below } else { (anchor.y - SPACE - h).max(bounds.y) };
+        let below = anchor.bottom() + GAP;
+        let y = if below + h <= bounds.bottom() { below } else { (anchor.y - GAP - h).max(bounds.y) };
         let r = Rect::new(x, y, w, h);
         if r.h <= 0.0 {
             return;
         }
-        p.fill(r, RADIUS, t.tip);
+        p.fill(r, CORNER, t.tip);
         // In high contrast the fill is the window's own.
         if t.tip == t.bg {
-            p.frame(r, RADIUS, 1.0, t.on_tip);
+            p.frame(r, CORNER, 1.0, t.on_tip);
         }
-        let words = Rect::new(r.x + 2.0 * SPACE, r.y + SPACE, w - 4.0 * SPACE, th.ceil());
+        let words = Rect::new(r.x + 2.0 * GAP, r.y + GAP, w - 4.0 * GAP, th.ceil());
         p.clip(r, |p| p.text(Text::wrapped(words, text, Font::Small, t.on_tip)));
     }
 }

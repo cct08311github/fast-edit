@@ -7,11 +7,12 @@ use crate::icons;
 use crate::input::WheelStep;
 use crate::paint::{Align, Font, Measure, Rect, Shape, Text};
 use crate::theme::{SystemColors, Theme};
+use fast_look::{FONT_CODE, FONT_MAIN, FONT_OTHER};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
-use windows::core::{w, Result, BOOL, PCWSTR};
+use windows::core::{Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -41,8 +42,7 @@ struct Key {
 /// target, also one made again after its device was lost.
 pub struct Renderer {
     dw: IDWriteFactory,
-    /// The family of everything but [`Font::Mono`], and that of it.
-    families: [PCWSTR; 2],
+    fonts: Fonts,
     /// Small, body, title and monospaced, each with its ellipsis.
     formats: [(IDWriteTextFormat, IDWriteInlineObject); 4],
     cache: RefCell<HashMap<Key, IDWriteTextLayout>>,
@@ -71,37 +71,119 @@ fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }
 }
 
-/// The first of two families that is installed, with its collection.
-fn family(fonts: &IDWriteFontCollection, wanted: PCWSTR, fallback: PCWSTR) -> Result<PCWSTR> {
-    let (mut index, mut found) = (0, BOOL::default());
-    // SAFETY: the pointers are to locals that outlive the call.
-    unsafe { fonts.FindFamilyName(wanted, &mut index, &mut found)? };
-    Ok(if found.as_bool() { wanted } else { fallback })
+/// A family that is installed: its name, null-terminated, and its regular face.
+struct Face {
+    name: Vec<u16>,
+    face: IDWriteFontFace,
+}
+
+impl Face {
+    /// The first of `names` that is installed.
+    fn first<'a>(fonts: &IDWriteFontCollection, names: impl Iterator<Item = &'a str>) -> Result<Option<Face>> {
+        for name in names {
+            let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let (mut index, mut found) = (0, BOOL::default());
+            // SAFETY: the name is null-terminated and every pointer is to a local.
+            unsafe {
+                fonts.FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut found)?;
+                if found.as_bool() {
+                    let font = fonts.GetFontFamily(index)?.GetFirstMatchingFont(
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                    )?;
+                    return Ok(Some(Face { face: font.CreateFontFace()?, name }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn name(&self) -> PCWSTR {
+        PCWSTR(self.name.as_ptr())
+    }
+
+    fn glyph(&self, c: char) -> u16 {
+        let (code, mut glyph) = (u32::from(c), 0u16);
+        // SAFETY: one code point in, one glyph out.
+        match unsafe { self.face.GetGlyphIndices(&code, 1, &mut glyph) } {
+            Ok(()) => glyph,
+            Err(_) => 0,
+        }
+    }
+}
+
+/// The families `fast-look` names. Each of its lists is for letters first and Chinese
+/// second; `other` is for a whole text in which the second misses a character.
+struct Fonts {
+    main: Face,
+    chinese: Face,
+    other: Face,
+    code: Face,
+}
+
+impl Fonts {
+    fn new(fonts: &IDWriteFontCollection) -> Result<Fonts> {
+        let pick = |list: &str, skip| -> Result<Face> {
+            // What every Windows has comes last.
+            let names = list.split(", ").skip(skip).chain(["Segoe UI", "Arial"]);
+            Face::first(fonts, names)?.ok_or_else(|| E_FAIL.into())
+        };
+        Ok(Fonts {
+            main: pick(FONT_MAIN, 0)?,
+            chinese: pick(FONT_MAIN, 1)?,
+            other: pick(FONT_OTHER, 1)?,
+            code: pick(FONT_CODE, 0)?,
+        })
+    }
+
+    fn first(&self, font: Font) -> &Face {
+        if font == Font::Mono {
+            &self.code
+        } else {
+            &self.main
+        }
+    }
+
+    /// Gives the characters the first family lacks to a Chinese one: the same one for
+    /// the whole text.
+    fn choose(&self, layout: &IDWriteTextLayout, text: &str, font: Font) -> Result<()> {
+        let first = self.first(font);
+        let (mut runs, mut at, mut other) = (Vec::<DWRITE_TEXT_RANGE>::new(), 0, false);
+        for c in text.chars() {
+            let length = c.len_utf16() as u32;
+            if !c.is_control() && first.glyph(c) == 0 {
+                other |= self.chinese.glyph(c) == 0 && self.other.glyph(c) != 0;
+                match runs.last_mut() {
+                    Some(run) if run.startPosition + run.length == at => run.length += length,
+                    _ => runs.push(DWRITE_TEXT_RANGE { startPosition: at, length }),
+                }
+            }
+            at += length;
+        }
+        let family = if other { &self.other } else { &self.chinese };
+        for run in runs {
+            // SAFETY: the name is null-terminated and the run lies inside the text.
+            unsafe { layout.SetFontFamilyName(family.name(), run)? };
+        }
+        Ok(())
+    }
 }
 
 /// How far above the baseline the middle of a line's ink lies, in ems: of a Chinese
-/// character where the family has one, of a capital letter otherwise.
-fn ink_middle(fonts: &IDWriteFontCollection, family: PCWSTR, weight: DWRITE_FONT_WEIGHT) -> Result<f32> {
-    let (mut index, mut found) = (0, BOOL::default());
-    // SAFETY: every pointer is to a local that outlives its call, and the counts are one.
+/// character where the face has one, of a capital letter otherwise.
+fn ink_middle(face: &Face) -> Result<f32> {
+    let glyph = face.glyph('\u{4E2D}');
+    // SAFETY: every pointer is to a local that outlives its call, and the count is one.
     unsafe {
-        fonts.FindFamilyName(family, &mut index, &mut found)?;
-        let font = fonts.GetFontFamily(if found.as_bool() { index } else { 0 })?.GetFirstMatchingFont(
-            weight,
-            DWRITE_FONT_STRETCH_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-        )?;
-        let face = font.CreateFontFace()?;
-        let mut font_metrics = DWRITE_FONT_METRICS::default();
-        face.GetMetrics(&mut font_metrics);
-        let em = f32::from(font_metrics.designUnitsPerEm).max(1.0);
-        let (character, mut glyph) = ('\u{4E2D}' as u32, 0u16);
-        face.GetGlyphIndices(&character, 1, &mut glyph)?;
+        let mut font = DWRITE_FONT_METRICS::default();
+        face.face.GetMetrics(&mut font);
+        let em = f32::from(font.designUnitsPerEm).max(1.0);
         if glyph == 0 {
-            return Ok(f32::from(font_metrics.capHeight) / em / 2.0);
+            return Ok(f32::from(font.capHeight) / em / 2.0);
         }
         let mut g = DWRITE_GLYPH_METRICS::default();
-        face.GetDesignGlyphMetrics(&glyph, 1, &mut g, false)?;
+        face.face.GetDesignGlyphMetrics(&glyph, 1, &mut g, false)?;
         let top = g.verticalOriginY - g.topSideBearing;
         let bottom = g.verticalOriginY - g.advanceHeight as i32 + g.bottomSideBearing;
         Ok((top + bottom) as f32 / 2.0 / em)
@@ -134,26 +216,23 @@ impl Renderer {
             let mut fonts = None;
             dw.GetSystemFontCollection(&mut fonts, false)?;
             let fonts = fonts.ok_or(E_FAIL)?;
-            let families = [
-                family(&fonts, w!("Microsoft JhengHei UI"), w!("Segoe UI"))?,
-                family(&fonts, w!("Cascadia Mono"), w!("Consolas"))?,
-            ];
+            let fonts = Fonts::new(&fonts)?;
             let format = |font: Font| -> Result<(IDWriteTextFormat, IDWriteInlineObject)> {
                 let weight = if font == Font::Title { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
-                let family = families[usize::from(font == Font::Mono)];
+                let family = fonts.first(font).name();
                 let (style, stretch) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
                 let name = PCWSTR(locale.as_ptr());
                 let f = dw.CreateTextFormat(family, None, weight, style, stretch, font.size(), name)?;
                 // One fixed line height, so that rows with and without Chinese agree, and
                 // a baseline that puts the ink, not the font's box, in its middle.
-                let middle = ink_middle(&fonts, family, weight)?;
+                let middle = ink_middle(&fonts.chinese)?;
                 let baseline = (font.line() / 2.0 + middle * font.size()).round();
                 f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, font.line(), baseline)?;
                 let ellipsis = dw.CreateEllipsisTrimmingSign(&f)?;
                 Ok((f, ellipsis))
             };
             let formats = [format(Font::Small)?, format(Font::Body)?, format(Font::Title)?, format(Font::Mono)?];
-            Ok(Renderer { dw, families, formats, cache: RefCell::default() })
+            Ok(Renderer { dw, fonts, formats, cache: RefCell::default() })
         }
     }
 
@@ -196,6 +275,7 @@ impl Renderer {
                 let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
                 l.SetTrimming(&trim, ellipsis)?;
             }
+            self.fonts.choose(&l, text, t.font())?;
             for m in t.marks() {
                 let start = text[..m.start].encode_utf16().count() as u32;
                 let length = text[m.clone()].encode_utf16().count() as u32;
@@ -301,8 +381,8 @@ impl Renderer {
         let text = COLORREF(theme.text.swap_bytes() >> 8);
         let back = COLORREF(theme.control.swap_bytes() >> 8);
         let height = -(font.size() * scale).round() as i32;
-        let family = self.families[usize::from(font == Font::Mono)];
-        // SAFETY: the family name is a static, null-terminated string.
+        let family = self.fonts.first(font).name();
+        // SAFETY: the family name is null-terminated and outlives the call.
         let (font, brush) = unsafe {
             let font = CreateFontW(
                 height,

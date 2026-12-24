@@ -27,7 +27,7 @@ pub(crate) fn ids(n: u64) -> Ids {
 /// Ten rows high, at 10, 20.
 fn list(items: &Ids) -> List {
     let mut l = List::new("還沒有筆記");
-    l.set_rect(Rect::new(10.0, 20.0, 300.0, 10.0 * HEIGHT));
+    l.set_rect(Rect::new(10.0, 20.0, 300.0, 10.0 * ROW));
     l.update(items);
     l
 }
@@ -36,7 +36,7 @@ fn key(l: &mut List, items: &Ids, k: Key) -> Option<ListAction> {
 }
 /// The middle of the n-th row on screen.
 fn row(n: usize) -> (f32, f32) {
-    (30.0, 20.0 + (n as f32 + 0.5) * HEIGHT)
+    (30.0, 20.0 + (n as f32 + 0.5) * ROW)
 }
 fn down(at: (f32, f32)) -> Event {
     Event::Down(at.0, at.1)
@@ -87,7 +87,7 @@ fn the_button_of_an_empty_list() {
     let mut l = List::new("還沒有筆記").with_action("新增筆記");
     l.set_rect(Rect::new(0.0, 0.0, 300.0, 200.0));
     l.update(&none);
-    let at = (150.0, 8.0 + HEIGHT + 10.0);
+    let at = (150.0, 8.0 + ROW + 10.0);
     assert_eq!(click(&mut l, &none, at), Some(ListAction::EmptyAction));
     // Keys reach the button only while the list has the focus.
     assert_eq!(key(&mut l, &none, Key::Enter), None);
@@ -227,20 +227,20 @@ fn data_changed_without_update_are_noticed() {
 fn update_and_resize_leave_a_scrolled_view_alone() {
     let items = ids(100);
     let mut l = list(&items);
-    l.scroll_to(50.0 * f64::from(HEIGHT));
+    l.scroll_to(50.0 * f64::from(ROW));
     l.update(&items);
-    l.set_rect(Rect::new(10.0, 20.0, 300.0, 8.0 * HEIGHT));
+    l.set_rect(Rect::new(10.0, 20.0, 300.0, 8.0 * ROW));
     assert_eq!(l.visible(), 50..58);
     // A selected row that shows is kept showing.
     l.select(57, &items);
-    l.set_rect(Rect::new(10.0, 20.0, 300.0, 4.0 * HEIGHT));
+    l.set_rect(Rect::new(10.0, 20.0, 300.0, 4.0 * ROW));
     assert_eq!(l.visible(), 54..58);
 }
 
 #[test]
 fn a_vanished_item_leaves_place_and_view() {
     let mut l = list(&ids(100));
-    l.scroll_to(40.0 * f64::from(HEIGHT));
+    l.scroll_to(40.0 * f64::from(ROW));
     l.select(45, &ids(100));
     let without = Ids((1..=100).filter(|&i| i != 46).collect());
     l.update(&without);
@@ -290,17 +290,17 @@ fn wheel_step_hover_and_nonsense() {
         }
         l.set_rect(Rect { x: n, y: 0.0, w: 10.0, h: 10.0 });
     }
-    assert_eq!((l.visible().start, l.press.hover, l.rect().h), (15, Some(18), 10.0 * HEIGHT));
+    assert_eq!((l.visible().start, l.press.hover, l.rect().h), (15, Some(18), 10.0 * ROW));
 }
 
 #[test]
 fn rows_points_and_offset_are_open_to_the_caller() {
     let items = ids(100);
     let mut l = list(&items);
-    l.scroll_to(2.0 * f64::from(HEIGHT));
-    assert_eq!(l.offset(), 2.0 * f64::from(HEIGHT));
+    l.scroll_to(2.0 * f64::from(ROW));
+    assert_eq!(l.offset(), 2.0 * f64::from(ROW));
     assert_eq!(l.row_at(row(0).0, row(0).1), Some(2));
-    assert_eq!(l.row_rect(2).map(|r| (r.y, r.h)), Some((20.0, HEIGHT)));
+    assert_eq!(l.row_rect(2).map(|r| (r.y, r.h)), Some((20.0, ROW)));
     assert_eq!((l.row_rect(100), l.row_at(0.0, 0.0)), (None, None));
 }
 
@@ -364,7 +364,7 @@ fn a_long_name_keeps_its_end() {
     assert_eq!(shown, ["二〇", "docx"]);
     assert_eq!(elide_middle("短.txt", &[], 200.0, width).0, "短.txt");
     for w in [0.0, 5.0, 40.0] {
-        let (s, m) = elide_middle(name, &[0..name.len()], w, width);
+        let (s, m) = elide_middle(name, std::slice::from_ref(&(0..name.len())), w, width);
         assert!(s.contains('…') && m.iter().all(|m| s.get(m.clone()).is_some()), "{s}");
     }
     assert!(elide_middle(&"a".repeat(100_000), &[], 100.0, width).0.len() < 40);
@@ -388,7 +388,7 @@ fn what_an_empty_list_says_can_change() {
     assert_eq!(texts(&mut l, &none), [("讀取中".to_string(), false)]);
     l.set_empty("沒有結果", Some("清除搜尋"));
     assert_eq!(texts(&mut l, &none).len(), 2);
-    assert_eq!(click(&mut l, &none, (160.0, 20.0 + 8.0 + HEIGHT + 4.0)), Some(ListAction::EmptyAction));
+    assert_eq!(click(&mut l, &none, (160.0, 20.0 + 8.0 + ROW + 4.0)), Some(ListAction::EmptyAction));
 }
 
 struct Secret;

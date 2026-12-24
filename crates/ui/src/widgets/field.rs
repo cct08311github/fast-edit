@@ -2,7 +2,7 @@ use super::{Button, Focus};
 use crate::icons::{self, Icon};
 use crate::input::Event;
 use crate::paint::{Font, Measure, Painter, Rect, Text};
-use crate::theme::{COMPACT, HEIGHT, RADIUS, SPACE};
+use crate::theme::{COMPACT, CONTROL, CORNER, FOCUS, GAP};
 
 /// Stands for any content of a masked field.
 const DOTS: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
@@ -70,15 +70,15 @@ impl Field {
     /// Places label, box and message from the top left corner down, and returns the
     /// height taken. Call again when the label, the error or the button changes.
     pub fn place(&mut self, x: f32, y: f32, width: f32, m: &dyn Measure) -> f32 {
-        let label = if self.label.is_empty() { 0.0 } else { Font::Body.line() + SPACE };
-        self.label_rect = Rect::new(x, y, width, label - SPACE);
-        self.place_box(Rect::new(x, y + label, width, HEIGHT));
+        let label = if self.label.is_empty() { 0.0 } else { Font::Body.line() + GAP };
+        self.label_rect = Rect::new(x, y, width, label - GAP);
+        self.place_box(Rect::new(x, y + label, width, CONTROL));
         let mut bottom = self.frame.bottom();
         self.message = Rect::default();
         if let Some(e) = &self.error {
-            let room = (width - icons::SIZE - SPACE).max(1.0);
+            let room = (width - icons::SIZE - GAP).max(1.0);
             let h = m.measure(e, Font::Small, Some(room)).1.max(Font::Small.line());
-            self.message = Rect::new(x, bottom + SPACE, width, h);
+            self.message = Rect::new(x, bottom + GAP, width, h);
             bottom = self.message.bottom();
         }
         bottom - y
@@ -102,8 +102,8 @@ impl Field {
     /// and button.
     pub fn edit_rect(&self) -> Rect {
         let f = self.frame;
-        let left = 2.0 * SPACE + self.icon.map_or(0.0, |_| icons::SIZE + SPACE);
-        let right = self.button.as_ref().map_or(2.0 * SPACE, |b| f.right() - b.rect.x + SPACE);
+        let left = 2.0 * GAP + self.icon.map_or(0.0, |_| icons::SIZE + GAP);
+        let right = self.button.as_ref().map_or(2.0 * GAP, |b| f.right() - b.rect.x + GAP);
         let h = Font::Body.line();
         Rect::new(f.x + left, f.y + (f.h - h) / 2.0, f.w - left - right, h)
     }
@@ -150,25 +150,25 @@ impl Field {
         let dim = if self.disabled { t.text_disabled } else { t.text_dim };
         p.text(Text::new(self.label_rect, &self.label, Font::Body, ink));
         let f = self.frame;
-        p.fill(f, RADIUS, if self.disabled { t.disabled } else { t.control });
+        p.fill(f, CORNER, if self.disabled { t.disabled } else { t.control });
         // Width as well as colour tells an error or the focus apart.
         let error = self.error.is_some() && !self.disabled;
         let (width, edge) = match () {
-            _ if error => (2.0, t.error),
-            _ if self.focused => (2.0, t.accent),
+            _ if error => (FOCUS, t.error),
+            _ if self.focused => (FOCUS, t.accent),
             _ if self.hover => (1.0, t.accent),
             _ => (1.0, t.border),
         };
         // Without its border a field reads as not there to be typed in.
         if !self.disabled {
-            p.frame(f, RADIUS, width, edge);
+            p.frame(f, CORNER, width, edge);
         }
         // The error border hides the focus one, so a ring says it.
         if error && self.focused {
-            p.focus_ring(f, RADIUS);
+            p.focus_ring(f, CORNER);
         }
         if let Some(icon) = self.icon {
-            p.icon(Rect::new(f.x + 2.0 * SPACE, f.y, icons::SIZE, f.h), icon, dim);
+            p.icon(Rect::new(f.x + 2.0 * GAP, f.y, icons::SIZE, f.h), icon, dim);
         }
         if let Some(b) = &self.button {
             let mut b = b.clone();
@@ -177,7 +177,7 @@ impl Field {
             if b.focus == Focus::Keyboard && !b.disabled {
                 b.focus = Focus::None;
                 b.paint(p);
-                p.frame(b.rect, RADIUS, 2.0, t.accent);
+                p.frame(b.rect, CORNER, FOCUS, t.accent);
             } else {
                 b.paint(p);
             }
@@ -196,7 +196,7 @@ impl Field {
         if let (Some(e), true) = (&self.error, self.message.h > 0.0) {
             let m = self.message;
             p.icon(Rect::new(m.x, m.y, icons::SIZE, Font::Small.line()), Icon::Warning, t.error);
-            let x = m.x + icons::SIZE + SPACE;
+            let x = m.x + icons::SIZE + GAP;
             p.text(Text::wrapped(Rect::new(x, m.y, m.right() - x, m.h), e, Font::Small, t.error));
         }
     }
@@ -212,12 +212,12 @@ mod tests {
     #[test]
     fn height_counts_label_and_error_and_the_edit_stays_inside() {
         let mut f = Field::new("例如：工作日誌");
-        assert_eq!(f.place(0.0, 0.0, 200.0, &Fake), HEIGHT);
+        assert_eq!(f.place(0.0, 0.0, 200.0, &Fake), CONTROL);
         f.label = "名稱".into();
         f.error = Some("名稱不能空白".into());
         f.button = Some(Button::icon_only(Icon::Close, "清除"));
         f.icon = Some(Icon::File);
-        assert_eq!(f.place(0.0, 0.0, 200.0, &Fake), 24.0 + HEIGHT + 4.0 + 18.0);
+        assert_eq!(f.place(0.0, 0.0, 200.0, &Fake), 24.0 + CONTROL + 4.0 + 18.0);
         let (edit, frame) = (f.edit_rect(), f.box_rect());
         assert!(edit.x > frame.x + icons::SIZE && edit.right() < f.button.as_ref().unwrap().rect.x);
         assert!(edit.y > frame.y && edit.bottom() < frame.bottom());

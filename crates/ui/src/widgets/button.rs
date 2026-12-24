@@ -73,7 +73,8 @@ impl Button {
         let rect = self.rect;
         let hit = |x, y| rect.contains(x, y).then_some(());
         // A click keeps the focus but puts the ring away; a key brings it back.
-        if matches!(*event, Event::Down(x, y) if rect.contains(x, y)) && self.focus == Focus::Keyboard {
+        let pressed = matches!(*event, Event::Down(x, y) | Event::DoubleClick(x, y) if rect.contains(x, y));
+        if pressed && self.focus == Focus::Keyboard {
             self.focus = Focus::Pointer;
         }
         let clicked = self.press.pointer(event, hit).is_some();

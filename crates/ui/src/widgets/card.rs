@@ -107,10 +107,8 @@ impl Card {
         let (icon, color) = match self.kind {
             CardKind::Info => (Icon::Info, t.accent),
             CardKind::Warning => (Icon::Warning, t.warning),
-            CardKind::Error => (Icon::Error, t.danger),
+            CardKind::Error => (Icon::Error, t.error),
         };
-        // In high contrast the accents are selection colours, not meant for the window.
-        let color = if t.accent == t.selected { t.text } else { color };
         let line = Font::Title.line();
         p.icon(Rect::new(self.rect.x + PAD, self.rect.y + PAD, icons::SIZE, line), icon, color);
         p.text(Text::new(self.title_rect, &self.title, Font::Title, t.text).wrapped());

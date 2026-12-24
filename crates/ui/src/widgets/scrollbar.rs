@@ -90,7 +90,7 @@ impl Scrollbar {
     pub fn event(&mut self, event: &Event) -> bool {
         let before = self.offset;
         match *event {
-            Event::Down(x, y) if self.rect.contains(x, y) => {
+            Event::Down(x, y) | Event::DoubleClick(x, y) if self.rect.contains(x, y) => {
                 if let Some(t) = self.thumb() {
                     let grab = self.along(x, y) - self.along(t.x, t.y);
                     if t.contains(x, y) {

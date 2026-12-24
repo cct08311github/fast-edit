@@ -8,6 +8,9 @@ pub enum Event {
     Move(f32, f32),
     /// The button went down.
     Down(f32, f32),
+    /// The second press of a double click. Widgets press on it as on `Down`; a
+    /// [`crate::widgets::List`] opens the row.
+    DoubleClick(f32, f32),
     /// The button was released.
     Up(f32, f32),
     /// The pointer left the window.

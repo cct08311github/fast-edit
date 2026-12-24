@@ -3,6 +3,7 @@
 //! the mouse between `Down` and `Up`, and supplies the time to what comes and goes.
 mod button;
 mod card;
+mod field;
 mod list;
 mod place;
 mod scrollbar;
@@ -11,6 +12,7 @@ mod tooltip;
 
 pub use button::{Button, ButtonKind};
 pub use card::{Card, CardKind};
+pub use field::{Field, FieldAction};
 pub use list::{CommandList, Items, ListAction, Row, SearchInput};
 pub use place::{place_at_caret, place_center};
 pub use scrollbar::{Axis, Scrollbar};
@@ -67,7 +69,7 @@ impl<T: Copy + PartialEq> Press<T> {
     pub fn pointer(&mut self, event: &Event, hit: impl Fn(f32, f32) -> Option<T>) -> Option<T> {
         match *event {
             Event::Move(x, y) => self.hover = hit(x, y),
-            Event::Down(x, y) => {
+            Event::Down(x, y) | Event::DoubleClick(x, y) => {
                 self.hover = hit(x, y);
                 self.held = self.hover;
             }

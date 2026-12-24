@@ -46,7 +46,7 @@ pub struct Theme {
     pub accent_pressed: u32,
     /// Text and marks on the accent colours.
     pub on_accent: u32,
-    /// Destructive buttons and error marks.
+    /// Destructive buttons.
     pub danger: u32,
     /// `danger` under the pointer.
     pub danger_hover: u32,
@@ -54,6 +54,8 @@ pub struct Theme {
     pub danger_pressed: u32,
     /// Text on the danger colours.
     pub on_danger: u32,
+    /// Error text and marks.
+    pub error: u32,
     /// Warning marks.
     pub warning: u32,
     /// Behind a tooltip.
@@ -85,6 +87,7 @@ pub const LIGHT: Theme = Theme {
     danger_hover: 0xA6272E,
     danger_pressed: 0x8F2027,
     on_danger: 0xFFFFFF,
+    error: 0xB0252D,
     warning: 0x8A5300,
     tip: 0x2B3038,
     on_tip: 0xF5F6F8,
@@ -113,6 +116,7 @@ pub const DARK: Theme = Theme {
     danger_hover: 0xF39DA2,
     danger_pressed: 0xE06F76,
     on_danger: 0x2B0B0D,
+    error: 0xFF959B,
     warning: 0xE3B261,
     tip: 0xDDE1E6,
     on_tip: 0x16191E,
@@ -159,6 +163,7 @@ impl Theme {
             danger_hover: c.highlight,
             danger_pressed: c.highlight,
             on_danger: c.highlight_text,
+            error: c.text,
             warning: c.text,
             tip: c.window,
             on_tip: c.text,

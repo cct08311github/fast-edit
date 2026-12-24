@@ -12,7 +12,7 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::Dialogs::*;
@@ -731,7 +731,7 @@ pub mod trace {
     use std::cell::RefCell;
     use std::time::Instant;
     use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetThreadTimes};
     thread_local! {
         static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
@@ -748,7 +748,7 @@ pub mod trace {
         let mut m = PROCESS_MEMORY_COUNTERS::default();
         unsafe {
             let _ = GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u);
-            let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size_of::<PROCESS_MEMORY_COUNTERS>() as u32);
+            let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size_of::<PROCESS_MEMORY_COUNTERS>() as u32);
         }
         ((k.dwLowDateTime.wrapping_add(u.dwLowDateTime)) as f64 / 1e4, m.PageFaultCount)
     }
@@ -830,8 +830,6 @@ pub fn run() {
         let t = wide(format!("程式發生錯誤，必須關閉，沒有存檔的內容無法保留。磁碟上的檔案不受影響。\n\n錯誤位置：{at}"));
         unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
     }));
-    // Libraries loaded later also come from the Windows system folder only.
-    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if let Some(kept) = crate::files::tidy() {
         post(move |a| a.message = format!("先前沒有存成的內容保留在 {}", kept.display()));
     }
@@ -858,7 +856,8 @@ fn start() -> windows::core::Result<()> {
         });
         let style = WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN;
         let (d, menu) = (CW_USEDEFAULT, menus()?);
-        let h = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("FastEdit"), style, d, d, d, d, None, Some(menu), Some(inst), None)?;
+        // Takes dropped files without DragAcceptFiles, which would load shell32 now.
+        let h = CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("FastEdit"), style, d, d, d, d, None, Some(menu), Some(inst), None)?;
         MAIN.store(h.0 as isize, Ordering::Relaxed);
         #[cfg(feature = "bench")]
         crate::boot::mark(crate::boot::At::Window);
@@ -870,7 +869,6 @@ fn start() -> windows::core::Result<()> {
         GetClientRect(h, &mut r)?;
         app.size = (r.right as u32, r.bottom as u32);
         APP.with(|a| *a.borrow_mut() = Some(app));
-        DragAcceptFiles(h, true);
         SetTimer(Some(h), 1, 530, None);
 
         let args: Vec<_> = std::env::args_os().skip(1).collect();

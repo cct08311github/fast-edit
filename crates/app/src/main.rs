@@ -26,7 +26,24 @@ fn main() {
         boot::mark(boot::At::Main);
         modules::enter();
     }
+    system_libraries_only();
     window::run();
+}
+
+/// Libraries loaded from here on, the delayed ones included, come from the Windows
+/// system folder only. The linker's flag covers just those loaded with the program,
+/// so nothing may run if this cannot be arranged.
+#[cfg(windows)]
+fn system_libraries_only() {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+    if let Err(e) = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+        // The code only: wording the error could itself load a library.
+        let t = files::wide(format!("無法啟動：不能限定元件只從 Windows 系統資料夾載入（錯誤 {:#010X}）", e.code().0));
+        unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
+        std::process::exit(1);
+    }
 }
 #[cfg(not(windows))]
 fn main() {

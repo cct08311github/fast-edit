@@ -32,10 +32,84 @@ Opens $exe 'window'
 # Broken libraries beside the program must not be picked up: if one were, it could not start.
 New-Item -ItemType Directory planted | Out-Null
 Copy-Item $exe planted/fastedit.exe
-foreach ($n in 'version', 'dwrite', 'd2d1', 'psapi', 'imm32', 'comdlg32', 'uxtheme', 'dwmapi', 'textinputframework', 'cryptbase', 'propsys', 'profapi', 'd3d11', 'dxgi', 'd3d10warp', 'windowscodecs', 'vcruntime140', 'comctl32') {
+$names = 'version', 'dwrite', 'd2d1', 'psapi', 'imm32', 'comdlg32', 'uxtheme', 'dwmapi', 'textinputframework', 'cryptbase', 'propsys', 'profapi', 'd3d11', 'dxgi', 'd3d10warp', 'windowscodecs', 'vcruntime140', 'comctl32',
+    'shell32', 'ole32', 'oleaut32', 'combase', 'advapi32', 'shlwapi', 'shcore', 'sechost', 'rpcrt4', 'msctf', 'clbcatq', 'cfgmgr32', 'windows.storage'
+foreach ($n in $names) {
     Set-Content "planted/$n.dll" 'not a library'
 }
 Opens (Resolve-Path planted/fastedit.exe).Path 'planted'
+
+# Some libraries are only loaded when first needed, the file dialog's among them. The
+# planted files are not libraries: had one been chosen, loading it would have failed,
+# so a dialog that appears is itself a sign that none was.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Win {
+    delegate bool Each(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint what);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    // The first visible window of this class that the process has, with this owner.
+    public static IntPtr Find(int process, string name, IntPtr owner) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            var s = new StringBuilder(256);
+            GetClassName(h, s, s.Capacity);
+            if (pid == process && s.ToString() == name && IsWindowVisible(h) && GetWindow(h, 4) == owner) found = h;
+            return found == IntPtr.Zero;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+function Appears($p, $class, $owner) {
+    $end = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $end -and -not $p.HasExited) {
+        $h = [Win]::Find($p.Id, $class, $owner)
+        if ($h -ne [IntPtr]::Zero) { return $h }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "planted dialog: no $class window (program exited: $($p.HasExited))"
+}
+$planted = (Resolve-Path planted).Path
+$p = Start-Process "$planted\fastedit.exe" -PassThru
+try {
+    $main = Appears $p 'FastEditMain' ([IntPtr]::Zero)
+    # WM_COMMAND with OPEN = 2, from crates/app/src/window.rs. Posted, not sent: the
+    # dialog does not return until it is closed.
+    [Win]::PostMessage($main, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
+    $dialog = Appears $p '#32770' $main
+    Start-Sleep 3
+    Shot 'planted-dialog'
+    $p.Refresh()
+    $own = $p.MainModule.FileName
+    $modules = @($p.Modules | ForEach-Object FileName)
+    $system = "$env:SystemRoot\System32\", "$env:SystemRoot\WinSxS\"
+    foreach ($m in $modules) {
+        if ($m -eq $own) { continue }
+        if ($m.StartsWith("$planted\", 'OrdinalIgnoreCase')) { throw "planted dialog: loaded $m" }
+        if ((Split-Path $m -Leaf) -replace '\.dll$' -in $names -and
+            -not ($system | Where-Object { $m.StartsWith($_, 'OrdinalIgnoreCase') })) { throw "planted dialog: loaded $m" }
+    }
+    foreach ($n in 'comdlg32.dll', 'shell32.dll') {
+        if (-not ($modules | Where-Object { (Split-Path $_ -Leaf) -eq $n })) { throw "planted dialog: $n was not loaded" }
+    }
+    "planted dialog : opened, $($modules.Count) modules, none from the planted folder"
+    # WM_CLOSE, to the dialog and then to the program.
+    [Win]::PostMessage($dialog, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    Start-Sleep 1
+    [Win]::PostMessage($main, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    if (-not $p.WaitForExit(10000)) { throw 'planted dialog: the program did not close' }
+} finally {
+    if (-not $p.HasExited) { $p.Kill() }
+}
 $p = Start-Process $bench "--bench `"$dir`" 1" -PassThru
 $done = $p.WaitForExit(900000)
 Shot 'after-bench'

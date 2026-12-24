@@ -230,7 +230,7 @@ struct Usage {
 fn usage(h: HANDLE) -> Usage {
     let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    let _ = unsafe { GetProcessMemoryInfo(h, (&raw mut m).cast(), size) };
+    let _ = unsafe { K32GetProcessMemoryInfo(h, (&raw mut m).cast(), size) };
     let mb = |n: usize| n as f64 / 1048576.0;
     Usage { working: mb(m.WorkingSetSize), private: mb(m.PrivateUsage), peak: mb(m.PeakWorkingSetSize) }
 }

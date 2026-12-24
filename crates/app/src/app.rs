@@ -288,9 +288,13 @@ impl App {
         }
         Err(soonest)
     }
-    /// The dialog for the question taken last has closed.
-    pub fn answered(&mut self) {
+    /// The dialog for the question taken last has closed, and `f` is what its answer
+    /// does. The round goes on afterwards even if that failed on the spot: it may have
+    /// held back a question of its own while this one stood.
+    pub fn answer(&mut self, f: impl FnOnce(&mut App)) {
         self.asking = None;
+        f(self);
+        self.advance();
     }
     /// The tab a menu was opened over is the one its command is for. False if it has gone.
     pub fn aim(&mut self, tab: Option<u64>) -> bool {

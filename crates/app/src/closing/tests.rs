@@ -185,7 +185,7 @@ fn a_question_being_shown_or_answered_is_not_asked_again() {
     a.advance();
     a.receive(ids[0], crate::tab::Version::Any, |_, _| {});
     assert!(a.modals.is_empty());
-    a.answered();
+    a.answer(|_| {});
     a.save_then(m.tab, After::Close);
     // "Save as" is now what is waiting for the person, and then what is open.
     a.advance();
@@ -193,7 +193,7 @@ fn a_question_being_shown_or_answered_is_not_asked_again() {
     assert!(a.next_question(None).is_ok());
     a.advance();
     assert!(a.modals.is_empty() && !a.quit);
-    a.answered();
+    a.answer(|_| {});
     a.stay(m.tab);
     assert!(a.round.is_none());
 }
@@ -262,7 +262,7 @@ fn a_question_from_the_background_waits_for_a_pause_in_typing() {
     a.close_tab(ids[1]);
     let m = a.next_question(just).ok().expect("at once");
     assert!(matches!(m.ask, Ask::Dirty(_)) && !m.background);
-    a.answered();
+    a.answer(|_| {});
     a.tab_mut().view.comp = Some((vec![0x3105], 1));
     assert!(a.next_question(None).is_err());
     a.tab_mut().view.comp = None;
@@ -279,4 +279,22 @@ fn a_menu_acts_on_the_tab_it_was_opened_over() {
     a.close_tab(ids[2]);
     assert!(!a.aim(Some(ids[2])) && a.id() == ids[1]);
     assert!(a.aim(None) && a.id() == ids[1]);
+}
+
+#[test]
+fn a_round_goes_on_when_an_answer_fails_on_the_spot() {
+    let (mut a, ids) = five(&[1]);
+    let tab = ids[1];
+    let path = std::path::PathBuf::from("a.txt");
+    // Reloading asks about the changes; closing the same tab then waits behind that.
+    a.leave(tab, After::Open(path.clone()));
+    a.close_tab(tab);
+    let m = a.next_question(None).ok().expect("the question about reloading");
+    assert!(a.modals.is_empty());
+    // "No": drop and reload, which cannot even be started.
+    crate::background::FAIL.set(true);
+    a.answer(|a| a.discard_then(m.tab, After::Open(path)));
+    crate::background::FAIL.set(false);
+    let asked: Vec<bool> = a.modals.iter().map(|m| matches!(m.ask, Ask::Dirty(After::Close))).collect();
+    assert_eq!(asked, [false, true], "the failure, then the question of the round");
 }

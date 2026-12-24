@@ -176,7 +176,7 @@ fn modals(h: HWND) {
         }
         // Brings the tab asked about to the screen, unless the question no longer stands.
         if with(|a| a.present(tab, &m.ask)) != Some(true) {
-            with(|a| a.answered());
+            with(|a| a.answer(|_| {}));
             continue;
         }
         if unsafe { IsIconic(h) }.as_bool() && !matches!(m.ask, Ask::Error(_)) {
@@ -238,7 +238,8 @@ fn modals(h: HWND) {
                 }
             },
         }
-        with(|a| a.answered());
+        // Whatever the answer was, or if nothing was asked after all.
+        with(|a| a.answer(|_| {}));
         invalidate(h);
     }
     BUSY.set(false);
@@ -246,12 +247,9 @@ fn modals(h: HWND) {
         let _ = unsafe { DestroyWindow(h) };
     }
 }
-/// Applies the answer to a question, which is over before anything comes of it.
+/// Applies the answer to a question.
 fn answer(f: impl FnOnce(&mut App)) {
-    with(|a| {
-        a.answered();
-        f(a)
-    });
+    with(|a| a.answer(f));
 }
 
 /// Room for a few thousand names.
@@ -593,6 +591,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 a.in_background(|a| a.pump())
             });
             invalidate(h);
+            // A minimised window is not painted, so a question or the end of the program
+            // that these brought would otherwise wait. A dialog open now is not entered
+            // twice: `modals` sees to that.
+            modals(h);
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             let on = m == WM_SETFOCUS;

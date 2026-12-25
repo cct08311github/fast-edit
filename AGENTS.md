@@ -6,6 +6,8 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 Windows 原生的高速文字編輯器，適合大型記錄檔、SQL 與程式碼。Rust：`crates/core` 是編輯核心（禁用 `unsafe`，可在 Linux 測試），`crates/app` 是 Win32 與 Direct2D 視窗，`crates/ui` 是畫面元件。
 
+**主責：** Codex（排在 fast-files 之後）
+
 **工作分支：** claude/project-thread-6waowu（草稿 PR 1，目標 main）
 
 **現況與下一步：** [docs/HANDOFF.md](docs/HANDOFF.md)
@@ -46,6 +48,9 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 - 小步提交，每完成一段就推送。用量用完時，已推送的部分才接得下去。
 - 沿用工作分支與它的 PR。工具只能推自己的分支時，從工作分支開 `codex/<主題>` 或 `claude/<主題>`，PR 的目標設為工作分支，不是 `main`，並把分支名稱寫進接力棒。GitHub 上只有 PR 與 `main` 會跑檢查。
 - 不強制推送，不改寫已推送的歷史，不刪對方的分支。
+- 每個儲存庫有一個主責方，寫在本檔開頭。另一方不主動開工；主責方額度用完並交棒後，才可以接手。
+- 需要改 `fast-common` 時，Codex 把需求寫進自己儲存庫 `docs/HANDOFF.md` 的「未解決與待確認」，由 Claude 統一改。
+- 功能完成後，Claude 與 Codex 先互看對方的程式，再送 Fable 與 Gemini 審查。任何一方都不可自行發佈。
 - 不同儲存庫可以同時由不同工具進行；同一個儲存庫一次只有一方。
 
 **交棒**

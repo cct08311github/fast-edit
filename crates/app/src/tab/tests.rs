@@ -41,7 +41,7 @@ fn asked(a: &mut App) -> Modal {
     assert!(a.modals.is_empty());
     m
 }
-const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), encrypted: false };
+const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted: false };
 
 #[test]
 fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {

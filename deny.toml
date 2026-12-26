@@ -1,4 +1,4 @@
-# Every third-party component must come from crates.io, have a known licence and no known flaw.
+# Dependencies come from crates.io or the pinned shared repository.
 [graph]
 targets = ["x86_64-pc-windows-msvc"]
 [advisories]
@@ -17,3 +17,5 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/cct08311github/fast-common"]
+required-git-spec = "rev"

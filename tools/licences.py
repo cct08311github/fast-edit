@@ -178,6 +178,17 @@ def data_notices(package, folder):
     return [text]
 
 
+def licence_dir(package, folder):
+    """Only the pinned, first-party protocol inherits its repository licence."""
+    if package["name"] != "fast-protocol":
+        return folder
+    git = "git+https://github.com/cct08311github/fast-common"
+    if (not re.fullmatch(re.escape(git) + r"\?rev=([0-9a-f]{40})#\1", package["source"] or "")
+            or folder.parts[-2:] != ("protocol", "rust") or package["license"] != "MIT"):
+        raise Problem("fast-protocol: expected the shared repository at a pinned revision")
+    return folder.parent.parent
+
+
 def crates(allowed):
     meta = json.loads(run("cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", TARGET))
     entries = []
@@ -185,7 +196,7 @@ def crates(allowed):
         folder = Path(p["manifest_path"]).parent
         files = {
             f.name: f.read_text(encoding="utf-8")
-            for f in folder.iterdir()
+            for f in licence_dir(p, folder).iterdir()
             if f.is_file() and f.name.lower().startswith(("licen", "copyright", "notice", "unlicen", "unicode"))
         }
         name = f"{p['name']} {p['version']}"

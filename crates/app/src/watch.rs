@@ -185,7 +185,7 @@ mod tests {
     fn a_new_watch_starts_over_and_a_group_thread_comes_back() {
         assert_eq!(watchplan::group(PATH), GROUP);
         let path = PathBuf::from(PATH);
-        let was = Stamp { len: 0, modified: 0, id: (0, 0), encrypted: false };
+        let was = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted: false };
         let start = || {
             assert!(watch(TAB, 1, path.clone(), was));
             focus(TAB);

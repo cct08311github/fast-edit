@@ -113,6 +113,7 @@ impl App {
         t.view.shrunk(b.doc.snapshot().len());
         b.message = "已還原未儲存的修改".into();
         if let Some(path) = b.path.clone() {
+            let needs_confirmation = b.confirm_original;
             b.confirm_original = true;
             b.message = "已還原未儲存的修改，正在核對原檔…".into();
             let (tab, token, stamp, digest, cancel) = (t.id, b.token, b.stamp, b.digest, b.cancel.clone());
@@ -123,9 +124,10 @@ impl App {
                     if b.stamp != stamp || b.path.as_ref() != Some(&path) {
                         return;
                     }
-                    b.confirm_original = changed.is_some();
+                    b.confirm_original = needs_confirmation || changed.is_some();
                     b.message = match changed {
                         Some(why) => format!("已還原未儲存的修改。{why}，存檔前會再詢問"),
+                        None if needs_confirmation => "已還原未儲存的修改，存檔前仍須確認原檔".into(),
                         None => "已還原未儲存的修改".into(),
                     };
                     if let Some(s) = stamp {

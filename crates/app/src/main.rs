@@ -25,6 +25,8 @@ mod find;
 mod gfx;
 #[cfg(all(windows, feature = "bench"))]
 mod modules;
+#[cfg(any(windows, test))]
+mod instance;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

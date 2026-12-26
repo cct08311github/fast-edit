@@ -29,6 +29,7 @@ pub struct Stamp {
     pub len: u64,
     pub modified: u64,
     pub id: (u32, u64),
+    pub identity: Option<(u64, [u8; 16])>,
     /// EFS encryption; whatever is written from this file must be encrypted too.
     pub encrypted: bool,
 }
@@ -40,7 +41,7 @@ impl Stamp {
             Ok(()) => (i.dwVolumeSerialNumber, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64),
             Err(_) => (0, 0),
         };
-        Ok(Stamp { len: m.len(), modified: m.last_write_time(), id, encrypted: is_encrypted(&m) })
+        Ok(Stamp { len: m.len(), modified: m.last_write_time(), id, identity: long_id(f), encrypted: is_encrypted(&m) })
     }
     pub fn of_path(p: &Path) -> io::Result<Stamp> {
         Stamp::of(&open_shared(p)?)
@@ -399,7 +400,7 @@ fn long_id(f: &File) -> Option<(u64, [u8; 16])> {
     let mut i = FILE_ID_INFO::default();
     let size = std::mem::size_of_val(&i) as u32;
     unsafe { GetFileInformationByHandleEx(HANDLE(f.as_raw_handle()), FileIdInfo, &mut i as *mut _ as _, size) }.ok()?;
-    Some((i.VolumeSerialNumber, i.FileId.Identifier)).filter(|id| id.1 != [0; 16])
+    Some((i.VolumeSerialNumber, i.FileId.Identifier)).filter(|&(v, id)| v != 0 && v != u64::MAX && id != [0; 16] && id != [0xff; 16])
 }
 /// Whether two open handles are of one file. Both are held while they are compared, so
 /// an identity cannot have passed from a deleted file to another, as it can on FAT.
@@ -796,7 +797,7 @@ mod tests {
     fn a_missing_file_keeps_what_was_seen_when_opened() {
         let gone = folder("gone").join("gone.txt");
         for encrypted in [true, false] {
-            let opened = Stamp { len: 0, modified: 0, id: (0, 0), encrypted };
+            let opened = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted };
             assert_eq!(must_encrypt(Some(opened), Some(&gone)).unwrap(), encrypted);
         }
         let _ = std::fs::remove_dir_all(gone.parent().unwrap());

@@ -18,7 +18,13 @@ fn two_hundred_tabs_keep_order_view_and_file_state() {
     let mut session = Session { active: 193, ..Session::default() };
     for i in 0..200 {
         let path = format!(r"C:\資料\第 {i} 份 📝.txt");
-        let stamp = FileState { len: 1 << 36, modified: 1 << 55, id: (7, (1 << 42) + i), encrypted: i % 2 == 0 };
+        let stamp = FileState {
+            len: 1 << 36,
+            modified: 1 << 55,
+            id: (7, (1 << 42) + i),
+            identity: Some((1 << 44, [i as u8 + 1; 16])),
+            encrypted: i % 2 == 0,
+        };
         session.tabs.push(Entry {
             stamp: Some(stamp),
             enc: Some(Enc::ALL[i as usize % Enc::ALL.len()]),
@@ -30,6 +36,7 @@ fn two_hundred_tabs_keep_order_view_and_file_state() {
             mark: Mark { pinned: i < 19, color: i as u8 % (COLORS + 1) },
             untitled: i as u32 + 1,
             digest: Some([i as u8; 32]),
+            confirm_original: i % 4 == 1,
             ..file(&path)
         });
         if i < RECENT as u64 {
@@ -45,6 +52,19 @@ fn two_hundred_tabs_keep_order_view_and_file_state() {
     assert_eq!(generation, u64::MAX);
     assert_eq!(decoded, session);
     assert_eq!(decoded.encode_generation(generation).unwrap(), bytes);
+}
+
+#[test]
+fn unknown_identifiers_are_never_persisted_as_known() {
+    let mut entry = file(r"C:\notes");
+    let old = FileState { id: (5, 6), ..FileState::default() };
+    entry.stamp = Some(old);
+    let legacy = tabs(vec![entry.clone()]);
+    assert_eq!(Session::decode(&legacy.encode().unwrap()).unwrap(), legacy);
+    for id in [(0, [1; 16]), (u64::MAX, [2; 16]), (5, [0; 16]), (6, [255; 16])] {
+        entry.stamp = Some(FileState { identity: Some(id), ..old });
+        assert!(tabs(vec![entry.clone()]).encode().is_err());
+    }
 }
 
 #[test]
@@ -181,8 +201,7 @@ fn preferences_are_versioned_utf8_with_optional_bom_and_comments() {
     let default = Settings { recent: true, single_row: false, backup: true, font_size: 15 };
     assert_eq!(Settings::default(), default);
     assert_eq!(Settings::decode(b"version=1\n").unwrap(), default);
-    let text =
-        "\u{feff}# 設定\r\nversion = 1\r\n\r\n recent = false # 關閉\nsingle_row=true\nbackup=false\nfont_size=40";
+    let text = "\u{feff}# 設定\r\nversion = 1\r\n\r\n recent = false # 關閉\nsingle_row=true\nbackup=false\nfont_size=40";
     let value = Settings { recent: false, single_row: true, backup: false, font_size: 40 };
     assert_eq!(Settings::decode(text.as_bytes()).unwrap(), value);
     for value in [default, value, Settings { font_size: 8, ..default }] {
@@ -203,16 +222,9 @@ fn errors_identify_the_settings_line_including_invalid_utf8() {
     bad(b"version=1\r\nrecent=true\r\nrecent=false", 3);
     bad(b"version=1\n# \xff", 2);
     bad(b"version=1\n# \0", 2);
-    for line in [
-        "other=1",
-        "recent",
-        "backup=",
-        "single_row=on",
-        "font_size=7",
-        "font_size=41",
-        "font_size=1.5",
-        "font_size=4294967296",
-    ] {
+    for line in
+        ["other=1", "recent", "backup=", "single_row=on", "font_size=7", "font_size=41", "font_size=1.5", "font_size=4294967296"]
+    {
         bad(format!("version=1\n# test\n\n{line}").as_bytes(), 4);
     }
     bad(&vec![b'#'; settings::MAX_BYTES + 1], 1);

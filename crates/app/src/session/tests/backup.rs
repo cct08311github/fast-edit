@@ -178,7 +178,7 @@ fn an_old_receipt_does_not_protect_a_newly_encrypted_revision() {
     receipt.saved.encrypted = false;
     let b = &mut a.tab_mut().buf;
     b.receipt = Some(receipt);
-    b.stamp = Some(Stamp { id: (3, 4), encrypted: true, modified: 5, len: 0 });
+    b.stamp = Some(Stamp { id: (3, 4), identity: None, encrypted: true, modified: 5, len: 0 });
     assert!(!b.protected());
 }
 

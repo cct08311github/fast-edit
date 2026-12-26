@@ -11,6 +11,8 @@ bench = ["fastedit-core/bench", "windows/Win32_System_Diagnostics_ToolHelp"]
 
 [dependencies]
 fastedit-core = { path = "../core" }
+fast-protocol = { git = "https://github.com/cct08311github/fast-common", rev = "edc7028454852cf2a468883b1db05d28df9323c5" }
+serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-numerics = "0.3"

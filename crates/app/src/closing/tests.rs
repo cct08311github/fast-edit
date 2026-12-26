@@ -34,7 +34,7 @@ fn text(a: &App, tab: u64) -> Vec<u8> {
     let s = a.tabs[a.at(tab).unwrap()].buf.doc.snapshot();
     s.read(0, s.len(), UI).unwrap()
 }
-const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), encrypted: false };
+const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted: false };
 
 #[test]
 fn closing_or_saving_cannot_skip_edits_waiting_for_a_scan() {

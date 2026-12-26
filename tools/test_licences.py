@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from licences import Problem, choose, data, data_notices, linked_packages, notices, render
+from licences import Problem, choose, data, data_notices, licence_dir, linked_packages, notices, render
 
 ALLOWED = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Unlicense"]
 
@@ -64,6 +64,21 @@ class Licences(unittest.TestCase):
                         data_notices("regex-syntax", folder)
                 else:
                     self.assertEqual(data_notices("regex-syntax", folder), ["tables"])
+
+    def test_only_a_pinned_protocol_can_inherit_the_repository_licence(self):
+        folder = Path("common/protocol/rust")
+        rev = "a" * 40
+        url = "git+https://github.com/cct08311github/fast-common"
+        p = {"name": "fast-protocol", "license": "MIT", "source": f"{url}?rev={rev}#{rev}"}
+        self.assertEqual(licence_dir(p, folder), Path("common"))
+        self.assertEqual(licence_dir(dict(p, name="another"), folder), folder)
+        for source in [None, url, url + "-other?rev=" + rev + "#" + rev, f"{url}?rev={rev}#" + "b"*40]:
+            with self.assertRaises(Problem):
+                licence_dir(dict(p, source=source), folder)
+        with self.assertRaises(Problem):
+            licence_dir(p, Path("common/other/rust"))
+        with self.assertRaises(Problem):
+            licence_dir(dict(p, license="MIT OR Apache-2.0"), folder)
 
     def test_data_licences(self):
         with tempfile.TemporaryDirectory() as d:

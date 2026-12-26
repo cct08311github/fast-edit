@@ -28,12 +28,12 @@ mod tests;
 
 impl From<Stamp> for FileState {
     fn from(s: Stamp) -> Self {
-        Self { len: s.len, modified: s.modified, id: s.id, encrypted: s.encrypted }
+        Self { len: s.len, modified: s.modified, id: s.id, identity: s.identity, encrypted: s.encrypted }
     }
 }
 impl From<FileState> for Stamp {
     fn from(s: FileState) -> Self {
-        Self { len: s.len, modified: s.modified, id: s.id, encrypted: s.encrypted }
+        Self { len: s.len, modified: s.modified, id: s.id, identity: s.identity, encrypted: s.encrypted }
     }
 }
 
@@ -89,6 +89,7 @@ impl Tab {
             untitled: b.untitled,
             backup: None,
             digest: b.digest,
+            confirm_original: b.confirm_original,
         }))
     }
 
@@ -105,6 +106,7 @@ impl Tab {
         t.buf.path = e.path.as_ref().map(PathBuf::from);
         t.buf.stamp = e.stamp.map(Into::into);
         t.buf.digest = e.digest;
+        t.buf.confirm_original = e.confirm_original;
         t.buf.state = State::Loading;
         t.buf.parked = Some(if let Some(id) = e.backup {
             // Never treat this placeholder as an empty saved document.

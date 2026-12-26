@@ -29,12 +29,17 @@ const STAMP: u8 = 4;
 const ENCRYPTED: u8 = 8;
 const BACKUP: u8 = 16;
 const DIGEST: u8 = 32;
+const EXTENDED: u8 = 64;
+const IDENTITY: u8 = 1;
+const CONFIRM: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileState {
     pub len: u64,
     pub modified: u64,
     pub id: (u32, u64),
+    /// Full FILE_ID_INFO. Older records have only the legacy id.
+    pub identity: Option<(u64, [u8; 16])>,
     pub encrypted: bool,
 }
 
@@ -55,6 +60,21 @@ pub struct Entry {
     /// Opaque identifier, never an arbitrary backup path.
     pub backup: Option<[u8; 16]>,
     pub digest: Option<[u8; 32]>,
+    /// For example a move where the original bytes could no longer be checked.
+    pub confirm_original: bool,
+}
+
+impl Entry {
+    fn extensions(&self) -> u8 {
+        let mut bits = 0;
+        if self.stamp.is_some_and(|s| s.identity.is_some()) {
+            bits |= IDENTITY;
+        }
+        if self.confirm_original {
+            bits |= CONFIRM;
+        }
+        bits
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,10 +133,7 @@ fn valid_path(path: &str) -> bool {
     let mut parts = root.split('\\');
     if network {
         let (Some(host), Some(share)) = (parts.next(), parts.next()) else { return false };
-        if !component(host)
-            || !component(share)
-            || ["pipe", "mailslot", "ipc$"].iter().any(|s| share.eq_ignore_ascii_case(s))
-        {
+        if !component(host) || !component(share) || ["pipe", "mailslot", "ipc$"].iter().any(|s| share.eq_ignore_ascii_case(s)) {
             return false;
         }
     } else if !matches!(parts.next().map(str::as_bytes), Some([letter, b':']) if letter.is_ascii_alphabetic()) {
@@ -152,8 +169,15 @@ impl Session {
             if len > MAX_OFFSET || entry.top.max(entry.caret).max(entry.anchor) > limit {
                 return Err(invalid());
             }
-            if entry.stamp.is_some() {
+            size += usize::from(entry.extensions() != 0);
+            if let Some(stamp) = entry.stamp {
                 size += 8 + 8 + 4 + 8;
+                if let Some((volume, id)) = stamp.identity {
+                    if volume == 0 || volume == u64::MAX || id == [0; 16] || id == [0xff; 16] {
+                        return Err(invalid());
+                    }
+                    size += 8 + 16;
+                }
             }
             if let Some(id) = entry.backup {
                 if !backups.insert(id) {
@@ -219,6 +243,10 @@ impl Session {
                     flags |= ENCRYPTED;
                 }
             }
+            let extensions = entry.extensions();
+            if extensions != 0 {
+                flags |= EXTENDED;
+            }
             if entry.backup.is_some() {
                 flags |= BACKUP;
             }
@@ -227,6 +255,9 @@ impl Session {
             }
             let enc = ENCODINGS.iter().position(|&enc| enc == entry.enc).ok_or_else(invalid)?;
             out.extend([flags, enc as u8, entry.mark.color]);
+            if extensions != 0 {
+                out.push(extensions);
+            }
             out.extend(entry.untitled.to_le_bytes());
             for n in [entry.top, entry.caret, entry.anchor] {
                 out.extend(n.to_le_bytes());
@@ -238,6 +269,10 @@ impl Session {
                 out.extend(stamp.modified.to_le_bytes());
                 out.extend(stamp.id.0.to_le_bytes());
                 out.extend(stamp.id.1.to_le_bytes());
+                if let Some((volume, id)) = stamp.identity {
+                    out.extend(volume.to_le_bytes());
+                    out.extend(id);
+                }
             }
             if let Some(id) = entry.backup {
                 out.extend(id);
@@ -263,10 +298,7 @@ impl Session {
         }
         let (body, checksum) = bytes.split_last_chunk::<CRC>().ok_or_else(invalid)?;
         let mut input = Reader(body);
-        if input.take::<8>()? != *MAGIC
-            || input.u32()? as usize != bytes.len()
-            || crc32(body) != u32::from_le_bytes(*checksum)
-        {
+        if input.take::<8>()? != *MAGIC || input.u32()? as usize != bytes.len() || crc32(body) != u32::from_le_bytes(*checksum) {
             return Err(invalid());
         }
         let generation = input.u64()?;
@@ -317,9 +349,18 @@ impl Reader<'_> {
     fn entry(&mut self) -> io::Result<Entry> {
         let [flags, enc, color] = self.take()?;
         let has = |bit| flags & bit != 0;
-        if has(!(PINNED | CRLF | STAMP | ENCRYPTED | BACKUP | DIGEST)) || has(ENCRYPTED) && !has(STAMP) {
+        if has(!(PINNED | CRLF | STAMP | ENCRYPTED | BACKUP | DIGEST | EXTENDED)) || has(ENCRYPTED) && !has(STAMP) {
             return Err(invalid());
         }
+        let extensions = if has(EXTENDED) {
+            let [bits] = self.take()?;
+            if bits == 0 || bits & !(IDENTITY | CONFIRM) != 0 || (bits & IDENTITY != 0 && !has(STAMP)) {
+                return Err(invalid());
+            }
+            bits
+        } else {
+            0
+        };
         let enc = *ENCODINGS.get(enc as usize).ok_or_else(invalid)?;
         let untitled = self.u32()?;
         let (top, caret, anchor) = (self.u64()?, self.u64()?, self.u64()?);
@@ -330,6 +371,7 @@ impl Reader<'_> {
                 len: self.u64()?,
                 modified: self.u64()?,
                 id: (self.u32()?, self.u64()?),
+                identity: if extensions & IDENTITY != 0 { Some((self.u64()?, self.take()?)) } else { None },
                 encrypted: has(ENCRYPTED),
             })
         } else {
@@ -348,6 +390,7 @@ impl Reader<'_> {
             untitled,
             backup: has(BACKUP).then(|| self.take()).transpose()?,
             digest: has(DIGEST).then(|| self.take()).transpose()?,
+            confirm_original: extensions & CONFIRM != 0,
         })
     }
 }
@@ -398,14 +441,17 @@ mod tests {
         let session = Session { tabs: vec![tab], active: 0, recent: vec![] };
         let bytes = session.encode().unwrap();
         let changes: &[(usize, &[u8])] = &[
-            (7, &[2]),                     // version
-            (20, &u32::MAX.to_le_bytes()), // tab count
-            (24, &[1]),                    // active
-            (28, &u32::MAX.to_le_bytes()), // recent count
-            (HEADER, &[0x80]),             // unknown flag
-            (HEADER, &[ENCRYPTED]),        // encryption without a stamp
-            (HEADER + 1, &[0xff]),         // encoding
-            (HEADER + 2, &[6]),            // colour
+            (7, &[2]),                             // version
+            (20, &u32::MAX.to_le_bytes()),         // tab count
+            (24, &[1]),                            // active
+            (28, &u32::MAX.to_le_bytes()),         // recent count
+            (HEADER, &[0x80]),                     // unknown flag
+            (HEADER, &[ENCRYPTED]),                // encryption without a stamp
+            (HEADER, &[EXTENDED, 0, 0, 0]),        // empty extension
+            (HEADER, &[EXTENDED, 0, 0, 0x80]),     // reserved extension
+            (HEADER, &[EXTENDED, 0, 0, IDENTITY]), // identity without stamp
+            (HEADER + 1, &[0xff]),                 // encoding
+            (HEADER + 2, &[6]),                    // colour
             (HEADER + 31, &f32::NAN.to_le_bytes()),
             (HEADER + 35, &u32::MAX.to_le_bytes()), // path length
             (HEADER + 39, &[0xff]),                 // invalid UTF-8

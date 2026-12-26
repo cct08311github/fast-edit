@@ -139,7 +139,7 @@ fn a_file_that_changed_since_is_not_written_over() {
 #[test]
 fn a_draft_does_not_claim_another_tabs_file_under_a_different_name() {
     let mut a = app();
-    let stamp = crate::files::Stamp { len: 1, modified: 1, id: (3, 5), encrypted: true };
+    let stamp = crate::files::Stamp { len: 1, modified: 1, id: (3, 5), identity: None, encrypted: true };
     a.tab_mut().buf.path = Some(r"X:\letter.txt".into());
     a.tab_mut().buf.stamp = Some(stamp);
     typed(&mut a, "draft");
@@ -301,7 +301,7 @@ fn a_file_brought_back_gets_its_caret_and_scroll_again() {
 #[test]
 fn a_deferred_restore_bounds_offsets_against_the_file_not_the_placeholder() {
     let mut a = app();
-    let stamp = crate::files::Stamp { len: 20, modified: 1, id: (1, 2), encrypted: false };
+    let stamp = crate::files::Stamp { len: 20, modified: 1, id: (1, 2), identity: None, encrypted: false };
     let b = &mut a.tab_mut().buf;
     b.stamp = Some(stamp);
     b.start = 3;

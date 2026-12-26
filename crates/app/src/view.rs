@@ -5,7 +5,7 @@ use crate::app::Modal;
 use crate::edit::Cmd;
 use crate::gfx::{self, Gfx};
 use crate::tab::Buffer;
-use crate::text::stand_in;
+use crate::text;
 use fastedit_core::encoding::Decoded;
 use fastedit_core::{Access, Enc, Snapshot};
 use std::collections::{HashMap, VecDeque};
@@ -208,8 +208,7 @@ impl Pane<'_> {
         }
         let dec = e.decode(&b);
         // Control characters get visible stand-ins of the same length.
-        let shown: Vec<u16> = dec.text.iter().map(|&c| stand_in(c)).collect();
-        let text = Rc::new(Text { line: self.gfx.line(shown)?, dec });
+        let text = Rc::new(Text { line: self.gfx.line(text::shown(&dec.text))?, dec });
         let n = text.dec.text.len();
         if v.texts.len() > TEXT_ROWS || v.units + n > TEXT_UNITS {
             let (old, units) = (v.frame.saturating_sub(2), &mut v.units);

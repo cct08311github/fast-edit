@@ -2,7 +2,7 @@
 
 /// Characters that are invisible, or that make text read differently from what it is,
 /// are shown as a visible mark.
-pub fn stand_in(c: u16) -> u16 {
+fn stand_in(c: u16) -> u16 {
     match c {
         9 => 9,
         0..=31 => 0x2400 + c,
@@ -11,21 +11,62 @@ pub fn stand_in(c: u16) -> u16 {
         0x80..=0x9F => 0x2426,
         0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C => 0x21C4,
         0x200B..=0x200D | 0x2060..=0x2065 | 0xFEFF | 0xAD | 0x034F | 0x115F | 0x1160 | 0x180E | 0x3164 | 0xFFA0 => 0x237D,
-        // Half of an invisible tag character.
-        0xDB40 => 0x237D,
         c => c,
     }
 }
+/// Keep every UTF-16 index aligned with the original byte map. Tags get
+/// one visible supplementary character (LABEL), never two half-characters.
+/// Other pairs with the same high surrogate include ideographic variation
+/// selectors. They must reach the shaper intact with their base character.
+fn mark(text: &mut [u16], title: bool) {
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == 0xdb40 && matches!(text.get(i + 1), Some(0xdc01 | 0xdc20..=0xdc7f)) {
+            '\u{1f3f7}'.encode_utf16(&mut text[i..i + 2]);
+            i += 2;
+        } else {
+            text[i] = if title && text[i] == 9 { 0x2409 } else { stand_in(text[i]) };
+            i += 1;
+        }
+    }
+}
+
+pub fn shown(text: &[u16]) -> Vec<u16> {
+    let mut t = text.to_vec();
+    mark(&mut t, false);
+    t
+}
+
 /// A row's text while composing at `at`: stand-ins around the composed text.
 pub fn composed(text: &[u16], at: usize, comp: &[u16]) -> Vec<u16> {
-    let mut t: Vec<u16> = text.iter().map(|&c| stand_in(c)).collect();
+    let mut t = shown(text);
+    let mut at = at.min(t.len());
+    if at > 0 && matches!(t[at - 1], 0xd800..=0xdbff) && matches!(t.get(at), Some(0xdc00..=0xdfff)) {
+        at -= 1;
+    }
     t.splice(at..at, comp.iter().copied());
     t
 }
 /// For file names in titles and questions.
 pub fn plain(s: &str) -> String {
-    let t: Vec<u16> = s.encode_utf16().map(|c| if c == 9 { 0x2409 } else { stand_in(c) }).collect();
+    let mut t: Vec<u16> = s.encode_utf16().collect();
+    mark(&mut t, true);
     String::from_utf16_lossy(&t)
+}
+
+/// DirectWrite can return a partial cluster or fall back to one unit.
+/// Advance across all UTF-16 units produced by the same source character.
+/// The final offset is the end of the row, never another character.
+pub fn after_cluster(offsets: &[u32], at: usize, end: usize) -> usize {
+    let last = offsets.len().saturating_sub(1);
+    if at >= last {
+        return last;
+    }
+    let mut next = end.clamp(at + 1, last);
+    while next < last && offsets[next] == offsets[at] {
+        next += 1;
+    }
+    next
 }
 
 /// 0 blank, 1 word, 2 punctuation, 3 other scripts such as Chinese.
@@ -61,6 +102,54 @@ pub fn size(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_assigned_tags_are_replaced_and_supplementary_selectors_survive() {
+        // Every scalar with the same high surrogate, plus both adjacent scalars.
+        for value in 0xdffff..=0xe0400 {
+            let original = char::from_u32(value).unwrap().to_string();
+            let tag = matches!(value, 0xe0001 | 0xe0020..=0xe007f);
+            let expected = if tag { "\u{1f3f7}" } else { &original };
+            let text = original.encode_utf16().collect::<Vec<_>>();
+            let shown = composed(&text, 0, &[]);
+            assert_eq!(shown.len(), 2, "{value:x}");
+            assert_eq!(String::from_utf16(&shown).unwrap(), expected, "{value:x}");
+            assert_eq!(plain(&original), expected, "{value:x}");
+        }
+    }
+
+    #[test]
+    fn mark_rows_titles_and_composition_without_breaking_pairs_or_editing_the_source() {
+        let input = "\t\u{e0001}字\u{e0100}\u{e0061}\u{e007f}😀";
+        let expected = "\t\u{1f3f7}字\u{e0100}\u{1f3f7}\u{1f3f7}😀";
+        let original = input.encode_utf16().collect::<Vec<_>>();
+        let display = shown(&original);
+        assert_eq!(String::from_utf16(&display).unwrap(), expected);
+        assert_eq!(plain(input), expected.replace('\t', "\u{2409}"));
+        let ime = "草\u{e0101}".encode_utf16().collect::<Vec<_>>();
+        for i in 0..=original.len() {
+            let out = composed(&original, i, &ime);
+            assert!(String::from_utf16(&out).is_ok());
+            let at = out.windows(ime.len()).position(|s| s == ime).unwrap();
+            assert_eq!([&out[..at], &out[at + ime.len()..]].concat(), display);
+        }
+        assert_eq!(String::from_utf16(&original).unwrap(), input);
+    }
+
+    #[test]
+    fn even_a_split_or_empty_cluster_moves_to_a_strictly_later_byte() {
+        let map = [0, 1, 1, 5, 5, 9, 13];
+        for at in [0, 1, 3, 5] {
+            for end in 0..=map.len() + 1 {
+                let next = after_cluster(&map, at, end);
+                assert!(map[next] > map[at]);
+            }
+        }
+        assert_eq!(after_cluster(&map, 1, 2), 3);
+        assert_eq!(after_cluster(&map, 1, 5), 5);
+        assert_eq!(after_cluster(&map, 6, 8), 6);
+        assert_eq!(after_cluster(&[0], 0, 0), 0);
+    }
 
     #[test]
     fn composing_keeps_marks_for_invisible_characters() {

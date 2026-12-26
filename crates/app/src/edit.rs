@@ -1,4 +1,7 @@
 //! Commands on the text: moving, selecting, editing and copying, in one view.
+#[cfg(test)]
+mod unicode;
+
 use crate::app::{deliver, Ask, Modal};
 use crate::background;
 use crate::tab::{State, Version};
@@ -347,21 +350,24 @@ impl Pane<'_> {
     fn left(&mut self, p: u64) -> Option<u64> {
         let r = self.row(self.snap().row_start(p, UI)?)?;
         if p > r.from {
-            let u = r.unit(p);
-            return Some(r.offset(r.text.line.cluster(u.saturating_sub(1)).0).min(p));
+            let previous = r.unit(p).saturating_sub(1);
+            return Some(r.offset(r.text.line.cluster(previous).0.min(previous)));
         }
         let Some(prev) = self.snap().prev_row(r.start, UI)? else { return Some(p) };
         let r2 = self.row(prev)?;
         if r2.to < r.start || r2.to == r2.from {
             return Some(r2.to);
         }
-        Some(r2.offset(r2.text.line.cluster(r2.text.dec.text.len() - 1).0))
+        let last = r2.text.dec.text.len() - 1;
+        Some(r2.offset(r2.text.line.cluster(last).0.min(last)))
     }
     fn right(&mut self, p: u64) -> Option<u64> {
         let r = self.row(self.snap().row_start(p, UI)?)?;
         if p < r.to {
-            let (s, n) = r.text.line.cluster(r.unit(p));
-            return Some(r.offset(s + n));
+            let at = r.unit(p);
+            let (s, n) = r.text.line.cluster(at);
+            let next = crate::text::after_cluster(&r.text.dec.offsets, at, s.saturating_add(n));
+            return Some(r.offset(next));
         }
         Some(r.next.unwrap_or(p))
     }

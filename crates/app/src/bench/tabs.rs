@@ -5,6 +5,26 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 mod memory;
 mod session;
 
+fn activity(a: &App) -> (u64, u64) {
+    (a.stats.paints, a.stats.job_timers)
+}
+
+fn open_batch(a: &mut App, paths: Vec<PathBuf>) -> (u64, u64) {
+    let before = activity(a);
+    a.open_now(paths);
+    // Never count the last frame from the preceding test as this one.
+    a.stats.shown = None;
+    a.stats.want = Some(|a| a.tab().buf.path.is_some() && a.tab().buf.wanted.is_none());
+    before
+}
+
+fn opening_report(r: &mut Report, before: (u64, u64)) {
+    let ((pause, detail), (paints, timers)) = call(|a| (take_stall(a), activity(a)));
+    r.check("開啟期間畫面最長停頓", pause, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{detail}"));
+    r.line(&format!("參考  開啟期間重繪 {} 次、背景工作續做計時器 {} 次", paints - before.0, timers - before.1));
+}
+
 const COUNT: usize = 200;
 const SUB: &str = "fe-tabs";
 /// Long enough to be shortened, and different at both ends.
@@ -39,16 +59,18 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     for f in files {
         std::fs::write(f, "第一行 line one\r\n".repeat(200)).map_err(|e| e.to_string())?;
     }
+    stall();
     let t = Instant::now();
     let asked = files.to_vec();
     // Past the question about so many, which nobody would answer here.
-    call(move |a| a.open_now(asked));
+    let before = call(move |a| open_batch(a, asked));
     let folder = sub.to_owned();
     wait("開啟全部頁籤", LIMIT, move |a| {
         let ours = a.tabs.iter().filter(|t| t.buf.path.as_ref().is_some_and(|p| p.starts_with(&folder)) && t.buf.state != State::Loading);
-        ours.count() == COUNT && a.stats.complete
+        ours.count() == COUNT && a.stats.complete && a.stats.shown.is_some()
     })?;
     r.line(&format!("參考  一次開啟 {COUNT} 個小檔：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
+    opening_report(r, before);
     let m = own_usage();
     r.line(&format!("參考  記憶體：工作集 {:.1} MB、私有 {:.1} MB", m.working, m.private));
 

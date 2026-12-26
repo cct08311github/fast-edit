@@ -97,6 +97,8 @@ pub struct Stats {
     pub external_at: Option<Instant>,
     #[cfg(feature = "bench")]
     pub paints: u64,
+    #[cfg(feature = "bench")]
+    pub job_timers: u64,
 }
 
 pub struct App {

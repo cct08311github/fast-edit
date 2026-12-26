@@ -158,7 +158,7 @@ fn exercise_queue(h: HWND) {
             if message.message == WM_PAINT && done > 0 && done < n {
                 painted = true;
             }
-            if message.message != WM_TIMER || message.wParam.0 != JOB_TIMER {
+            if message.message != WM_APP && !(message.message == WM_TIMER && message.wParam.0 == JOB_TIMER) {
                 continue;
             }
             let total = seen.lock().unwrap().len();

@@ -100,21 +100,18 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
 fn open_and_measure(r: &mut Report, paths: Vec<PathBuf>) -> Result<(), String> {
     stall();
     let start = Instant::now();
-    let (home, recent, tabs) = call(move |a| {
+    let (home, recent, tabs, before) = call(move |a| {
         if paths.iter().any(|p| a.holder(&p.to_string_lossy()).is_some()) {
             return Err("已有頁籤使用量測檔名");
         }
         let (home, first) = (a.id(), a.tabs.len());
         let recent = a.recent_files.files.clone();
         a.new_tab();
-        a.open_now(paths.clone());
-        // Never count the last frame from the preceding test as this one.
-        a.stats.shown = None;
-        a.stats.want = Some(|a| a.tab().buf.path.is_some() && a.tab().buf.wanted.is_none());
+        let before = super::open_batch(a, paths.clone());
         let tabs: Batch = a.tabs[first..].iter().map(|t| t.id).zip(paths).collect();
-        Ok((home, recent, tabs))
+        Ok((home, recent, tabs, before))
     })?;
-    let result = measure(r, start, tabs.clone());
+    let result = measure(r, start, tabs.clone(), before);
     call(move |a| {
         a.stats.want = None;
         let mut ids = vec![];
@@ -187,7 +184,7 @@ fn visit(tabs: &Batch, n: usize, most: &mut u64) -> Result<(f64, u64, Weak<Sourc
     Ok((ms, token, source))
 }
 
-fn measure(r: &mut Report, start: Instant, tabs: Batch) -> Result<(), String> {
+fn measure(r: &mut Report, start: Instant, tabs: Batch, before: (u64, u64)) -> Result<(), String> {
     if tabs.len() != COUNT {
         return Err(format!("只建立了 {} 個頁籤", tabs.len()));
     }
@@ -205,9 +202,7 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch) -> Result<(), String> {
     let batch = tabs.clone();
     let (_, mut most) = call(move |a| footprint(a, &batch))?;
     r.line(&format!("參考  一次開啟至背景工作完成 {:.0} 毫秒，常駐內容 {:.1} MiB", start.elapsed().as_secs_f64() * 1e3, most as f64 / MIB));
-    let (pause, detail) = stall();
-    r.check("開啟期間畫面最長停頓", pause, "毫秒", 50.0);
-    r.line(&format!("參考  最長停頓的細節：{detail}"));
+    super::opening_report(r, before);
 
     // An inactive tab can be parked before being read. Load each one first,
     // so that first reads can never be counted as successful reloads.

@@ -110,12 +110,10 @@ fn card(h: HWND) {
     }
 }
 
-fn wake() {
+fn wake() -> bool {
     let h = HWND(MAIN.load(Ordering::Relaxed) as _);
-    if !h.is_invalid() {
-        // SAFETY: asynchronous wake-up only, no pointers in the message.
-        let _ = unsafe { PostMessageW(Some(h), WM_APP, WPARAM(0), LPARAM(0)) };
-    }
+    // SAFETY: asynchronous wake-up only, no pointers in the message.
+    !h.is_invalid() && unsafe { PostMessageW(Some(h), WM_APP, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
 /// Calls can arrive before the owner has a window. A nonempty queue
@@ -165,9 +163,8 @@ pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 /// Only take work once App is available. Drop the lock before callbacks:
 /// some post additional work or cause nested window messages.
-fn job_slice() -> bool {
+fn job_slice(start: Instant) -> Option<bool> {
     with(|a| {
-        let start = Instant::now();
         for _ in 0..JOB_BATCH {
             let (job, last) = {
                 let mut pending = JOBS.lock().unwrap();
@@ -185,18 +182,32 @@ fn job_slice() -> bool {
         }
         true
     })
-    .unwrap_or_else(|| !JOBS.lock().unwrap().is_empty())
 }
 
 fn jobs(h: HWND) {
-    let more = job_slice();
+    // Fast batches share ONE time budget. Waiting for a Windows timer
+    // after each short batch would add at least 10 ms per 16 callbacks.
+    thread_local! {
+        static BURST: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let start = BURST.take().unwrap_or_else(Instant::now);
+    let ran = job_slice(start);
     trace::mark("背景回傳");
-    if requests() || more {
-        // WM_TIMER lets input and painting through before another batch.
-        // SAFETY: the timer belongs to this window, with no callback.
-        if unsafe { SetTimer(Some(h), JOB_TIMER, 1, None) } == 0 {
-            wake();
-        }
+    let opening = requests();
+    let more = ran.unwrap_or_else(|| !JOBS.lock().unwrap().is_empty());
+    if !opening && !more {
+        return;
+    }
+    // SAFETY: query this thread's queue without removing any input.
+    if ran == Some(true) && !opening && start.elapsed() < JOB_TIME && unsafe { GetQueueStatus(QS_INPUT) } >> 16 == 0 && wake() {
+        BURST.set(Some(start));
+        return;
+    }
+    // Time expired, input waiting, or App busy: allow input and paint
+    // before asking again. The periodic timer also covers a lost wake.
+    // SAFETY: this window's own timer, with no callback.
+    if unsafe { SetTimer(Some(h), JOB_TIMER, USER_TIMER_MINIMUM, None) } == 0 {
+        wake();
     }
 }
 pub fn invalidate(h: HWND) {
@@ -723,6 +734,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             if m == WM_TIMER {
                 // SAFETY: only cancel our own continuation timer.
                 let _ = unsafe { KillTimer(Some(h), JOB_TIMER) };
+                #[cfg(feature = "bench")]
+                with(|a| a.stats.job_timers += 1);
             }
             jobs(h);
             // What these were waiting for has only just been read.

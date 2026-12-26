@@ -174,7 +174,7 @@ impl Gfx {
                 t.SetDpi(dpi, dpi);
                 t.BeginDraw();
                 draw(&Canvas { rt: t.cast().unwrap(), brush });
-                crate::window::trace::mark("繪製");
+                crate::window::trace::mark(if self.on_card { "顯示卡繪製" } else { "軟體繪製" });
                 if t.EndDraw(None, None).is_ok() {
                     return true;
                 }

@@ -578,7 +578,11 @@ fn input(h: HWND, i: u32) {
 
 /// The longest stall since the last call, and its details.
 fn stall() -> (f64, String) {
-    call(|a| (std::mem::take(&mut a.stats.stall) as f64, std::mem::take(&mut a.stats.stall_at)))
+    call(take_stall)
+}
+
+fn take_stall(a: &mut App) -> (f64, String) {
+    (std::mem::take(&mut a.stats.stall) as f64, std::mem::take(&mut a.stats.stall_at))
 }
 
 fn switch_run(r: &mut Report) -> Result<(), String> {

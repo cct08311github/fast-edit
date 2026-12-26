@@ -1126,30 +1126,45 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
 #[cfg(feature = "bench")]
 pub mod trace {
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
     use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetThreadTimes};
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    use crate::process_usage::{own_usage, Usage};
     thread_local! {
         static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
     }
     pub fn mark(name: &'static str) {
         STEPS.with(|s| s.borrow_mut().push((name, Instant::now())));
     }
-    pub fn start() -> (f64, u32) {
+    static SCANNED: AtomicU64 = AtomicU64::new(0);
+    pub fn scanned(bytes: u64) {
+        SCANNED.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[derive(Default)]
+    pub struct Sample {
+        cpu: Option<u64>,
+        memory: Option<Usage>,
+        scanned: u64,
+    }
+
+    pub fn start() -> Sample {
         STEPS.with(|s| s.borrow_mut().clear());
         now()
     }
-    fn now() -> (f64, u32) {
+    fn now() -> Sample {
         let [mut a, mut b, mut k, mut u] = [FILETIME::default(); 4];
-        let mut m = PROCESS_MEMORY_COUNTERS::default();
-        unsafe {
-            let _ = GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u);
-            let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size_of::<PROCESS_MEMORY_COUNTERS>() as u32);
+        let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        // SAFETY: pseudo handle for this thread, distinct writable outputs.
+        let thread = unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
+        Sample {
+            cpu: thread.ok().map(|_| ticks(k) + ticks(u)),
+            memory: own_usage().ok(),
+            scanned: SCANNED.load(Ordering::Relaxed),
         }
-        ((k.dwLowDateTime.wrapping_add(u.dwLowDateTime)) as f64 / 1e4, m.PageFaultCount)
     }
-    pub fn report(msg: u32, from: Instant, was: (f64, u32)) -> String {
+    pub fn report(msg: u32, from: Instant, was: Sample) -> String {
         let is = now();
         let mut last = from;
         let steps = STEPS.with(|s| {
@@ -1159,7 +1174,21 @@ pub mod trace {
                 format!(" {n} {d:.1}")
             }).collect::<String>()
         });
-        format!("訊息 {msg:#x}：{steps} 其餘 {:.1}，處理器 {:.0} 毫秒，分頁錯誤 {}", last.elapsed().as_secs_f64() * 1e3, is.0 - was.0, is.1 - was.1)
+        let rest = last.elapsed().as_secs_f64() * 1e3;
+        let cpu = match is.cpu.zip(was.cpu) {
+            Some((end, start)) => format!("{:.1} 毫秒", end.saturating_sub(start) as f64 / 1e4),
+            None => "未知".to_string(),
+        };
+        let memory = match is.memory.zip(was.memory) {
+            Some((end, start)) => format!(
+                "程序分頁錯誤 {}，工作集變化 {:+.1} MiB",
+                end.faults.wrapping_sub(start.faults),
+                end.working - start.working
+            ),
+            None => "程序記憶體未知".to_string(),
+        };
+        let scanned = is.scanned.wrapping_sub(was.scanned) as f64 / 1048576.0;
+        format!("訊息 {msg:#x}：{steps} 其餘 {rest:.1}，畫面執行緒處理器時間 {cpu}，{memory}，完成掃描的常駐檔案 {scanned:.1} MiB")
     }
 }
 #[cfg(not(feature = "bench"))]

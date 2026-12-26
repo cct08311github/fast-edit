@@ -462,6 +462,10 @@ impl App {
             let r = files::scan(&o, &cancel, &|n| {
                 progress.fetch_max(n, Ordering::Relaxed);
             });
+            #[cfg(feature = "bench")]
+            if !large && matches!(r, Scan::Done { .. }) {
+                crate::window::trace::scanned(o.source.len());
+            }
             let digest = crate::memory::fingerprint(&o.source);
             deliver(tab, of, move |a, i| a.scanned(i, r, digest));
         });

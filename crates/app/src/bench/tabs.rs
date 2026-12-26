@@ -71,7 +71,7 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     })?;
     r.line(&format!("參考  一次開啟 {COUNT} 個小檔：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
     opening_report(r, before);
-    let m = own_usage();
+    let m = own_usage()?;
     r.line(&format!("參考  記憶體：工作集 {:.1} MB、私有 {:.1} MB", m.working, m.private));
 
     // Left alone, once the threads that opened them have ended.

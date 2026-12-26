@@ -4,6 +4,7 @@ use crate::boot;
 use crate::edit::{Cmd, Move};
 use crate::files::{self, wide};
 use crate::modules;
+use crate::process_usage::{own_usage, usage};
 use crate::tab::State;
 use crate::window::{message, pick_file, pick_folder, post};
 use fastedit_core::timing::median;
@@ -22,7 +23,6 @@ use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
-use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -257,26 +257,6 @@ fn open(p: &Path) -> Result<f64, String> {
 fn chill(p: &Path) {
     let _ = OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING.0).open(p);
 }
-/// In MB.
-struct Usage {
-    working: f64,
-    private: f64,
-    peak: f64,
-}
-fn usage(h: HANDLE) -> Usage {
-    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
-    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    let _ = unsafe { K32GetProcessMemoryInfo(h, (&raw mut m).cast(), size) };
-    let mb = |n: usize| n as f64 / 1048576.0;
-    Usage { working: mb(m.WorkingSetSize), private: mb(m.PrivateUsage), peak: mb(m.PeakWorkingSetSize) }
-}
-fn memory(h: HANDLE) -> f64 {
-    usage(h).working
-}
-fn own_usage() -> Usage {
-    usage(unsafe { GetCurrentProcess() })
-}
-
 const FILES: [&str; 10] = [
     "fe-utf8.log", "fe-big5.log", "fe-utf16.log", "fe-oneline.json", "fe-small.txt", "fe-500mb.log", "fe-attr.txt", "fe-grow.log",
     "fe-start.txt", "fe-drive.txt",
@@ -414,9 +394,9 @@ fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
     r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall) as f64, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
     if len > fastedit_core::SMALL_FILE {
-        r.check("記憶體", own_usage().working, "MB", 150.0);
+        r.check("記憶體", own_usage()?.working, "MB", 150.0);
         let (pages, (rows, units)) = call(|a| (a.tab().buf.source.cached_bytes(), a.tab().view.layouts()));
-        let u = own_usage();
+        let u = own_usage()?;
         r.line(&format!(
             "參考  記憶體細目：工作集 {:.1} MB，私有 {:.1} MB，尖峰工作集 {:.1} MB，頁面快取 {pages} 位元組，排版快取 {rows} 列 {units} 字",
             u.working, u.private, u.peak
@@ -429,7 +409,7 @@ fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
 fn breakdown(r: &mut Report) -> Result<(), String> {
     wait("讀取頁面", LIMIT, |a| !a.tab().buf.source.reading())?;
     // One job on the UI thread, so no repaint can build anything again in between.
-    let v = call(|a| {
+    let v = call(|a| -> Result<_, String> {
         let free = |drop: &mut dyn FnMut()| {
             drop();
             if let Ok(heap) = unsafe { GetProcessHeap() } {
@@ -437,13 +417,13 @@ fn breakdown(r: &mut Report) -> Result<(), String> {
             }
             own_usage()
         };
-        [
-            own_usage(),
-            free(&mut || a.tab_mut().view.drop_layouts()),
-            free(&mut || a.tab().buf.source.drop_pages()),
-            free(&mut || a.gfx.release_target()),
-        ]
-    });
+        Ok([
+            own_usage()?,
+            free(&mut || a.tab_mut().view.drop_layouts())?,
+            free(&mut || a.tab().buf.source.drop_pages())?,
+            free(&mut || a.gfx.release_target())?,
+        ])
+    })?;
     for (i, what) in ["排版快取（含整理堆積）", "頁面快取", "繪圖目標"].iter().enumerate() {
         r.line(&format!(
             "參考  清掉{what}：私有記憶體減少 {:.1} MB，工作集減少 {:.1} MB",
@@ -596,7 +576,7 @@ fn take_stall(a: &mut App) -> (f64, String) {
 fn switch_run(r: &mut Report) -> Result<(), String> {
     wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.stats.complete)?;
     let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
-    let software = own_usage();
+    let software = own_usage()?;
     stall();
     let t = Instant::now();
     let mut i = 0;
@@ -635,7 +615,7 @@ fn switch_run(r: &mut Report) -> Result<(), String> {
     r.check("換的那一刻到之後 1 秒，畫面最長停頓", after, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{after_at}"));
     r.fact("已換成顯示卡繪圖", still);
-    let card = own_usage();
+    let card = own_usage()?;
     r.line(&format!(
         "參考  記憶體：換之前工作集 {:.1} MB、私有 {:.1} MB；換之後工作集 {:.1} MB、私有 {:.1} MB",
         software.working, software.private, card.working, card.private
@@ -681,7 +661,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
                 v[v.len() - 1]
             ));
         }
-        let u = own_usage();
+        let u = own_usage()?;
         r.line(&format!("    記憶體：工作集 {:.1} MB，私有 {:.1} MB", u.working, u.private));
         r.fact("    量測期間繪圖方式沒有改變", call(|a| a.gfx.on_card) == card);
         Ok(())
@@ -1005,9 +985,9 @@ fn launch(exe: &Path, args: &[&str], file: &Path) -> Result<Launch, String> {
             if ok.0 != 0 {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 std::thread::sleep(Duration::from_millis(1500));
-                let mb = memory(HANDLE(c.as_raw_handle()));
+                let used = usage(HANDLE(c.as_raw_handle()));
                 let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                break Ok(Launch { ms, mb, created, returned });
+                break used.map(|u| Launch { ms, mb: u.working, created, returned });
             }
         }
         std::thread::sleep(Duration::from_millis(1));

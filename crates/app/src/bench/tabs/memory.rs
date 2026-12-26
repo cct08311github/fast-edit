@@ -74,13 +74,10 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
     // Sample this phase independently, including while the window is busy.
     let (stop, done) = channel::<()>();
     let sampler = std::thread::Builder::new()
-        .spawn(move || {
+        .spawn(move || -> Result<_, String> {
             let (mut working, mut private, mut samples) = (0.0f64, 0.0f64, 0);
             loop {
-                let u = own_usage();
-                if u.working <= 0.0 || u.private <= 0.0 {
-                    return Err("無法取得記憶體用量".to_string());
-                }
+                let u = own_usage()?;
                 working = working.max(u.working);
                 private = private.max(u.private);
                 samples += 1;
@@ -220,10 +217,7 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch, before: (u64, u64)) -> R
         std::thread::sleep(Duration::from_millis(5));
     }
     let freed = released();
-    let u = own_usage();
-    if u.working <= 0.0 || u.private <= 0.0 {
-        return Err("無法取得載入後的記憶體用量".into());
-    }
+    let u = own_usage()?;
     r.line(&format!(
         "參考  全部逐一載入後，常駐內容 {:.1} MiB、工作集 {:.1} MiB、私有記憶體 {:.1} MiB",
         bytes as f64 / MIB,

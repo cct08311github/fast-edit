@@ -1,0 +1,362 @@
+//! Identify network roots before asking permission. Never open the path,
+//! query a network provider or follow a link as part of this check.
+
+#[derive(Clone)]
+enum Root {
+    Drive(u8, String),
+    Local,
+    Server { host: String, unc: Option<String> },
+    Unknown,
+}
+
+/// Only keep a snapshot for one request. Even a failed lookup is cached.
+#[derive(Default)]
+pub(super) struct Drives([Option<Root>; 26]);
+
+impl Drives {
+    /// None means a local volume. An empty server name means that the
+    /// request cannot be tied to a location and must be rejected.
+    pub(super) fn remote(&mut self, path: &str) -> Option<String> {
+        self.resolve(path, query)
+    }
+
+    /// Resolve the exact UNC spelling for an SMB drive without opening
+    /// anything. Only this spelling can outlive a change to the mapping.
+    /// Keep share and directory case, including any nested SUBST paths.
+    pub(super) fn mapped(&mut self, path: &str) -> Option<String> {
+        if self.remote(path)?.is_empty() {
+            return None;
+        }
+        let Root::Drive(mut letter, mut tail) = drive(path) else { return None };
+        for _ in 0..self.0.len() {
+            match self.0[usize::from(letter - b'A')].as_ref()? {
+                Root::Drive(next, sub) => {
+                    if sub.len() + tail.len() > 3 * 32_000 {
+                        return None;
+                    }
+                    tail.insert_str(0, sub);
+                    letter = *next;
+                }
+                Root::Server { unc: Some(root), .. } => {
+                    let name = format!(r"\\{root}{tail}");
+                    return fast_protocol::is_path_accepted(&name).then_some(name);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// For an unattended move, pin the direct local device instead of
+    /// resolving a possibly reassigned drive letter for each component.
+    #[cfg(windows)]
+    pub(super) fn local_device(&mut self, path: &str) -> Option<String> {
+        if self.remote(path).is_some() {
+            return None;
+        }
+        let Root::Drive(letter, _) = drive(path) else { return None };
+        query(letter).filter(|s| direct_device(s))
+    }
+
+    #[cfg(all(windows, test))]
+    pub(super) fn simulated(letter: u8, target: &str) -> Self {
+        let mut drives = Self::default();
+        drives.0[usize::from(letter - b'A')] = Some(device(target));
+        drives
+    }
+
+    fn resolve(&mut self, path: &str, mut lookup: impl FnMut(u8) -> Option<String>) -> Option<String> {
+        let mut root = path_root(&path.replace('/', r"\"));
+        // A SUBST can itself point at a mapped drive or another SUBST.
+        // After 26 letters we must have a cycle. Never recurse.
+        for _ in 0..self.0.len() {
+            let Root::Drive(letter, _) = root else { break };
+            root = self.0[usize::from(letter - b'A')]
+                .get_or_insert_with(|| lookup(letter).as_deref().map_or(Root::Unknown, device))
+                .clone();
+        }
+        match root {
+            Root::Local => None,
+            Root::Server { host, .. } => Some(host),
+            Root::Drive(..) | Root::Unknown => Some(String::new()),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query(letter: u8) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    let name = [letter as u16, b':' as u16, 0];
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: name is a live, terminated drive designator and the binding
+    // passes the size of this writable slice in UTF-16 code units.
+    let n = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut buffer)) } as usize;
+    current(buffer.get(..n)?)
+}
+
+// Only the first mapping is current. Never fall back to a stale mapping,
+// even if the first entry is unreadable.
+fn current(buffer: &[u16]) -> Option<String> {
+    let end = buffer.iter().position(|&u| u == 0)?;
+    if end == 0 {
+        return None;
+    }
+    String::from_utf16(&buffer[..end]).ok()
+}
+
+#[cfg(not(windows))]
+fn query(_: u8) -> Option<String> {
+    None
+}
+
+fn path_root(path: &str) -> Root {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return dos_root(rest);
+    }
+    if let Some(unc) = path.strip_prefix(r"\\") {
+        return server(unc);
+    }
+    drive(path)
+}
+
+fn dos_root(path: &str) -> Root {
+    if path.get(..4).is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\")) {
+        return server(&path[4..]);
+    }
+    drive(path)
+}
+
+fn drive(path: &str) -> Root {
+    match path.as_bytes() {
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic() => Root::Drive(letter.to_ascii_uppercase(), path[2..].trim_end_matches('\\').to_owned()),
+        _ => Root::Unknown,
+    }
+}
+
+fn server(unc: &str) -> Root {
+    let mut parts = unc.split('\\');
+    let (Some(host), Some(share)) = (parts.next(), parts.next()) else { return Root::Unknown };
+    // Validate the root even for local mappings that didn't come through
+    // the protocol. Never treat a device namespace as a server.
+    if !fast_protocol::is_path_accepted(&format!(r"\\{host}\{share}")) {
+        return Root::Unknown;
+    }
+    // Avoid merging distinct names through Unicode case folding.
+    Root::Server { host: host.to_ascii_lowercase(), unc: Some(unc.trim_end_matches('\\').to_owned()) }
+}
+
+fn direct_device(name: &str) -> bool {
+    matches!(device(name), Root::Local) && name.matches('\\').count() == 2
+}
+
+fn device(target: &str) -> Root {
+    let lower = target.to_ascii_lowercase();
+    if let Some(path) = target.strip_prefix(r"\??\") {
+        return dos_root(path);
+    }
+    let Some(rest) = lower.strip_prefix(r"\device\") else { return Root::Unknown };
+    let (name, mut path) = rest.split_once('\\').unwrap_or((rest, ""));
+    // Allow only known numbered disk devices. An unfamiliar provider,
+    // including one whose name merely starts like a disk, needs consent.
+    if ["harddiskvolume", "cdrom", "floppy"]
+        .iter()
+        .any(|prefix| name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return Root::Local;
+    }
+    match name {
+        "mup" => path = path.strip_prefix(r"lanmanredirector\").unwrap_or(path),
+        "lanmanredirector" | "webdavredirector" | "rdpdr" => {}
+        _ => return Root::Unknown,
+    }
+    // A provider and a drive/session identifier can precede the UNC name.
+    // Never translate other providers (including WebDAV) into SMB.
+    let mut smb = matches!(name, "mup" | "lanmanredirector");
+    while path.starts_with(';') {
+        let Some((provider, rest)) = path.split_once('\\') else { return Root::Unknown };
+        if provider != ";lanmanredirector" && !matches!(provider.as_bytes(), [b';', letter, b':', ..] if letter.is_ascii_alphabetic()) {
+            smb = false;
+        }
+        path = rest;
+    }
+    let mut root = server(&target[target.len() - path.len()..]);
+    if !smb {
+        if let Root::Server { unc, .. } = &mut root {
+            *unc = None;
+        }
+    }
+    root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_valid_current_mapping_is_used() {
+        let remote = r"\Device\Mup\host\share";
+        let old = r"\Device\HarddiskVolume2";
+        let entries: Vec<_> = format!("{remote}\0{old}\0\0").encode_utf16().collect();
+        assert_eq!(current(&entries).as_deref(), Some(remote));
+        for mut bad in [vec![0], vec![0xd800, 0]] {
+            bad.extend(old.encode_utf16().chain([0, 0]));
+            assert_eq!(current(&bad), None);
+        }
+        assert_eq!(current(&[]), None);
+        assert_eq!(current(&old.encode_utf16().collect::<Vec<_>>()), None);
+    }
+
+    #[test]
+    fn unc_names_use_only_the_server_without_a_lookup() {
+        let mut drives = Drives::default();
+        for path in [r"\\HoSt\share", r"\\?\uNc\HOST\other\file", "//host/share/file"] {
+            assert_eq!(drives.resolve(path, |_| unreachable!()).as_deref(), Some("host"));
+        }
+        assert_eq!(drives.remote(r"\\host.example.test\share").as_deref(), Some("host.example.test"));
+        for path in [r"\\.\C:\file", r"\\?\GLOBALROOT\Device\folder", r"\\host", r"\\\share", r"\\host@SSL\share", r"C:file", ""] {
+            assert_eq!(drives.resolve(path, |_| unreachable!()).as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn unattended_checks_require_the_exact_local_device() {
+        assert!(direct_device(r"\Device\HarddiskVolume22"));
+        for name in [r"\Device\HarddiskVolume22\other", r"\Device\Mup\server\share", r"\??\D:\", r"\Device\Unknown"] {
+            assert!(!direct_device(name));
+        }
+    }
+
+    #[test]
+    fn mapped_paths_use_the_same_server_as_unc() {
+        for target in [
+            r"\Device\Mup\HOST\share",
+            r"\Device\Mup\;LanmanRedirector\;Z:0000000000000001\Host\Share",
+            r"\Device\Mup\;Z:0000000000000001\host\share",
+            r"\Device\Mup\LanmanRedirector\Host\share",
+            r"\Device\LanmanRedirector\;Z:0000000000000001\Host\share",
+            r"\Device\WebDavRedirector\;Z:0000000000000001\Host\share",
+            r"\??\UNC\Host\share\dir",
+        ] {
+            let mut drives = Drives::default();
+            assert_eq!(drives.resolve(r"\\?\z:\file", |_| Some(target.into())).as_deref(), Some("host"), "{target}");
+            assert_eq!(drives.resolve(r"Z:\other", |_| unreachable!()), drives.remote(r"\\HOST\share"));
+        }
+    }
+
+    #[test]
+    fn only_an_exact_smb_root_can_be_kept_after_a_drive_is_reassigned() {
+        let mut drives = Drives::default();
+        let name = r"Z:\Report\檔案.txt";
+        for target in [
+            r"\Device\Mup\Server\Team\Sub",
+            r"\Device\Mup\;LanmanRedirector\;Z:12\Server\Team\Sub",
+            r"\Device\LanmanRedirector\;Z:12\Server\Team\Sub",
+            r"\??\UNC\Server\Team\Sub",
+        ] {
+            let mut mapping = Drives::default();
+            assert_eq!(mapping.resolve(name, |_| Some(target.into())).as_deref(), Some("server"));
+            assert_eq!(mapping.mapped(name).as_deref(), Some(r"\\Server\Team\Sub\Report\檔案.txt"));
+        }
+        for target in [
+            r"\Device\WebDavRedirector\;Z:1\Host\Share",
+            r"\Device\Mup\;WebDavRedirector\;Z:1\Host\Share",
+            r"\Device\Mup\;unknown\Host\Share",
+            r"\Device\rdpdr\Host\Share",
+            r"\Device\Mup\Host\Share\..\outside",
+            r"\Device\Mup\Host\Share\bad.",
+            r"\Device\Mup\Host\pipe",
+        ] {
+            let mut mapping = Drives::default();
+            mapping.resolve(name, |_| Some(target.into()));
+            assert!(mapping.mapped(name).is_none(), "{target}");
+        }
+        drives.resolve(name, |_| Some(r"\Device\Mup\original\share".into()));
+        let fixed = drives.mapped(name).unwrap();
+        let mut later = Drives::default();
+        later.resolve(name, |_| Some(r"\Device\Mup\replacement\share".into()));
+        assert_ne!(later.mapped(name).as_ref(), Some(&fixed));
+        assert_eq!(fixed, r"\\original\share\Report\檔案.txt");
+        assert!(drives.mapped(r"Z:\file:stream").is_none());
+    }
+
+    #[test]
+    fn subst_follows_the_mapping_once_per_letter_in_each_batch() {
+        let mut drives = Drives::default();
+        let mut calls = Vec::new();
+        let mut lookup = |letter| {
+            calls.push(letter);
+            Some(
+                match letter {
+                    b'A' => r"\??\b:\folder",
+                    b'B' => r"\??\Z:\sub",
+                    b'Z' => r"\Device\Mup\HOST\share",
+                    b'X' => r"\??\c:\folder",
+                    b'C' => r"\Device\HarddiskVolume12",
+                    _ => unreachable!(),
+                }
+                .to_owned(),
+            )
+        };
+        for path in [r"A:\file", r"b:\file", r"\\?\Z:\file"] {
+            assert_eq!(drives.resolve(path, &mut lookup).as_deref(), Some("host"));
+        }
+        for path in [r"x:\file", r"\\?\C:\file"] {
+            assert_eq!(drives.resolve(path, &mut lookup), None);
+        }
+        assert_eq!(calls, b"ABZXC");
+        assert_eq!(drives.mapped(r"A:\Text.txt").as_deref(), Some(r"\\HOST\share\sub\folder\Text.txt"));
+        assert_eq!(Drives::default().resolve(r"Z:\file", |_| Some(r"\Device\HarddiskVolume2".into())), None);
+    }
+
+    #[test]
+    fn missing_ambiguous_and_cyclic_targets_never_count_as_local() {
+        for target in [
+            None,
+            Some(r"\Device\HarddiskVolumeFake"),
+            Some(r"\Device\Other\host\share"),
+            Some(r"\Device\Mup\;Z:0000"),
+            Some(r"\??\Z:\cycle"),
+        ] {
+            let mut drives = Drives::default();
+            let mut calls = 0;
+            let result = drives.resolve(r"Z:\file", |_| {
+                calls += 1;
+                target.map(str::to_owned)
+            });
+            assert_eq!(result.as_deref(), Some(""));
+            assert_eq!(calls, 1);
+            assert_eq!(drives.resolve(r"z:\other", |_| unreachable!()), result);
+        }
+        for (last, expected) in [(r"\??\A:\cycle", Some("")), (r"\Device\HarddiskVolume2", None)] {
+            let result = Drives::default().resolve(r"A:\file", |letter| {
+                Some(if letter == b'Z' { last.to_owned() } else { format!(r"\??\{}:\folder", char::from(letter + 1)) })
+            });
+            assert_eq!(result.as_deref(), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_drive_and_the_optional_ci_mapping() {
+        use std::env::{var, VarError};
+
+        let mut drives = Drives::default();
+        let system = var("SystemDrive").expect("missing system drive");
+        assert!(drives.remote(&format!(r"{system}\")).is_none());
+
+        let (drive, share) = (var("FASTEDIT_TEST_DRIVE"), var("FASTEDIT_TEST_SHARE"));
+        if matches!((&drive, &share), (Err(VarError::NotPresent), Err(VarError::NotPresent))) {
+            return;
+        }
+        let share = share.expect("missing test share");
+        let drive = drive.expect("missing test drive");
+        let server = drives.remote(&share);
+        assert!(server.as_deref() == Some("localhost"));
+        assert!(drives.remote(&drive) == server);
+        let actual = drives.mapped(&format!("{drive}MiXeD.txt")).unwrap();
+        assert!(actual.eq_ignore_ascii_case(&format!(r"{share}\MiXeD.txt")));
+        assert!(actual.ends_with(r"\MiXeD.txt"));
+    }
+}

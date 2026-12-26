@@ -1,0 +1,457 @@
+//! Commands on the text: moving, selecting, editing and copying, in one view.
+#[cfg(test)]
+mod unicode;
+
+use crate::app::{deliver, Ask, Modal};
+use crate::background;
+use crate::tab::{State, Version};
+use crate::text::class;
+use crate::view::{Pane, UI};
+use fastedit_core::{EditKind, Enc};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// Clipboard limit; more would need several times this much memory.
+const COPY_MAX: u64 = 100 * 1024 * 1024;
+
+/// CF_UNICODETEXT ends at the first NUL. Cutting is destructive, so
+/// also reject replacement characters and aliases that cannot round-trip.
+fn clipboard_text(enc: Enc, bytes: &[u8], cut: bool) -> Result<Vec<u16>, &'static str> {
+    let mut rest = bytes;
+    let mut text = Vec::with_capacity(bytes.len() / enc.unit());
+    while !rest.is_empty() {
+        let n = enc.snap(rest, rest.len().min(32 * 1024));
+        let chunk = &rest[..n];
+        let decoded = enc.decode(chunk).text;
+        if decoded.contains(&0) {
+            return Err("選取內容有 NUL，剪貼簿會截斷文字。沒有複製或剪下");
+        }
+        if cut && String::from_utf16(&decoded).ok().and_then(|s| enc.encode(&s).ok()).as_deref() != Some(chunk) {
+            return Err("選取內容無法無損轉成剪貼簿文字，沒有剪下");
+        }
+        text.extend_from_slice(&decoded);
+        rest = &rest[n..];
+    }
+    Ok(text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Move {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    DocHome,
+    DocEnd,
+}
+
+pub enum Cmd {
+    Move(Move, bool),
+    Insert(String, EditKind),
+    Backspace,
+    Delete,
+    Undo,
+    Redo,
+    Select(u64, u64),
+    SelectAll,
+    GotoLine(u64),
+    Click { row: u64, x: f32, extend: bool },
+    Word { row: u64, x: f32 },
+    Scroll(i64),
+    ScrollTo(f64),
+    Copy { cut: bool },
+}
+
+impl Cmd {
+    pub(crate) fn changes_text(&self) -> bool {
+        matches!(self, Cmd::Insert(..) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo)
+    }
+}
+
+/// The keys that are part of editing rather than commands: moving the caret, selecting
+/// with shift, and scrolling.
+pub fn editing_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Cmd> {
+    let m = match (vk, ctrl) {
+        (VK_UP, true) => return Some(Cmd::Scroll(-1)),
+        (VK_DOWN, true) => return Some(Cmd::Scroll(1)),
+        (VK_LEFT, false) => Move::Left,
+        (VK_LEFT, true) => Move::WordLeft,
+        (VK_RIGHT, false) => Move::Right,
+        (VK_RIGHT, true) => Move::WordRight,
+        (VK_UP, false) => Move::Up,
+        (VK_DOWN, false) => Move::Down,
+        // With Ctrl these two move between tabs.
+        (VK_PRIOR, false) => Move::PageUp,
+        (VK_NEXT, false) => Move::PageDown,
+        (VK_HOME, false) => Move::Home,
+        (VK_END, false) => Move::End,
+        (VK_HOME, true) => Move::DocHome,
+        (VK_END, true) => Move::DocEnd,
+        _ => return None,
+    };
+    Some(Cmd::Move(m, shift))
+}
+
+impl Pane<'_> {
+    pub fn push(&mut self, c: Cmd) {
+        if self.buf.changing_attribute && c.changes_text() {
+            self.buf.message = "正在切換 Windows 唯讀屬性，暫時不能編輯".into();
+            return;
+        }
+        // Only the latest drag position matters; wheel steps add up.
+        match (self.view.queue.back_mut(), &c) {
+            (Some(Cmd::ScrollTo(old)), Cmd::ScrollTo(new)) => return *old = *new,
+            (Some(Cmd::Scroll(old)), Cmd::Scroll(new)) => return *old += new,
+            _ => {}
+        }
+        if self.view.queue.len() >= 64 && !self.view.pending_edits() && self.buf.state != State::Ready {
+            // Coalesce stale navigation only. Never drop queued typing or the
+            // positioning commands that determine where it will be inserted.
+            self.view.queue.clear();
+        }
+        self.view.queue.push_back(c);
+        self.pump();
+    }
+    /// Runs queued commands until one needs a page that is still being read.
+    pub fn pump(&mut self) {
+        if self.buf.parked.is_some() {
+            return;
+        }
+        while let Some(c) = self.view.queue.pop_front() {
+            if self.run(&c).is_none() {
+                self.view.queue.push_front(c);
+                return;
+            }
+            *self.blink = true;
+        }
+    }
+
+    fn go(&mut self, to: u64, extend: bool) {
+        self.view.caret = to.clamp(self.buf.start.min(self.snap().len()), self.snap().len());
+        if !extend {
+            self.view.anchor = self.view.caret;
+        }
+        self.view.reveal = true;
+        self.buf.doc.break_group();
+    }
+
+    /// Whether the content may be changed now. `None` = still loading, try again.
+    fn may_edit(&mut self) -> Option<bool> {
+        if let Some(name) = self.buf.fixed {
+            self.buf.message = format!("「{name}」是唯讀內容");
+            return Some(false);
+        }
+        if self.buf.read_only || self.buf.locked {
+            self.buf.message = "這份文件設為唯讀，未修改內容".into();
+            return Some(false);
+        }
+        match self.buf.state {
+            State::Ready => Some(true),
+            State::Loading | State::Copying => None,
+            State::Incomplete => {
+                self.buf.message = "無法核對檔案，按 F5 重新載入後才能編輯".into();
+                Some(false)
+            }
+            State::ReadOnly => {
+                if !self.buf.copy_asked {
+                    self.buf.copy_asked = true;
+                    self.modals.push_back(Modal { tab: self.tab, ask: Ask::Copy, background: false });
+                }
+                None
+            }
+        }
+    }
+    fn edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<()> {
+        if !self.snap().can_splice(a, b, text, UI)? {
+            self.buf.message = "此修改會切斷或合併相鄰字元或換行，已保留原文".into();
+            return Some(());
+        }
+        self.buf.cancel_change();
+        self.buf.doc.edit(a, b, text, self.view.caret, kind);
+        self.view.invalidate_find();
+        self.view.caret = a + text.len() as u64;
+        self.view.anchor = self.view.caret;
+        self.view.goal_x = None;
+        self.view.reveal = true;
+        self.buf.message.clear();
+        self.shrunk();
+        Some(())
+    }
+    fn shrunk(&mut self) {
+        let len = self.snap().len();
+        self.view.shrunk(len);
+    }
+
+    fn run(&mut self, c: &Cmd) -> Option<()> {
+        if !matches!(c, Cmd::Move(Move::Up | Move::Down | Move::PageUp | Move::PageDown, _) | Cmd::Scroll(_) | Cmd::ScrollTo(_)) {
+            self.view.goal_x = None;
+        }
+        let (a, b) = self.view.selection();
+        match c {
+            Cmd::Move(m, extend) => self.travel(*m, *extend)?,
+            Cmd::Insert(s, kind) => {
+                if !self.may_edit()? {
+                    return Some(());
+                }
+                let eol = if self.snap().cr_only() { "\r" } else if self.buf.crlf { "\r\n" } else { "\n" };
+                let s = if s.contains(['\r', '\n']) {
+                    s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol)
+                } else {
+                    s.clone()
+                };
+                match self.enc().encode(&s) {
+                    Ok(t) => self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?,
+                    Err(ch) => self.buf.message = format!("{} 沒有「{ch}」這個字，未輸入", self.enc().name()),
+                }
+            }
+            Cmd::Backspace | Cmd::Delete => {
+                if !self.may_edit()? {
+                    return Some(());
+                }
+                if a != b {
+                    self.edit(a, b, b"", EditKind::Single)?;
+                } else if matches!(c, Cmd::Backspace) {
+                    let p = self.left(a)?.max(self.buf.start);
+                    if p < a {
+                        self.edit(p, a, b"", EditKind::Deleting)?;
+                    }
+                } else {
+                    let n = self.right(a)?;
+                    if n > a {
+                        self.edit(a, n, b"", EditKind::Deleting)?;
+                    }
+                }
+            }
+            Cmd::Undo | Cmd::Redo => {
+                if self.buf.read_only || self.buf.locked {
+                    self.buf.message = "唯讀文件不能復原或重做".into();
+                    return Some(());
+                }
+                self.buf.cancel_change();
+                let undo = matches!(c, Cmd::Undo);
+                let to = if undo { self.buf.doc.undo(self.view.caret) } else { self.buf.doc.redo(self.view.caret) };
+                if to.is_some() {
+                    self.view.invalidate_find();
+                    self.buf.follow_format(self.view);
+                }
+                self.shrunk();
+                match to {
+                    Some(to) => self.go(to, false),
+                    None => self.buf.message = if undo { "沒有可復原的步驟" } else { "沒有可重做的步驟" }.into(),
+                }
+            }
+            Cmd::Select(a, b) => {
+                self.go(*a, false);
+                self.go(*b, true);
+            }
+            Cmd::SelectAll => {
+                let all = self.snap().len();
+                (self.view.anchor, self.view.caret) = (self.buf.start.min(all), all);
+                self.buf.doc.break_group();
+            }
+            Cmd::GotoLine(n) => {
+                let Some(total) = self.snap().newlines() else {
+                    self.buf.message = "行號計算中…".into();
+                    return if self.buf.state == State::Loading { None } else { Some(()) };
+                };
+                let to = self.snap().line_start((n.max(&1) - 1).min(total), UI)?;
+                self.go(to, false);
+            }
+            Cmd::Click { row, x, extend } => {
+                let to = self.row(*row)?.at_x(*x);
+                self.go(to, *extend);
+                self.view.reveal = false;
+            }
+            Cmd::Word { row, x } => {
+                let r = self.row(*row)?;
+                let t = &r.text.dec.text;
+                if !t.is_empty() {
+                    let u = r.unit(r.at_x(*x)).min(t.len() - 1);
+                    let k = class(t[u]);
+                    let from = t[..u].iter().rposition(|&c| class(c) != k).map_or(0, |i| i + 1);
+                    let to = t[u..].iter().position(|&c| class(c) != k).map_or(t.len(), |i| u + i);
+                    (self.view.anchor, self.view.caret) = (r.offset(from), r.offset(to));
+                }
+            }
+            Cmd::Scroll(n) => {
+                for _ in 0..n.unsigned_abs().min(10_000) {
+                    let next = if *n < 0 { self.snap().prev_row(self.view.top, UI)? } else { self.snap().next_row(self.view.top, UI)? };
+                    match next {
+                        Some(t) if *n < 0 || !self.shows_end()? => self.view.top = t,
+                        _ => break,
+                    }
+                }
+                self.view.reveal = false;
+            }
+            Cmd::ScrollTo(f) => {
+                let u = self.enc().unit() as u64;
+                let p = (self.snap().len() as f64 * f) as u64 / u * u;
+                self.view.top = self.snap().row_start(p.min(self.snap().len()), UI)?;
+                self.view.reveal = false;
+            }
+            Cmd::Copy { cut } => {
+                if a == b {
+                    return Some(());
+                }
+                if b - a > COPY_MAX {
+                    crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+                    self.buf.message = "選取範圍超過 100 MB，無法複製到剪貼簿".into();
+                    return Some(());
+                }
+                if *cut && !self.may_edit()? {
+                    return Some(());
+                }
+                let (snap, enc) = (self.snap().clone(), self.enc());
+                let cut = *cut;
+                let put = move |bytes: Vec<u8>| clipboard_text(enc, &bytes, cut);
+                if b - a < 1 << 20 {
+                    let t = put(snap.read(a, b, UI)?);
+                    self.copied(t, a, b, cut);
+                } else {
+                    let (id, token, tab) = (self.buf.doc.revision(), self.buf.token, self.tab);
+                    let started = background::spawn(move || {
+                        let mut v = vec![];
+                        let t = snap.read_into(a, b, &mut v).map(|_| put(v));
+                        deliver(tab, Version::Any, move |app, i| {
+                            let mut p = app.pane(i);
+                            match t {
+                                // Only cut what is still there.
+                                Ok(t) => {
+                                    let same = (p.buf.doc.revision(), p.buf.token) == (id, token)
+                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready && !p.buf.read_only && !p.buf.locked && !p.buf.changing_attribute;
+                                    p.copied(t, a, b, cut && same);
+                                }
+                                Err(e) => {
+                                    crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
+                                    p.buf.message = "讀取失敗，沒有複製".into();
+                                }
+                            }
+                        });
+                    });
+                    if let Err(e) = started {
+                        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
+                        self.buf.message = format!("{e}沒有複製");
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Puts text on the clipboard; what is cut goes away only after that worked.
+    fn copied(&mut self, t: Result<Vec<u16>, &'static str>, a: u64, b: u64, cut: bool) {
+        let t = match t {
+            Ok(text) => text,
+            Err(reason) => {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+                self.buf.message = reason.into();
+                return;
+            }
+        };
+        if !crate::window::set_clipboard(self.hwnd, &t) {
+            self.buf.message = "剪貼簿正被其他程式使用，沒有複製".into();
+        } else if cut && self.edit(a, b, b"", EditKind::Single).is_none() {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+            self.buf.message = "已複製，但無法核對選取範圍，已保留原文".into();
+        }
+    }
+    fn left(&mut self, p: u64) -> Option<u64> {
+        let r = self.row(self.snap().row_start(p, UI)?)?;
+        if p > r.from {
+            let previous = r.unit(p).saturating_sub(1);
+            return Some(r.offset(r.text.line.cluster(previous).0.min(previous)));
+        }
+        let Some(prev) = self.snap().prev_row(r.start, UI)? else { return Some(p) };
+        let r2 = self.row(prev)?;
+        if r2.to < r.start || r2.to == r2.from {
+            return Some(r2.to);
+        }
+        let last = r2.text.dec.text.len() - 1;
+        Some(r2.offset(r2.text.line.cluster(last).0.min(last)))
+    }
+    fn right(&mut self, p: u64) -> Option<u64> {
+        let r = self.row(self.snap().row_start(p, UI)?)?;
+        if p < r.to {
+            let at = r.unit(p);
+            let (s, n) = r.text.line.cluster(at);
+            let next = crate::text::after_cluster(&r.text.dec.offsets, at, s.saturating_add(n));
+            return Some(r.offset(next));
+        }
+        Some(r.next.unwrap_or(p))
+    }
+
+    fn travel(&mut self, m: Move, extend: bool) -> Option<()> {
+        let (a, b) = self.view.selection();
+        let to = match m {
+            Move::Left if a != b && !extend => a,
+            Move::Right if a != b && !extend => b,
+            Move::Left => self.left(self.view.caret)?,
+            Move::Right => self.right(self.view.caret)?,
+            Move::WordLeft | Move::WordRight => {
+                let r = self.row(self.snap().row_start(self.view.caret, UI)?)?;
+                let (t, u) = (&r.text.dec.text, r.unit(self.view.caret));
+                let blank = |c: &u16| class(*c) == 0;
+                if m == Move::WordLeft {
+                    let end = t[..u].iter().rposition(|c| !blank(c)).map(|i| i + 1);
+                    match end {
+                        None if u > 0 => r.from,
+                        None => self.left(self.view.caret)?,
+                        Some(e) => {
+                            let k = class(t[e - 1]);
+                            r.offset(t[..e].iter().rposition(|&c| class(c) != k).map_or(0, |i| i + 1))
+                        }
+                    }
+                } else if u >= t.len() {
+                    self.right(self.view.caret)?
+                } else {
+                    let k = class(t[u]);
+                    let e = t[u..].iter().position(|&c| class(c) != k).map_or(t.len(), |i| u + i);
+                    r.offset(t[e..].iter().position(|c| !blank(c)).map_or(t.len(), |i| e + i))
+                }
+            }
+            Move::Home => {
+                let r = self.row(self.snap().row_start(self.view.caret, UI)?)?;
+                let indent = r.text.dec.text.iter().position(|&c| class(c) != 0).unwrap_or(0);
+                let first = r.offset(indent);
+                if self.view.caret == first { r.from } else { first }
+            }
+            Move::End => {
+                let r = self.row(self.snap().row_start(self.view.caret, UI)?)?;
+                if r.next == Some(r.to) && r.to > r.from { r.offset(r.text.dec.text.len() - 1) } else { r.to }
+            }
+            Move::DocHome => self.buf.start,
+            Move::DocEnd => self.snap().len(),
+            Move::Up | Move::Down | Move::PageUp | Move::PageDown => {
+                let up = matches!(m, Move::Up | Move::PageUp);
+                let page = matches!(m, Move::PageUp | Move::PageDown);
+                let n = if page { self.visible().saturating_sub(1).max(1) } else { 1 };
+                let mut row = self.snap().row_start(self.view.caret, UI)?;
+                let r = self.row(row)?;
+                let x = self.view.goal_x.unwrap_or_else(|| r.x(self.view.caret));
+                let mut top = self.view.top;
+                for _ in 0..n {
+                    let step = |at| if up { self.snap().prev_row(at, UI) } else { self.snap().next_row(at, UI) };
+                    match step(row)? {
+                        Some(t) => row = t,
+                        None => break,
+                    }
+                    if page {
+                        top = step(top)?.unwrap_or(top);
+                    }
+                }
+                let to = self.row(row)?.at_x(x);
+                self.view.top = top;
+                self.go(to, extend);
+                self.view.goal_x = Some(x);
+                return Some(());
+            }
+        };
+        self.go(to, extend);
+        Some(())
+    }
+}

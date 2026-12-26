@@ -1,0 +1,392 @@
+//! What belongs to the window: its drawing, the tabs, the questions waiting to be
+//! asked and the way background results find their tab. Runs on the UI thread and never
+//! waits for a disk: a command that needs a missing page stays queued until it arrives.
+use crate::background;
+use crate::card;
+use crate::closing::Round;
+use fastedit_core::tabs::Closing;
+use fastedit_core::timing::{self, Waiting};
+use crate::edit::Cmd;
+use crate::gfx::Gfx;
+use crate::tabs::{self, Strip};
+use crate::view::STATUS_H;
+use crate::tab::{After, State, Tab, Version};
+use crate::view::{Pane, FIND_H};
+use crate::window::post;
+use crate::shelving::Gone;
+use fastedit_core::shelf::{RecentFiles, Shelf};
+use fastedit_core::tabs::Recent;
+use fastedit_core::tabstrip;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HWND;
+
+use crate::window::trace::mark;
+
+/// A question or notice for one tab. Dialogs run after the borrow of `App` ends,
+/// because they pump messages, so the answer finds the tab again by its number.
+pub struct Modal {
+    pub tab: u64,
+    pub ask: Ask,
+    /// It comes from a background result, and waits for a pause in typing.
+    pub background: bool,
+}
+/// The tab number of the list of files that could not be opened; no tab ever has it.
+const GATHERED: u64 = 0;
+/// Failures listed by name; the rest are counted.
+const LISTED: usize = 10;
+pub enum Ask {
+    Error(String),
+    SessionError(String),
+    Copy,
+    Conversion(Box<crate::conversion::Warning>),
+    Dirty(After),
+    SaveChanged(Box<crate::tab::Replacement>),
+    Replace(Box<crate::tab::Replacement>),
+    SaveAs,
+    /// So many files at once are worth a second thought.
+    ManyFiles(Vec<PathBuf>),
+    Requested(crate::instance::Batch, String),
+    Import(Box<crate::session::Import>, String),
+}
+impl Ask {
+    /// Keep the detailed message for the user only. Diagnostics receive
+    /// the operation, source location and optional numeric error.
+    #[track_caller]
+    pub fn error(stage: crate::diagnostics::Stage, code: Option<i32>, message: String) -> Self {
+        crate::diagnostics::failure(stage, code);
+        Self::Error(message)
+    }
+    /// Nothing to answer, only to read.
+    pub fn is_notice(&self) -> bool {
+        matches!(self, Ask::Error(_))
+    }
+    /// Part of deciding what happens to a tab's unsaved changes.
+    pub fn about_changes(&self) -> bool {
+        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::SaveAs)
+    }
+}
+fn list(failed: &[(String, String)]) -> String {
+    if let [(file, why)] = failed {
+        return format!("無法開啟 {file}\n\n{why}");
+    }
+    let mut t = format!("有 {} 個檔案無法開啟：\n", failed.len());
+    for (file, why) in failed.iter().take(LISTED) {
+        t += &format!("\n{file}\n　{why}\n");
+    }
+    if failed.len() > LISTED {
+        t += &format!("\n另有 {} 個沒有列出。", failed.len() - LISTED);
+    }
+    t
+}
+
+pub fn repaint_later() -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(|| post(|_| {}))
+}
+/// The one way a background result comes back: see `App::receive`.
+pub fn deliver(tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
+    post(move |a| a.receive(tab, of, f));
+}
+
+pub struct App {
+    pub hwnd: HWND,
+    pub gfx: Gfx,
+    pub dpi: f32,
+    pub size: (u32, u32),
+    /// Never empty.
+    pub tabs: Vec<Tab>,
+    /// The tab on screen, which commands act on.
+    pub active: usize,
+    pub strip: Strip,
+    /// For Ctrl+Tab.
+    pub recent: Recent,
+    /// Closed tabs that can be brought back.
+    pub closed: Shelf<Gone>,
+    pub recent_files: RecentFiles,
+    pub journal: crate::session::Journal,
+    pub window_request: Option<crate::separate::Request>,
+    pub saves: Option<crate::file_actions::Saves>,
+    /// The recent list as its menu last showed it.
+    pub recent_shown: Vec<PathBuf>,
+    /// Tabs being closed, or the program being left.
+    pub round: Option<Round>,
+    /// The tab in which text is being selected with the mouse.
+    pub selecting: Option<u64>,
+    pub blink: bool,
+    pub focused: bool,
+    /// Where content that could not be saved was kept. Shown whenever there is no
+    /// message, so that opening a file cannot clear it away unread.
+    pub kept: Option<String>,
+    pub find_open: Option<bool>,
+    pub match_case: bool,
+    pub modals: VecDeque<Modal>,
+    pub requests: VecDeque<crate::instance::Batch>,
+    pub front_requested: bool,
+    /// The tab whose changes are being asked about in a dialog open now.
+    asking: Option<u64>,
+    /// What the list of failures waiting to be shown is made of, and since when.
+    failed: Vec<(String, String)>,
+    failed_since: Instant,
+    pub quit: bool,
+    /// The round that decided to quit, to be checked again right before doing so.
+    pub leaving: Option<Closing>,
+    pub frame_complete: bool,
+    #[cfg(feature = "bench")]
+    pub stats: crate::bench::Stats,
+    born: Instant,
+}
+
+impl App {
+    pub fn new(hwnd: HWND, dpi: f32) -> windows::core::Result<App> {
+        let tab = Tab::new();
+        let mut recent = Recent::default();
+        recent.used(tab.id);
+        crate::watch::focus(tab.id);
+        Ok(App {
+            hwnd,
+            gfx: Gfx::new(hwnd, 15.0)?,
+            dpi,
+            size: (1, 1),
+            tabs: vec![tab],
+            active: 0,
+            strip: Strip::default(),
+            recent,
+            closed: Default::default(),
+            recent_files: Default::default(),
+            journal: Default::default(),
+            recent_shown: vec![],
+            round: None,
+            window_request: None,
+            saves: None,
+            selecting: None,
+            blink: true,
+            focused: true,
+            kept: None,
+            find_open: None,
+            match_case: false,
+            modals: VecDeque::new(),
+            requests: VecDeque::new(),
+            front_requested: false,
+            asking: None,
+            failed: vec![],
+            failed_since: Instant::now(),
+            quit: false,
+            leaving: None,
+            frame_complete: false,
+            #[cfg(feature = "bench")]
+            stats: Default::default(),
+            born: Instant::now(),
+        })
+    }
+
+    // ---- Tabs ----------------------------------------------------------------------
+
+    /// The smallest number no other unnamed tab has.
+    pub fn free_number(&self, but: u64) -> u32 {
+        let taken: std::collections::HashSet<u32> = self.tabs.iter().filter(|t| t.id != but && t.file().is_none() && t.buf.fixed.is_none()).map(|t| t.buf.untitled).collect();
+        (1..).find(|n| !taken.contains(n)).unwrap_or(1)
+    }
+    /// An empty tab at the end of the row, not yet shown.
+    pub fn add_tab(&mut self) -> u64 {
+        let mut tab = Tab::new();
+        tab.buf.untitled = self.free_number(tab.id);
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.recent.add(id);
+        id
+    }
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+    /// The number of the tab on screen.
+    pub fn id(&self) -> u64 {
+        self.tab().id
+    }
+    /// How many tabs are pinned; they are the first ones.
+    pub fn pinned(&self) -> usize {
+        self.tabs.iter().filter(|t| t.mark.pinned).count()
+    }
+    /// Where the tab with this number is, if it is still there.
+    pub fn at(&self, tab: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == tab)
+    }
+    /// Hands a background result to the tab it was computed for. It is dropped if the
+    /// tab is gone or has moved on from that version, and what it carries, which may
+    /// hold the last handle of a file, is let go away from the screen.
+    pub fn receive(&mut self, tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
+        self.in_background(|a| {
+            match a.at(tab).filter(|&i| a.tabs[i].is(of)) {
+                Some(i) => {
+                    f(a, i);
+                    a.trim_undo();
+                }
+                None => background::release(f),
+            }
+            // A round may have been waiting for just this.
+            a.advance();
+        });
+    }
+    /// Runs `f`, marking what it asks as not asked for by hand.
+    pub fn in_background(&mut self, f: impl FnOnce(&mut App)) {
+        let before = self.modals.len();
+        f(self);
+        for m in self.modals.iter_mut().skip(before) {
+            m.background = true;
+        }
+    }
+    /// Height of what lies above the text: the tabs, and the find bar when open.
+    pub fn head(&self) -> f32 {
+        self.strip.height() + if self.find_open.is_some() { FIND_H } else { 0.0 }
+    }
+    /// Brings the row of tabs up to date; cheap when nothing in it has changed.
+    pub fn lay_strip(&mut self) {
+        // Minimised: nothing to lay out, and the rows are kept for coming back.
+        if self.size.0 == 0 && self.hwnd != Default::default() {
+            return;
+        }
+        let dip = |v: u32| v as f32 * 96.0 / self.dpi;
+        let find = if self.find_open.is_some() { FIND_H } else { 0.0 };
+        let most = tabstrip::rows_for(dip(self.size.1) - find - STATUS_H, tabs::ROW);
+        self.strip.update(&self.tabs, self.active, dip(self.size.0), most, &self.gfx);
+        self.strip.follow(&self.tabs, 96.0 / self.dpi);
+        self.strip.update_tip(&self.tabs, &self.gfx);
+    }
+    /// The view of tab `i`, ready to work.
+    pub fn pane(&mut self, i: usize) -> Pane<'_> {
+        let head = self.head();
+        let Tab { id, buf, view, .. } = &mut self.tabs[i];
+        let (gfx, blink, modals) = (&self.gfx, &mut self.blink, &mut self.modals);
+        Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head, blink, modals }
+    }
+    /// The one on screen.
+    pub fn here(&mut self) -> Pane<'_> {
+        self.pane(self.active)
+    }
+    pub fn push(&mut self, c: Cmd) {
+        let b = &mut self.tab_mut().buf;
+        b.location_ticket += 1;
+        if b.path.is_some() {
+            b.destination.at = None;
+        }
+        if b.state == State::Incomplete && matches!(c, Cmd::Insert(..)) {
+            self.tab_mut().view.queue.push_back(c);
+            return self.rescue_typing(self.active);
+        }
+        self.here().push(c);
+        if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() && !self.tab().buf.restoring {
+            self.rescue_typing(self.active);
+        }
+        self.trim_undo();
+    }
+    pub fn pump(&mut self) {
+        if !self.tab().view.queue.is_empty() {
+            self.here().pump();
+            self.trim_undo();
+        }
+    }
+    pub fn ask(&mut self, tab: u64, ask: Ask) {
+        self.modals.push_back(Modal { tab, ask, background: false });
+    }
+    /// Adds to the one list of files that could not be opened, until it has been shown.
+    #[track_caller]
+    pub fn open_failed(&mut self, file: String, why: String, code: Option<i32>) {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Open, code);
+        let waiting = self.modals.iter().position(|m| m.tab == GATHERED);
+        if waiting.is_none() {
+            self.failed.clear();
+            self.failed_since = Instant::now();
+        }
+        self.failed.push((file, why));
+        let ask = Ask::Error(list(&self.failed));
+        match waiting {
+            Some(i) => self.modals[i].ask = ask,
+            None => self.ask(GATHERED, ask),
+        }
+    }
+    /// Whether a question about this tab's changes is waiting or open.
+    pub fn being_asked(&self, tab: u64) -> bool {
+        self.asking == Some(tab) || self.modals.iter().any(|m| m.tab == tab && m.ask.about_changes())
+    }
+    /// Takes the first question that may be put now, and remembers it until `answered`.
+    /// Otherwise says how soon to look again, if any is waiting.
+    pub fn next_question(&mut self, since_key: Option<Duration>) -> Result<Modal, Option<Duration>> {
+        // A prompt can move to another tab or take the IME's focus.
+        // Leave it queued until the result or cancellation arrives.
+        let composing = self.tab().view.comp.is_some();
+        let opening = self.tabs.iter().any(|t| t.buf.wanted.is_some());
+        let mut soonest: Option<Duration> = None;
+        for i in 0..self.modals.len() {
+            let m = &self.modals[i];
+            let gathering = (opening && m.tab == GATHERED).then(|| self.failed_since.elapsed());
+            let waiting = Waiting { background: m.background || composing, since_key, composing, gathering };
+            let wait = if self.quit && !composing { Duration::ZERO } else { timing::hold(waiting) };
+            if wait.is_zero() {
+                let Some(m) = self.modals.remove(i) else { break };
+                self.asking = m.ask.about_changes().then_some(m.tab);
+                return Ok(m);
+            }
+            soonest = Some(soonest.map_or(wait, |s| s.min(wait)));
+        }
+        Err(soonest)
+    }
+    /// The dialog for the question taken last has closed, and `f` is what its answer
+    /// does. The round goes on afterwards even if that failed on the spot: it may have
+    /// held back a question of its own while this one stood.
+    pub fn answer(&mut self, f: impl FnOnce(&mut App)) {
+        self.asking = None;
+        f(self);
+        self.advance();
+    }
+    /// The tab a menu was opened over is the one its command is for. False if it has gone.
+    pub fn aim(&mut self, tab: Option<u64>) -> bool {
+        let Some(tab) = tab else { return true };
+        let there = self.at(tab).is_some();
+        if there {
+            self.activate(tab);
+        }
+        there
+    }
+    /// Whether leaving now would lose something or cut a save short.
+    pub fn unsaved(&self) -> bool {
+        self.journal.manual_writing() || self.tabs.iter().any(|t| t.buf.doc.dirty() || t.buf.saving || t.view.pending_edits())
+    }
+
+    // ---- Window --------------------------------------------------------------------
+
+    /// Gets a target on the graphics card ready after the first frame, and moves to it
+    /// once the person pauses. Returns (moved, something still under way).
+    pub fn card_tick(&mut self, quiet: Duration, dragging: bool) -> (bool, bool) {
+        // Not while the first file is still being opened, unless that takes long.
+        let tab = &self.tabs[self.active];
+        let shown = self.frame_complete && (tab.buf.opening == 0 || tab.buf.path.is_some());
+        if !self.quit && (shown || self.born.elapsed() > Duration::from_secs(5)) {
+            self.gfx.prepare_card(self.size, self.dpi, Instant::now());
+        }
+        self.gfx.card.poll();
+        let pause = card::idle(quiet, tab.view.comp.is_some(), !tab.view.queue.is_empty(), dragging);
+        let moved = pause && self.gfx.card.ready() && {
+            mark("換卡");
+            self.gfx.switch(self.size)
+        };
+        (moved, self.gfx.card.waiting())
+    }
+
+    pub fn zoom(&mut self, d: f32) {
+        let size = (self.gfx.font_size + d).clamp(8.0, 40.0);
+        if self.gfx.set_font_size(size).is_ok() {
+            for (i, t) in self.tabs.iter_mut().enumerate() {
+                // Tabs behind keep their place instead of jumping to the caret.
+                if i == self.active {
+                    t.view.clear_texts();
+                } else {
+                    t.view.forget_texts();
+                }
+            }
+        }
+    }
+}

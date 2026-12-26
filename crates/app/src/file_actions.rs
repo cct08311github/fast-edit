@@ -1,0 +1,300 @@
+//! File commands initiated by the user. No filesystem access on the window thread.
+use crate::app::{deliver, App, Ask};
+use crate::background;
+use crate::files::{operations, Stamp};
+use crate::memory::Parked;
+use crate::tab::{State, Tab, Version};
+use crate::watch;
+use fastedit_core::filelist::same_path;
+use std::collections::VecDeque;
+use std::io;
+use std::path::PathBuf;
+
+struct Item {
+    tab: u64,
+    version: Version,
+    path: Option<PathBuf>,
+    draft: Option<[u8; 16]>,
+    requested: bool,
+}
+
+/// One save at a time, so a folder full of changed tabs neither exhausts
+/// handles nor creates competing Save As dialogs.
+pub(crate) struct Saves {
+    todo: VecDeque<Item>,
+    current: Option<Item>,
+    saved: usize,
+    remaining: usize,
+    names: Vec<String>,
+}
+
+impl Saves {
+    fn missed(&mut self, t: Option<&Tab>) {
+        self.remaining += 1;
+        if self.names.len() < 10 {
+            self.names.push(t.map(Tab::name).unwrap_or_else(|| "已關閉的頁籤".into()));
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn save_answer_is_current(&self, tab: u64) -> bool {
+        let Some(item) = self.saves.as_ref().and_then(|batch| batch.current.as_ref()).filter(|i| i.tab == tab) else {
+            return true;
+        };
+        self.at(tab).is_some_and(|i| self.tabs[i].is(item.version) && self.tabs[i].buf.path == item.path)
+    }
+
+    pub fn can_save_all(&self) -> bool {
+        self.saves.is_none()
+            && !self.quit
+            && self.round.is_none()
+            && self.tabs.iter().any(|t| t.buf.doc.dirty() || t.view.pending_edits())
+    }
+
+    pub fn save_all(&mut self) {
+        if !self.can_save_all() {
+            return;
+        }
+        let mut todo = VecDeque::new();
+        for t in &self.tabs {
+            let b = &t.buf;
+            if b.doc.dirty() || t.view.pending_edits() {
+                let draft = if let Some(Parked::Draft(id)) = b.parked { Some(id) } else { None };
+                todo.push_back(Item {
+                    tab: t.id,
+                    version: Version::Revision(b.token, b.doc.revision()),
+                    path: b.path.clone(),
+                    draft,
+                    requested: false,
+                });
+            }
+        }
+        self.saves = Some(Saves { todo, current: None, saved: 0, remaining: 0, names: Vec::new() });
+        self.continue_saves();
+    }
+
+    pub(crate) fn continue_saves(&mut self) {
+        let Some(mut batch) = self.saves.take() else { return };
+        if self.quit || self.round.is_some() {
+            // A close request owns any further questions about unsaved work.
+            return;
+        }
+        if let Some(wait) = batch.current.take() {
+            let t = self.at(wait.tab).map(|i| &self.tabs[i]);
+            if self.being_asked(wait.tab) || t.is_some_and(|t| t.buf.saving) {
+                batch.current = Some(wait);
+                self.saves = Some(batch);
+                return;
+            }
+            if t.is_some_and(|t| t.is(wait.version) && !t.buf.doc.dirty() && !t.view.pending_edits()) {
+                batch.saved += 1;
+            } else {
+                batch.missed(t);
+            }
+        }
+        while let Some(mut item) = batch.todo.pop_front() {
+            let Some(i) = self.at(item.tab) else {
+                batch.missed(None);
+                continue;
+            };
+            let t = &self.tabs[i];
+            let b = &t.buf;
+            if let Some(id) = item.draft {
+                // Never save the empty placeholder. Wait for this exact receipt.
+                if matches!(b.parked, Some(Parked::Draft(was)) if was == id) {
+                    if !b.restoring && !item.requested {
+                        item.requested = true;
+                        if self.tab().view.comp.is_some() {
+                            batch.missed(Some(t));
+                            continue;
+                        }
+                        self.activate(item.tab);
+                        if !self.tabs[i].buf.restoring {
+                            self.resume_file();
+                        }
+                    }
+                    if self.tabs[i].buf.restoring {
+                        batch.todo.push_front(item);
+                        self.saves = Some(batch);
+                        return;
+                    }
+                    batch.missed(Some(&self.tabs[i]));
+                    continue;
+                }
+                if !b.protected() || !b.receipt.is_some_and(|r| r.saved.id == id) {
+                    batch.missed(Some(t));
+                    continue;
+                }
+                item.version = Version::Revision(b.token, b.doc.revision());
+                item.draft = None;
+            }
+            if !t.is(item.version)
+                || item.path != b.path
+                || !b.can_save()
+                || b.read_only
+                || b.locked
+                || b.changing.is_some()
+                || b.wanted.is_some()
+                || b.state != State::Ready
+                || b.after.is_some()
+                || t.view.pending_edits()
+                || self.being_asked(t.id)
+            {
+                batch.missed(Some(t));
+                continue;
+            }
+            if !b.doc.dirty() {
+                continue;
+            }
+            let tab = t.id;
+            self.save(tab, None, false);
+            if self.tabs[i].buf.saving || self.being_asked(tab) {
+                batch.current = Some(item);
+                self.saves = Some(batch);
+                return;
+            }
+            batch.missed(Some(&self.tabs[i]));
+        }
+        let message = format!("已儲存 {} 份，仍需處理 {} 份", batch.saved, batch.remaining);
+        self.tab_mut().buf.message.clone_from(&message);
+        if batch.remaining != 0 {
+            let extra = batch.remaining - batch.names.len();
+            let more = if extra == 0 { String::new() } else { format!("\n另有 {extra} 份") };
+            self.ask(
+                self.id(),
+                Ask::error(crate::diagnostics::Stage::Save, None, format!("{message}\n\n{}{more}\n\n請檢查未存入或已變更的頁籤。", batch.names.join("\n"))),
+            );
+        }
+    }
+
+    pub fn set_read_only(&mut self, all: bool, value: bool) {
+        let current = self.id();
+        let mut blocked = 0;
+        for t in &mut self.tabs {
+            if (!all && t.id != current) || t.buf.fixed.is_some() || t.buf.read_only == value {
+                continue;
+            }
+            if t.view.pending_edits() || t.buf.saving || t.buf.changing.is_some() || t.buf.wanted.is_some()
+            {
+                blocked += 1;
+                continue;
+            }
+            t.buf.read_only = value;
+            t.buf.doc.break_group();
+            t.buf.message.clear();
+        }
+        if blocked != 0 {
+            self.tab_mut().buf.message = format!("{blocked} 份文件尚有工作進行中，未切換唯讀");
+        }
+    }
+
+    pub fn can_manage_file(&self) -> bool {
+        let t = self.tab();
+        let b = &t.buf;
+        b.fixed.is_none()
+            && b.path.is_some()
+            && b.stamp.is_some()
+            && b.wanted.is_none()
+            && b.parked.is_none()
+            && b.changing.is_none()
+            && b.after.is_none()
+            && !b.confirm_original
+            && b.external.is_none()
+            && !b.comparing
+            && !b.saving
+            && !b.temporary
+            && !b.restoring
+            && !b.copy_asked
+            && b.source.index().is_some()
+            && matches!(b.state, State::Ready | State::ReadOnly)
+            && !t.view.pending_edits()
+            && self.saves.is_none()
+            && self.round.is_none()
+            && !self.quit
+            && !self.being_asked(t.id)
+    }
+
+    /// A new name changes only the directory entry. A missing name toggles
+    /// the Windows read-only attribute, separately from the editor lock.
+    pub fn change_file(&mut self, new: Option<PathBuf>) {
+        if !self.can_manage_file() {
+            self.tab_mut().buf.message = "文件版本尚未確認或仍有工作進行中，未變更檔案".into();
+            return;
+        }
+        let tab = self.id();
+        if new.as_ref().is_some_and(|p| self.held_elsewhere(tab, p)) {
+            self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, None, "目標已在其他頁籤開啟或正在儲存，未改名".into()));
+            return;
+        }
+        let b = &mut self.tab_mut().buf;
+        let (Some(from), Some(stamp)) = (b.path.clone(), b.stamp) else { return };
+        let (token, locked) = (b.token, b.locked);
+        b.saving = true;
+        b.changing_attribute = new.is_none();
+        b.saving_to = new.clone();
+        b.omit_save = false;
+        b.message = if new.is_some() { "正在重新命名…" } else { "正在變更 Windows 唯讀屬性…" }.into();
+        let started = background::spawn(move || {
+            let result = match &new {
+                Some(to) => operations::rename(&from, to, stamp),
+                None => operations::attribute(&from, stamp, !locked),
+            };
+            deliver(tab, Version::Any, move |a, i| a.change_finished(i, token, from, new, result));
+        });
+        if let Err(e) = started {
+            self.tab_mut().buf.saving = false;
+            self.tab_mut().buf.changing_attribute = false;
+            self.tab_mut().buf.saving_to = None;
+            self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, e.raw_os_error(), format!("無法啟動檔案操作，未變更檔案。\n\n{e}")));
+        }
+    }
+
+    fn change_finished(&mut self, i: usize, token: u64, from: PathBuf, new: Option<PathBuf>, result: io::Result<Stamp>) {
+        let t = &mut self.tabs[i];
+        let tab = t.id;
+        let b = &mut t.buf;
+        b.saving = false;
+        b.changing_attribute = false;
+        b.saving_to = None;
+        b.message.clear();
+        let stamp = match result {
+            Err(e) => {
+                let why = if new.is_some() {
+                    "無法重新命名。請在本機原資料夾指定未使用的名稱。"
+                } else {
+                    "無法確認 Windows 唯讀屬性已變更。請檢查本機檔案的屬性和權限。"
+                };
+                self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, e.raw_os_error(), format!("{why}\n\n{e}")));
+                return;
+            }
+            Ok(stamp) => stamp,
+        };
+        if b.token != token || b.path.as_ref() != Some(&from) {
+            self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, None, "磁碟操作已完成，但頁籤在操作期間已更換，請確認目前的檔案。".into()));
+            return;
+        }
+        let path = if let Some(to) = new {
+            self.recent_files.files.retain(|p| !same_path(&p.to_string_lossy(), &from.to_string_lossy()));
+            if !b.omit_save {
+                self.recent_files.add(&to);
+            }
+            b.path = Some(to.clone());
+            b.message = "已重新命名，編輯內容不變".into();
+            to
+        } else {
+            b.locked = !b.locked;
+            b.message = "已變更 Windows 唯讀屬性".into();
+            from
+        };
+        b.local_only = true;
+        b.stamp = Some(stamp);
+        b.external = None;
+        if !watch::watch(tab, token, path, stamp, true) {
+            b.message += "。目前無法監看外部變更";
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

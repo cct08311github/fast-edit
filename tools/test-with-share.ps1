@@ -1,0 +1,78 @@
+# Runs the program's tests with a share of this machine and a drive letter mapped to it,
+# so that one file reached both ways can be tried for real. Only the current account may
+# use the share. Never disconnect a drive or remove a share belonging to another run.
+$ErrorActionPreference = 'Stop'
+$letter = 'Z', 'Y', 'X', 'W', 'V' | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
+if (-not $letter) { throw 'no free drive letter' }
+$drive = "${letter}:"
+$share = "fastedit-test-$([Guid]::NewGuid().ToString('N'))"
+$remote = "\\localhost\$share"
+$shared = $false
+$mapped = $false
+$cleanupFailed = $false
+$code = 1
+New-Item -ItemType Directory -Path target -Force | Out-Null
+$folder = (New-Item -ItemType Directory -Path "target/$share").FullName
+try {
+    New-SmbShare -Name $share -Path $folder -Temporary -FullAccess ([Security.Principal.WindowsIdentity]::GetCurrent().Name) | Out-Null
+    $shared = $true
+    net use $drive $remote /persistent:no | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "net use failed: $LASTEXITCODE" }
+    $mapped = $true
+    $env:FASTEDIT_TEST_SHARE = $remote
+    $env:FASTEDIT_TEST_DRIVE = "$drive\"
+    cargo test --locked --release -p fastedit -- --test-threads=1
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        # Run the pipe's own tests at exactly the shared revision Cargo
+        # selected, including low-integrity and remote caller refusal.
+        $metadata = cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) { throw 'cannot identify the shared protocol' }
+        $protocol = @(($metadata | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'fast-protocol' })
+        if ($protocol.Count -ne 1 -or $protocol[0].source -cnotmatch '^git\+https://github\.com/cct08311github/fast-common\?rev=([0-9a-f]{40})#\1$') {
+            throw 'expected the pinned shared protocol'
+        }
+        $manifest = $protocol[0].manifest_path
+        cargo test --locked --release --manifest-path $manifest --target-dir target/protocol-tests -p fast-protocol --lib -- --test-threads=1
+        $code = $LASTEXITCODE
+    }
+}
+finally {
+    # Try each cleanup independently and keep any original setup error or test exit code.
+    if ($mapped) {
+        try {
+            $mapping = Get-SmbMapping -LocalPath $drive
+            if (@($mapping).Count -ne 1 -or $mapping.RemotePath -ne $remote) {
+                throw 'the drive no longer points to the test share'
+            }
+            Remove-SmbMapping -InputObject $mapping -Force
+        } catch {
+            $cleanupFailed = $true
+            Write-Error "Drive cleanup failed: $_" -ErrorAction Continue
+        }
+    }
+    if ($shared) {
+        try {
+            $current = Get-SmbShare -Name $share
+            if (@($current).Count -ne 1 -or $current.Path -ne $folder) {
+                throw 'the share no longer points to the test folder'
+            }
+            Remove-SmbShare -InputObject $current -Force
+            $shared = $false
+        } catch {
+            $cleanupFailed = $true
+            Write-Error "Share cleanup failed, keeping the test folder: $_" -ErrorAction Continue
+        }
+    }
+    if (-not $shared) {
+        try {
+            # Never remove unexpected files left in the folder.
+            [IO.Directory]::Delete($folder, $false)
+        } catch {
+            $cleanupFailed = $true
+            Write-Error "Folder cleanup failed: $_" -ErrorAction Continue
+        }
+    }
+}
+if ($cleanupFailed -and $code -eq 0) { exit 1 }
+exit $code

@@ -1,0 +1,1326 @@
+//! Read-only byte sources: whole-in-memory for small files, paged for big ones.
+//!
+//! Files are never memory mapped: a mapping faults the whole process when a
+//! network share drops, and it blocks other programs from truncating the file.
+mod characters;
+pub(crate) use characters::CharacterMap;
+
+use crate::encoding::Enc;
+use crate::pool::Pool;
+use crate::watchplan;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+thread_local! {
+    static FAILED_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Distinguish an unavailable page from an ordinary in-flight read. A
+/// background lookup on the same source cannot change this thread's result.
+pub fn cached_read<T>(read: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    FAILED_LOOKUPS.with(|n| {
+        let before = n.get();
+        let value = read();
+        let failed = value.is_none() && n.get() != before;
+        (value, failed)
+    })
+}
+
+pub const PAGE: usize = 256 * 1024;
+/// Files up to this size are loaded completely, so nobody can change them under us.
+pub const SMALL_FILE: u64 = 256 * 1024 * 1024;
+const CACHE_PAGES: usize = 96;
+// Limit each worker to one MiB of scratch space and one MiB per read
+// before another opportunity to yield to a visible page or cancellation.
+const PER_JOB: usize = 4;
+const BATCH: usize = PER_JOB * PAGE;
+const RETRY: Duration = Duration::from_secs(1);
+/// Longest wait per worker while the screen's queue stays busy.
+const YIELD_LIMIT: Duration = Duration::from_secs(1);
+
+/// Threads reading pages for the screen: at most this many for one drive or share, and
+/// this many in all, however many files are open.
+const READERS_EACH: usize = 4;
+const READERS: usize = 32;
+/// Of those, threads that network shares never take.
+const LOCAL_READERS: usize = 8;
+const LINGER: Duration = Duration::from_secs(2);
+
+fn readers() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new(READERS_EACH, READERS, LINGER).keeping_for_local(LOCAL_READERS))
+}
+/// How many such threads there are now.
+pub fn reader_threads() -> usize {
+    readers().threads()
+}
+
+/// Tries again for pages no thread could be started for.
+pub fn kick_readers() {
+    readers().kick();
+}
+
+/// Whether a read may wait for the disk. The UI thread always uses `Cached`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    Cached,
+    Block,
+}
+
+/// A slice of shared bytes.
+#[derive(Clone)]
+pub struct Chunk {
+    data: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+}
+impl std::ops::Deref for Chunk {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data[self.start..self.end]
+    }
+}
+
+/// Newlines before each page. 8 bytes per 256 KB, so 64 KB for a 2 GB file.
+pub struct LineIndex {
+    before: Vec<u64>,
+    // Remember the signature even after the first page has left the cache.
+    pub(crate) head: [u8; 3],
+    pub total: u64,
+    /// More than one of CRLF, LF and CR occurred in the source.
+    pub mixed: bool,
+    /// At least one CR and no LF. Only these sources index CR as a line break.
+    pub cr_only: bool,
+    /// Whether the first line ending is CRLF. None if the source has no breaks.
+    pub first_crlf: Option<bool>,
+}
+
+struct PageCache {
+    map: HashMap<u64, (Arc<Vec<u8>>, u64)>,
+    clock: u64,
+    pending: HashSet<u64>,
+    failed: HashMap<u64, Instant>,
+}
+
+struct Pager {
+    path: PathBuf,
+    /// What the file looked like when it was opened.
+    was: Option<Identity>,
+    file: RwLock<Option<Arc<File>>>,
+    cache: Mutex<PageCache>,
+    group: String,
+    /// For the readers, so that dropping the source ends what is asked for it.
+    me: Weak<Source>,
+    on_page: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(feature = "bench")]
+    first_tail: OnceLock<[Instant; 3]>,
+}
+
+impl Pager {
+    /// A late retry must not reinstall a handle after load_all has
+    /// retired it, or replace the result of a different successful retry.
+    fn reconnected(&self, failed: &Arc<File>, replacement: File) {
+        let mut slot = self.file.write().unwrap();
+        if slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, failed)) {
+            *slot = Some(Arc::new(replacement));
+        }
+    }
+}
+
+type Identity = (u64, std::time::SystemTime, Option<std::time::SystemTime>);
+fn identity(f: &File) -> Option<Identity> {
+    let m = f.metadata().ok()?;
+    Some((m.len(), m.modified().ok()?, m.created().ok()))
+}
+
+// Unique for the lifetime of this process, independent of file names,
+// timestamps and the allocator reusing addresses after a source is freed.
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub struct Source {
+    id: u64,
+    len: u64,
+    mem: OnceLock<Arc<Vec<u8>>>,
+    pager: Option<Pager>,
+    index: OnceLock<LineIndex>,
+    characters: OnceLock<CharacterMap>,
+    failures: AtomicU64,
+    /// Lowest offset found not to be UTF-8 while indexing, or `u64::MAX`.
+    not_utf8: AtomicU64,
+}
+
+/// Opens for reading while letting every other program read, write, rename and delete.
+pub fn open_shared(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // SECURITY_IDENTIFICATION: whoever answers may learn who asks, but not act as them.
+        return std::fs::OpenOptions::new().read(true).share_mode(1 | 2 | 4).security_qos_flags(1 << 16).open(path);
+    }
+    #[cfg(not(windows))]
+    File::open(path)
+}
+
+pub fn read_full_at(file: &File, mut off: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, buf, off);
+        #[cfg(not(windows))]
+        let n = std::os::unix::fs::FileExt::read_at(file, buf, off);
+        match n {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                off += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Checks one block, ignoring the lines cut by its edges.
+fn first_not_utf8(b: &[u8], first: bool, last: bool) -> Option<usize> {
+    let mut i = encoding_rs::Encoding::ascii_valid_up_to(b);
+    if i == b.len() {
+        return None;
+    }
+    let mut end = b.len();
+    if !first {
+        i = i.max(memchr::memchr2(b'\r', b'\n', b)? + 1);
+    }
+    if !last {
+        end = memchr::memrchr2(b'\r', b'\n', b)?;
+    }
+    if i >= end {
+        return None;
+    }
+    let ok = encoding_rs::Encoding::utf8_valid_up_to(&b[i..end]);
+    (i + ok < end).then_some(i + ok)
+}
+
+impl Source {
+    pub fn from_bytes(bytes: Vec<u8>, enc: Enc) -> Arc<Source> {
+        let s = Self::resident(Arc::new(bytes));
+        s.build_index(enc, 1, &AtomicBool::new(false), &|_| {});
+        s
+    }
+
+    fn resident(bytes: Arc<Vec<u8>>) -> Arc<Source> {
+        let s = Source {
+            id: next_id(),
+            len: bytes.len() as u64,
+            mem: OnceLock::new(),
+            pager: None,
+            index: OnceLock::new(),
+            characters: OnceLock::new(),
+            failures: AtomicU64::new(0),
+            not_utf8: AtomicU64::new(u64::MAX),
+        };
+        let _ = s.mem.set(bytes);
+        Arc::new(s)
+    }
+
+    /// `len` is fixed here: bytes appended later belong to a new source.
+    /// `on_page` runs on a reader thread whenever a requested page arrives or fails.
+    pub fn from_file(
+        path: &Path,
+        file: File,
+        len: u64,
+        on_page: Arc<dyn Fn() + Send + Sync>,
+    ) -> Arc<Source> {
+        Self::with_handle(path, file, len, on_page, true)
+    }
+
+    /// A private or path-checked handle must never be reopened by name.
+    pub fn from_pinned(path: &Path, file: File, len: u64, on_page: Arc<dyn Fn() + Send + Sync>) -> Arc<Source> {
+        Self::with_handle(path, file, len, on_page, false)
+    }
+
+    fn with_handle(path: &Path, file: File, len: u64, on_page: Arc<dyn Fn() + Send + Sync>, reopen: bool) -> Arc<Source> {
+        Arc::new_cyclic(|me| Source {
+            id: next_id(),
+            len,
+            mem: OnceLock::new(),
+            pager: Some(Pager {
+                path: path.to_owned(),
+                was: if reopen { identity(&file) } else { None },
+                file: RwLock::new(Some(Arc::new(file))),
+                cache: Mutex::new(PageCache {
+                    map: HashMap::new(),
+                    clock: 0,
+                    pending: HashSet::new(),
+                    failed: HashMap::new(),
+                }),
+                group: watchplan::group(&path.to_string_lossy()),
+                me: me.clone(),
+                on_page,
+                #[cfg(feature = "bench")]
+                first_tail: OnceLock::new(),
+            }),
+            index: OnceLock::new(),
+            characters: OnceLock::new(),
+            failures: AtomicU64::new(0),
+            not_utf8: AtomicU64::new(u64::MAX),
+        })
+    }
+
+    /// An in-process identity for comparing the bases of two revisions.
+    /// It neither authenticates the underlying file nor goes into a backup.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Build an independent index over exactly the same bytes. Share immutable
+    /// memory or duplicate the held handle, never open a possibly changed path.
+    pub fn reinterpret(&self, enc: Enc, cancel: &AtomicBool) -> io::Result<Arc<Source>> {
+        let copy = if let Some(mem) = self.mem.get() {
+            Self::resident(mem.clone())
+        } else {
+            let p = self.pager.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            let file = p.file.read().unwrap().clone().ok_or(io::ErrorKind::NotFound)?;
+            Self::from_pinned(&p.path, file.try_clone()?, self.len, p.on_page.clone())
+        };
+        if cancel.load(Ordering::Relaxed) || !copy.build_index(enc, 1, cancel, &|_| {}) {
+            return Err(if cancel.load(Ordering::Relaxed) {
+                io::ErrorKind::Interrupted.into()
+            } else {
+                io::Error::other("無法重新讀取完整檔案")
+            });
+        }
+        Ok(copy)
+    }
+
+    /// Hands a page to the readers.
+    fn request(&self, p: &Pager, page: u64) {
+        let (me, on_page) = (p.me.clone(), p.on_page.clone());
+        #[cfg(feature = "bench")]
+        let queued = Instant::now();
+        let asked = readers().submit(&p.group, 0, move || {
+            let Some(src) = me.upgrade() else { return };
+            #[cfg(feature = "bench")]
+            let started = Instant::now();
+            let _loaded = src.load_page(page).is_some();
+            #[cfg(feature = "bench")]
+            if _loaded && page + 1 == src.len.div_ceil(PAGE as u64) {
+                let _ = src.pager.as_ref().unwrap().first_tail.set([queued, started, Instant::now()]);
+            }
+            drop(src);
+            on_page();
+        });
+        // No thread to be had: it counts as a failed read, and is asked for again.
+        if asked.is_err() {
+            let mut c = p.cache.lock().unwrap();
+            c.pending.remove(&page);
+            c.failed.insert(page, Instant::now());
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn index(&self) -> Option<&LineIndex> {
+        self.index.get()
+    }
+    /// Exact multibyte character start at or before pos. Never requests a page.
+    pub(crate) fn character_anchor(&self, enc: Enc, pos: u64) -> Option<u64> {
+        self.characters.get()?.anchor(enc, pos)
+    }
+    pub fn in_memory(&self) -> bool {
+        self.mem.get().is_some()
+    }
+    pub fn read_failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+    /// Where indexing as UTF-8 met bytes that are not UTF-8.
+    pub fn not_utf8(&self) -> Option<u64> {
+        Some(self.not_utf8.load(Ordering::Relaxed)).filter(|&o| o != u64::MAX)
+    }
+    /// Bytes held by the page cache.
+    pub fn cached_bytes(&self) -> usize {
+        self.pager.as_ref().map_or(0, |p| p.cache.lock().unwrap().map.values().map(|v| v.0.capacity()).sum())
+    }
+    /// Charge Undo for the source buffers that can stay resident, including reserved
+    /// capacity and the line index. Transient indexing and reader jobs are not retained.
+    pub(crate) fn retained_bound(&self) -> u64 {
+        let pages = self.len.div_ceil(PAGE as u64);
+        let prefixes = self.index.get().map_or(pages, |ix| ix.before.capacity() as u64);
+        // The inline CharacterMap is already counted by size_of::<Self>().
+        let anchors = self.characters.get().map_or(0, |m| m.retained_bound() - size_of::<CharacterMap>() as u64);
+        let arc = 2 * size_of::<usize>() as u64;
+        let buffer = arc + size_of::<Vec<u8>>() as u64;
+        let bytes = if let Some(mem) = self.mem.get() {
+            mem.capacity() as u64 + buffer
+        } else {
+            self.len.min((CACHE_PAGES * PAGE) as u64) + pages.min(CACHE_PAGES as u64) * buffer
+        };
+        let names = self.pager.as_ref().map_or(0, |p| p.path.capacity() as u64 + p.group.capacity() as u64);
+        bytes
+            .saturating_add(prefixes * size_of::<u64>() as u64)
+            .saturating_add(anchors)
+            .saturating_add(size_of::<Self>() as u64 + arc + names)
+    }
+    /// First successful asynchronous tail-page request: queued, started and available.
+    #[cfg(feature = "bench")]
+    pub fn first_tail(&self) -> Option<[Instant; 3]> {
+        self.pager.as_ref()?.first_tail.get().copied()
+    }
+    /// Whether a requested page is still on its way.
+    #[cfg(feature = "bench")]
+    pub fn reading(&self) -> bool {
+        self.pager.as_ref().is_some_and(|p| !p.cache.lock().unwrap().pending.is_empty())
+    }
+    /// Empties the page cache; pages are read again when wanted.
+    pub fn drop_pages(&self) {
+        if let Some(p) = &self.pager {
+            p.cache.lock().unwrap().map = HashMap::new();
+        }
+    }
+    fn page_len(&self, page: u64) -> usize {
+        (self.len - page * PAGE as u64).min(PAGE as u64) as usize
+    }
+
+    fn load_page(&self, page: u64) -> Option<Arc<Vec<u8>>> {
+        let p = self.pager.as_ref()?;
+        let mut buf = vec![0; self.page_len(page)];
+        let res = self.read_at(page * PAGE as u64, &mut buf);
+        let mut c = p.cache.lock().unwrap();
+        c.pending.remove(&page);
+        if let Some(mem) = self.mem.get() {
+            // This request started before the full read finished. Prefer
+            // the immutable bytes and do not refill an obsolete cache.
+            drop(c);
+            let start = page as usize * PAGE;
+            let end = start + buf.len();
+            buf.copy_from_slice(&mem[start..end]);
+            return Some(Arc::new(buf));
+        }
+        if res.is_err() {
+            c.failed.insert(page, Instant::now());
+            return None;
+        }
+        c.failed.remove(&page);
+        c.clock += 1;
+        let clock = c.clock;
+        let data = Arc::new(buf);
+        c.map.insert(page, (data.clone(), clock));
+        if c.map.len() > CACHE_PAGES {
+            if let Some(old) = c.map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
+                c.map.remove(&old);
+            }
+        }
+        Some(data)
+    }
+
+    /// The bytes from `off` to the end of its page. `Cached` asks a reader thread
+    /// for a missing page and returns `None` at once.
+    pub fn chunk(&self, off: u64, access: Access) -> Option<Chunk> {
+        debug_assert!(off < self.len);
+        if let Some(m) = self.mem.get() {
+            return Some(Chunk { data: m.clone(), start: off as usize, end: m.len() });
+        }
+        let p = self.pager.as_ref()?;
+        let page = off / PAGE as u64;
+        let start = (off % PAGE as u64) as usize;
+        let mut c = p.cache.lock().unwrap();
+        c.clock += 1;
+        let clock = c.clock;
+        if let Some(e) = c.map.get_mut(&page) {
+            e.1 = clock;
+            return Some(Chunk { data: e.0.clone(), start, end: e.0.len() });
+        }
+        if access == Access::Block {
+            drop(c);
+            let data = self.load_page(page)?;
+            return Some(Chunk { start, end: data.len(), data });
+        }
+        let waiting = c.failed.get(&page).is_some_and(|t| {
+            FAILED_LOOKUPS.with(|n| n.set(n.get().wrapping_add(1)));
+            t.elapsed() < RETRY
+        });
+        if !waiting && c.pending.insert(page) {
+            drop(c);
+            self.request(p, page);
+        }
+        None
+    }
+
+    /// Blocking read that bypasses the page cache, for background scans.
+    pub fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        // A source is a fixed prefix, even if its handle can also see
+        // appended log lines or the integrity record of a private copy.
+        if off > self.len || buf.len() as u64 > self.len - off {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        // load_all publishes the resident bytes before retiring the handle.
+        // If the handle just went away, consult those bytes again.
+        let disk = self.pager.as_ref().filter(|_| !self.in_memory()).and_then(|p| {
+            p.file.read().unwrap().clone().map(|f| (p, f))
+        });
+        let Some((p, file)) = disk else {
+            let m = self.mem.get().ok_or(io::ErrorKind::NotFound)?;
+            let o = off as usize;
+            buf.copy_from_slice(&m[o..o + buf.len()]);
+            return Ok(());
+        };
+        let Err(e) = read_full_at(&file, off, buf) else { return Ok(()) };
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        // A handle to a share is dead after a disconnect. Reopen only if it is
+        // plainly the same file.
+        if p.was.is_some() && e.kind() != io::ErrorKind::UnexpectedEof {
+            if let Ok(f) = open_shared(&p.path) {
+                let same = p.was.is_some() && identity(&f) == p.was;
+                if same && read_full_at(&f, off, buf).is_ok() {
+                    p.reconnected(&file, f);
+                    return Ok(());
+                }
+            }
+        }
+        Err(e)
+    }
+
+    /// Stream this fixed prefix for a background copy or its verification.
+    /// Use one bounded buffer, outside the page cache, and give pending screen
+    /// reads priority. No page lock is held while the consumer writes or syncs.
+    pub fn scan_blocks(&self, cancel: &AtomicBool, mut consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let check = || {
+            if cancel.load(Ordering::Relaxed) { Err(io::Error::from(io::ErrorKind::Interrupted)) } else { Ok(()) }
+        };
+        check()?;
+        let mut buf = vec![0; self.len.min(BATCH as u64) as usize];
+        let mut at = 0;
+        let mut waiting = None;
+        while at < self.len {
+            self.yield_to_screen(cancel, &mut waiting);
+            check()?;
+            let n = (self.len - at).min(buf.len() as u64) as usize;
+            self.read_at(at, &mut buf[..n])?;
+            check()?;
+            consume(&buf[..n])?;
+            at += n as u64;
+        }
+        check()
+    }
+
+    /// Reads everything into memory. Call from a background thread.
+    pub fn load_all(&self, cancel: &AtomicBool) -> io::Result<()> {
+        self.load_all_checked(cancel, |_| Ok(()))
+    }
+
+    /// Verify the candidate before making it visible to readers. Do not
+    /// hold the page lock across disk I/O or caller-supplied verification.
+    pub fn load_all_checked(&self, cancel: &AtomicBool, verify: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        if let Some(mem) = self.mem.get() {
+            return verify(mem);
+        }
+        let p = self.pager.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut v = Vec::new();
+        v.try_reserve_exact(self.len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        v.resize(self.len as usize, 0);
+        for (i, part) in v.chunks_mut(BATCH).enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.read_at((i * BATCH) as u64, part)?;
+        }
+        verify(&v)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        // A user may have scrolled while this read was in flight. Check
+        // the displayed pages too, even with an unchanged file stamp.
+        // load_page uses the same lock when deciding what to publish.
+        let mut cache = p.cache.lock().unwrap();
+        if let Some(mem) = self.mem.get() {
+            drop(cache);
+            return if mem.as_slice() == v { Ok(()) } else { Err(io::ErrorKind::InvalidData.into()) };
+        }
+        for (&page, (bytes, _)) in &cache.map {
+            let start = page as usize * PAGE;
+            if v.get(start..start + bytes.len()) != Some(bytes.as_slice()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        // All publishers for this paged source hold its cache lock.
+        self.mem.set(Arc::new(v)).map_err(|_| io::ErrorKind::AlreadyExists)?;
+        let pages = std::mem::take(&mut cache.map);
+        drop(cache);
+        drop(pages);
+        // Retire the handle outside the cache lock. A close can block.
+        *p.file.write().unwrap() = None;
+        Ok(())
+    }
+
+    // Background scans must not queue their reads ahead of a page the screen is waiting for.
+    // Carry the original deadline across batches. A single stuck page must
+    // not add a second to every MiB of a backup, copy or index.
+    fn yield_to_screen(&self, cancel: &AtomicBool, waiting: &mut Option<Instant>) {
+        let Some(p) = &self.pager else { return };
+        while !self.in_memory() && !cancel.load(Ordering::Relaxed) {
+            // A statement of its own, so the lock is gone before sleeping.
+            let idle = p.cache.lock().unwrap().pending.is_empty();
+            if idle {
+                *waiting = None;
+                return;
+            }
+            if waiting.get_or_insert_with(Instant::now).elapsed() >= YIELD_LIMIT {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Counts newlines per page on `threads` threads. Returns false if cancelled or unreadable.
+    pub fn build_index(
+        &self,
+        enc: Enc,
+        threads: usize,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u64) + Sync),
+    ) -> bool {
+        let pages = self.len.div_ceil(PAGE as u64) as usize;
+        let counts: Vec<_> = (0..pages).map(|_| OnceLock::new()).collect();
+        let head = OnceLock::new();
+        let characters = characters::Scan::new(enc, self.len);
+        let next = AtomicUsize::new(0);
+        let ok = AtomicBool::new(true);
+        std::thread::scope(|s| {
+            let work = || {
+                // Already resident bytes are immutable. Scan them in place instead of copying a job per thread.
+                let mem = self.mem.get();
+                let mut waiting = None;
+                let mut buf = if mem.is_none() { vec![0; self.len.min(BATCH as u64) as usize] } else { Vec::new() };
+                loop {
+                    let first = next.fetch_add(PER_JOB, Ordering::Relaxed);
+                    if first >= pages {
+                        return;
+                    }
+                    let off = (first * PAGE) as u64;
+                    let n = (self.len - off).min(BATCH as u64) as usize;
+                    self.yield_to_screen(cancel, &mut waiting);
+                    if cancel.load(Ordering::Relaxed) {
+                        ok.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    let bytes = if let Some(source) = mem {
+                        &source[off as usize..off as usize + n]
+                    } else if self.read_at(off, &mut buf[..n]).is_ok() {
+                        &buf[..n]
+                    } else {
+                        ok.store(false, Ordering::Relaxed);
+                        return;
+                    };
+                    if off == 0 {
+                        let mut prefix = [0; 3];
+                        let n = prefix.len().min(bytes.len());
+                        prefix[..n].copy_from_slice(&bytes[..n]);
+                        let _ = head.set(prefix);
+                    }
+                    if enc == Enc::Utf8 {
+                        if let Some(i) = first_not_utf8(bytes, off == 0, off + n as u64 == self.len) {
+                            self.not_utf8.fetch_min(off + i as u64, Ordering::Relaxed);
+                        }
+                    }
+                    for (i, page) in bytes.chunks(PAGE).enumerate() {
+                        let page_off = off + (i * PAGE) as u64;
+                        let no_breaks = characters.as_ref().is_some_and(|scan| scan.record(page_off, page));
+                        let lines = if no_breaks { PageLines::default() } else { PageLines::scan(enc, page) };
+                        let _ = counts[first + i].set(lines);
+                    }
+                    progress(off + n as u64);
+                }
+            };
+            // One worker already runs below. Starting more than one per
+            // batch costs time and extra scratch buffers even for tiny files.
+            for _ in 1..threads.min(pages.div_ceil(PER_JOB)) {
+                // Without one, this thread does that share of the work too.
+                let _ = std::thread::Builder::new().spawn_scoped(s, work);
+            }
+            work();
+        });
+        if !ok.load(Ordering::Relaxed) {
+            return false;
+        }
+        // A late encoding correction may add this map to an existing UTF-8 line index.
+        if let Some(scan) = characters {
+            let _ = self.characters.set(scan.finish());
+        }
+        let _ = self.index.set(LineIndex { head: head.into_inner().unwrap_or_default(), ..LineIndex::from_pages(&counts) });
+        true
+    }
+
+    /// Newlines in `[0, off)`, or `None` if the index or the page is not there yet.
+    pub fn newlines_before(&self, off: u64, enc: Enc, access: Access) -> Option<u64> {
+        let ix = self.index.get()?;
+        if off >= self.len {
+            return Some(ix.total);
+        }
+        let page = off / PAGE as u64;
+        let inside = (off % PAGE as u64) as usize;
+        let base = ix.before[page as usize];
+        if inside == 0 {
+            return Some(base);
+        }
+        let c = self.chunk(page * PAGE as u64, access)?;
+        Some(base + enc.count_breaks(&c[..inside], ix.cr_only))
+    }
+
+    /// Offset just past newline number `n` (counted from 1).
+    pub fn after_newline(&self, n: u64, enc: Enc, access: Access) -> Option<u64> {
+        let ix = self.index.get()?;
+        if n == 0 || n > ix.total {
+            return None;
+        }
+        let page = ix.before.partition_point(|&b| b < n) - 1;
+        let start = (page * PAGE) as u64;
+        let c = self.chunk(start, access)?;
+        let c = &c[..c.len().min(PAGE)];
+        // A file that changed after it was counted may have fewer lines here; stay in bounds.
+        Some(start + enc.after_nth_break(c, n - ix.before[page], ix.cr_only).unwrap_or(c.len()) as u64)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Cr,
+    Lf,
+    CrLf,
+}
+
+/// One summary per page, including the two units that could form CRLF across a page or job.
+#[derive(Default)]
+struct PageLines {
+    lf: u32,
+    cr_if_no_lf: u32,
+    leading_lf: bool,
+    trailing_cr: bool,
+    first_inside: Option<Ending>,
+    mixed_inside: bool,
+}
+
+impl PageLines {
+    fn scan(enc: Enc, bytes: &[u8]) -> Self {
+        let unit = enc.unit();
+        // A truncated UTF-16 unit at EOF cannot make a line break.
+        let b = &bytes[..bytes.len() / unit * unit];
+        if memchr::memchr2(b'\r', b'\n', b).is_none() {
+            return Self::default();
+        }
+        let leading_lf = enc.count_newlines(&b[..unit]) != 0;
+        let trailing_cr = enc.count_breaks(&b[b.len() - unit..], true) != 0;
+        let body = &b[unit * leading_lf as usize..b.len() - unit * trailing_cr as usize];
+        let lf = if memchr::memchr(b'\n', body).is_none() { 0 } else { enc.count_newlines(body) as u32 };
+        let mut page = Self { lf: lf + leading_lf as u32, leading_lf, trailing_cr, ..Self::default() };
+
+        if lf == 0 {
+            let cr = enc.count_breaks(body, true) as u32;
+            page.cr_if_no_lf = cr + trailing_cr as u32;
+            page.first_inside = (cr > 0).then_some(Ending::Cr);
+        } else if let Some(cr) = enc.after_nth_break(body, 1, true) {
+            let lf = enc.after_nth_newline(body, 1).unwrap();
+            // Both units occur, so a single unpaired CR or LF proves a mix.
+            page.first_inside = Some(if lf == cr + unit {
+                Ending::CrLf
+            } else if lf < cr {
+                Ending::Lf
+            } else {
+                Ending::Cr
+            });
+            // Check the full page. A second leading LF or penultimate CR is
+            // already known to be unpaired, even when it is at the edge of the body.
+            page.mixed_inside = enc.has_unpaired_break(b);
+        } else {
+            page.first_inside = Some(Ending::Lf);
+        }
+        page
+    }
+}
+
+impl LineIndex {
+    fn from_pages(counts: &[OnceLock<PageLines>]) -> Self {
+        let pages = counts.iter().map(|c| c.get().unwrap());
+        let (mut first, mut mixed, mut pending_cr) = (None, false, false);
+        // Merge in file order, including one empty page to flush a final CR.
+        let eof = PageLines::default();
+        for page in pages.clone().chain(std::iter::once(&eof)) {
+            let boundary = match (pending_cr, page.leading_lf) {
+                (true, true) => Some(Ending::CrLf),
+                (false, true) => Some(Ending::Lf),
+                (true, false) => Some(Ending::Cr),
+                (false, false) => None,
+            };
+            for ending in boundary.into_iter().chain(page.first_inside) {
+                mixed |= *first.get_or_insert(ending) != ending;
+            }
+            mixed |= page.mixed_inside;
+            pending_cr = page.trailing_cr;
+        }
+
+        let cr_only = !mixed && first == Some(Ending::Cr);
+        let counts = pages.map(|p| if cr_only { p.cr_if_no_lf as u64 } else { p.lf as u64 });
+        Self { mixed, cr_only, first_crlf: first.map(|e| e == Ending::CrLf), ..Self::from_counts(counts) }
+    }
+
+    /// Builds an LF-only index when only LF counts are known.
+    pub fn from_counts(counts: impl Iterator<Item = u64>) -> LineIndex {
+        let mut total = 0;
+        let mut before: Vec<u64> = counts
+            .map(|c| {
+                total += c;
+                total - c
+            })
+            .collect();
+        before.shrink_to_fit();
+        LineIndex { before, total, head: [0; 3], mixed: false, cr_only: false, first_crlf: (total > 0).then_some(false) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversion_detects_truncation_after_the_first_complete_block() {
+        use crate::convert::{convert, Target};
+        let no = AtomicBool::new(false);
+        let bytes = 65540;
+        let t = Temp::new("short-conversion", bytes);
+        let s = crate::Snapshot::from_source(t.src.clone(), Enc::Utf8);
+        let target = Target::Encoding { enc: Enc::Utf16Be, bom: true };
+        // No header information yet: a different error from a lost second block.
+        assert!(convert(&s, target, [0; 3], &mut io::sink(), &no).is_err());
+        assert_eq!(t.src.read_failures(), 0);
+        assert!(t.build(&no));
+        let expected = convert(&s, target, [0; 3], &mut io::sink(), &no).unwrap();
+        assert_eq!(expected.bytes, (bytes * 2 + 2) as u64);
+        std::fs::OpenOptions::new().write(true).open(&t.path).unwrap().set_len((bytes - 1) as u64).unwrap();
+        let mut out = Vec::new();
+        assert!(convert(&s, target, [0; 3], &mut out, &no).is_err());
+        assert!(out.len() >= 2 * 65536 && (out.len() as u64) < expected.bytes);
+        assert!(t.src.read_failures() > 0);
+    }
+
+    #[test]
+    fn only_a_lookup_of_the_failed_page_counts_as_a_visible_error() {
+        let t = Temp::new("visible-read", PAGE + 1);
+        let baseline = FAILED_LOOKUPS.with(std::cell::Cell::get);
+        let failures = || FAILED_LOOKUPS.with(std::cell::Cell::get).wrapping_sub(baseline);
+        let s = &t.src;
+        let end = PAGE as u64;
+        let file = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+        file.set_len(end).unwrap();
+        assert!(s.chunk(end, Access::Block).is_none());
+        assert!(s.read_failures() > 0);
+        assert_eq!(failures(), 0);
+        assert!(s.chunk(0, Access::Block).is_some());
+        assert!(s.chunk(0, Access::Cached).is_some());
+        assert_eq!(failures(), 0);
+        let (_, failed) = cached_read(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| assert!(cached_read(|| s.chunk(end, Access::Cached)).1));
+            });
+            None::<()>
+        });
+        assert!(!failed);
+        assert_eq!(failures(), 0);
+        let (page, failed) = cached_read(|| s.chunk(end, Access::Cached));
+        assert!(page.is_none() && failed);
+        assert_eq!(failures(), 1);
+        file.set_len(end + 1).unwrap();
+        assert!(s.chunk(end, Access::Block).is_some());
+        assert!(s.chunk(end, Access::Cached).is_some());
+        assert_eq!(failures(), 1);
+    }
+
+    /// A paged source over a temporary file, removed again on drop.
+    struct Temp {
+        src: Arc<Source>,
+        path: PathBuf,
+        lines: u64,
+    }
+    impl Temp {
+        fn new(name: &str, len: usize) -> Temp {
+            let path = std::env::temp_dir().join(format!("fastedit-source-{}-{name}.tmp", std::process::id()));
+            let bytes: Vec<u8> = (0..len).map(|i| if i % 37 == 36 { b'\n' } else { b'a' }).collect();
+            std::fs::write(&path, &bytes).unwrap();
+            let src = Source::from_file(&path, open_shared(&path).unwrap(), len as u64, Arc::new(|| {}));
+            Temp { src, path, lines: (len / 37) as u64 }
+        }
+        fn pending(&self) -> std::sync::MutexGuard<'_, PageCache> {
+            self.src.pager.as_ref().unwrap().cache.lock().unwrap()
+        }
+        fn build(&self, cancel: &AtomicBool) -> bool {
+            self.src.build_index(Enc::Utf8, 2, cancel, &|_| {})
+        }
+        fn total(&self) -> u64 {
+            self.src.index().unwrap().total
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn only_the_first_completed_tail_read_is_timed() {
+        let t = Temp::new("tail-timing", PAGE + 3);
+        let (sent, recv) = std::sync::mpsc::channel();
+        let s = Source::from_file(&t.path, open_shared(&t.path).unwrap(), t.src.len(), Arc::new(move || sent.send(()).unwrap()));
+        let read = |at| {
+            assert!(s.chunk(at, Access::Cached).is_none());
+            recv.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(s.chunk(at, Access::Cached).is_some());
+            s.first_tail()
+        };
+        assert_eq!(read(0), None);
+        let times = read(s.len() - 1).unwrap();
+        assert!(times[0] <= times[1] && times[1] <= times[2]);
+        s.drop_pages();
+        assert_eq!(read(s.len() - 1), Some(times));
+    }
+
+    #[test]
+    fn background_scan_preserves_every_byte_and_stops_on_error_or_cancel() {
+        let t = Temp::new("sequential", (4 << 20) + 17);
+        let bytes = std::fs::read(&t.path).unwrap();
+        let resident = Source::from_bytes(bytes.clone(), Enc::Utf8);
+        for src in [&t.src, &resident] {
+            let stop = AtomicBool::new(false);
+            let mut copied = Vec::new();
+            src.scan_blocks(&stop, |part| {
+                assert!(!part.is_empty() && part.len() <= 1 << 20);
+                copied.extend_from_slice(part);
+                Ok(())
+            }).unwrap();
+            assert_eq!(copied, bytes);
+            let mut calls = 0;
+            let error = src.scan_blocks(&stop, |_| {
+                calls += 1;
+                if calls == 2 { return Err(io::ErrorKind::WriteZero.into()) }
+                Ok(())
+            }).unwrap_err();
+            assert_eq!(calls, 2);
+            assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+            let cancelled = src.scan_blocks(&stop, |_| {
+                assert!(!stop.swap(true, Ordering::Relaxed));
+                Ok(())
+            });
+            assert_eq!(cancelled.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(src.scan_blocks(&stop, |_| panic!()).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        }
+        assert_eq!(t.src.cached_bytes(), 0);
+        let go = AtomicBool::new(false);
+        Source::from_bytes(Vec::new(), Enc::Utf8).scan_blocks(&go, |_| panic!()).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&t.path).unwrap().set_len(4 << 20).unwrap();
+        let mut read = 0;
+        let short = t.src.scan_blocks(&go, |part| {
+            read += part.len();
+            Ok(())
+        });
+        assert_eq!(short.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read, 4 << 20);
+    }
+
+    #[test]
+    fn disk_index_yields_between_small_reads_without_losing_old_job_boundaries() {
+        let t = Temp::new("index-batches", (4 << 20) + 13);
+        let end = AtomicU64::new(0);
+        assert!(t.src.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|n| {
+            let start = end.swap(n, Ordering::Relaxed);
+            assert!(n > start && n - start <= 1 << 20);
+        }));
+        assert_eq!(end.load(Ordering::Relaxed), t.src.len());
+        assert_eq!(t.total(), t.lines);
+        assert_eq!(t.src.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn one_batch_indexing_runs_on_the_calling_worker() {
+        let t = Temp::new("single-job", PER_JOB * PAGE - 17);
+        let caller = std::thread::current().id();
+        let end = std::sync::atomic::AtomicU64::new(0);
+        assert!(t.src.build_index(Enc::Utf8, 8, &AtomicBool::new(false), &|n| {
+            assert_eq!(caller, std::thread::current().id());
+            end.store(n, Ordering::Relaxed);
+        }));
+        assert_eq!(end.load(Ordering::Relaxed), t.src.len());
+        assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn a_late_retry_and_page_cannot_revive_a_fully_buffered_file() {
+        let t = Temp::new("late-page", PAGE + 19);
+        let pager = t.src.pager.as_ref().unwrap();
+        let first = pager.file.read().unwrap().clone().unwrap();
+        pager.reconnected(&first, open_shared(&t.path).unwrap());
+        let second = pager.file.read().unwrap().clone().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        pager.reconnected(&first, open_shared(&t.path).unwrap());
+        assert!(Arc::ptr_eq(&second, pager.file.read().unwrap().as_ref().unwrap()));
+        t.pending().pending.insert(1);
+        t.src.load_all(&AtomicBool::new(false)).unwrap();
+        std::fs::write(&t.path, b"changed").unwrap();
+        pager.reconnected(&second, open_shared(&t.path).unwrap());
+        assert!(pager.file.read().unwrap().is_none());
+        let last = t.src.load_page(1).unwrap();
+        assert_eq!(&last[..], &t.src.mem.get().unwrap()[PAGE..]);
+        assert_eq!(last.len(), 19);
+        assert!(t.pending().pending.is_empty());
+        assert_eq!(t.src.cached_bytes(), 0);
+        assert_eq!(t.src.read_failures(), 0);
+    }
+
+    #[test]
+    fn failed_cancelled_and_impossible_full_loads_leave_the_pager_intact() {
+        let t = Temp::new("verify-before-publish", 77);
+        let cancel = AtomicBool::new(false);
+        let checked = |bytes: &[u8]| {
+            assert_eq!(bytes.len(), 77);
+            // Readers are not locked out while a caller verifies the bytes.
+            assert!(t.src.chunk(0, Access::Block).is_some());
+            Err(io::ErrorKind::InvalidData.into())
+        };
+        assert_eq!(t.src.load_all_checked(&cancel, checked).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!t.src.in_memory());
+        let result = t.src.load_all_checked(&cancel, |_| {
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!t.src.in_memory());
+        assert_eq!(t.src.chunk(0, Access::Cached).unwrap().len(), 77);
+        let too_big = Source::from_file(&t.path, open_shared(&t.path).unwrap(), u64::MAX, Arc::new(|| {}));
+        assert_eq!(too_big.load_all(&cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(too_big.load_all(&cancel).unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+        t.src.load_all(&cancel).unwrap();
+        assert!(t.src.in_memory());
+    }
+
+    #[test]
+    fn a_full_load_cannot_replace_already_cached_bytes() {
+        let t = Temp::new("changed-page", PAGE + 47);
+        let at = PAGE as u64 + 46;
+        let old = t.src.chunk(at, Access::Block).unwrap()[0];
+        let mut changed = std::fs::read(&t.path).unwrap();
+        changed[at as usize] ^= 1;
+        std::fs::write(&t.path, &changed).unwrap();
+        let no = AtomicBool::new(false);
+        assert_eq!(t.src.load_all(&no).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!t.src.in_memory());
+        assert_eq!(t.src.chunk(at, Access::Cached).unwrap()[0], old);
+        changed[at as usize] = old;
+        std::fs::write(&t.path, &changed).unwrap();
+        t.src.load_all(&no).unwrap();
+        assert!(t.src.in_memory());
+        assert_eq!(t.src.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn reads_cannot_cross_the_fixed_end_or_wrap_around() {
+        let t = Temp::new("fixed-end", 8);
+        let disk = Source::from_file(&t.path, open_shared(&t.path).unwrap(), 3, Arc::new(|| {}));
+        let mem = Source::from_bytes(b"aaa".to_vec(), Enc::Utf8);
+        for s in [disk, mem] {
+            let mut bytes = [0; 2];
+            s.read_at(1, &mut bytes).unwrap();
+            assert_eq!(&bytes, b"aa");
+            s.read_at(3, &mut []).unwrap();
+            for off in [2, 3, u64::MAX] {
+                assert_eq!(s.read_at(off, &mut bytes).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
+    }
+
+    #[test]
+    fn indexing_waits_for_a_pending_page() {
+        let t = Temp::new("waits", 2 * PAGE);
+        t.pending().pending.insert(0);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                t.pending().pending.remove(&0);
+            });
+            assert!(t.build(&AtomicBool::new(false)));
+            assert!(start.elapsed() >= Duration::from_millis(100));
+        });
+        assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn a_continuously_pending_page_has_one_wait_budget() {
+        let t = Temp::new("shared-wait", 2 * PAGE);
+        let go = AtomicBool::new(false);
+        let expired = Instant::now() - YIELD_LIMIT;
+        let mut waiting = Some(expired);
+        t.pending().pending.insert(0);
+        t.src.yield_to_screen(&go, &mut waiting);
+        assert_eq!(waiting, Some(expired));
+        t.pending().pending.remove(&0);
+        t.src.yield_to_screen(&go, &mut waiting);
+        assert_eq!(waiting, None);
+    }
+
+    #[test]
+    fn a_stuck_page_does_not_stop_indexing() {
+        let t = Temp::new("stuck", 2 * PAGE);
+        t.pending().pending.insert(0);
+        let start = Instant::now();
+        assert!(t.build(&AtomicBool::new(false)));
+        assert!(start.elapsed() >= YIELD_LIMIT);
+        assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn cancel_ends_the_wait() {
+        let t = Temp::new("cancel", 2 * PAGE);
+        t.pending().pending.insert(0);
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert!(!t.build(&cancel));
+        });
+        assert!(start.elapsed() < YIELD_LIMIT);
+        assert!(t.src.index().is_none());
+    }
+
+    #[test]
+    fn indexing_while_the_screen_asks_for_pages() {
+        // More pages than the cache holds, so requests keep coming.
+        let pages = CACHE_PAGES + 16;
+        let t = Temp::new("screen", pages * PAGE + 123);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut page = 0;
+                while !done.load(Ordering::Relaxed) {
+                    t.src.chunk((page * PAGE) as u64, Access::Cached);
+                    page = (page + 7) % pages;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let ok = t.build(&AtomicBool::new(false));
+            done.store(true, Ordering::Relaxed);
+            assert!(ok);
+        });
+        assert_eq!(t.total(), t.lines);
+        assert_eq!(t.src.read_failures(), 0);
+    }
+
+    #[test]
+    fn ending_kinds_and_indexed_offsets_in_each_encoding() {
+        for enc in Enc::ALL {
+            for (text, mixed, cr_only, first_crlf, offsets) in [
+                ("", false, false, None, &[][..]),
+                ("abc", false, false, None, &[][..]),
+                ("\r", false, true, Some(false), &[1][..]),
+                ("a\rb\r", false, true, Some(false), &[2, 4][..]),
+                ("\n\n", false, false, Some(false), &[1, 2][..]),
+                ("\r\nx\r\n", false, false, Some(true), &[2, 5][..]),
+                ("\r\nx\n", true, false, Some(true), &[2, 4][..]),
+                ("\r\nx\r", true, false, Some(true), &[2][..]),
+                ("\ra\n", true, false, Some(false), &[3][..]),
+                ("\n\r\n", true, false, Some(false), &[1, 3][..]),
+                ("\r\r\n", true, false, Some(false), &[3][..]),
+                ("\n\n\r\n", true, false, Some(false), &[1, 2, 4][..]),
+                ("\r\n\r\r", true, false, Some(true), &[2][..]),
+                ("a\r\nb\rc\nd", true, false, Some(true), &[3, 7][..]),
+            ] {
+                let src = Source::from_bytes(enc.encode(text).unwrap(), enc);
+                let ix = src.index().unwrap();
+                assert_eq!((ix.mixed, ix.cr_only, ix.first_crlf), (mixed, cr_only, first_crlf), "{enc:?} {text:?}");
+                assert_eq!(ix.total, offsets.len() as u64);
+                assert_eq!(src.after_newline(0, enc, Access::Block), None);
+                assert_eq!(src.after_newline(ix.total + 1, enc, Access::Block), None);
+                for (n, &pos) in offsets.iter().enumerate() {
+                    let end = (pos * enc.unit()) as u64;
+                    assert_eq!(src.after_newline(n as u64 + 1, enc, Access::Block), Some(end));
+                    assert_eq!(src.newlines_before(end - 1, enc, Access::Block), Some(n as u64));
+                    assert_eq!(src.newlines_before(end, enc, Access::Block), Some(n as u64 + 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn break_helpers_keep_lf_semantics_and_only_match_aligned_complete_units() {
+        for enc in Enc::ALL {
+            let u = enc.unit();
+            let mut data = enc.encode("a\rb\nc\r").unwrap();
+            if u == 2 {
+                data.extend(enc.encode("\u{0d0a}\u{0a0d}").unwrap());
+                data.push(b'\n');
+            }
+            assert_eq!(enc.count_newlines(&data), 1);
+            assert_eq!(enc.after_nth_newline(&data, 1), Some(4 * u));
+            assert_eq!(enc.after_last_newline(&data), Some(4 * u));
+            assert_eq!(enc.count_breaks(&data, true), 2);
+            assert_eq!(enc.after_nth_break(&data, 0, true), None);
+            assert_eq!(enc.after_nth_break(&data, 1, true), Some(2 * u));
+            assert_eq!(enc.after_nth_break(&data, 2, true), Some(6 * u));
+            assert_eq!(enc.after_nth_break(&data, 3, true), None);
+            assert_eq!(enc.after_last_break(&data, true), Some(6 * u));
+            let src = Source::from_bytes(data, enc);
+            assert_eq!(src.index().unwrap().total, 1);
+            assert!(src.index().unwrap().mixed);
+        }
+    }
+
+    #[test]
+    fn crlf_across_sample_page_and_parallel_job_edges() {
+        for enc in Enc::ALL {
+            let u = enc.unit();
+            let cuts = [64 * 1024, PAGE, BATCH, 4 << 20];
+            let mut bytes = vec![0; (4 << 20) + u];
+            for split in cuts {
+                bytes[split - u..split + u].copy_from_slice(&enc.encode("\r\n").unwrap());
+            }
+            let t = Temp::new("line-kinds", 0);
+            std::fs::write(&t.path, &bytes).unwrap();
+            let src = Source::from_file(&t.path, open_shared(&t.path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+            assert!(src.build_index(enc, 3, &AtomicBool::new(false), &|_| {}));
+            assert_eq!(src.cached_bytes(), 0);
+            let ix = src.index().unwrap();
+            assert_eq!((ix.total, ix.mixed, ix.cr_only, ix.first_crlf), (4, false, false, Some(true)));
+            for (i, split) in cuts.into_iter().enumerate() {
+                assert_eq!(src.newlines_before(split as u64, enc, Access::Block), Some(i as u64));
+                assert_eq!(src.after_newline(i as u64 + 1, enc, Access::Block), Some((split + u) as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn cr_only_pages_use_cr_offsets_unless_another_page_contains_lf() {
+        for enc in Enc::ALL {
+            let u = enc.unit();
+            let mut bytes = vec![0; 2 * PAGE];
+            for end in [PAGE, PAGE + u, 2 * PAGE] {
+                bytes[end - u..end].copy_from_slice(&enc.encode("\r").unwrap());
+            }
+            let src = Source::from_bytes(bytes.clone(), enc);
+            let ix = src.index().unwrap();
+            assert_eq!((ix.total, ix.cr_only, ix.mixed, ix.first_crlf), (3, true, false, Some(false)));
+            assert_eq!(src.newlines_before(PAGE as u64, enc, Access::Cached), Some(1));
+            assert_eq!(src.after_newline(2, enc, Access::Cached), Some((PAGE + u) as u64));
+
+            bytes.extend(enc.encode("\n").unwrap());
+            let src = Source::from_bytes(bytes, enc);
+            let ix = src.index().unwrap();
+            assert_eq!((ix.total, ix.cr_only, ix.mixed, ix.first_crlf), (1, false, true, Some(false)));
+            assert_eq!(src.newlines_before((2 * PAGE) as u64, enc, Access::Cached), Some(0));
+            assert_eq!(src.after_newline(1, enc, Access::Cached), Some(src.len()));
+        }
+    }
+
+    #[test]
+    fn utf8_checks_do_not_skip_cr_only_jobs() {
+        for job in [BATCH, 4 << 20] {
+            let mut bytes = vec![b'x'; job];
+            bytes.extend_from_slice(b"x\rx\xff\r");
+            let src = Source::from_bytes(bytes, Enc::Utf8);
+            assert_eq!(src.not_utf8(), Some((job + 3) as u64));
+            assert!(src.index().unwrap().cr_only);
+        }
+    }
+
+    #[test]
+    fn reinterpretation_preserves_memory_and_pinned_handles_and_never_reuses_an_index() {
+        let data = Enc::Utf16Be.encode("\u{feff}字\r\nx\r\n").unwrap();
+        let mem = Source::from_bytes(data.clone(), Enc::Utf8);
+        let t = Temp::new("interpret", data.len());
+        std::fs::write(&t.path, &data).unwrap();
+        let disk = Source::from_pinned(&t.path, open_shared(&t.path).unwrap(), data.len() as u64, Arc::new(|| {}));
+        let no = AtomicBool::new(false);
+        assert!(disk.build_index(Enc::Utf8, 1, &no, &|_| {}));
+        for input in [mem, disk] {
+            let indexed = input.reinterpret(Enc::Utf16Be, &no).unwrap();
+            assert_ne!(indexed.id(), input.id());
+            assert_eq!(indexed.index().unwrap().first_crlf, Some(true));
+            assert_eq!(input.index().unwrap().first_crlf, Some(false));
+            assert_eq!(input.in_memory(), indexed.in_memory());
+            if let Some(bytes) = input.mem.get() {
+                assert!(Arc::ptr_eq(bytes, indexed.mem.get().unwrap()));
+            } else {
+                assert!(indexed.pager.as_ref().unwrap().was.is_none());
+            }
+            let mut buf = vec![0; data.len()];
+            indexed.read_at(0, &mut buf).unwrap();
+            assert_eq!(buf, data);
+            assert!(input.reinterpret(Enc::Utf16Le, &AtomicBool::new(true)).is_err());
+        }
+    }
+
+    #[test]
+    fn undo_charges_reserved_capacity_and_caps_paged_buffers() {
+        let mut bytes = Vec::with_capacity(2 * PAGE);
+        bytes.push(b'x');
+        let capacity = bytes.capacity() as u64;
+        let mem = Source::from_bytes(bytes, Enc::Utf8);
+        assert!(mem.retained_bound() >= capacity + size_of::<u64>() as u64);
+
+        let t = Temp::new("undo-size", 32);
+        assert!(t.src.retained_bound() < PAGE as u64);
+        // Only the declared length matters here. No need to read or create a large file.
+        let len = 1u64 << 34;
+        let paged = Source::from_file(&t.path, open_shared(&t.path).unwrap(), len, Arc::new(|| {}));
+        let max_buffers = (CACHE_PAGES * PAGE) as u64;
+        let prefixes = len.div_ceil(PAGE as u64) * size_of::<u64>() as u64;
+        assert!(paged.retained_bound() >= max_buffers + prefixes);
+        assert!(paged.retained_bound() < max_buffers + prefixes + PAGE as u64);
+        assert_eq!(paged.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn paged_character_anchors_span_jobs_without_loading_cache_or_changing_the_line_index() {
+        let job = 4 << 20;
+        let no = AtomicBool::new(false);
+        for (enc, code) in [
+            (Enc::Big5, &[0xa4, 0xa4][..]),
+            (Enc::ShiftJis, &[0x81, 0x81]),
+            (Enc::EucKr, &[0x81, 0x81]),
+            (Enc::Gb18030, &[0x81, b'0', 0x81, b'0']),
+        ] {
+            let mut bytes = vec![b'x'];
+            bytes.extend(code.repeat((job + PAGE) / code.len()));
+            let t = Temp::new("mbcs-index", 0);
+            std::fs::write(&t.path, &bytes).unwrap();
+            let src = Source::from_pinned(&t.path, open_shared(&t.path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+            assert!(src.build_index(Enc::Utf8, 2, &no, &|_| {}));
+            let original = src.index().unwrap();
+            assert_eq!(src.character_anchor(enc, job as u64), None);
+            assert!(!src.build_index(enc, 2, &AtomicBool::new(true), &|_| {}));
+            assert_eq!(src.character_anchor(enc, job as u64), None);
+            assert!(src.build_index(enc, 3, &no, &|_| {}));
+            assert!(std::ptr::eq(original, src.index().unwrap()));
+            for cut in [PAGE, BATCH, job, job + PAGE] {
+                let anchor = src.character_anchor(enc, cut as u64).unwrap();
+                assert_eq!(anchor as usize, cut + 1 - code.len());
+                assert_eq!(enc.step_to(&bytes, anchor as usize, cut), cut + 1);
+            }
+            assert_eq!(src.cached_bytes(), 0);
+            assert_eq!(src.read_failures(), 0);
+        }
+    }
+}

@@ -1,0 +1,266 @@
+//! Layout is redone only when it has to be, and what a point hits.
+use super::*;
+use crate::app::App;
+use fastedit_core::EditKind;
+use windows::Win32::Foundation::HWND;
+
+fn app(n: usize) -> App {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    for _ in 1..n {
+        a.add_tab();
+    }
+    a.size = (800, 600);
+    a.lay_strip();
+    a
+}
+
+#[test]
+fn typing_does_not_lay_out_again_but_names_tabs_and_width_do() {
+    let mut a = app(3);
+    let was = a.strip.version;
+    a.here().push(crate::edit::Cmd::Insert("x".into(), EditKind::Typing));
+    a.activate_at(2);
+    a.lay_strip();
+    assert_eq!(a.strip.version, was);
+    a.tabs[1].buf.path = Some("a.txt".into());
+    a.lay_strip();
+    assert_eq!(a.strip.version, was + 1);
+    a.add_tab();
+    a.lay_strip();
+    a.size = (640, 600);
+    a.lay_strip();
+    assert_eq!(a.strip.version, was + 3);
+}
+
+#[test]
+fn many_tabs_take_five_rows_and_the_one_shown_is_in_sight() {
+    let mut a = app(200);
+    assert_eq!(a.strip.height(), 5.0 * ROW);
+    for i in [199, 0, 100] {
+        a.activate_at(i);
+        a.lay_strip();
+        let (x, y, w) = a.strip.rect_of(a.id()).expect("in sight");
+        assert!(w > 0.0 && x + w <= 800.0 && y < 5.0 * ROW);
+    }
+    // The wheel moves the rows and leaves the tab where it is.
+    let id = a.id();
+    a.strip.scroll(-1000);
+    a.lay_strip();
+    assert!(a.strip.rect_of(id).is_none() && a.strip.rect_of(a.tabs[0].id).is_some());
+}
+
+#[test]
+fn a_point_hits_the_tab_its_cross_or_the_space_beside() {
+    let a = app(2);
+    let first = a.tabs[0].id;
+    let (x, y, w) = a.strip.rect_of(first).unwrap();
+    assert_eq!(a.strip.hit(x + 10.0, y + 14.0), Some(Hit::Tab(first)));
+    assert_eq!(a.strip.hit(x + w - 14.0, y + 14.0), Some(Hit::Close(first)));
+    assert_eq!(a.strip.hit(790.0, 14.0), Some(Hit::Blank));
+    assert_eq!(a.strip.hit(10.0, ROW + 1.0), None);
+    assert_eq!(a.strip.hit(-5.0, -5.0), None);
+}
+
+#[test]
+fn a_short_window_shows_fewer_rows_and_keeps_room_for_text() {
+    let mut a = app(200);
+    a.size = (800, 200);
+    a.activate_at(150);
+    a.lay_strip();
+    assert_eq!(a.strip.height(), 2.0 * ROW);
+    let (x, y, _) = a.strip.rect_of(a.id()).expect("in sight");
+    assert_eq!(a.strip.hit(x + 10.0, y + 14.0), Some(Hit::Tab(a.id())));
+    assert_eq!(a.strip.hit(10.0, 2.0 * ROW + 1.0), None);
+    assert_eq!(a.head(), 2.0 * ROW);
+    a.find_open = Some(false);
+    a.lay_strip();
+    assert_eq!(a.strip.height(), ROW);
+    assert!(a.strip.rect_of(a.id()).is_some());
+    a.size = (800, 60);
+    a.lay_strip();
+    assert_eq!(a.strip.height(), ROW);
+}
+
+#[test]
+fn a_name_that_cannot_be_laid_out_keeps_its_place_in_the_row() {
+    let mut a = app(3);
+    UNLAID.set(Some("b.txt".into()));
+    for (i, name) in ["a.txt", "b.txt", "c.txt"].into_iter().enumerate() {
+        a.tabs[i].buf.path = Some(name.into());
+    }
+    a.lay_strip();
+    let ids: Vec<u64> = a.strip.items.iter().map(|i| i.id).collect();
+    assert_eq!(ids, a.tabs.iter().map(|t| t.id).collect::<Vec<_>>());
+    assert!(a.strip.items[1].text.is_none() && a.strip.items[2].text.is_some());
+    let (x, y, _) = a.strip.rect_of(ids[2]).expect("in sight");
+    assert_eq!(a.strip.hit(x + 10.0, y + 14.0), Some(Hit::Tab(ids[2])));
+    UNLAID.set(None);
+}
+
+/// Where the button goes down on a tab, and where its middle is, in pixels.
+fn middle(a: &App, i: usize) -> (i32, i32) {
+    let (x, y, w) = a.strip.rect_of(a.tabs[i].id).expect("in sight");
+    ((x + w / 2.0) as i32, (y + ROW / 2.0) as i32)
+}
+fn drag(a: &mut App, i: usize, to: (i32, i32)) -> Option<(u64, usize)> {
+    let tab = a.tabs[i].id;
+    let from = middle(a, i);
+    a.activate(tab);
+    a.strip.drag.press(tab, from);
+    a.strip.drag.motion(to, (4, 4));
+    a.lay_strip();
+    a.strip.take_drop()
+}
+fn put(a: &mut App, tab: u64, gap: usize) {
+    a.drop_tab(tab, gap);
+    a.lay_strip();
+}
+fn ids(a: &App) -> Vec<u64> {
+    a.tabs.iter().map(|t| t.id).collect()
+}
+
+#[test]
+fn a_tab_is_dragged_between_others_and_stays_on_screen() {
+    let mut a = app(4);
+    let t = ids(&a);
+    let (x, y, w) = a.strip.rect_of(t[2]).unwrap();
+    let (tab, gap) = drag(&mut a, 0, ((x + w) as i32 - 2, y as i32 + 14)).expect("a place to drop");
+    assert_eq!((tab, gap), (t[0], 3));
+    put(&mut a, tab, gap);
+    assert_eq!((ids(&a), a.id()), (vec![t[1], t[2], t[0], t[3]], t[0]));
+    // Let go where it was: nothing moves.
+    let here = middle(&a, 1);
+    let (tab, gap) = drag(&mut a, 1, (here.0 + 8, here.1)).unwrap();
+    put(&mut a, tab, gap);
+    assert_eq!(ids(&a), [t[1], t[2], t[0], t[3]]);
+}
+
+#[test]
+fn letting_go_outside_the_tabs_moves_nothing() {
+    let mut a = app(3);
+    let t = ids(&a);
+    for to in [(-10, 14), (900, 14), (100, -5), (100, 300)] {
+        assert_eq!(drag(&mut a, 0, to), None, "{to:?}");
+        assert!(a.strip.drag.dragging().is_none() && !a.strip.has_drop());
+    }
+    assert_eq!(ids(&a), t);
+}
+
+#[test]
+fn a_pinned_tab_and_the_others_do_not_pass_each_other() {
+    let mut a = app(4);
+    let t = ids(&a);
+    a.toggle_pin(t[0]);
+    a.toggle_pin(t[1]);
+    a.lay_strip();
+    let far = middle(&a, 3);
+    let (tab, gap) = drag(&mut a, 0, (far.0 + 20, far.1)).unwrap();
+    assert_eq!(gap, 2);
+    put(&mut a, tab, gap);
+    assert_eq!(ids(&a), [t[1], t[0], t[2], t[3]]);
+    a.lay_strip();
+    let (tab, gap) = drag(&mut a, 3, (1, 14)).unwrap();
+    assert_eq!(gap, 2);
+    put(&mut a, tab, gap);
+    assert_eq!(ids(&a), [t[1], t[0], t[3], t[2]]);
+    // A gap from outside the zone is held to it all the same.
+    put(&mut a, t[2], 0);
+    assert_eq!(ids(&a), [t[1], t[0], t[2], t[3]]);
+}
+
+#[test]
+fn a_drag_whose_tab_is_closed_behind_its_back_ends() {
+    let mut a = app(3);
+    let gone = a.tabs[1].id;
+    let from = middle(&a, 1);
+    a.strip.drag.press(gone, from);
+    a.strip.drag.motion((from.0 + 60, from.1), (4, 4));
+    a.lay_strip();
+    assert!(a.strip.has_drop());
+    a.remove_tabs(&[gone], a.id());
+    a.lay_strip();
+    assert!(a.strip.drag.dragging().is_none() && !a.strip.has_drop());
+    assert_eq!(a.strip.take_drop(), None);
+}
+
+#[test]
+fn an_edge_of_the_rows_scrolls_only_when_there_is_more() {
+    let mut a = app(200);
+    let bottom = 5.0 * ROW;
+    let id = a.tabs[0].id;
+    a.activate(id);
+    a.lay_strip();
+    a.strip.drag.press(id, middle(&a, 0));
+    a.strip.drag.motion((300, 2), (4, 4));
+    a.lay_strip();
+    assert_eq!(a.strip.edge, 0);
+    a.strip.drag.motion((300, bottom as i32 - 2), (4, 4));
+    a.lay_strip();
+    assert_eq!(a.strip.edge, 1);
+    a.strip.scroll(1);
+    a.lay_strip();
+    a.strip.drag.motion((300, 2), (4, 4));
+    a.lay_strip();
+    assert_eq!(a.strip.edge, -1);
+    assert!(a.strip.cancel_drag() && a.strip.edge == 0);
+}
+
+#[test]
+fn a_single_row_scrolls_to_the_tab_shown_and_ends_with_the_list() {
+    let mut a = app(40);
+    a.toggle_rows();
+    a.lay_strip();
+    assert_eq!(a.strip.height(), ROW);
+    let view = 800.0 - LIST;
+    for i in [39, 0, 20] {
+        a.activate_at(i);
+        a.lay_strip();
+        let (x, _, w) = a.strip.rect_of(a.id()).expect("in sight");
+        assert!(x >= 0.0 && x + w <= view + 0.5, "{i}: {x} {w}");
+        assert_eq!(a.strip.hit(x + 10.0, 14.0), Some(Hit::Tab(a.id())));
+    }
+    assert_eq!(a.strip.hit(view + 2.0, 14.0), Some(Hit::List));
+    // The wheel moves the row and leaves the tab where it is.
+    a.strip.scroll(-1000);
+    a.lay_strip();
+    assert!(a.strip.rect_of(a.id()).is_none() && a.strip.rect_of(a.tabs[0].id).is_some());
+    // A dragged tab held at the right end scrolls on.
+    let first = a.tabs[0].id;
+    a.strip.drag.press(first, middle(&a, 0));
+    a.strip.drag.motion((view as i32 - 2, 14), (4, 4));
+    a.lay_strip();
+    assert!(a.strip.edge == 1 && a.strip.has_drop());
+    a.strip.cancel_drag();
+    a.toggle_rows();
+    a.lay_strip();
+    assert!(a.strip.height() > ROW);
+}
+
+#[test]
+fn the_list_names_every_tab_and_ticks_the_one_shown() {
+    let mut a = app(3);
+    a.tabs[1].buf.path = Some("R&D.txt".into());
+    a.toggle_pin(a.tabs[0].id);
+    let list = a.tab_list();
+    assert_eq!(list.len(), 3);
+    assert!(list[0].1.ends_with("（釘選）") && list[1].1 == "R&&D.txt");
+    assert_eq!(list.iter().map(|t| t.2).collect::<Vec<_>>(), [true, false, false]);
+}
+
+#[test]
+fn a_tab_scrolled_away_can_be_brought_back_into_sight() {
+    for single in [false, true] {
+        let mut a = app(200);
+        if single {
+            a.toggle_rows();
+        }
+        a.activate_at(0);
+        a.lay_strip();
+        a.strip.scroll(1000);
+        a.lay_strip();
+        assert!(a.strip.rect_of(a.id()).is_none());
+        a.strip.reveal_again();
+        a.lay_strip();
+        assert!(a.strip.rect_of(a.id()).is_some());
+    }
+}

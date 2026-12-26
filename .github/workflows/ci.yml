@@ -1,0 +1,91 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: cargo test --locked --release -p fastedit-core
+        env: { FASTEDIT_EDITS: 300000, FASTEDIT_ROUNDS: 20000 }
+      - run: cargo test --locked --release -p fast-ui
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: cargo +stable install --locked cargo-deny@0.22.3
+      - run: cargo deny --locked check
+      # THIRD-PARTY-LICENSES.txt must be what the dependencies and the toolchain give now.
+      - run: cargo fetch --locked
+      - run: python3 -m unittest discover -s tools
+      - run: python3 tools/licences.py --check
+
+  # Builds what people download. No third-party program runs in this job.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: tools/test-with-share.ps1
+      - name: Verify EFS access for both test users
+        shell: pwsh
+        run: tools/test-efs-users.ps1
+        env:
+          FASTEDIT_EFS_RUNNER: ${{ runner.environment }}
+          FASTEDIT_EFS_ISOLATED: '1'
+      - run: cargo build --locked --release -p fastedit --features bench
+      - run: Copy-Item target/release/fastedit.exe target/fastedit-bench.exe
+      - run: cargo build --locked --release -p fastedit
+      - run: python tools/check_exe.py target/release/fastedit.exe
+      - run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/fastedit.exe, target/fastedit-bench.exe, docs/*.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
+          Get-FileHash dist/*.exe | Format-List Path, Hash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fastedit
+          if-no-files-found: error
+          path: dist/
+      # The widgets, and pictures of them to look at. Kept apart from what people download.
+      - run: cargo test --locked --release -p fast-ui
+      - run: |
+          foreach ($theme in 'light', 'dark') {
+            foreach ($scale in '1', '1.5') {
+              cargo run --locked --release -p fast-ui --example gallery -- --theme $theme --scale $scale --png "ui-gallery/$theme-$scale.png"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-gallery
+          if-no-files-found: error
+          path: ui-gallery/
+
+  measure:
+    needs: build
+    # Compare the same build on three independent runners for issue 4.
+    strategy: { fail-fast: false, matrix: { run: [1, 2, 3] } }
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: { name: fastedit, path: exe }
+      - shell: pwsh
+        run: tools/bench-ci.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: 'measurements-${{ matrix.run }}', path: out/ }

@@ -1,0 +1,319 @@
+//! The only part that calls Windows: draws shapes on the caller's Direct2D target,
+//! measures text, and helps with the colours of the system and of edit controls.
+//!
+//! Nothing held here belongs to a device, so losing one needs no care: brushes are
+//! made for each frame, and text layouts come from DirectWrite alone.
+use crate::icons;
+use crate::paint::{Align, Font, Measure, Shape, Text};
+use crate::theme::{SystemColors, Theme};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+use windows::core::{w, Result, BOOL, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_numerics::Vector2;
+
+/// Text layouts kept at the most; more than a few screens of rows.
+const CACHE: usize = 512;
+/// The message that gives an edit control its hint.
+const EM_SETCUEBANNER: u32 = 0x1501;
+
+#[derive(PartialEq, Eq, Hash)]
+struct Key {
+    text: String,
+    font: Font,
+    align: Align,
+    wrap: bool,
+    size: (u32, u32),
+    marked: Vec<Range<usize>>,
+}
+
+/// Draws shapes and measures text. Make one and keep it; it works with any render
+/// target, also one made again after its device was lost.
+pub struct Renderer {
+    dw: IDWriteFactory,
+    family: PCWSTR,
+    /// Small, body and title, each with its ellipsis.
+    formats: [(IDWriteTextFormat, IDWriteInlineObject); 3],
+    cache: RefCell<HashMap<Key, IDWriteTextLayout>>,
+}
+
+fn color(c: u32) -> D2D1_COLOR_F {
+    let f = |shift: u32| ((c >> shift) & 0xFF) as f32 / 255.0;
+    D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: 1.0 }
+}
+
+fn rect(r: crate::paint::Rect) -> D2D_RECT_F {
+    D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
+}
+
+fn rounded(r: crate::paint::Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    let radius = radius.clamp(0.0, r.w.min(r.h) / 2.0);
+    D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }
+}
+
+/// Microsoft JhengHei UI, or Segoe UI where it is not installed.
+fn family(dw: &IDWriteFactory) -> Result<PCWSTR> {
+    let wanted = w!("Microsoft JhengHei UI");
+    let mut fonts = None;
+    let (mut index, mut found) = (0, BOOL::default());
+    // SAFETY: every pointer is to a local that outlives the call.
+    unsafe {
+        dw.GetSystemFontCollection(&mut fonts, false)?;
+        if let Some(fonts) = fonts {
+            fonts.FindFamilyName(wanted, &mut index, &mut found)?;
+        }
+    }
+    Ok(if found.as_bool() { wanted } else { w!("Segoe UI") })
+}
+
+impl Renderer {
+    /// Fails only if DirectWrite is not to be had.
+    pub fn new() -> Result<Renderer> {
+        // SAFETY: plain COM calls with valid arguments.
+        unsafe {
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let family = family(&dw)?;
+            let format = |font: Font| -> Result<(IDWriteTextFormat, IDWriteInlineObject)> {
+                let weight = if font == Font::Title { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+                let (style, stretch) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
+                let f = dw.CreateTextFormat(family, None, weight, style, stretch, font.size(), w!("zh-TW"))?;
+                // One fixed line height, so that rows with and without Chinese agree.
+                f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, font.line(), font.line() * 0.78)?;
+                let ellipsis = dw.CreateEllipsisTrimmingSign(&f)?;
+                Ok((f, ellipsis))
+            };
+            let formats = [format(Font::Small)?, format(Font::Body)?, format(Font::Title)?];
+            Ok(Renderer { dw, family, formats, cache: RefCell::default() })
+        }
+    }
+
+    fn layout(&self, t: &Text) -> Result<IDWriteTextLayout> {
+        let size = (t.rect.w.to_bits(), t.rect.h.to_bits());
+        let key =
+            Key { text: t.text.clone(), font: t.font, align: t.align, wrap: t.wrap, size, marked: t.marked.clone() };
+        if let Some(l) = self.cache.borrow().get(&key) {
+            return Ok(l.clone());
+        }
+        let (format, ellipsis) = &self.formats[match t.font {
+            Font::Small => 0,
+            Font::Body => 1,
+            Font::Title => 2,
+        }];
+        let units: Vec<u16> = t.text.encode_utf16().collect();
+        // SAFETY: plain COM calls with valid arguments.
+        let layout = unsafe {
+            let l = self.dw.CreateTextLayout(&units, format, t.rect.w, t.rect.h)?;
+            l.SetTextAlignment(match t.align {
+                Align::Start => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::End => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            if t.wrap {
+                l.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+            } else {
+                l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+                l.SetTrimming(&trim, ellipsis)?;
+            }
+            for r in &t.marked {
+                let start = t.text[..r.start].encode_utf16().count() as u32;
+                let length = t.text[r.clone()].encode_utf16().count() as u32;
+                let range = DWRITE_TEXT_RANGE { startPosition: start, length };
+                l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+                l.SetUnderline(true, range)?;
+            }
+            l
+        };
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= CACHE {
+            cache.clear();
+        }
+        cache.insert(key, layout.clone());
+        Ok(layout)
+    }
+
+    /// Draws one frame's shapes. Call it between `BeginDraw` and `EndDraw`, with the
+    /// target's DPI set to match the painter's scale.
+    pub fn draw(&self, target: &ID2D1RenderTarget, shapes: &[Shape]) -> Result<()> {
+        // SAFETY: the target is valid, and every clip pushed is popped before return.
+        unsafe {
+            let brush = target.CreateSolidColorBrush(&color(0), None)?;
+            let round = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 1.0,
+                ..Default::default()
+            };
+            let round = target.GetFactory()?.CreateStrokeStyle(&round, None)?;
+            let mut clips = 0;
+            for shape in shapes {
+                match shape {
+                    Shape::Fill { rect: r, radius, color: c, .. } => {
+                        brush.SetColor(&color(*c));
+                        if *radius > 0.0 {
+                            target.FillRoundedRectangle(&rounded(*r, *radius), &brush);
+                        } else {
+                            target.FillRectangle(&rect(*r), &brush);
+                        }
+                    }
+                    Shape::Frame { rect: r, radius, color: c, width } => {
+                        brush.SetColor(&color(*c));
+                        // A stroke is centred on its path; keep all of it inside.
+                        let inner = rounded(r.inset(width / 2.0), radius - width / 2.0);
+                        target.DrawRoundedRectangle(&inner, &brush, *width, None);
+                    }
+                    Shape::Icon { x, y, icon, color: c } => {
+                        brush.SetColor(&color(*c));
+                        let at = |p: (f32, f32)| Vector2 { X: x + p.0, Y: y + p.1 };
+                        for stroke in icon.strokes() {
+                            for pair in stroke.windows(2) {
+                                target.DrawLine(at(pair[0]), at(pair[1]), &brush, icons::STROKE, &round);
+                            }
+                        }
+                    }
+                    Shape::Text(t) => {
+                        brush.SetColor(&color(t.color));
+                        let origin = Vector2 { X: t.rect.x, Y: t.rect.y };
+                        let options = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+                        target.DrawTextLayout(origin, &self.layout(t)?, &brush, options);
+                    }
+                    Shape::Clip(r) => {
+                        target.PushAxisAlignedClip(&rect(*r), D2D1_ANTIALIAS_MODE_ALIASED);
+                        clips += 1;
+                    }
+                    Shape::Unclip if clips > 0 => {
+                        target.PopAxisAlignedClip();
+                        clips -= 1;
+                    }
+                    Shape::Unclip => {}
+                }
+            }
+            for _ in 0..clips {
+                target.PopAxisAlignedClip();
+            }
+        }
+        Ok(())
+    }
+
+    /// Font and colours for the edit controls placed on input boxes. `scale` is the
+    /// window's DPI divided by 96.
+    pub fn edit_style(&self, theme: &Theme, scale: f32) -> EditStyle {
+        // COLORREF is 0x00BBGGRR.
+        let text = COLORREF(theme.text.swap_bytes() >> 8);
+        let back = COLORREF(theme.control.swap_bytes() >> 8);
+        let height = -(Font::Body.size() * scale).round() as i32;
+        // SAFETY: the family name is a static, null-terminated string.
+        let (font, brush) = unsafe {
+            let font = CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                self.family,
+            );
+            (font, CreateSolidBrush(back))
+        };
+        EditStyle { font, brush, text, back }
+    }
+}
+
+impl Measure for Renderer {
+    fn measure(&self, text: &str, font: Font, wrap: Option<f32>) -> (f32, f32) {
+        let width = wrap.unwrap_or(1.0e6).max(1.0);
+        let mut t = Text::new(crate::paint::Rect::new(0.0, 0.0, width, 1.0e6), text, font, 0);
+        t.wrap = wrap.is_some();
+        // One line is centred down its box, so measure it in a box of one line.
+        if wrap.is_none() {
+            t.rect.h = font.line();
+        }
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `m` outlives the call.
+        match self.layout(&t).and_then(|l| unsafe { l.GetMetrics(&mut m) }) {
+            Ok(()) => (m.widthIncludingTrailingWhitespace, m.height),
+            Err(_) => (0.0, font.line()),
+        }
+    }
+}
+
+/// What a system edit control needs to look like part of the input box around it. Keep
+/// it as long as the control uses its font.
+pub struct EditStyle {
+    font: HFONT,
+    brush: HBRUSH,
+    text: COLORREF,
+    back: COLORREF,
+}
+
+impl EditStyle {
+    /// Gives the control its font and, where the program's manifest asks for the
+    /// common controls of version 6, its hint in the system's grey.
+    pub fn apply(&self, edit: HWND, hint: &str) {
+        let hint: Vec<u16> = hint.encode_utf16().chain([0]).collect();
+        // SAFETY: the hint is null-terminated and copied by the control during the call.
+        unsafe {
+            SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(hint.as_ptr() as isize)));
+        }
+    }
+
+    /// Answers `WM_CTLCOLOREDIT`: sets the colours on `dc` and returns the brush to
+    /// return from the window procedure.
+    pub fn colors(&self, dc: HDC) -> HBRUSH {
+        // SAFETY: a stale device context only makes these calls fail.
+        unsafe {
+            SetTextColor(dc, self.text);
+            SetBkColor(dc, self.back);
+        }
+        self.brush
+    }
+}
+
+impl Drop for EditStyle {
+    fn drop(&mut self) {
+        // SAFETY: both are owned by this value alone.
+        unsafe {
+            let _ = DeleteObject(self.font.into());
+            let _ = DeleteObject(self.brush.into());
+        }
+    }
+}
+
+/// The theme to use while a high contrast scheme is on, `None` otherwise. Ask again on
+/// `WM_SYSCOLORCHANGE` and `WM_SETTINGCHANGE`.
+pub fn system_theme() -> Option<Theme> {
+    let size = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+    let mut hc = HIGHCONTRASTW { cbSize: size, ..Default::default() };
+    let at = Some((&mut hc as *mut HIGHCONTRASTW).cast());
+    // SAFETY: the structure is as large as stated and outlives the call.
+    unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, at, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.ok()?;
+    if !hc.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        return None;
+    }
+    // SAFETY: no pointers.
+    let get = |i| unsafe { GetSysColor(i) }.swap_bytes() >> 8;
+    Some(Theme::high_contrast(SystemColors {
+        window: get(COLOR_WINDOW),
+        text: get(COLOR_WINDOWTEXT),
+        highlight: get(COLOR_HIGHLIGHT),
+        highlight_text: get(COLOR_HIGHLIGHTTEXT),
+        gray_text: get(COLOR_GRAYTEXT),
+    }))
+}

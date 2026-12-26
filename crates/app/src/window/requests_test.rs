@@ -1,0 +1,287 @@
+use super::*;
+use crate::instance::Listener;
+use fast_protocol::{Action, Code, Receiver};
+use std::sync::Arc;
+
+const CLASS: PCWSTR = w!("FastEditShowRequestTest");
+
+// Exercise the real handlers, including messages sent inside SW_RESTORE.
+// Leave painting to Windows: a complete editor frame would start tidy_once.
+extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_APP | WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS | WM_CHAR => wndproc(h, m, w, l),
+        WM_TIMER if w.0 == JOB_TIMER => wndproc(h, m, w, l),
+        // SAFETY: forward the original parameters of this window's message.
+        _ => unsafe { DefWindowProcW(h, m, w, l) },
+    }
+}
+
+struct Window {
+    inst: HINSTANCE,
+    h: HWND,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        MAIN.store(0, Ordering::Relaxed);
+        drop(APP.take());
+        // SAFETY: the test owns this class and window on the creating thread.
+        unsafe {
+            if !self.h.is_invalid() {
+                let _ = DestroyWindow(self.h);
+            }
+            let _ = UnregisterClassW(CLASS, Some(self.inst));
+        }
+    }
+}
+
+#[test]
+fn show_restores_the_minimized_window_and_updates_the_editor() {
+    // Other tests have background workers that can still post to the global
+    // queue after their assertions. Give this window its own queue and timer.
+    const ARGS: [&str; 4] = [
+        "--exact",
+        "window::requests_test::show_restores_the_minimized_window_and_updates_the_editor",
+        "--test-threads=1",
+        "--nocapture",
+    ];
+    const DONE: &str = "editor window queue verified";
+    if !std::env::args_os().skip(1).eq(ARGS) {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(ARGS)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains(DONE));
+        return;
+    }
+    assert!(JOBS.lock().unwrap().is_empty());
+    assert_eq!(MAIN.load(Ordering::Relaxed), 0);
+    assert!(with(|_| ()).is_none());
+    // SAFETY: the class name and procedure are static. Only this thread's
+    // test window is used, and the guard outlives the single dispatch.
+    unsafe {
+        let inst = GetModuleHandleW(None).unwrap().into();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(test_proc),
+            hInstance: inst,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassExW(&class), 0);
+        let mut window = Window { inst, h: HWND::default() };
+        window.h =
+            CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, None, WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, None, None, Some(inst), None)
+                .unwrap();
+        let h = window.h;
+        let mut app = App::new(h, GetDpiForWindow(h) as f32).unwrap();
+        app.focused = GetFocus() == h;
+        APP.set(Some(app));
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+        assert!(IsIconic(h).as_bool());
+        let minimized = with(|a| a.size).unwrap();
+
+        let early = Arc::new(AtomicBool::new(false));
+        let received = early.clone();
+        post(move |_| received.store(true, Ordering::Relaxed));
+        attach(h);
+        let mut first = MSG::default();
+        assert!(PeekMessageW(&mut first, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+        DispatchMessageW(&first);
+        assert!(early.load(Ordering::Relaxed));
+
+        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        assert!(IsIconic(h).as_bool());
+        let mut message = MSG::default();
+        assert!(PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+        assert_eq!((message.hwnd, message.message), (h, WM_APP));
+        DispatchMessageW(&message);
+
+        assert!(IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
+        let mut client = RECT::default();
+        GetClientRect(h, &mut client).unwrap();
+        assert!(client.right > 0 && client.bottom > 0);
+        let restored = (client.right as u32, client.bottom as u32);
+        assert_ne!(minimized, restored);
+        assert_eq!(with(|a| (a.size, a.front_requested)), Some((restored, false)));
+        // Windows can deny foreground activation on a CI desktop.
+        if GetFocus() == h {
+            assert_eq!(with(|a| a.focused), Some(true));
+        }
+
+        exercise_queue(h);
+
+        // This isolated test window has no IME result to deliver. A
+        // completion request alone must not be treated as committed text.
+        let old = ImmAssociateContext(h, HIMC::default());
+        assert_eq!(handle(h, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+        assert_eq!(with(|a| a.tab().view.pending_edits()), Some(true));
+        assert!(!key(h, VK_RIGHT));
+        assert_eq!(handle(h, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+        assert_eq!(with(|a| a.tab().view.comp.is_none()), Some(true));
+        let tab = with(|a| {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+            a.id()
+        }).unwrap();
+        assert!(!finish_composition(h));
+        commands::invoke(h, commands::by_name("file.close").unwrap());
+        assert_eq!(with(|a| (a.id(), a.tab().view.comp.clone())), Some((tab, Some((vec![0x3105], 1)))));
+        assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
+        assert_eq!(with(|a| a.quit || a.round.is_some()), Some(false));
+        with(|a| a.tab_mut().view.comp = None);
+        assert!(finish_composition(h));
+        exercise_completion(h);
+        let _ = ImmAssociateContext(h, old);
+    }
+    println!("{DONE}");
+}
+
+// Model synchronous callbacks from ImmNotifyIME without depending on
+// a particular installed keyboard. Run inside the isolated window process.
+fn exercise_completion(h: HWND) {
+    let start = || with(|a| a.tab_mut().view.comp = Some((vec![0x3105], 1))).unwrap();
+    let end = || assert_eq!(handle(h, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+    let bytes = || with(|a| {
+        let snap = a.tab().buf.doc.snapshot();
+        snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap()
+    }).unwrap();
+    let mut expected = bytes();
+    start();
+    assert!(!request_completion(h, end));
+    start();
+    assert!(!request_completion(h, || {
+        assert!(!finish_composition(h));
+        // No associated context. The editor must report the failed read,
+        // not run the original command after the error is acknowledged.
+        composition(h, GCS_RESULTSTR.0);
+        end();
+    }));
+    with(|a| {
+        assert_eq!(a.modals.len(), 1);
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    }).unwrap();
+    assert_eq!(bytes(), expected);
+
+    for (flags, next, completed) in [
+        (GCS_RESULTSTR.0 | GCS_COMPSTR.0, None, false),
+        (GCS_RESULTSTR.0 | GCS_COMPSTR.0, Some((vec![0x3105], 1)), false),
+        (GCS_RESULTSTR.0, None, true),
+    ] {
+        start();
+        let again = next.is_some();
+        let done = request_completion(h, || {
+            with(|a| apply_composition(a, flags, Some("八".into()), next)).unwrap();
+            if !again {
+                end();
+            }
+        });
+        assert_eq!(done, completed);
+        assert_eq!(with(|a| a.tab().view.comp.is_some()), Some(again));
+        expected.extend("八".as_bytes());
+        assert_eq!(bytes(), expected);
+        if again {
+            end();
+        }
+    }
+
+    // One synchronous notification can deliver several results. A change
+    // due to the other result or to earlier queued input is insufficient.
+    use fastedit_core::Enc;
+    with(|a| {
+        a.new_tab();
+        a.tab_mut().set_encoding(Enc::Big5);
+        assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+    }).unwrap();
+    let send = |text: &str| with(|a| apply_composition(a, GCS_RESULTSTR.0, Some(text.into()), None)).unwrap();
+    for (results, committed, accepted) in [
+        (["八", "🙂"], "八", false),
+        (["🙂", "九"], "八九", false),
+        (["十", "一"], "八九十一", true),
+        (["二", ""], "八九十一二", false),
+    ] {
+        start();
+        let done = request_completion(h, || {
+            for result in results {
+                send(result);
+            }
+            end();
+        });
+        assert_eq!(done, accepted);
+        assert_eq!(bytes(), Enc::Big5.encode(committed).unwrap());
+    }
+    start();
+    with(|a| a.tab_mut().view.queue.push_back(Cmd::Insert("三".into(), EditKind::Typing))).unwrap();
+    assert!(!request_completion(h, || {
+        send("🙂");
+        end();
+    }));
+    assert_eq!(bytes(), Enc::Big5.encode("八九十一二三").unwrap());
+    assert_eq!(with(|a| a.tab().view.pending_edits()), Some(false));
+
+    start();
+    assert!(!request_completion(h, || {
+        send("四");
+        assert_eq!(handle(h, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+        end();
+    }));
+    assert_eq!(bytes(), Enc::Big5.encode("八九十一二三四").unwrap());
+}
+
+// There is no periodic blink timer on this test window: the continuation
+// itself must make progress even when Windows enters us with App borrowed.
+fn exercise_queue(h: HWND) {
+    let seen = Arc::new(Mutex::new(vec![]));
+    let n = 2 * JOB_BATCH + 1;
+    for i in 0..n {
+        let results = seen.clone();
+        post(move |a| {
+            results.lock().unwrap().push(i);
+            if i == 0 {
+                post(move |_| results.lock().unwrap().push(n));
+                // SAFETY: send one ordinary character to this test window.
+                unsafe { PostMessageW(Some(a.hwnd), WM_CHAR, WPARAM(b'x' as usize), LPARAM(0)) }.unwrap();
+                std::thread::sleep(JOB_TIME);
+            }
+        });
+    }
+    // SAFETY: h is this thread's test window. Dispatch only our messages.
+    unsafe {
+        let mut message = MSG::default();
+        assert!(PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+        with(|_| DispatchMessageW(&message)).unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(!PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+        let start = Instant::now();
+        let mut done = 0;
+        let (mut typed, mut painted) = (false, false);
+        while done < n + 1 {
+            assert!(start.elapsed() < Duration::from_secs(10), "unfinished jobs: {done}");
+            if !PeekMessageW(&mut message, Some(h), 0, 0, PM_REMOVE).as_bool() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            DispatchMessageW(&message);
+            if message.message == WM_CHAR {
+                assert!(done > 0 && done < n);
+                assert_eq!(with(|a| a.tab().buf.doc.snapshot().len()), Some(1));
+                typed = true;
+            }
+            if message.message == WM_PAINT && done > 0 && done < n {
+                painted = true;
+            }
+            if message.message != WM_APP && !(message.message == WM_TIMER && message.wParam.0 == JOB_TIMER) {
+                continue;
+            }
+            let total = seen.lock().unwrap().len();
+            if done == 0 {
+                assert_eq!(total, 1);
+            }
+            assert!(total - done <= JOB_BATCH);
+            done = total;
+        }
+        assert!(typed && painted);
+    }
+    assert_eq!(*seen.lock().unwrap(), (0..=n).collect::<Vec<_>>());
+}

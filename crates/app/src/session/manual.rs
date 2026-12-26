@@ -1,0 +1,258 @@
+//! A portable list of saved files, separate from the leased automatic
+//! journal. No draft IDs, private file contents or recent-file history.
+use super::*;
+use crate::files::{self, SaveError};
+use crate::instance;
+use fastedit_core::session::{MAX_BYTES, MAX_TABS};
+use std::collections::VecDeque;
+use std::io::Read;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default, PartialEq, Eq)]
+pub(super) enum Transfer {
+    #[default]
+    Idle,
+    Reading,
+    Writing,
+}
+
+impl Journal {
+    pub(crate) fn manual_writing(&self) -> bool {
+        self.manual == Transfer::Writing
+    }
+}
+
+/// No tab is installed until the last question is accepted.
+pub(crate) struct Import {
+    session: Session,
+    questions: VecDeque<String>,
+}
+
+fn location_error(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("工作階段檔需放在可直接存取的本機資料夾。{e}"))
+}
+
+fn read(path: &Path) -> io::Result<Import> {
+    let pin = instance::local::pin(path).map_err(location_error)?;
+    files::outside_private(pin.file())?;
+    if pin.file().metadata()?.len() > MAX_BYTES as u64 {
+        return Err(io::Error::other("工作階段檔超過大小上限"));
+    }
+    let mut bytes = Vec::new();
+    pin.file().take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    drop(pin);
+    let (generation, mut session) = Session::decode_generation(&bytes)?;
+    if generation != 0
+        || session.tabs.is_empty()
+        || !session.recent.is_empty()
+        || session.tabs.iter().any(|e| e.path.is_none() || e.backup.is_some() || e.digest.is_some())
+    {
+        return Err(io::Error::other("請選擇由「儲存工作階段」建立的檔案"));
+    }
+    let questions = instance::session_questions(&mut session)?;
+    Ok(Import { session, questions })
+}
+
+fn write(path: &Path, mut session: Session) -> io::Result<()> {
+    // Refuse to produce a list that cannot be safely reopened. This only
+    // checks names and drive mappings, never the files they point to.
+    check_total(&session, 0, 0)?;
+    instance::session_questions(&mut session)?;
+    let encrypted = session.tabs.iter().any(|t| t.stamp.is_some_and(|s| s.encrypted));
+    let snap = Snapshot::from_source(Source::from_bytes(session.encode()?, Enc::Utf8), Enc::Utf8);
+    // Keep every parent pinned through publication. Do not resolve the
+    // drive letter again or follow a junction when creating the sibling.
+    let pin = instance::local::pin_parent(path).map_err(location_error)?;
+    match files::save_new_local(&snap, pin, encrypted) {
+        Ok(_) => Ok(()),
+        Err(SaveError::Io(e) | SaveError::NoTemp(e)) => Err(e),
+        Err(_) => Err(io::Error::other("請選擇尚未使用的新檔名")),
+    }
+}
+
+impl App {
+    fn manual_session(&self) -> io::Result<Session> {
+        let mut session = Session::default();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let b = &t.buf;
+            if b.temporary_file() || b.fixed.is_some() {
+                continue;
+            }
+            if b.doc.dirty() || t.view.pending_edits() {
+                return Err(io::Error::other("工作階段不含檔案內容。請先完成輸入並儲存修改"));
+            }
+            if b.is_blank() {
+                continue;
+            }
+            if b.saving
+                || b.wanted.is_some()
+                || b.restoring
+                || b.changing.is_some()
+                || b.comparing
+                || (b.state == State::Loading && b.parked.is_none())
+            {
+                return Err(io::Error::other("有頁籤正在處理檔案，請稍後再試"));
+            }
+            let mut entry = t.session_entry()?.ok_or_else(|| io::Error::other("請先儲存未命名的頁籤"))?;
+            entry.digest = None;
+            entry.untitled = 0;
+            if i == self.active {
+                session.active = session.tabs.len();
+            }
+            session.tabs.push(entry);
+        }
+        if session.tabs.is_empty() {
+            return Err(io::Error::other("沒有可儲存的檔案頁籤。暫時檔案與空白頁不會加入工作階段"));
+        }
+        Ok(session)
+    }
+
+    fn begin_manual(&mut self, transfer: Transfer) -> bool {
+        if self.journal.starting() || self.journal.manual != Transfer::Idle || self.quit || self.round.is_some() {
+            self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Session, None, "目前無法處理工作階段，請稍後再試".into()));
+            return false;
+        }
+        self.journal.manual = transfer;
+        true
+    }
+
+    fn manual_failed(&mut self, error: io::Error) {
+        let action = if self.journal.manual_writing() {
+            self.carry_on();
+            "儲存"
+        } else {
+            "載入"
+        };
+        self.journal.manual = Transfer::Idle;
+        self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Session, error.raw_os_error(), format!("無法{action}工作階段（{error}）")));
+    }
+
+    pub fn save_session_file(&mut self, path: PathBuf) {
+        if !self.begin_manual(Transfer::Writing) {
+            return;
+        }
+        if self.holder(&path.to_string_lossy()).is_some() {
+            return self.manual_failed(io::Error::other("這個名稱已由其他頁籤使用"));
+        }
+        let session = match self.manual_session() {
+            Ok(session) => session,
+            Err(e) => return self.manual_failed(e),
+        };
+        if let Err(e) = background::spawn(move || {
+            let result = write(&path, session);
+            post(move |a| {
+                a.in_background(|a| match result {
+                    Ok(()) => {
+                        a.journal.manual = Transfer::Idle;
+                        a.tab_mut().buf.message = "已儲存工作階段，未包含暫時檔案與檔案內容".into();
+                    }
+                    Err(e) => a.manual_failed(e),
+                });
+                a.advance();
+            });
+        }) {
+            self.manual_failed(e);
+        }
+    }
+
+    pub fn load_session_file(&mut self, path: PathBuf) {
+        if !self.begin_manual(Transfer::Reading) {
+            return;
+        }
+        if let Err(e) = background::spawn(move || {
+            let result = read(&path);
+            post(move |a| {
+                a.in_background(|a| match result {
+                    Ok(batch) => a.next_import(Box::new(batch)),
+                    Err(e) => a.manual_failed(e),
+                });
+            });
+        }) {
+            self.manual_failed(e);
+        }
+    }
+
+    pub fn answer_import(&mut self, batch: Box<Import>, yes: bool) {
+        if self.journal.manual != Transfer::Reading {
+            return;
+        }
+        if yes {
+            self.next_import(batch);
+        } else {
+            self.journal.manual = Transfer::Idle;
+        }
+    }
+
+    fn next_import(&mut self, mut batch: Box<Import>) {
+        if self.quit || self.round.is_some() {
+            self.journal.manual = Transfer::Idle;
+            return;
+        }
+        if let Some(text) = batch.questions.pop_front() {
+            self.ask(self.id(), Ask::Import(batch, text));
+            return;
+        }
+        self.journal.manual = Transfer::Idle;
+        if let Err(e) = self.import_tabs(batch.session) {
+            self.manual_failed(e);
+        }
+    }
+
+    fn import_tabs(&mut self, mut session: Session) -> io::Result<()> {
+        // Include names claimed while the file or a prompt was open.
+        let known = self.claimed_paths();
+        if !known.is_empty() {
+            session.tabs.retain(|t| t.path.as_ref().is_some_and(|p| !known.contains(&path_key(p))));
+            // The current document keeps focus, even if the saved active
+            // entry has just been removed as a duplicate.
+            session.active = 0;
+        }
+        if session.tabs.is_empty() {
+            self.tab_mut().buf.message = "工作階段中的檔案都已開啟".into();
+            return Ok(());
+        }
+        self.check_room(&session)?;
+        let before = self.id();
+        self.merge_tabs(&session);
+        if self.id() != before {
+            self.shown();
+        }
+        Ok(())
+    }
+
+    /// Reserve room for every durable draft, including a draft typed while
+    /// a different file is opening. Avoid encoding an 8 MiB journal on the UI
+    /// thread. The format bounds are checked against the encoder in tests.
+    fn check_room(&self, session: &Session) -> io::Result<()> {
+        let mut count = self.tabs.len() - usize::from(self.pristine());
+        let mut bytes = 0;
+        for t in &self.tabs {
+            let b = &t.buf;
+            if b.path.is_none() && b.wanted.is_some() && (b.doc.dirty() || t.view.pending_edits()) {
+                count += 1;
+            }
+            bytes +=
+                [&b.path, &b.wanted, &b.saving_to].into_iter().flatten().map(|p| p.to_string_lossy().len()).max().unwrap_or(0);
+        }
+        if self.recent_files.on {
+            bytes += self.recent_files.files.iter().map(|p| 4 + p.to_string_lossy().len()).sum::<usize>();
+        }
+        check_total(session, count, bytes)
+    }
+}
+
+// An exported list must also fit when imported into an empty window.
+fn check_total(session: &Session, existing: usize, previous_bytes: usize) -> io::Result<()> {
+    let count = session.tabs.len() + existing;
+    let paths = session.tabs.iter().filter_map(|e| e.path.as_ref()).map(String::len).sum::<usize>();
+    if count > MAX_TABS || HEADER_AND_CRC + paths + previous_bytes + count * MAX_ENTRY_OVERHEAD > MAX_BYTES {
+        return Err(io::Error::other("超過工作階段容量上限，請先關閉部分頁籤"));
+    }
+    Ok(())
+}
+
+const HEADER_AND_CRC: usize = 36;
+// Fixed fields, extension flags, full stamp, backup ID, content digest.
+const MAX_ENTRY_OVERHEAD: usize = 39 + 1 + 52 + 16 + 32;

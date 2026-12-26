@@ -1,0 +1,320 @@
+//! Results and answers that arrive late: after their tab is gone, has moved on, or is
+//! no longer the one on screen.
+use super::*;
+use crate::app::Modal;
+use crate::files::Opened;
+use crate::edit::Cmd;
+use crate::opening::Load;
+use crate::view::UI;
+use fastedit_core::EditKind;
+use windows::Win32::Foundation::HWND;
+
+/// Two tabs with something typed into each; the second is on screen.
+fn two() -> (App, u64, u64) {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let second = a.add_tab();
+    a.activate(second);
+    for (i, text) in [b"first", b"other"].iter().enumerate() {
+        a.tabs[i].buf.doc.edit(0, 0, *text, 0, EditKind::Single);
+    }
+    let (first, other) = (a.tabs[0].id, a.tabs[1].id);
+    (a, first, other)
+}
+fn content(a: &App, tab: u64) -> Vec<u8> {
+    let s = a.tabs[a.at(tab).unwrap()].buf.doc.snapshot();
+    s.read(0, s.len(), UI).unwrap()
+}
+fn untouched(a: &App, tab: u64) {
+    let t = &a.tabs[a.at(tab).unwrap()];
+    assert_eq!(content(a, tab), b"other");
+    assert!(t.buf.doc.dirty() && !t.buf.saving && !t.buf.abandon);
+    assert!(t.buf.after.is_none() && t.buf.path.is_none() && t.buf.message.is_empty());
+}
+fn ran(a: &mut App, tab: u64, of: Version) -> bool {
+    let ran = Arc::new(AtomicBool::new(false));
+    let r = ran.clone();
+    a.receive(tab, of, move |_, _| r.store(true, Ordering::Relaxed));
+    ran.load(Ordering::Relaxed)
+}
+fn asked(a: &mut App) -> Modal {
+    let m = a.modals.pop_front().expect("a question");
+    assert!(a.modals.is_empty());
+    m
+}
+const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted: false };
+
+#[test]
+fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let path: PathBuf = r"X:\pending.txt".into();
+    a.tab_mut().buf.wanted = Some(path.clone());
+    crate::background::FAIL.set(true);
+    for to in [None, Some(path)] {
+        a.save(a.id(), to, false);
+        assert!(!a.tab().buf.saving && a.modals.is_empty());
+    }
+    crate::background::FAIL.set(false);
+    a.tab_mut().buf.doc.edit(0, 0, b"draft", 0, EditKind::Single);
+    a.save(a.id(), None, false);
+    assert!(matches!(asked(&mut a).ask, Ask::SaveAs));
+}
+
+#[test]
+fn changing_encoding_never_brings_back_the_source_from_before_a_save() {
+    let (mut a, first, _) = two();
+    let t = &mut a.tabs[0];
+    t.buf.doc.saved(t.buf.doc.revision());
+    t.set_encoding(Enc::Big5);
+    assert!(t.buf.doc.has_history() && !t.buf.doc.dirty());
+    assert_eq!(content(&a, first), b"first");
+}
+
+#[test]
+fn changed_encoding_and_new_copy_retire_searches_even_at_the_same_revision() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let bytes = Enc::Big5.encode("中文").unwrap();
+    let source = Source::from_bytes(bytes.clone(), Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    let id = a.id();
+    let of = Version::Revision(a.tab().buf.token, 0);
+    for copying in [false, true] {
+        let t = a.tab_mut();
+        t.view.find_cancel = Default::default();
+        t.view.find_note = "計算筆數…".into();
+        let cancel = t.view.find_cancel.clone();
+        if copying {
+            t.buf.state = State::Copying;
+            a.push(Cmd::Insert("字".into(), EditKind::Single));
+            a.copy_ended(0, Ok(Source::from_bytes(bytes.clone(), Enc::Big5)), true);
+        } else {
+            t.buf.guessing = true;
+            t.buf.state = State::Loading;
+            a.scanned(0, files::Scan::Done { enc: Enc::Big5, stray: false }, None);
+        }
+        assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+        assert!(a.tab().is(of));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(a.tab().view.find_note.is_empty());
+        assert_eq!(a.tab().view.selection(), (0, 0));
+        assert_eq!(content(&a, id), bytes);
+    }
+    assert_eq!(a.tab().view.queue.len(), 1);
+    a.pump();
+    assert_eq!(content(&a, id), Enc::Big5.encode("字中文").unwrap());
+    assert_eq!(a.tab().view.selection(), (2, 2));
+    a.push(Cmd::Undo);
+    assert_eq!(content(&a, id), bytes);
+}
+
+#[test]
+fn numbers_are_not_used_twice() {
+    let (a, first, other) = two();
+    let new = Tab::new().id;
+    assert!(first != other && new != first && new != other && a.at(new).is_none());
+}
+
+#[test]
+fn nothing_reaches_a_tab_that_is_gone() {
+    let (mut a, first, other) = two();
+    a.tabs.remove(0);
+    a.active = 0;
+    assert!(!ran(&mut a, first, Version::Any));
+    // Answers to dialogs that were open for it.
+    a.save_then(first, After::Close);
+    a.discard_then(first, After::Close);
+    a.close_tab(first);
+    a.stay(first);
+    a.save(first, Some("x.txt".into()), false);
+    a.make_copy(first);
+    a.new_file(first);
+    a.open(first, "x.txt".into(), false);
+    assert!(a.modals.is_empty() && !a.quit);
+    untouched(&a, other);
+}
+
+#[test]
+fn an_older_version_is_dropped() {
+    let (mut a, first, _) = two();
+    let buf = &a.tabs[0].buf;
+    let opening = Version::Opening(buf.opening);
+    let held = Version::Content(buf.token);
+    let exact = Version::Revision(buf.token, buf.doc.revision());
+    assert!(ran(&mut a, first, opening) && ran(&mut a, first, held) && ran(&mut a, first, exact));
+    a.tabs[0].buf.doc.edit(0, 0, b"x", 0, EditKind::Single);
+    assert!(ran(&mut a, first, held) && !ran(&mut a, first, exact));
+    a.tabs[0].buf.opening += 1;
+    assert!(!ran(&mut a, first, opening));
+    a.new_file(first);
+    assert!(!ran(&mut a, first, held) && ran(&mut a, first, Version::Any));
+}
+
+#[test]
+fn a_result_reaches_its_tab_when_another_is_on_screen() {
+    let (mut a, first, other) = two();
+    a.receive(first, Version::Any, |a, i| a.copy_ended(i, Err(io::Error::other("full")), true));
+    assert!(a.tabs[0].buf.state == State::ReadOnly && a.tabs[1].buf.state == State::Ready);
+    assert_eq!(asked(&mut a).tab, first);
+    a.receive(first, Version::Any, |a, i| a.pane(i).push(Cmd::Select(1, 3)));
+    assert_eq!(a.tabs[0].view.selection(), (1, 3));
+    assert_eq!(a.tabs[1].view.selection(), (0, 0));
+    untouched(&a, other);
+}
+
+/// A file as a background thread would bring it for a reload of `first`.
+fn reloaded() -> Opened {
+    let source = Source::from_bytes(b"from disk".to_vec(), Enc::Utf8);
+    Opened { prefetch_tail: false, local_only: false, path: "late.txt".into(), stamp: STAMP, source, head_hash: None, enc: Enc::Utf8, guess: false, readonly: false }
+}
+
+#[test]
+fn typing_while_reloading_keeps_what_was_typed_without_a_question() {
+    let (mut a, first, other) = two();
+    // Revision 0 is what was there when the file was asked for.
+    a.open_ended(0, Ok(reloaded()), "late.txt".into(), 0, (0, 0), Load::Here);
+    assert!(a.modals.is_empty());
+    assert!(a.tabs[0].buf.message.contains("沒有重新載入"));
+    assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
+    assert_eq!(content(&a, first), b"first");
+    untouched(&a, other);
+}
+
+#[test]
+fn a_reload_older_than_a_save_is_not_put_back_over_it() {
+    let (mut a, first, _) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.tabs[0].buf.path = Some("late.txt".into());
+    a.open(first, "late.txt".into(), true);
+    let of = Version::Opening(a.tabs[0].buf.opening);
+    // While the save is still under way the result is refused too.
+    a.tabs[0].buf.saving = true;
+    a.open_ended(0, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here);
+    assert_eq!(content(&a, first), b"first");
+    a.tabs[0].buf.wanted = Some("late.txt".into());
+    a.save_ended(0, Ok(STAMP.into()), "late.txt".into(), false, id, token);
+    assert!(a.tabs[0].buf.wanted.is_none());
+    a.receive(first, of, move |a, i| a.open_ended(i, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here));
+    assert_eq!(content(&a, first), b"first");
+    assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.token == token);
+}
+
+#[test]
+fn a_save_of_a_document_since_replaced_still_reports_its_failure() {
+    let (mut a, first, _) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.save_ended(0, Err(SaveError::Io(std::io::Error::other("full"))), "a.txt".into(), false, id, token + 1);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::Error(t) if t.contains("full")));
+    // Nor does giving up the changes hide one.
+    a.tabs[0].buf.abandon = true;
+    a.save_ended(0, Err(SaveError::Io(std::io::Error::other("gone"))), "a.txt".into(), false, id, token);
+    assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(t) if t.contains("gone"))));
+}
+
+#[test]
+fn a_dialog_answer_applies_to_the_tab_it_was_asked_for() {
+    let (mut a, first, other) = two();
+    a.close_tab(first);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Close)));
+    a.save_then(first, After::Close);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::SaveAs));
+    a.stay(first);
+    assert!(a.tabs[0].buf.after.is_none() && a.round.is_none());
+    a.close_tab(first);
+    asked(&mut a);
+    a.discard_then(first, After::Close);
+    assert!(a.at(first).is_none());
+    untouched(&a, other);
+}
+
+#[test]
+fn a_tab_is_not_left_while_it_is_being_saved() {
+    let (mut a, first, other) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.close_tab(first);
+    asked(&mut a);
+    a.tabs[0].buf.saving = true;
+    assert!(a.unsaved());
+    a.discard_then(first, After::Close);
+    assert_eq!(content(&a, first), b"first");
+    a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token);
+    assert!(a.at(first).is_none());
+    untouched(&a, other);
+}
+
+#[test]
+fn typing_during_a_save_is_still_unsaved() {
+    let (mut a, first, other) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.close_tab(first);
+    asked(&mut a);
+    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.doc.edit(0, 0, b"more ", 0, EditKind::Single);
+    a.tabs[0].buf.after = Some(After::Close);
+    a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token);
+    let buf = &a.tabs[0].buf;
+    assert!(buf.doc.dirty() && buf.path == Some("a.txt".into()) && !buf.saving);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Close)));
+    assert_eq!(content(&a, first), b"more first");
+    untouched(&a, other);
+}
+
+#[test]
+fn a_failed_save_asks_in_that_tab() {
+    let _one = crate::window::posted_alone();
+    let (mut a, first, other) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    let dir = crate::session::tests::Area::new();
+    a.save_ended(0, Err(SaveError::Changed), dir.0.join("a.txt"), false, id, token);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    let m = asked(&mut a);
+    assert!(m.tab == first && matches!(m.ask, Ask::SaveChanged(_)));
+    a.save_ended(0, Err(SaveError::Io(std::io::Error::other("full"))), "a.txt".into(), false, id, token);
+    assert_eq!(asked(&mut a).tab, first);
+    assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
+    untouched(&a, other);
+}
+
+#[test]
+fn saving_over_another_tabs_file_under_another_name_is_refused() {
+    let _one = crate::window::posted_alone();
+    let d = std::env::temp_dir().join(format!("fastedit-test-held-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (held, link) = (d.join("held.txt"), d.join("link.txt"));
+    let _ = std::fs::remove_file(&link);
+    std::fs::write(&held, "theirs").unwrap();
+    std::fs::hard_link(&held, &link).unwrap();
+    let (mut a, _, other) = two();
+    a.tabs[0].buf.path = Some(held.clone());
+    a.tabs[0].buf.stamp = Some(Stamp::of_path(&held).unwrap());
+    a.save(other, Some(link), false);
+    crate::window::run_posted(&mut a, |a| !a.tabs[1].buf.saving);
+    let m = asked(&mut a);
+    assert!(m.tab == other && matches!(m.ask, Ask::Error(t) if t.contains("另一個頁籤")));
+    assert_eq!(std::fs::read(&held).unwrap(), b"theirs");
+    assert!(a.tabs[1].buf.doc.dirty() && a.tabs[1].buf.path.is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Says on which thread it was dropped.
+struct Held(std::sync::mpsc::Sender<std::thread::ThreadId>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+#[test]
+fn what_a_dropped_result_carries_is_let_go_away_from_the_screen() {
+    let (mut a, first, _) = two();
+    // A tab that is gone, and a version that has passed.
+    for (tab, of) in [(u64::MAX, Version::Any), (first, Version::Opening(9))] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = Held(tx);
+        a.receive(tab, of, move |_, _| drop(held));
+        let on = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_ne!(on, std::thread::current().id());
+    }
+}

@@ -1,0 +1,281 @@
+//! The pipe supplies data only. All decisions that need the user are
+//! made in the window, after acknowledging an accepted request.
+use super::{listener::Permit, location, network::Drives};
+use crate::app::{deliver, App, Ask};
+use crate::background;
+use crate::files;
+use crate::tab::{Buffer, State, Version};
+use crate::text::plain;
+use fast_protocol::{Code, Open};
+use fastedit_core::session::Session;
+use fastedit_core::tabs::ASK_ABOVE;
+use fastedit_core::SMALL_FILE;
+use std::collections::{BTreeSet, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Destination {
+    pub temporary: bool,
+    pub local_only: bool,
+    pub at: Option<(u64, u64)>,
+}
+
+struct Wanted {
+    path: PathBuf,
+    mapped: Option<String>,
+    destination: Destination,
+}
+
+impl Wanted {
+    fn confirmed(self, drives: &mut Drives) -> Result<PathBuf, PathBuf> {
+        let name = self.path.to_string_lossy();
+        if let Some(unc) = self.mapped {
+            if drives.mapped(&name).as_ref() != Some(&unc) {
+                return Err(self.path);
+            }
+            // No drive lookup in the worker, watcher or a later session.
+            return Ok(PathBuf::from(unc));
+        }
+        if self.destination.local_only && drives.remote(&name).is_some() {
+            return Err(self.path);
+        }
+        Ok(self.path)
+    }
+}
+
+#[test]
+fn a_mapping_must_still_have_the_confirmed_share_before_dispatch() {
+    let drive = |target| Drives::simulated(b'X', target);
+    let root = r"\Device\Mup\host\share\base";
+    let path = r"X:\File.txt";
+    let wanted = || Wanted {
+        path: path.into(),
+        mapped: Some(drive(root).mapped(path).unwrap()),
+        destination: Destination::default(),
+    };
+    for other in [
+        r"\Device\Mup\other\share\base",
+        r"\Device\Mup\host\second\base",
+        r"\Device\Mup\host\share\other",
+        r"\Device\HarddiskVolume1",
+    ] {
+        assert_eq!(wanted().confirmed(&mut drive(other)), Err(PathBuf::from(path)));
+    }
+    assert_eq!(wanted().confirmed(&mut drive(root)), Ok(PathBuf::from(r"\\host\share\base\File.txt")));
+}
+
+fn named_server(host: &str) -> bool {
+    !host.is_empty() && !host.chars().any(char::is_whitespace) && plain(host) == host
+}
+
+pub(crate) struct Batch {
+    pending: VecDeque<Wanted>,
+    questions: VecDeque<String>,
+    _slot: Permit,
+}
+
+impl Batch {
+    pub(super) fn checked(open: Open, mut slot: Permit) -> Result<Self, Code> {
+        let mut drives = Drives::default();
+        let mut servers = BTreeSet::new();
+        let mut pending = VecDeque::with_capacity(open.files.len());
+        for place in open.files {
+            let name = &place.file.path;
+            let path = files::disk_path(Path::new(name)).map_err(|_| Code::PATH)?;
+            if path.as_os_str() != Path::new(name).as_os_str() {
+                return Err(Code::PATH);
+            }
+            let server = drives.remote(name);
+            let mut mapped = None;
+            if let Some(host) = &server {
+                if !named_server(host) {
+                    return Err(Code::PATH);
+                }
+                if !name.starts_with(r"\\") {
+                    let unc = drives.mapped(name).ok_or(Code::PATH)?;
+                    if files::disk_path(Path::new(&unc)).map_err(|_| Code::PATH)?.as_os_str() != unc.as_str() {
+                        return Err(Code::PATH);
+                    }
+                    slot.reserve(unc.len())?;
+                    mapped = Some(unc);
+                }
+                servers.insert(host.clone());
+            }
+            let at = (place.line.is_some() || place.column.is_some()).then(|| (place.line.unwrap_or(1), place.column.unwrap_or(1)));
+            let destination = Destination { temporary: open.temporary, local_only: server.is_none(), at };
+            pending.push_back(Wanted { path, mapped, destination });
+        }
+        let questions = questions(pending.len(), servers);
+        Ok(Self { pending, questions, _slot: slot })
+    }
+}
+
+/// Manual sessions may outlive this process. Only an explicit UNC path
+/// keeps the same server name when the tab is eventually selected. Drive
+/// letters must resolve to a direct local device, both now and at each read.
+pub(crate) fn session_questions(s: &mut Session) -> io::Result<VecDeque<String>> {
+    let mut drives = Drives::default();
+    let mut local = BTreeSet::new();
+    let mut servers = BTreeSet::new();
+    for entry in &mut s.tabs {
+        let name = entry.path.as_deref().ok_or(io::ErrorKind::InvalidData)?;
+        if !fast_protocol::is_path_accepted(name) || files::disk_path(Path::new(name))?.as_os_str() != name {
+            return Err(io::Error::other("工作階段含有不支援的檔案路徑"));
+        }
+        // The file cannot grant consent or turn off local pinning.
+        entry.local_only = !name.starts_with(r"\\");
+        if entry.local_only {
+            if local.insert(name.as_bytes()[0].to_ascii_uppercase()) && drives.local_device(name).is_none() {
+                return Err(io::Error::other("無法確認工作階段的磁碟位置。網路檔案請改用完整的 UNC 路徑"));
+            }
+        } else {
+            let host = drives.remote(name).unwrap_or_default();
+            if !named_server(&host) {
+                return Err(io::Error::other("無法確認工作階段的伺服器名稱"));
+            }
+            servers.insert(host);
+        }
+    }
+    Ok(questions(s.tabs.len(), servers))
+}
+
+fn questions(count: usize, servers: BTreeSet<String>) -> VecDeque<String> {
+    let mut prompt = String::new();
+    if count > ASK_ABOVE {
+        prompt = format!("要求一次開啟 {count} 個檔案，需要一些時間和記憶體。\n\n");
+    }
+    let mut questions = VecDeque::new();
+    if !servers.is_empty() {
+        // A mapped drive can be disconnected. A name in a tab, even
+        // one recently used, is not evidence of a current login.
+        let servers: Vec<_> = servers.into_iter().collect();
+        for (page, names) in servers.chunks(8).enumerate() {
+            prompt += "開啟下列位置時 Windows 可能自動傳送登入資訊。網路磁碟機會以完整的 UNC 路徑開啟。";
+            for server in names {
+                prompt.push('\n');
+                prompt += server;
+            }
+            prompt += &format!("\n\n是否允許連線？（第 {}／{} 組，全部同意才會開啟）", page + 1, servers.len().div_ceil(8));
+            questions.push_back(std::mem::take(&mut prompt));
+        }
+    } else if !prompt.is_empty() {
+        questions.push_back(prompt + "是否開啟這批檔案？");
+    }
+    questions
+}
+
+impl Buffer {
+    pub(crate) fn temporary_file(&self) -> bool {
+        self.temporary || (self.path.is_none() && self.wanted.is_some() && self.destination.temporary)
+    }
+}
+
+impl App {
+    /// Do not end an IME composition or apply a late request to a tab
+    /// in the middle of a close round.
+    pub(crate) fn requests_busy(&self) -> bool {
+        self.journal.starting()
+            || self.quit
+            || self.round.is_some()
+            || !self.modals.is_empty()
+            || self.tab().view.pending_edits()
+    }
+
+    /// One small slice per message.
+    pub(crate) fn open_requests(&mut self, since_key: Option<Duration>) -> bool {
+        if self.requests.is_empty() || since_key.is_some_and(|d| d < fastedit_core::timing::QUIET) || self.requests_busy() {
+            return false;
+        }
+        let mut more = false;
+        self.in_background(|a| more = a.open_slice());
+        more
+    }
+
+    fn open_slice(&mut self) -> bool {
+        let Some(mut batch) = self.requests.pop_front() else { return false };
+        if let Some(text) = batch.questions.pop_front() {
+            self.ask(self.id(), Ask::Requested(batch, text));
+            return false;
+        }
+        let start = Instant::now();
+        let mut drives = Drives::default();
+        for _ in 0..8 {
+            let Some(item) = batch.pending.pop_front() else { break };
+            let destination = item.destination;
+            match item.confirmed(&mut drives) {
+                Ok(path) => self.open_requested(path, destination),
+                Err(path) => self.open_failed(plain(&path.to_string_lossy()), "磁碟對應已變更，請重新開啟".into(), None),
+            }
+            if start.elapsed() >= Duration::from_millis(3) {
+                break;
+            }
+        }
+        if !batch.pending.is_empty() {
+            self.requests.push_front(batch);
+        }
+        !self.requests.is_empty()
+    }
+
+    pub(crate) fn request_position(&mut self, i: usize, to: Option<(u64, u64)>) {
+        let b = &mut self.tabs[i].buf;
+        b.location_ticket += 1;
+        b.destination.at = to;
+        self.position_if_ready(i);
+    }
+
+    pub(crate) fn position_if_ready(&mut self, i: usize) {
+        let tab = &mut self.tabs[i];
+        let b = &mut tab.buf;
+        if b.parked.is_some() || b.wanted.is_some() || matches!(b.state, State::Loading | State::Incomplete) {
+            return;
+        }
+        let Some((line, column)) = b.destination.at else { return };
+        if tab.view.comp.is_some() || !tab.view.queue.is_empty() {
+            b.destination.at = None;
+            return;
+        }
+        let Some(path) = b.path.clone() else { return };
+        let (id, ticket, start) = (tab.id, b.location_ticket, b.start);
+        let version = Version::Revision(b.token, b.doc.revision());
+        let (snap, cancel) = (b.doc.snapshot().clone(), b.cancel.clone());
+        let old = (tab.view.top, tab.view.caret, tab.view.anchor);
+        let job = background::scan_job(&path, id, snap.len() > SMALL_FILE, move || {
+            let encoding = snap.enc;
+            let result = location::position(&snap, start, line, column, &cancel);
+            deliver(id, version, move |a, i| {
+                let tab = &mut a.tabs[i];
+                if ticket != tab.buf.location_ticket {
+                    return;
+                }
+                // A parked tab invalidates the old version and will retry
+                // this destination on reload. A current result consumes it.
+                tab.buf.destination.at = None;
+                let view = &mut tab.view;
+                if encoding != tab.buf.doc.snapshot().enc
+                    || !view.queue.is_empty()
+                    || view.comp.is_some()
+                    || old != (view.top, view.caret, view.anchor)
+                {
+                    return;
+                }
+                if let Some(offset) = result {
+                    view.caret = offset;
+                    view.anchor = offset;
+                    view.goal_x = None;
+                    view.reveal = true;
+                    tab.buf.doc.break_group();
+                } else {
+                    crate::diagnostics::failure(crate::diagnostics::Stage::Position, None);
+                    tab.buf.message = "無法讀取指定位置，已保留游標".into();
+                }
+            });
+        });
+        if let Err(e) = job {
+            b.destination.at = None;
+            crate::diagnostics::failure(crate::diagnostics::Stage::Position, e.raw_os_error());
+            b.message = format!("無法定位至指定行列（{e}）");
+        }
+    }
+}

@@ -1,0 +1,156 @@
+//! The benchmark posts one edit per key to a fresh document. Record the
+//! revision on each complete frame, so coalescing cannot hide delayed keys.
+use std::time::Instant;
+
+pub const KEYS: usize = 1000;
+
+/// One-based line and zero-based byte offset in the repeated UTF-8 test
+/// block. Compute both independently of the application's line index.
+pub fn middle(block: &str, len: u64) -> Option<(u64, u64)> {
+    let bytes = block.len() as u64;
+    if !block.ends_with('\n') || !len.is_multiple_of(bytes) {
+        return None;
+    }
+    let rows = block.lines().count() as u64;
+    let line = (len / bytes) * rows / 2;
+    let before = line.checked_sub(1)?;
+    let prefix = block.split_inclusive('\n').take((before % rows) as usize).map(str::len).sum::<usize>();
+    Some((line, (before / rows) * bytes + prefix as u64))
+}
+
+/// The text row must be visible, regardless of the blink phase of the caret.
+pub fn in_view(caret: Option<(f32, f32)>, left: f32, right: f32, top: f32, body: f32, line: f32) -> bool {
+    caret.is_some_and(|(x, y)| x >= left && x < right && y >= top && line > 0.0 && y + line <= top + body)
+}
+
+pub struct KeyFrames {
+    document: (u64, u64),
+    initial: u64,
+    frames: Vec<(usize, Instant)>,
+    invalid: bool,
+}
+
+impl KeyFrames {
+    pub fn new(document: (u64, u64), initial: u64) -> Self {
+        Self { document, initial, frames: Vec::with_capacity(KEYS), invalid: false }
+    }
+
+    pub fn shown(&mut self, document: (u64, u64), revision: u64, now: Instant, visible: bool) {
+        let previous = self.frames.last().map_or(0, |&(n, _)| n);
+        let n = revision.checked_sub(self.initial).unwrap_or(u64::MAX);
+        if self.invalid || document != self.document || n < previous as u64 || n > KEYS as u64 {
+            self.invalid = true;
+        } else if visible && n > previous as u64 {
+            self.frames.push((n as usize, now));
+        }
+    }
+
+    /// Keep the original first-key-per-frame check as well as all the keys.
+    /// Time starts before PostMessage, including time spent waiting in the queue.
+    pub fn elapsed(self, sent: &[Instant], document: (u64, u64), revision: u64) -> Option<(Vec<f64>, Vec<f64>)> {
+        if self.invalid || sent.len() != KEYS || self.frames.last()?.0 != KEYS
+            || document != self.document || revision.checked_sub(self.initial)? != KEYS as u64
+        {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(KEYS);
+        let mut first = Vec::with_capacity(self.frames.len());
+        for (n, at) in self.frames {
+            let start = keys.len();
+            for &t in &sent[start..n] {
+                keys.push(at.checked_duration_since(t)?.as_secs_f64() * 1e3);
+            }
+            first.push(keys[start]);
+        }
+        Some((keys, first))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn middle_counts_complete_blocks_and_partial_lines_in_bytes() {
+        let block = "中\r\nxy\r\nz\r\n";
+        for n in 1..=6 {
+            let all = block.repeat(n);
+            let line = all.lines().count() / 2;
+            let start = if line == 1 { 0 } else { all.match_indices('\n').nth(line - 2).unwrap().0 + 1 };
+            assert_eq!(middle(block, all.len() as u64), Some((line as u64, start as u64)));
+        }
+        assert_eq!(middle("a\n", 2), None);
+        assert_eq!(middle("", 0), None);
+        assert_eq!(middle("x", 4), None);
+        assert_eq!(middle(block, block.len() as u64 + 1), None);
+    }
+
+    #[test]
+    fn clipped_lines_do_not_finish_an_edit() {
+        let visible = |caret, height| in_view(caret, 10.0, 70.0, 25.0, height, 20.0);
+        assert!(!visible(None, 100.0));
+        for pos in [(9.0, 25.0), (70.0, 25.0), (11.0, 24.0), (69.0, 46.0)] {
+            assert!(!visible(Some(pos), 40.0));
+        }
+        assert!(!visible(Some((20.0, 25.0)), 0.0));
+        assert!(visible(Some((10.0, 45.0)), 40.0));
+        let sent = times();
+        let end = sent[KEYS - 1];
+        let id = (5, 7);
+        let mut s = KeyFrames::new(id, 0);
+        s.shown(id, KEYS as u64, end, false);
+        s.shown(id, KEYS as u64, end + Duration::from_millis(20), true);
+        assert_eq!(s.elapsed(&sent, id, KEYS as u64).unwrap().0.last(), Some(&20.0));
+    }
+
+    #[test]
+    fn switching_or_editing_after_the_last_frame_invalidates_the_sample() {
+        let sent = times();
+        let id = (5, 7);
+        for (tab, n) in [(id, KEYS + 1), (id, KEYS - 1), ((5, 8), KEYS), ((6, 7), KEYS)] {
+            let mut s = KeyFrames::new(id, 0);
+            s.shown(id, KEYS as u64, sent[KEYS - 1], true);
+            assert!(s.elapsed(&sent, tab, n as u64).is_none());
+        }
+    }
+
+    fn times() -> Vec<Instant> {
+        let start = Instant::now();
+        (0..KEYS).map(|i| start + Duration::from_millis(i as u64)).collect()
+    }
+
+    #[test]
+    fn every_key_counts_even_when_one_frame_shows_several() {
+        let sent = times();
+        let mut sample = KeyFrames::new((3, 4), 7);
+        sample.shown((3, 4), 7, sent[0], true);
+        for n in (2..=KEYS).step_by(2) {
+            let at = sent[n - 1] + Duration::from_millis(2);
+            sample.shown((3, 4), 7 + n as u64, at, true);
+            sample.shown((3, 4), 7 + n as u64, at + Duration::from_micros(50), true);
+        }
+        let (keys, frames) = sample.elapsed(&sent, (3, 4), 7 + KEYS as u64).unwrap();
+        assert_eq!(keys, [3.0, 2.0].repeat(KEYS / 2));
+        assert_eq!(frames, vec![3.0; KEYS / 2]);
+    }
+
+    #[test]
+    fn a_missing_key_wrong_document_or_inconsistent_time_invalidates_the_sample() {
+        let sent = times();
+        let end = sent[KEYS - 1];
+        let id = (2, 5);
+        for (doc, n) in [((1, 5), 1), ((2, 6), 1), (id, 0), (id, KEYS as u64 + 1)] {
+            let mut sample = KeyFrames::new(id, 0);
+            sample.shown(id, 1, sent[0], true);
+            sample.shown(doc, n, sent[1], true);
+            sample.shown(id, KEYS as u64, end, true);
+            assert!(sample.elapsed(&sent, id, KEYS as u64).is_none());
+        }
+        for (n, finish, count) in [(KEYS - 1, end, KEYS), (KEYS, sent[1], KEYS), (KEYS, end, KEYS - 1)] {
+            let mut sample = KeyFrames::new(id, 0);
+            sample.shown(id, n as u64, finish, true);
+            assert!(sample.elapsed(&sent[..count], id, KEYS as u64).is_none());
+        }
+    }
+}

@@ -1,0 +1,248 @@
+//! A separate batch large enough to force clean tabs out of memory.
+use super::{
+    call, channel, files, median, own_usage, remote, stall, timed, wait, App, Duration, Instant, OpenOptions, OpenOptionsExt, Path,
+    PathBuf, Report, State, Write, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ, LIMIT,
+};
+use crate::memory::{Parked, RESIDENT_LIMIT};
+use fastedit_core::{Snapshot, Source};
+use std::sync::{Arc, Weak};
+
+const COUNT: usize = 100;
+const SIZE: usize = (3 << 20) + 37;
+const MIB: f64 = 1048576.0;
+type Batch = Arc<[(u64, PathBuf)]>;
+
+/// Regenerate the expected bytes a block at a time. The boundaries straddle pages,
+/// the last block is short and even the invalid bytes must survive a reload.
+fn blocks(n: usize) -> impl Iterator<Item = (u64, Vec<u8>)> {
+    const STEP: usize = (64 << 10) + 13;
+    (0..SIZE).step_by(STEP).map(move |at| {
+        let line = format!("檔案 {n:03}，區段 {:03}，測試內容\r\n", at / STEP);
+        let len = STEP.min(SIZE - at);
+        let mut bytes = line.as_bytes().repeat(len.div_ceil(line.len()));
+        bytes.truncate(len - 1);
+        bytes.push(0xff);
+        (at as u64, bytes)
+    })
+}
+
+fn verify(n: usize, snap: &Snapshot) -> Result<(), String> {
+    if snap.len() != SIZE as u64 {
+        return Err(format!("檔案 {n:03} 長度不符"));
+    }
+    let mut actual = vec![];
+    for (at, expected) in blocks(n) {
+        snap.read_into(at, at + expected.len() as u64, &mut actual).map_err(|e| e.to_string())?;
+        if actual != expected {
+            return Err(format!("檔案 {n:03} 從位元組 {at} 開始的區段不符"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
+    // Keep the smaller network run within its advertised disk budget.
+    if remote(dir) {
+        r.line("100 個檔案的記憶體量測只在本機磁碟執行。");
+        return Ok(());
+    }
+    r.head(&format!("{COUNT} 個檔案的記憶體，每個 {SIZE} 位元組"));
+    let io = |e: std::io::Error| e.to_string();
+    let dir = files::disk_path(dir).map_err(io)?;
+    let mut paths = vec![];
+    let mut handles = vec![];
+    for n in 0..COUNT {
+        let path = dir.join(format!("fe-memory-{n:03}.txt"));
+        // Windows removes precisely these files, including after a partial write or
+        // a failed measurement. The editor opens for reading with delete sharing.
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(&path)
+            .map_err(io)?;
+        for (_, block) in blocks(n) {
+            f.write_all(&block).map_err(io)?;
+        }
+        f.sync_data().map_err(io)?;
+        handles.push(f);
+        paths.push(path);
+    }
+
+    // The process-wide high-water mark includes previous measurements of large files.
+    // Sample this phase independently, including while the window is busy.
+    let (stop, done) = channel::<()>();
+    let sampler = std::thread::Builder::new()
+        .spawn(move || -> Result<_, String> {
+            let (mut working, mut private, mut samples) = (0.0f64, 0.0f64, 0);
+            loop {
+                let u = own_usage()?;
+                working = working.max(u.working);
+                private = private.max(u.private);
+                samples += 1;
+                if !matches!(done.recv_timeout(Duration::from_millis(5)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    return Ok((working, private, samples));
+                }
+            }
+        })
+        .map_err(io)?;
+    let result = open_and_measure(r, paths);
+    drop(stop);
+    let (working, private, samples) = sampler.join().map_err(|_| "記憶體取樣中斷")??;
+    r.line(&format!("參考  本階段取樣 {samples} 次，工作集峰值 {working:.1} MiB、私有記憶體峰值 {private:.1} MiB"));
+    result
+}
+
+fn open_and_measure(r: &mut Report, paths: Vec<PathBuf>) -> Result<(), String> {
+    stall();
+    let start = Instant::now();
+    let (home, recent, tabs, before) = call(move |a| {
+        if paths.iter().any(|p| a.holder(&p.to_string_lossy()).is_some()) {
+            return Err("已有頁籤使用量測檔名");
+        }
+        let (home, first) = (a.id(), a.tabs.len());
+        let recent = a.recent_files.files.clone();
+        a.new_tab();
+        let before = super::open_batch(a, paths.clone());
+        let tabs: Batch = a.tabs[first..].iter().map(|t| t.id).zip(paths).collect();
+        Ok((home, recent, tabs, before))
+    })?;
+    let result = measure(r, start, tabs.clone(), before);
+    call(move |a| {
+        a.stats.want = None;
+        let mut ids = vec![];
+        for (id, path) in tabs.iter() {
+            let Some(i) = a.at(*id) else { continue };
+            let t = &a.tabs[i];
+            if t.file() == Some(path) && !t.buf.doc.dirty() && !t.buf.saving && t.view.comp.is_none() && !t.view.pending_edits() {
+                ids.push(*id);
+            }
+        }
+        // Temporary files must not evict the person's closed tabs or recent files.
+        let closed = std::mem::take(&mut a.closed);
+        a.remove_tabs(&ids, home);
+        a.closed = closed;
+        if a.recent_files.on {
+            a.recent_files.files = recent;
+        }
+    });
+    result
+}
+
+/// Count only this batch. Another tab may have changes that must stay in memory.
+fn footprint(a: &App, tabs: &Batch) -> Result<(usize, u64), String> {
+    let (mut parked, mut bytes) = (0, 0);
+    for (n, (id, path)) in tabs.iter().enumerate() {
+        let i = a.at(*id).ok_or_else(|| format!("找不到頁籤 {n:03}"))?;
+        let b = &a.tabs[i].buf;
+        if b.path.as_ref() != Some(path) || b.wanted.is_some() {
+            return Err(format!("頁籤 {n:03} 的路徑或載入狀態不符"));
+        }
+        if b.source.in_memory() {
+            bytes += b.source.len();
+        }
+        if let Some(why) = b.parked {
+            if !b.source.is_empty() || !b.doc.snapshot().is_empty() {
+                return Err(format!("頁籤 {n:03} 仍保留內容"));
+            }
+            // A header-only tab is not evidence of releasing previously loaded bytes.
+            parked += usize::from(matches!(why, Parked::Verified(_)));
+        } else if b.state != State::Ready || !b.source.in_memory() || b.source.len() != SIZE as u64 {
+            return Err(format!("頁籤 {n:03} 未完整載入"));
+        }
+    }
+    Ok((parked, bytes))
+}
+
+/// Leave no snapshot behind when switching. The weak reference lets us check
+/// that the original source actually went away, even if the tab looks empty.
+fn visit(tabs: &Batch, n: usize, most: &mut u64) -> Result<(f64, u64, Weak<Source>), String> {
+    let id = tabs[n].0;
+    let ms = timed(
+        move |a| a.activate(id),
+        |a, visible| {
+            let t = a.tab();
+            visible && t.buf.parked.is_none() && t.buf.wanted.is_none() && t.buf.state == State::Ready && t.view.pending() == 0
+        },
+    )?;
+    let batch = tabs.clone();
+    let (snap, token, source, bytes) = call(move |a| {
+        let (_, bytes) = footprint(a, &batch)?;
+        let b = &a.tab().buf;
+        if a.id() != id || b.path.as_ref() != Some(&batch[n].1) || b.parked.is_some() {
+            return Err(format!("未切回頁籤 {n:03}"));
+        }
+        Ok((b.doc.snapshot().clone(), b.token, Arc::downgrade(&b.source), bytes))
+    })?;
+    *most = (*most).max(bytes);
+    // Blocking reads and the comparison stay on the measurement thread.
+    verify(n, &snap)?;
+    Ok((ms, token, source))
+}
+
+fn measure(r: &mut Report, start: Instant, tabs: Batch, before: (u64, u64)) -> Result<(), String> {
+    if tabs.len() != COUNT {
+        return Err(format!("只建立了 {} 個頁籤", tabs.len()));
+    }
+    let batch = tabs.clone();
+    wait("100 個檔案載入與索引", LIMIT, move |a| {
+        a.frame_complete
+            && a.stats.shown.is_some()
+            && batch.iter().all(|(id, _)| {
+                a.at(*id).is_none_or(|i| {
+                    let b = &a.tabs[i].buf;
+                    b.wanted.is_none() && (b.parked.is_some() || !matches!(b.state, State::Loading | State::Copying))
+                })
+            })
+    })?;
+    let batch = tabs.clone();
+    let (_, mut most) = call(move |a| footprint(a, &batch))?;
+    r.line(&format!("參考  一次開啟至背景工作完成 {:.0} 毫秒，常駐內容 {:.1} MiB", start.elapsed().as_secs_f64() * 1e3, most as f64 / MIB));
+    super::opening_report(r, before);
+
+    // An inactive tab can be parked before being read. Load each one first,
+    // so that first reads can never be counted as successful reloads.
+    let mut first = vec![];
+    for n in 0..COUNT {
+        let (_, token, source) = visit(&tabs, n, &mut most)?;
+        first.push((token, source));
+    }
+    let batch = tabs.clone();
+    let (parked, bytes) = call(move |a| footprint(a, &batch))?;
+    // The last drop can run on a background thread.
+    let released = || first.iter().filter(|(_, s)| s.strong_count() == 0).count();
+    let since = Instant::now();
+    while released() < parked && since.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let freed = released();
+    let u = own_usage()?;
+    r.line(&format!(
+        "參考  全部逐一載入後，常駐內容 {:.1} MiB、工作集 {:.1} MiB、私有記憶體 {:.1} MiB",
+        bytes as f64 / MIB,
+        u.working,
+        u.private
+    ));
+    r.fact(&format!("背景頁籤已釋放 {freed} 份內容，與暫放的 {parked} 份相符"), parked > 0 && freed == parked);
+    let mut ms = vec![];
+    let mut reloaded = 0;
+    for (n, (old, source)) in first.into_iter().enumerate() {
+        let (elapsed, token, _) = visit(&tabs, n, &mut most)?;
+        ms.push(elapsed);
+        if source.strong_count() == 0 {
+            if old == token {
+                return Err(format!("頁籤 {n:03} 釋放後沒有重讀"));
+            }
+            reloaded += 1;
+        }
+    }
+    r.fact(&format!("逐位元組核對 {COUNT} 份內容，切回時自動重讀 {reloaded} 份"), reloaded >= parked && reloaded > 0);
+    r.check("開啟與逐次切換完成後的常駐內容最大值", most as f64 / MIB, "MiB", RESIDENT_LIMIT as f64 / MIB);
+    let longest = ms.iter().copied().fold(0.0, f64::max);
+    r.line(&format!("參考  切換至內容載入且畫面完成，中位數 {:.1} 毫秒、最長 {longest:.1} 毫秒", median(ms)));
+    let (pause, detail) = stall();
+    r.check("切換與重讀期間畫面最長停頓", pause, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{detail}"));
+    Ok(())
+}

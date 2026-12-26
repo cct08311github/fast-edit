@@ -1,0 +1,559 @@
+//! Per-user session and preferences. Only the worker that holds the lease
+//! may restore, publish or inspect backup references. Other windows skip it.
+pub mod backup;
+
+use super::{delete, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide};
+use fastedit_core::{
+    session::{self, Session},
+    settings::{self, Settings},
+};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE};
+use windows::Win32::Storage::FileSystem::*;
+
+pub const FOLDER: &str = "state";
+pub const LOCK: &str = "session.lock";
+pub const SLOTS: [&str; 2] = ["session.0", "session.1"];
+pub const SETTINGS: &str = "settings.txt";
+
+pub struct Store {
+    _lock: File,
+    folder: PrivateFolder,
+    settings: Option<Vec<u8>>,
+    settings_missing: bool,
+    generation: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Loaded {
+    pub session: Session,
+    pub settings: Settings,
+    pub warning: String,
+}
+
+// An I/O failure is not evidence of corruption. Only a file we have
+// actually read and checked may be set aside as a bad generation.
+struct Slot {
+    file: File,
+    decoded: io::Result<(u64, Session)>,
+}
+
+impl Store {
+    pub fn acquire() -> io::Result<Self> {
+        Self::at(local_app_data()?)
+    }
+
+    /// A background move notification must not create a profile.
+    pub fn existing() -> io::Result<Self> {
+        Self::lease(local_app_data()?, false)
+    }
+
+    /// The base is a known folder or a pre-existing, isolated test folder.
+    pub fn at(base: PathBuf) -> io::Result<Self> {
+        Self::lease(base, true)
+    }
+
+    fn lease(base: PathBuf, create: bool) -> io::Result<Self> {
+        let base = local_base(&base)?;
+        let folder = PrivateFolder::open(&base, FOLDER, create)?;
+        let lock = options()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .share_mode(FILE_SHARE_NONE.0)
+            .open(folder.path.join(LOCK))
+            .map_err(|e| {
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
+                    io::Error::new(io::ErrorKind::WouldBlock, "另一個視窗正在管理工作階段")
+                } else {
+                    e
+                }
+            })?;
+        check_file(&lock, &folder.expected.join(LOCK))?;
+        Ok(Self { _lock: lock, folder, settings: None, settings_missing: false, generation: None })
+    }
+
+    /// Defaults should only be saved automatically on a confirmed absence.
+    pub fn needs_settings(&self) -> bool {
+        self.settings_missing
+    }
+
+    pub fn load(&mut self) -> Loaded {
+        let mut out = Loaded::default();
+        let mut warnings = Vec::new();
+        self.settings = None;
+        self.settings_missing = false;
+        match self.preferences() {
+            Ok(Some((_, bytes, settings))) => {
+                self.settings = Some(bytes);
+                out.settings = settings;
+            }
+            Ok(None) => self.settings_missing = true,
+            Err(e) => warnings.push(format!("{e}。已使用預設值，請檢查 {SETTINGS}，原檔已保留。")),
+        }
+        self.generation = None;
+        for name in SLOTS {
+            match self.slot(name, false).and_then(|slot| slot.map(|s| s.decoded).transpose()) {
+                Ok(Some((n, session))) if Some(n) >= self.generation => {
+                    self.generation = Some(n);
+                    out.session = session;
+                }
+                Ok(_) => {}
+                Err(e) => warnings.push(format!("無法還原 {name}（{e}），已保留原檔。")),
+            }
+        }
+        out.warning = warnings.join(" ");
+        out
+    }
+
+    #[cfg(any(test, feature = "bench"))]
+    pub fn write_session(&mut self, s: &Session) -> io::Result<()> {
+        self.write_checked(s, &std::collections::HashSet::new())
+    }
+
+    pub fn write_checked(&mut self, s: &Session, unverified: &std::collections::HashSet<backup::Id>) -> io::Result<()> {
+        // Re-check both generations and keep the best one open throughout
+        // publication. Timestamps cannot establish which write came last.
+        let mut slots = [self.slot(SLOTS[0], true)?, self.slot(SLOTS[1], true)?];
+        let latest = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let (n, saved) = slot.as_ref()?.decoded.as_ref().ok()?;
+                Some((*n, i, saved))
+            })
+            .max_by_key(|&(n, _, _)| n);
+        if latest.map(|(n, _, _)| n) > self.generation {
+            return Err(io::Error::other("工作階段已變動，請重新載入"));
+        }
+        // A retry after a separate preferences failure must not rotate out
+        // the preceding generation in favour of a duplicate.
+        if latest.is_some_and(|(_, _, saved)| saved == s) && slots.iter().flatten().all(|slot| slot.decoded.is_ok()) {
+            return Ok(());
+        }
+        let (n, target) = latest.map_or((0, 0), |(n, i, _)| (n, 1 - i));
+        let next = n.checked_add(1).ok_or_else(|| io::Error::other("工作階段版本號已達上限"))?;
+        let bytes = s.encode_generation(next)?;
+        check_paths(s)?;
+        self.publish(
+            SLOTS[target],
+            |f| f.write_all(&bytes),
+            || {
+                // A sound session can still point to a damaged dormant
+                // draft. Preserve its predecessor before losing the last
+                // reference, using the same handles that chose the target.
+                let archive = match (&slots[1 - target], &slots[target]) {
+                    (Some(Slot { decoded: Ok((_, current)), .. }), Some(Slot { decoded: Ok((_, old)), .. })) => {
+                        self.needs_fallback(old, current, s, unverified)
+                    }
+                    _ => false,
+                };
+                // Never replace a prior diagnostic or follow a swapped path.
+                for (i, slot) in slots.iter().enumerate() {
+                    let Some(slot) = slot else { continue };
+                    if slot.decoded.is_err() || (i == target && archive) {
+                        let name = format!("{}.{}.bad", SLOTS[i], unique());
+                        rename(&slot.file, &self.folder.path.join(name), false)?;
+                    }
+                }
+                Ok(slots[target].take().is_some_and(|s| s.decoded.is_ok() && !archive))
+            },
+        )?;
+        self.generation = Some(next);
+        Ok(())
+    }
+
+    /// Once the new generation is safe, honour a clear request in the
+    /// fallback too. Do not change its tabs, drafts or generation number.
+    pub fn forget_old_recent(&self) -> io::Result<()> {
+        self.edit_fallback(|s, _| {
+            let changed = !s.recent.is_empty();
+            s.recent.clear();
+            changed
+        })
+    }
+
+    /// Disabling backup requires a confirmed session without draft
+    /// references first. Keep the previous generation usable for files.
+    pub fn forget_old_drafts(&self) -> io::Result<()> {
+        self.edit_fallback(|s, current| {
+            if s.tabs.iter().all(|t| t.backup.is_none()) {
+                return false;
+            }
+            // The draft may have been converted without saving. Only the
+            // same saved version can supply an explicit encoding. Otherwise
+            // let the normal reader detect it from the original bytes.
+            let saved: std::collections::HashMap<_, _> = current
+                .tabs
+                .iter()
+                .filter(|t| t.backup.is_none() && t.stamp.is_some() && t.digest.is_some())
+                .filter_map(|t| Some((t.path.as_deref()?, t)))
+                .collect();
+            let active = s.tabs[s.active].path.clone();
+            s.tabs.retain(|t| t.path.is_some());
+            s.active = s.tabs.iter().position(|t| t.path == active).unwrap_or(0);
+            for t in &mut s.tabs {
+                if t.backup.take().is_some() {
+                    t.previous_backup = None;
+                    t.enc = t
+                        .path
+                        .as_deref()
+                        .and_then(|name| saved.get(name))
+                        .filter(|file| file.stamp == t.stamp && file.digest == t.digest)
+                        .and_then(|file| file.enc);
+                    let len = t.stamp.map_or(0, |f| f.len);
+                    t.top = t.top.min(len);
+                    t.caret = t.caret.min(len);
+                    t.anchor = t.anchor.min(len);
+                }
+            }
+            true
+        })
+    }
+
+    fn edit_fallback(&self, change: impl FnOnce(&mut Session, &Session) -> bool) -> io::Result<()> {
+        // Keep the confirmed generation open until the older slot is safe.
+        let changed = || io::Error::other("工作階段已變動，請重新載入");
+        let mut current = None;
+        let mut previous = None;
+        for name in SLOTS {
+            let Some(slot) = self.slot(name, true)? else { continue };
+            let (generation, session) = slot.decoded?;
+            if Some(generation) == self.generation && current.is_none() {
+                current = Some((slot.file, session));
+            } else if Some(generation) < self.generation && previous.is_none() {
+                previous = Some((name, slot.file, generation, session));
+            } else {
+                return Err(changed());
+            }
+        }
+        let (_held, latest) = current.ok_or_else(changed)?;
+        let Some((name, file, generation, mut session)) = previous else { return Ok(()) };
+        if !change(&mut session, &latest) {
+            return Ok(());
+        }
+        let bytes = session.encode_generation(generation)?;
+        self.publish(
+            name,
+            |f| f.write_all(&bytes),
+            move || {
+                drop(file);
+                Ok(true)
+            },
+        )
+    }
+
+    pub fn write_settings(&mut self, s: &Settings) -> io::Result<()> {
+        let bytes = s.encode();
+        Settings::decode(&bytes)?;
+        let old = self.preferences()?;
+        if old.as_ref().map(|(_, b, _)| b) != self.settings.as_ref() {
+            return Err(io::Error::other("設定檔已變動，請重新載入。原檔已保留"));
+        }
+        self.publish(
+            SETTINGS,
+            |f| f.write_all(&bytes),
+            move || {
+                let replace = old.is_some();
+                drop(old);
+                Ok(replace)
+            },
+        )?;
+        self.settings = Some(bytes);
+        self.settings_missing = false;
+        Ok(())
+    }
+
+    /// Cleanup needs every reference, including the previous generation.
+    /// If a damaged file was preserved, its references are still unknown.
+    /// No published record means no basis for discarding backup files.
+    pub fn generations(&self) -> io::Result<Vec<Session>> {
+        for (n, entry) in fs::read_dir(&self.folder.path)?.enumerate() {
+            if n >= 4096 {
+                return Err(io::Error::other("工作階段資料夾的檔案過多，已暫停清理備份"));
+            }
+            let name = entry?.file_name();
+            if Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bad")) {
+                return Err(io::Error::other("仍有待檢查的工作階段檔，已暫停清理備份"));
+            }
+        }
+        let mut sessions = Vec::new();
+        let mut latest = None;
+        for name in SLOTS {
+            if let Some(slot) = self.slot(name, false)? {
+                let (n, saved) = slot.decoded?;
+                latest = latest.max(Some(n));
+                sessions.push(saved);
+            }
+        }
+        if latest.is_none() || latest != self.generation {
+            return Err(io::Error::other("無法核對目前工作階段，已暫停清理備份"));
+        }
+        Ok(sessions)
+    }
+
+    fn slot(&self, name: &str, updating: bool) -> io::Result<Option<Slot>> {
+        let Some(file) = self.open(name, updating)? else { return Ok(None) };
+        let bytes = read_bounded(&file, session::MAX_BYTES)?;
+        let decoded = Session::decode_generation(&bytes).and_then(|(n, value)| {
+            check_paths(&value)?;
+            Ok((n, value))
+        });
+        Ok(Some(Slot { file, decoded }))
+    }
+
+    fn preferences(&self) -> io::Result<Option<(File, Vec<u8>, Settings)>> {
+        let Some(file) = self.open(SETTINGS, false)? else { return Ok(None) };
+        let bytes = read_bounded(&file, settings::MAX_BYTES)?;
+        let settings = Settings::decode(&bytes)?;
+        Ok(Some((file, bytes, settings)))
+    }
+
+    fn open(&self, name: &str, updating: bool) -> io::Result<Option<File>> {
+        let access = if updating { FILE_GENERIC_READ | DELETE } else { FILE_GENERIC_READ };
+        let opened = options().access_mode(access.0).share_mode(FILE_SHARE_READ.0).open(self.folder.path.join(name));
+        let file = match opened {
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32) => return Ok(None),
+            result => regular(result?)?,
+        };
+        check_file(&file, &self.folder.expected.join(name))?;
+        Ok(Some(file))
+    }
+
+    fn publish(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        prepare: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let tmp = format!("{}.tmp", unique());
+        let mut opts = options();
+        opts.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_NONE.0);
+        let mut file = super::create(&mut opts, &self.folder.path.join(&tmp), false)?;
+        let result = (|| {
+            check_file(&file, &self.folder.expected.join(&tmp))?;
+            write(&mut file)?;
+            file.sync_all()?;
+            let replace = prepare()?;
+            rename(&file, &self.folder.path.join(name), replace)
+        })();
+        if result.is_err() {
+            let _ = delete(&file);
+        }
+        result
+    }
+}
+
+fn check_paths(s: &Session) -> io::Result<()> {
+    for path in s.tabs.iter().filter_map(|entry| entry.path.as_ref()).chain(&s.recent) {
+        disk_path(Path::new(path))?;
+    }
+    Ok(())
+}
+
+// One extra byte lets the decoder report oversize input without allocating
+// for the rest of the file, including a line number for bad preferences.
+fn read_bounded(mut file: &File, max: usize) -> io::Result<Vec<u8>> {
+    let n = file.metadata()?.len().min((max + 1) as u64);
+    let mut bytes = vec![0; n as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn options() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).security_qos_flags(1 << 16);
+    o
+}
+
+const LOG_LIMIT: u64 = 64 << 10;
+
+#[cfg(test)]
+pub(crate) static TEST_LOG_BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn log_base() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    return TEST_LOG_BASE.get().cloned().ok_or(io::ErrorKind::NotFound.into());
+    #[cfg(not(test))]
+    local_app_data()
+}
+
+/// Two append-only segments per UTC day and category. A busy, damaged or
+/// foreign file is left alone. Never rotate by deleting another file.
+pub(crate) fn diagnostic(record: &crate::diagnostics::Record) -> io::Result<()> {
+    diagnostic_at(&log_base()?, record)
+}
+
+fn diagnostic_at(base: &Path, record: &crate::diagnostics::Record) -> io::Result<()> {
+    let folder = PrivateFolder::open(&local_base(base)?, "Logs", true)?;
+    let name = record.name();
+    let line = record.line();
+    let segment = |name: &str| -> io::Result<File> {
+        let path = folder.path.join(name);
+        // FILE_APPEND_DATA only. No truncation, even if another window races
+        // us or a name has been replaced since the previous report.
+        let mut o = options();
+        o.read(true).append(true).share_mode(FILE_SHARE_NONE.0);
+        let (mut f, fresh) = match o.create_new(true).open(&path) {
+            Ok(f) => (f, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (o.create_new(false).open(&path)?, false),
+            Err(e) => return Err(e),
+        };
+        check_file(&f, &folder.expected.join(name))?;
+        let meta = f.metadata()?;
+        let tag = format!("FastEdit log v1 {name} {:016X}\n", meta.creation_time());
+        if meta.len() > LOG_LIMIT.saturating_sub(line.len() as u64) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        if fresh {
+            f.write_all(tag.as_bytes())?;
+        } else {
+            let mut head = vec![0; tag.len()];
+            f.read_exact(&mut head)?;
+            if head != tag.as_bytes() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // Do not splice an event onto an interrupted last line.
+            use std::io::{Seek, SeekFrom};
+            f.seek(SeekFrom::End(-1))?;
+            let mut tail = [0];
+            f.read_exact(&mut tail)?;
+            if tail[0] != b'\n' {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(f)
+    };
+    // Try a second segment only before writing the actual event. A sync
+    // failure leaves the fate of the first write unknown.
+    let mut f = segment(&name).or_else(|_| segment(&format!("more-{name}")))?;
+    f.write_all(line.as_bytes())?;
+    f.sync_data()
+}
+
+/// Only record the program's location, never the document or panic payload.
+/// Preserve the first report until it is removed. A name is not proof of ownership.
+pub fn record_crash(at: &str) -> io::Result<()> {
+    crash_at(&log_base()?, at)
+}
+
+fn crash_at(base: &Path, at: &str) -> io::Result<()> {
+    let base = local_base(base)?;
+    let name = "crash.txt";
+    let expected = private_path(&base, name)?;
+    let root = base.join("FastEdit");
+    let _pin = pin(&root, expected.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let mut file = options()
+        .access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0)
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_NONE.0)
+        .open(root.join(name))?;
+    let saved = check_file(&file, &expected)
+        .and_then(|()| writeln!(file, "FastEdit {}\n{at}", env!("CARGO_PKG_VERSION")))
+        .and_then(|()| file.sync_all());
+    if saved.is_err() {
+        let _ = delete(&file);
+    }
+    saved
+}
+
+fn local_base(base: &Path) -> io::Result<PathBuf> {
+    let base = disk_path(base)?;
+    local_drive(&base)?;
+    let base = fs::canonicalize(base)?;
+    local_drive(&base)?;
+    Ok(base)
+}
+
+fn local_drive(path: &Path) -> io::Result<()> {
+    if !super::fixed_drive(path) {
+        return Err(io::Error::other("工作階段檔只能存放在本機固定磁碟"));
+    }
+    Ok(())
+}
+
+/// Keep both directories pinned before inspecting their contents. The
+/// system may redirect the base, but neither application directory.
+pub(super) struct PrivateFolder {
+    _pins: [File; 2],
+    pub(super) path: PathBuf,
+    pub(super) expected: PathBuf,
+}
+
+impl PrivateFolder {
+    pub(super) fn open(base: &Path, kind: &str, create: bool) -> io::Result<Self> {
+        let expected = private_path(base, kind)?;
+        let parent = base.join("FastEdit");
+        let path = parent.join(kind);
+        // Check the parent before creating anything underneath it.
+        let hold = if create { pin } else { pin_existing };
+        let pins = [hold(&parent, expected.parent().unwrap())?, hold(&path, &expected)?];
+        Ok(Self { _pins: pins, path, expected })
+    }
+}
+
+// Hold both private directories without delete sharing. Neither can be
+// renamed out of the way between validating a handle and publishing it.
+fn pin(path: &Path, expected: &Path) -> io::Result<File> {
+    match fs::create_dir(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    pin_existing(path, expected)
+}
+
+fn pin_existing(path: &Path, expected: &Path) -> io::Result<File> {
+    let f = options()
+        .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .open(path)?;
+    let m = f.metadata()?;
+    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || !same_path(&real_path(&f)?, expected) {
+        return Err(io::Error::other("私用資料夾指向別的位置，請檢查資料夾連結"));
+    }
+    Ok(f)
+}
+
+fn check_file(file: &File, expected: &Path) -> io::Result<()> {
+    let info = super::information(file)?;
+    let forbidden = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
+    if info.nNumberOfLinks != 1 || info.dwFileAttributes & forbidden.0 != 0 || !same_path(&real_path(file)?, expected) {
+        return Err(io::Error::other("私用檔案的位置或連結異常，已停止讀寫"));
+    }
+    Ok(())
+}
+
+// Keep the source exclusively open until the single rename. The destination
+// is an absolute name under the pinned directory, never supplied by a session.
+pub(super) fn rename(file: &File, to: &Path, replace: bool) -> io::Result<()> {
+    let name = wide(to);
+    let bytes = std::mem::size_of_val(name.as_slice());
+    let size = std::mem::size_of::<FILE_RENAME_INFO>() + bytes;
+    let size32 = u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: pointer-aligned, zeroed storage for the header and trailing
+    // UTF-16 name, including its NUL. Windows takes a byte count without NUL.
+    // Both the file handle and the buffer outlive the synchronous call.
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).FileNameLength = (bytes - 2) as u32;
+        let dest = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), dest, name.len());
+        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size32)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

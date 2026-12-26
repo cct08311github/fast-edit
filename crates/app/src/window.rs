@@ -1,0 +1,1420 @@
+//! The Win32 window: messages, menus, dialogs, input method and clipboard.
+use crate::app::{App, Ask};
+use crate::background;
+use crate::commands;
+use crate::card::Card;
+use crate::edit::{editing_key, Cmd};
+use crate::files::wide;
+use crate::mouse::{self, point, TIP_TIMER};
+use crate::tab::After;
+use crate::text::plain;
+use crate::view::STATUS_H;
+use fastedit_core::keys::{Chord, Mods};
+use fastedit_core::EditKind;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows::Win32::UI::Controls::Dialogs::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::Ime::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+type Job = Box<dyn FnOnce(&mut App) + Send>;
+static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static FIND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// The height of the tabs when the find box was last placed.
+    static FIND_BELOW: Cell<i32> = const { Cell::new(0) };
+    static HIGH: Cell<u16> = const { Cell::new(0) };
+    #[cfg(feature = "bench")]
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The latest keyboard, mouse or wheel message.
+    static INPUT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The latest keyboard message, or step of an input method.
+    static KEY: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The tab the menu bar was opened over.
+    static MENU_ON: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The right button cancelled a drag: its release must not open a menu.
+    static QUIET_RIGHT: Cell<bool> = const { Cell::new(false) };
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+    /// Whether the timer that waits for the graphics card runs.
+    static CARD_WAIT: Cell<bool> = const { Cell::new(false) };
+}
+const CARD_TIMER: usize = 2;
+/// Runs while a question waits to be put.
+const ASK_TIMER: usize = 4;
+const JOB_TIMER: usize = 6;
+const JOB_BATCH: usize = 16;
+const JOB_TIME: Duration = Duration::from_millis(3);
+
+fn note_input(m: u32) {
+    if matches!(m, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST | WM_VSCROLL | WM_IME_COMPOSITION) {
+        INPUT.set(Some(Instant::now()));
+    }
+    if matches!(m, WM_KEYFIRST..=WM_KEYLAST | WM_IME_COMPOSITION) {
+        KEY.set(Some(Instant::now()));
+    }
+}
+
+/// Whether a message means the person is working in the window again.
+fn is_work(m: u32, w: WPARAM) -> bool {
+    match m {
+        // A modifier alone does nothing yet.
+        WM_KEYDOWN | WM_SYSKEYDOWN => !matches!(VIRTUAL_KEY(w.0 as u16), VK_CONTROL | VK_SHIFT | VK_MENU),
+        WM_CHAR | WM_IME_COMPOSITION | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN => true,
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_VSCROLL | WM_CONTEXTMENU | WM_DROPFILES | WM_ENTERMENULOOP => true,
+        _ => false,
+    }
+}
+fn carry_on() {
+    MENU_ON.set(None);
+    with(|a| a.carry_on());
+}
+
+/// Moves to the graphics card when it is ready and the person pauses.
+fn card(h: HWND) {
+    let quiet = INPUT.get().map_or(Duration::MAX, |t| t.elapsed());
+    // Something holds the mouse: text being selected, or the scroll bar being dragged.
+    let dragging = !unsafe { GetCapture() }.is_invalid();
+    let Some((moved, waiting)) = with(|a| a.card_tick(quiet, dragging)) else { return };
+    if CARD_WAIT.replace(waiting) != waiting {
+        if waiting {
+            unsafe { SetTimer(Some(h), CARD_TIMER, 100, None) };
+        } else {
+            let _ = unsafe { KillTimer(Some(h), CARD_TIMER) };
+        }
+    }
+    if moved {
+        #[cfg(feature = "bench")]
+        let from = Instant::now();
+        invalidate(h);
+        let _ = unsafe { UpdateWindow(h) };
+        #[cfg(feature = "bench")]
+        with(|a| a.gfx.card.log.frame_ms = from.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+fn wake() -> bool {
+    let h = HWND(MAIN.load(Ordering::Relaxed) as _);
+    // SAFETY: asynchronous wake-up only, no pointers in the message.
+    !h.is_invalid() && unsafe { PostMessageW(Some(h), WM_APP, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
+/// Calls can arrive before the owner has a window. A nonempty queue
+/// needs its initial wake even if nobody posts anything after startup.
+fn attach(h: HWND) {
+    MAIN.store(h.0 as isize, Ordering::Relaxed);
+    if !JOBS.lock().unwrap().is_empty() {
+        wake();
+    }
+}
+
+/// Runs `f` on the UI thread, then repaints. Wake once per burst.
+pub fn post(f: impl FnOnce(&mut App) + Send + 'static) {
+    let first = {
+        let mut queue = JOBS.lock().unwrap();
+        queue.push_back(Box::new(f));
+        queue.len() == 1
+    };
+    if first {
+        wake();
+    }
+}
+/// For a test that waits for what other threads post: held from before it starts them,
+/// so that no other such test takes its results away.
+#[cfg(test)]
+pub fn posted_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Runs what has been posted on `a` until `done`, as the window's messages would.
+#[cfg(test)]
+pub fn run_posted(a: &mut App, done: impl Fn(&App) -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done(a) {
+        assert!(Instant::now() < end, "nothing arrived");
+        let job = JOBS.lock().unwrap().pop_front();
+        match job {
+            Some(job) => job(a),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+/// `None` while the app is busy, which only happens for messages Windows sends us
+/// in the middle of our own calls.
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+}
+/// Only take work once App is available. Drop the lock before callbacks:
+/// some post additional work or cause nested window messages.
+fn job_slice(start: Instant) -> Option<bool> {
+    with(|a| {
+        for _ in 0..JOB_BATCH {
+            let (job, last) = {
+                let mut pending = JOBS.lock().unwrap();
+                let Some(job) = pending.pop_front() else { return false };
+                (job, pending.is_empty())
+            };
+            job(a);
+            // A producer seeing the empty queue posts its own wake.
+            if last {
+                return false;
+            }
+            if start.elapsed() >= JOB_TIME {
+                break;
+            }
+        }
+        true
+    })
+}
+
+fn jobs(h: HWND) {
+    // Fast batches share ONE time budget. Waiting for a Windows timer
+    // after each short batch would add at least 10 ms per 16 callbacks.
+    thread_local! {
+        static BURST: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let start = BURST.take().unwrap_or_else(Instant::now);
+    let ran = job_slice(start);
+    trace::mark("背景回傳");
+    let opening = requests();
+    let more = ran.unwrap_or_else(|| !JOBS.lock().unwrap().is_empty());
+    if !opening && !more {
+        return;
+    }
+    // SAFETY: query this thread's queue without removing any input.
+    if ran == Some(true) && !opening && start.elapsed() < JOB_TIME && unsafe { GetQueueStatus(QS_INPUT) } >> 16 == 0 && wake() {
+        BURST.set(Some(start));
+        return;
+    }
+    // Time expired, input waiting, or App busy: allow input and paint
+    // before asking again. The periodic timer also covers a lost wake.
+    // SAFETY: this window's own timer, with no callback.
+    if unsafe { SetTimer(Some(h), JOB_TIMER, USER_TIMER_MINIMUM, None) } == 0 {
+        wake();
+    }
+}
+pub fn invalidate(h: HWND) {
+    let _ = unsafe { InvalidateRect(Some(h), None, false) };
+}
+pub fn act(h: HWND, f: impl FnOnce(&mut App)) {
+    with(f);
+    invalidate(h);
+    modals(h);
+}
+
+pub fn message(h: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let t = wide(text);
+    unsafe { MessageBoxW(Some(h), PCWSTR(t.as_ptr()), w!("FastEdit"), style) }
+}
+
+fn modals(h: HWND) {
+    if BUSY.get() {
+        return;
+    }
+    BUSY.set(true);
+    loop {
+        let m = match with(|a| a.next_question(KEY.get().map(|t| t.elapsed()))) {
+            Some(Ok(m)) => m,
+            Some(Err(Some(wait))) => {
+                unsafe { SetTimer(Some(h), ASK_TIMER, wait.as_millis() as u32 + 1, None) };
+                break;
+            }
+            _ => break,
+        };
+        let tab = m.tab;
+        // A question takes the pointer: nothing stays in the air behind it.
+        mouse::cancel_drag(h);
+        // Brings the tab asked about to the screen, unless the question no longer stands.
+        if with(|a| a.present(tab, &m.ask)) != Some(true) {
+            with(|a| a.answer(|_| {}));
+            continue;
+        }
+        if unsafe { IsIconic(h) }.as_bool() && !matches!(m.ask, Ask::Error(_)) {
+            let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+        }
+        // Painted now, so that the content can be seen behind the question.
+        invalidate(h);
+        let _ = unsafe { UpdateWindow(h) };
+        let name = with(|a| a.at(tab).map(|i| a.tabs[i].full_name())).flatten();
+        let note = with(|a| a.unrecoverable(tab)).flatten();
+        match m.ask {
+            Ask::Error(t) => {
+                message(h, &t, MB_ICONERROR);
+            }
+            Ask::SessionError(why) => {
+                let prompt = format!("{why}\n\n下次可能無法還原最新的頁籤與設定。仍要結束程式嗎？");
+                if message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                    answer(|a| a.allow_failed_exit());
+                } else {
+                    answer(|a| a.carry_on());
+                }
+            }
+            Ask::Conversion(warning) => {
+                let prompt = format!("{}\n\n{}", name.unwrap_or_default(), warning.message());
+                let yes = message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                answer(|a| a.confirm_conversion(tab, *warning, yes));
+            }
+            Ask::Copy => {
+                let t = format!("{}\n\n目前是唯讀檢視。要在這台電腦建立副本，並套用等待中的編輯嗎？原檔在存檔前不會變動。\n\n選「否」會放棄等待中的輸入。", name.unwrap_or_default());
+                match message(h, &t, MB_YESNO | MB_ICONQUESTION) {
+                    IDYES => answer(|a| a.make_copy(tab)),
+                    choice => answer(|a| {
+                        if let Some(i) = a.at(tab) {
+                            a.tabs[i].buf.copy_asked = false;
+                            if choice == IDNO {
+                                a.tabs[i].view.queue.clear();
+                            }
+                        }
+                    }),
+                }
+            }
+            Ask::Dirty(after) => match message(h, &dirty_question(name, note.filter(|_| matches!(after, After::Close))), MB_YESNOCANCEL | MB_ICONWARNING) {
+                IDYES => {
+                    answer(|a| a.save_then(tab, after));
+                }
+                IDNO => {
+                    answer(|a| a.discard_then(tab, after));
+                }
+                _ => {
+                    answer(|a| a.stay(tab));
+                }
+            },
+            Ask::SaveChanged(approval) => {
+                let path = plain(&approval.path.to_string_lossy());
+                let action = if approval.missing() { "原檔不在這個位置。要重新建立嗎？" }
+                    else { "原檔已變更，或無法確認與原先內容相同。要取代目前的檔案嗎？" };
+                let t = format!("{path}\n\n{action}\n選「否」保留修改，之後可以另存新檔。");
+                if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                    answer(|a| a.replace_named_file(tab, *approval));
+                } else {
+                    answer(|a| a.stay(tab));
+                }
+            }
+            Ask::Replace(approval) => {
+                let name = plain(&approval.path.to_string_lossy());
+                let prompt = format!("{name}\n\n這個檔案已存在。要用目前的內容取代它嗎？");
+                let yes = message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                answer(|a| if yes { a.replace_named_file(tab, *approval) } else { a.stay(tab) });
+            }
+            Ask::Import(batch, text) => {
+                let yes = message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                answer(|a| a.answer_import(batch, yes));
+            }
+            Ask::Requested(batch, text) => {
+                if message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                    answer(|a| a.requests.push_front(batch));
+                    post(|_| {});
+                }
+            }
+            Ask::ManyFiles(paths) => {
+                let t = format!("要一次開啟 {} 個檔案嗎？\n\n檔案很多時需要一些時間和記憶體。", paths.len());
+                if message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                    answer(|a| a.open_now(paths));
+                }
+            }
+            Ask::SaveAs => match save_name(h, &name.unwrap_or_default()) {
+                Some(p) => {
+                    answer(|a| a.save(tab, Some(p), false));
+                }
+                None => {
+                    answer(|a| a.stay(tab));
+                }
+            },
+        }
+        // Whatever the answer was, or if nothing was asked after all.
+        with(|a| a.answer(|_| {}));
+        invalidate(h);
+    }
+    BUSY.set(false);
+    if with(|a| a.may_quit()) == Some(true) {
+        let _ = unsafe { DestroyWindow(h) };
+    }
+}
+fn dirty_question(name: Option<String>, note: Option<&str>) -> String {
+    let note = note.map(|n| format!("\n\n{n}")).unwrap_or_default();
+    format!("{}\n\n內容還沒有存檔，要先存檔嗎？{note}", name.unwrap_or_default())
+}
+/// Applies the answer to a question.
+fn answer(f: impl FnOnce(&mut App)) {
+    with(|a| a.answer(f));
+}
+
+/// Room for a few thousand names.
+const NAMES: usize = 1 << 18;
+
+fn file_dialog(h: HWND, save: bool, flags: OPEN_FILENAME_FLAGS, title: Option<&str>) -> Option<Vec<u16>> {
+    let mut buf = vec![0u16; NAMES];
+    let filter: Vec<u16> = "所有檔案\0*.*\0文字檔\0*.txt;*.log;*.sql;*.csv;*.json;*.xml\0\0".encode_utf16().collect();
+    let title = title.map(wide);
+    let mut o = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: h,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: title.as_ref().map_or(PCWSTR::null(), |t| PCWSTR(t.as_ptr())),
+        Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | flags,
+        ..Default::default()
+    };
+    let ok = unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } };
+    if !ok.as_bool() {
+        if unsafe { CommDlgExtendedError() } == FNERR_BUFFERTOOSMALL {
+            message(h, "一次選的檔案太多，請分批開啟。", MB_ICONWARNING);
+        }
+        return None;
+    }
+    Some(buf)
+}
+fn path_of(units: &[u16]) -> PathBuf {
+    let n = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    PathBuf::from(std::ffi::OsString::from_wide(&units[..n]))
+}
+
+/// One existing file.
+#[cfg(feature = "bench")]
+pub fn pick_file(h: HWND) -> Option<PathBuf> {
+    file_dialog(h, false, OFN_FILEMUSTEXIST, None).map(|b| path_of(&b))
+}
+/// Where to save the document called `name`.
+fn save_name(h: HWND, name: &str) -> Option<PathBuf> {
+    let title = format!("另存新檔：{name}");
+    file_dialog(h, true, OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(&title)).map(|b| path_of(&b))
+}
+/// A system dialog pumps messages. A name selected for one document
+/// must not apply to a different revision or path by the time it returns.
+fn file_question<T>(h: HWND, prompt: impl FnOnce(&str, bool) -> Option<T>, run: impl FnOnce(&mut App, T)) {
+    let Some((id, version, name, path, stamp, locked)) = with(|a| {
+        let t = a.tab();
+        let b = &t.buf;
+        let v = crate::tab::Version::Revision(b.token, b.doc.revision());
+        (t.id, v, t.full_name(), b.path.clone(), b.stamp, b.locked)
+    }) else { return };
+    let Some(answer) = prompt(&name, locked) else { return };
+    act(h, |a| {
+        let t = a.tab();
+        if t.id == id && t.is(version) && t.buf.path == path && t.buf.stamp == stamp && t.buf.locked == locked {
+            run(a, answer);
+        } else {
+            a.ask(a.id(), Ask::error(crate::diagnostics::Stage::Command, None, "頁籤、內容或檔案位置已改變，沒有執行操作。".into()));
+        }
+    });
+}
+
+fn new_name(h: HWND, title: &str) -> Option<PathBuf> {
+    file_dialog(h, true, OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(title)).map(|b| path_of(&b))
+}
+
+pub fn destination(h: HWND, rename: bool) {
+    let label = if rename { "在原資料夾重新命名" } else { "另存複本" };
+    file_question(h, |name, _| new_name(h, &format!("{label}（請用新檔名）　{name}")), |a, path| {
+        if rename {
+            a.change_file(Some(path));
+        } else {
+            a.save(a.id(), Some(path), true);
+        }
+    });
+}
+
+pub fn attribute(h: HWND) {
+    file_question(h, |name, locked| {
+        let action = if locked { "取消" } else { "設定" };
+        let text = format!("{name}\n\n要{action}這個檔案的 Windows 唯讀屬性嗎？這會影響其他程式。");
+        (message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(())
+    }, |a, ()| a.change_file(None));
+}
+
+pub fn session_file(h: HWND, save: bool) {
+    if save {
+        if let Some(path) = new_name(h, "儲存工作階段（僅檔案清單與檢視位置，請用新檔名）") {
+            act(h, |a| a.save_session_file(path));
+        }
+    } else if let Some(buf) = file_dialog(h, false, OFN_FILEMUSTEXIST, Some("載入 FastEdit 工作階段")) {
+        act(h, |a| a.load_session_file(path_of(&buf)));
+    }
+}
+/// The files to open; several may be chosen.
+pub fn pick_files(h: HWND) -> Vec<PathBuf> {
+    let Some(buf) = file_dialog(h, false, OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT, None) else { return vec![] };
+    let chosen = fastedit_core::filelist::chosen(&buf).into_iter();
+    chosen.map(|(first, name)| name.map_or_else(|| path_of(first), |n| path_of(first).join(path_of(n)))).collect()
+}
+
+#[cfg(feature = "bench")]
+pub fn pick_folder(h: HWND) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let b = BROWSEINFOW {
+            hwndOwner: h,
+            lpszTitle: w!("選擇要量測的位置"),
+            ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS,
+            ..Default::default()
+        };
+        let id = SHBrowseForFolderW(&b);
+        if id.is_null() {
+            return None;
+        }
+        let mut p = [0u16; 32768];
+        let ok = SHGetPathFromIDListEx(id, &mut p, GPFIDL_DEFAULT).as_bool();
+        CoTaskMemFree(Some(id as _));
+        let n = p.iter().position(|&c| c == 0)?;
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&p[..n])))
+    }
+}
+
+pub fn set_clipboard(h: HWND, text: &[u16]) -> bool {
+    let copied = offer_text(h, text);
+    if !copied {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+    }
+    copied
+}
+
+fn offer_text(h: HWND, text: &[u16]) -> bool {
+    unsafe {
+        let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, (text.len() + 1) * 2) else { return false };
+        let p = GlobalLock(m) as *mut u16;
+        if p.is_null() {
+            let _ = GlobalFree(Some(m));
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
+        *p.add(text.len()) = 0;
+        let _ = GlobalUnlock(m);
+        let mut ok = false;
+        if OpenClipboard(Some(h)).is_ok() {
+            // Windows owns the memory once it has taken it.
+            ok = EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(m.0))).is_ok();
+            let _ = CloseClipboard();
+        }
+        if !ok {
+            let _ = GlobalFree(Some(m));
+        }
+        ok
+    }
+}
+const PASTE_MAX: usize = 200 * 1024 * 1024;
+pub fn clipboard(h: HWND) -> Option<String> {
+    unsafe {
+        if let Err(e) = OpenClipboard(Some(h)) {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
+            return None;
+        }
+        let s = GetClipboardData(13).ok().and_then(|d| {
+            let m = HGLOBAL(d.0);
+            if GlobalSize(m) > PASTE_MAX {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+                with(|a| a.tab_mut().buf.message = "剪貼簿內容超過 200 MB，無法貼上".into());
+                return None;
+            }
+            let p = GlobalLock(m) as *const u16;
+            if p.is_null() {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+                return None;
+            }
+            let all = std::slice::from_raw_parts(p, GlobalSize(m) / 2);
+            let n = all.iter().position(|&c| c == 0).unwrap_or(all.len());
+            let s = String::from_utf16_lossy(&all[..n]);
+            let _ = GlobalUnlock(m);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        s
+    }
+}
+
+fn find_text() -> String {
+    let mut b = [0u16; 1024];
+    let n = unsafe { GetWindowTextW(FIND.get(), &mut b) };
+    String::from_utf16_lossy(&b[..n as usize])
+}
+pub fn show_find(h: HWND, goto: Option<bool>) {
+    act(h, |a| a.find_open = goto);
+    unsafe {
+        let e = FIND.get();
+        if goto.is_some() {
+            place_find(h);
+            let _ = SetWindowTextW(e, w!(""));
+            let _ = ShowWindow(e, SW_SHOW);
+            let _ = SetFocus(Some(e));
+        } else {
+            let _ = ShowWindow(e, SW_HIDE);
+            let _ = SetFocus(Some(h));
+        }
+    }
+}
+/// The find box lies below the tabs, however many rows they take.
+fn place_find(h: HWND) {
+    let below = with(|a| a.strip.height() as i32).unwrap_or(0);
+    let s = |v: i32| v * unsafe { GetDpiForWindow(h) } as i32 / 96;
+    FIND_BELOW.set(below);
+    let _ = unsafe { MoveWindow(FIND.get(), s(8), s(below + 7), s(310), s(24), true) };
+}
+pub fn find(h: HWND, back: bool) {
+    let t = find_text();
+    match with(|a| a.find_open).flatten() {
+        Some(true) => {
+            if let Ok(n) = t.trim().replace(',', "").parse() {
+                act(h, |a| a.push(Cmd::GotoLine(n)));
+            }
+            show_find(h, None);
+        }
+        Some(false) => act(h, |a| a.find(t, back)),
+        None if t.is_empty() => show_find(h, Some(false)),
+        None => act(h, |a| {
+            a.find_open = Some(false);
+            a.find(t, back)
+        }),
+    }
+}
+
+pub fn zoom(h: HWND, d: f32) {
+    act(h, |a| a.zoom(d));
+}
+
+fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    if let Some(c) = editing_key(vk, ctrl, shift) {
+        if with(|a| a.tab().view.comp.is_some()) == Some(true) {
+            return false;
+        }
+        act(h, |a| a.push(c));
+        return true;
+    }
+    let mods = Mods { ctrl, shift, alt };
+    let Some(c) = commands::for_keys(Chord { mods, key: vk.0 }) else { return false };
+    commands::invoke(h, c);
+    true
+}
+
+// ---- Input method ----------------------------------------------------------------------
+
+fn ime_string(c: HIMC, what: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
+    // SAFETY: the input context is held by composition. Both sizes are
+    // in bytes. A changed or failed second read must not insert padding.
+    unsafe {
+        let n = ImmGetCompositionStringW(c, what, None, 0);
+        if n < 0 || n % 2 != 0 {
+            return None;
+        }
+        let mut v = Vec::new();
+        if n != 0 {
+            let len = n as usize / 2;
+            v.try_reserve_exact(len).ok()?;
+            v.resize(len, 0);
+            if ImmGetCompositionStringW(c, what, Some(v.as_mut_ptr() as _), n as u32) != n {
+                return None;
+            }
+        }
+        Some(v)
+    }
+}
+/// Puts the candidate window at the caret, below the line.
+fn ime_place(h: HWND, (x, y, lh): (i32, i32, i32)) {
+    unsafe {
+        // Some input methods ask the system caret instead.
+        let _ = SetCaretPos(x, y);
+        let c = ImmGetContext(h);
+        if c.is_invalid() {
+            return;
+        }
+        let p = POINT { x, y };
+        let _ = ImmSetCompositionWindow(c, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: p, rcArea: RECT::default() });
+        let area = RECT { left: x, top: y, right: x + 2, bottom: y + lh };
+        let f = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: POINT { x, y: y + lh }, rcArea: area };
+        let _ = ImmSetCandidateWindow(c, &f);
+        let _ = ImmReleaseContext(h, c);
+    }
+}
+/// A synchronous completion can call back with several messages. END
+/// alone (or after a failed read) is not proof that text was inserted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Completion {
+    Idle,
+    Waiting,
+    Inserted,
+    Failed,
+}
+
+thread_local! {
+    static COMPLETION: Cell<Completion> = const { Cell::new(Completion::Idle) };
+}
+
+fn composition(h: HWND, flags: u32) {
+    // Capture both strings before any modal can change focus. An IME can
+    // commit one word and begin the next in the very same message.
+    let (result, next) = unsafe {
+        let c = ImmGetContext(h);
+        let result = if !c.is_invalid() && flags & GCS_RESULTSTR.0 != 0 {
+            ime_string(c, GCS_RESULTSTR).and_then(|s| String::from_utf16(&s).ok())
+        } else {
+            None
+        };
+        let next = if !c.is_invalid() && flags & GCS_COMPSTR.0 != 0 {
+            ime_string(c, GCS_COMPSTR).map(|t| {
+                let cur = ImmGetCompositionStringW(c, GCS_CURSORPOS, None, 0).max(0) as usize & 0xFFFF;
+                let cur = cur.min(t.len());
+                (t, cur)
+            })
+        } else {
+            None
+        };
+        if !c.is_invalid() {
+            let _ = ImmReleaseContext(h, c);
+        }
+        (result, next)
+    };
+    act(h, |a| apply_composition(a, flags, result, next));
+}
+
+fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Option<(Vec<u16>, usize)>) {
+    let missing_result = flags & GCS_RESULTSTR.0 != 0 && result.is_none();
+    let missing_next = flags & GCS_COMPSTR.0 != 0 && next.is_none();
+    if flags == 0 || result.is_some() {
+        a.tab_mut().view.comp = None;
+    }
+    let inserted = result.map(|text| {
+        if text.is_empty() {
+            return false;
+        }
+        // push may also run earlier commands or rescue input in a new
+        // tab. Only this result changing this document counts as success.
+        let t = a.tab();
+        let (tab, token, revision) = (t.id, t.buf.token, t.buf.doc.revision());
+        let alone = t.view.queue.is_empty();
+        a.push(Cmd::Insert(text, EditKind::Single));
+        let t = a.tab();
+        alone && t.id == tab && t.buf.token == token && t.buf.doc.revision() != revision
+    });
+    if let Some((text, cur)) = next {
+        a.tab_mut().view.comp = (!text.is_empty()).then_some((text, cur));
+    } else if missing_next {
+        a.tab_mut().view.comp.get_or_insert_with(Default::default);
+    }
+    if missing_result {
+        a.carry_on();
+        a.call_off();
+        a.ask(a.id(), Ask::error(crate::diagnostics::Stage::Input, None, "無法完整讀取輸入法送出的文字，請重新輸入".into()));
+    }
+    if matches!(COMPLETION.get(), Completion::Waiting | Completion::Inserted) {
+        if missing_result || missing_next || inserted == Some(false) || flags == 0 {
+            // A subsequent success or END must not mask a lost result.
+            COMPLETION.set(Completion::Failed);
+        } else if a.tab().view.comp.is_some() {
+            COMPLETION.set(Completion::Waiting);
+        } else if inserted == Some(true) {
+            COMPLETION.set(Completion::Inserted);
+        }
+    }
+}
+
+/// A request to complete composition can fail or return before its
+/// result is delivered. Never move the insertion point in either case.
+#[must_use]
+pub fn finish_composition(h: HWND) -> bool {
+    // SAFETY: release the window's input context after the synchronous
+    // call, with no borrow of App across the IME callback.
+    request_completion(h, || unsafe {
+        let c = ImmGetContext(h);
+        if !c.is_invalid() {
+            let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+            let _ = ImmReleaseContext(h, c);
+        }
+    })
+}
+
+fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
+    if COMPLETION.get() != Completion::Idle {
+        return false;
+    }
+    let target = match with(|a| ((a.id(), a.tab().buf.token), a.tab().view.comp.is_some())) {
+        Some((_, false)) => return true,
+        None => return false,
+        Some((target, true)) => target,
+    };
+    // A dialog must not take focus from inside the IME callback. An
+    // invalidation schedules any queued questions after the call.
+    let busy = BUSY.replace(true);
+    COMPLETION.set(Completion::Waiting);
+    notify();
+    let outcome = COMPLETION.replace(Completion::Idle);
+    BUSY.set(busy);
+    let done = with(|a| {
+        if (a.id(), a.tab().buf.token) != target {
+            return false;
+        }
+        if a.tab().view.comp.is_some() {
+            a.tab_mut().buf.message = "輸入法仍在組字，請完成選字或取消後再試".into();
+            return false;
+        }
+        outcome == Completion::Inserted && !a.tab().view.pending_edits()
+    }) == Some(true);
+    if !done {
+        invalidate(h);
+    }
+    done
+}
+
+// ---- Messages --------------------------------------------------------------------------
+
+fn paint(h: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    unsafe { BeginPaint(h, &mut ps) };
+    let r = with(|a| (a.paint(), a.tab().title(), a.tab().view.scroll));
+    if with(|a| a.find_open.is_some() && a.strip.height() as i32 != FIND_BELOW.get()) == Some(true) {
+        place_find(h);
+    }
+    let _ = unsafe { EndPaint(h, &ps) };
+    let Some((caret, title, (pos, page, range))) = r else { return };
+    thread_local! {
+        static TITLE: RefCell<String> = const { RefCell::new(String::new()) };
+        static BAR: Cell<(i32, u32)> = const { Cell::new((-1, 0)) };
+    }
+    if TITLE.with(|t| *t.borrow() != title) {
+        let t = wide(&title);
+        let _ = unsafe { SetWindowTextW(h, PCWSTR(t.as_ptr())) };
+        TITLE.with(|t| *t.borrow_mut() = title);
+    }
+    let scale = |v: u64| (v as u128 * SCROLL as u128 / range as u128) as i32;
+    let bar = (scale(pos), scale(page).max(1) as u32);
+    if BAR.replace(bar) != bar {
+        let s = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_ALL | SIF_DISABLENOSCROLL,
+            nMin: 0,
+            nMax: SCROLL,
+            nPage: bar.1,
+            nPos: bar.0,
+            nTrackPos: 0,
+        };
+        unsafe { windows::Win32::UI::Controls::SetScrollInfo(h, SB_VERT, &s, true) };
+    }
+    if let Some(c) = caret {
+        ime_place(h, c);
+    }
+    card(h);
+    modals(h);
+}
+const SCROLL: i32 = 1_000_000;
+
+#[cfg(all(test, not(feature = "bench")))]
+mod requests_test;
+
+pub(crate) fn dialog_open() -> bool {
+    BUSY.get()
+}
+
+fn requests() -> bool {
+    if BUSY.get() {
+        return false;
+    }
+    // Restoring sends WM_SIZE and WM_SETFOCUS synchronously. Release
+    // the App borrow first so these messages can update the editor.
+    let front = with(|a| std::mem::take(&mut a.front_requested).then_some(a.hwnd)).flatten();
+    if let Some(h) = front {
+        // SAFETY: this is the live window on its own UI thread.
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
+    }
+    with(|a| a.open_requests(KEY.get().map(|t| t.elapsed()))) == Some(true)
+}
+
+fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
+    let shift = || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    match m {
+        WM_APP | WM_TIMER if m == WM_APP || w.0 == JOB_TIMER => {
+            if m == WM_TIMER {
+                // SAFETY: only cancel our own continuation timer.
+                let _ = unsafe { KillTimer(Some(h), JOB_TIMER) };
+                #[cfg(feature = "bench")]
+                with(|a| a.stats.job_timers += 1);
+            }
+            jobs(h);
+            // What these were waiting for has only just been read.
+            with(|a| a.in_background(|a| a.pump()));
+            invalidate(h);
+            modals(h);
+        }
+        WM_PAINT => paint(h),
+        WM_ERASEBKGND => return Some(1),
+        // Lets a measurement make the window larger than the build machine's screen.
+        #[cfg(feature = "bench")]
+        WM_GETMINMAXINFO => {
+            let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
+            info.ptMaxTrackSize = POINT { x: 8192, y: 8192 };
+        }
+        WM_SIZE => {
+            let (x, y) = ((l.0 & 0xFFFF) as u32, (l.0 >> 16 & 0xFFFF) as u32);
+            with(|a| {
+                a.size = (x, y);
+                a.gfx.resize(x, y);
+                a.lay_strip();
+            })?;
+            invalidate(h);
+        }
+        WM_DPICHANGED => {
+            with(|a| a.dpi = (w.0 & 0xFFFF).clamp(48, 960) as f32);
+            let r = unsafe { *(l.0 as *const RECT) };
+            let f = SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = unsafe { SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, f) };
+            place_find(h);
+            invalidate(h);
+        }
+        WM_TIMER if w.0 == CARD_TIMER => card(h),
+        WM_TIMER if w.0 == TIP_TIMER => mouse::tip_due(h),
+        WM_TIMER if w.0 == mouse::DRAG_TIMER => mouse::drag_due(h),
+        WM_TIMER if w.0 == ASK_TIMER => {
+            let _ = unsafe { KillTimer(Some(h), ASK_TIMER) };
+            modals(h);
+        }
+        WM_TIMER => {
+            background::kick();
+            jobs(h);
+            with(|a| {
+                a.blink = !a.blink || !a.focused;
+                a.in_background(|a| {
+                    a.pump();
+                    a.checkpoint(false);
+                })
+            });
+            invalidate(h);
+            // A minimised window is not painted, so a question or the end of the program
+            // that these brought would otherwise wait. A dialog open now is not entered
+            // twice: `modals` sees to that.
+            modals(h);
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let on = m == WM_SETFOCUS;
+            unsafe {
+                if on {
+                    // Never shown; it tells input methods where typing happens.
+                    let _ = CreateCaret(h, None, 1, 20);
+                } else {
+                    let _ = DestroyCaret();
+                }
+            }
+            if !on {
+                mouse::cancel_drag(h);
+            }
+            with(|a| {
+                a.focused = on;
+                if !on {
+                    // Ctrl may be let go in another window, unseen.
+                    a.recent.release();
+                }
+            });
+            invalidate(h);
+        }
+        WM_COMMAND if l.0 == 0 => {
+            if let Some(c) = commands::by_id(w.0 & 0xFFFF) {
+                commands::invoke_on(h, c, MENU_ON.take());
+            }
+        }
+        // The menu bar, not a menu of our own. A background result may change the tab on
+        // screen while it is open.
+        WM_ENTERMENULOOP if w.0 == 0 => {
+            MENU_ON.set(with(|a| a.id()));
+            return None;
+        }
+        WM_COMMAND => return None,
+        WM_INITMENUPOPUP => {
+            commands::about_to_show(HMENU(w.0 as _));
+            return None;
+        }
+        WM_KEYUP | WM_SYSKEYUP if VIRTUAL_KEY(w.0 as u16) == VK_CONTROL => {
+            with(|a| a.recent.release());
+            return None;
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            mouse::hide_tip(h);
+            let vk = VIRTUAL_KEY(w.0 as u16);
+            // Any key ends a drag; Escape does nothing else.
+            if mouse::cancel_drag(h) && vk == VK_ESCAPE {
+                return Some(0);
+            }
+            if vk == VK_ESCAPE && with(|a| a.tab_mut().buf.cancel_change()) == Some(true) {
+                invalidate(h);
+                return Some(0);
+            }
+            // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.
+            if !key(h, vk) || (m == WM_SYSKEYDOWN && vk == VK_BACK) {
+                return None;
+            }
+        }
+        // The character of Alt+Backspace, which would only beep.
+        WM_SYSCHAR if w.0 == 8 => {}
+        WM_CHAR => {
+            let c = w.0 as u16;
+            // Ctrl+Tab has switched tabs; it must not type one too.
+            let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+            if c == 9 && down(VK_CONTROL) && down(VK_TAB) {
+                return Some(0);
+            }
+            match c {
+                8 => act(h, |a| a.push(Cmd::Backspace)),
+                13 => act(h, |a| a.push(Cmd::Insert("\n".into(), EditKind::Single))),
+                9 | 32.. if c != 127 => {
+                    let high = HIGH.replace(if (0xD800..0xDC00).contains(&c) { c } else { 0 });
+                    let units = if (0xDC00..0xE000).contains(&c) { vec![high, c] } else { vec![c] };
+                    if let Ok(s) = String::from_utf16(&units) {
+                        act(h, |a| a.push(Cmd::Insert(s, EditKind::Typing)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        WM_MOUSEWHEEL if mouse::wheel(h, w.0 & 0xFFFF, (w.0 >> 16) as i16, l) => {}
+        WM_MOUSEWHEEL => {
+            let d = (w.0 >> 16) as i16;
+            if w.0 & 8 != 0 {
+                zoom(h, d.signum() as f32);
+            } else {
+                thread_local!(static REST: Cell<i32> = const { Cell::new(0) });
+                // Fine-grained wheels and touchpads send parts of a step.
+                let total = REST.get() + d as i32 * 3;
+                REST.set(total % 120);
+                act(h, |a| a.push(Cmd::Scroll(-(total / 120) as i64)));
+            }
+        }
+        WM_MOUSEHWHEEL => act(h, |a| a.tab_mut().view.pan((w.0 >> 16) as i16 as f32 / 2.0)),
+        WM_VSCROLL => {
+            let c = match SCROLLBAR_COMMAND((w.0 & 0xFFFF) as i32) {
+                SB_LINEUP => Some(Cmd::Scroll(-1)),
+                SB_LINEDOWN => Some(Cmd::Scroll(1)),
+                SB_PAGEUP => Some(Cmd::Scroll(-30)),
+                SB_PAGEDOWN => Some(Cmd::Scroll(30)),
+                SB_THUMBTRACK | SB_THUMBPOSITION => {
+                    let mut s = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_TRACKPOS, ..Default::default() };
+                    let _ = unsafe { GetScrollInfo(h, SB_VERT, &mut s) };
+                    Some(Cmd::ScrollTo(s.nTrackPos as f64 / SCROLL as f64))
+                }
+                _ => None,
+            };
+            if let Some(c) = c {
+                act(h, |a| a.push(c));
+            }
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if mouse::down(h, l, m == WM_LBUTTONDBLCLK) => {}
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if !finish_composition(h) {
+                return Some(0);
+            }
+            let (x, y) = point(l);
+            unsafe {
+                let _ = SetFocus(Some(h));
+                SetCapture(h);
+            }
+            // The find bar lies over no text.
+            if with(|a| (y as f32 * 96.0 / a.dpi) < a.head()) == Some(true) {
+                return Some(0);
+            }
+            act(h, |a| {
+                a.selecting = Some(a.id());
+                if let Some((row, x)) = a.here().hit(x, y) {
+                    a.push(if m == WM_LBUTTONDOWN { Cmd::Click { row, x, extend: shift() } } else { Cmd::Word { row, x } });
+                }
+            });
+        }
+        WM_MOUSEMOVE => {
+            // A tab may have been switched by key while the button is held.
+            let selecting = w.0 & 1 != 0 && unsafe { GetCapture() } == h && with(|a| a.selecting == Some(a.id())) == Some(true);
+            if !selecting {
+                mouse::moved(h, w.0, l);
+                return Some(0);
+            }
+            let (x, y) = point(l);
+            act(h, |a| {
+                let d = a.here().beyond(y);
+                if d != 0 {
+                    a.push(Cmd::Scroll(d));
+                }
+                if let Some((row, x)) = a.here().hit(x, y) {
+                    a.push(Cmd::Click { row, x, extend: true });
+                }
+            });
+        }
+        WM_MOUSELEAVE => mouse::left(h),
+        WM_CAPTURECHANGED => mouse::lost(h),
+        // Another button ends a drag, and does nothing else.
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN if mouse::cancel_drag(h) => QUIET_RIGHT.set(m == WM_RBUTTONDOWN),
+        WM_RBUTTONDOWN => {
+            QUIET_RIGHT.set(false);
+            return None;
+        }
+        // Unheard by Windows, the release brings no menu.
+        WM_RBUTTONUP if QUIET_RIGHT.replace(false) => {}
+        WM_MBUTTONDOWN => mouse::middle_down(h, l),
+        WM_MBUTTONUP => mouse::middle_up(h, l),
+        WM_CONTEXTMENU if mouse::context_menu(h, l) => {}
+        WM_LBUTTONUP => {
+            with(|a| a.selecting = None);
+            // Read before the release, which counts as losing the hold; released before
+            // the click acts, which may ask something.
+            let done = mouse::let_go(l);
+            let drop = mouse::take_drop(h, l);
+            let _ = unsafe { ReleaseCapture() };
+            mouse::up(h, l, done, drop);
+        }
+        WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && w.0 == h.0 as usize => {
+            // The text beam over the text only.
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(h, &mut p);
+            }
+            let text = with(|a| {
+                let y = p.y as f32 * 96.0 / a.dpi;
+                y >= a.head() && y < a.size.1 as f32 * 96.0 / a.dpi - STATUS_H
+            });
+            let shape = if text == Some(false) { IDC_ARROW } else { IDC_IBEAM };
+            unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
+            return Some(1);
+        }
+        WM_IME_SETCONTEXT => {
+            // We draw the composition ourselves; keep only the candidate window.
+            let l = LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as i32 as isize & 0xFFFF_FFFF));
+            return Some(unsafe { DefWindowProcW(h, m, w, l) }.0);
+        }
+        WM_IME_STARTCOMPOSITION => act(h, |a| {
+            if COMPLETION.get() == Completion::Inserted {
+                COMPLETION.set(Completion::Waiting);
+            }
+            a.tab_mut().view.comp = Some((Vec::new(), 0));
+        }),
+        WM_IME_COMPOSITION => composition(h, l.0 as u32),
+        WM_IME_ENDCOMPOSITION => act(h, |a| a.tab_mut().view.comp = None),
+        WM_DROPFILES => {
+            let d = HDROP(w.0 as _);
+            let mut b = vec![0u16; 32768];
+            let count = unsafe { DragQueryFileW(d, u32::MAX, None) };
+            let files = (0..count)
+                .map(|i| {
+                    let n = unsafe { DragQueryFileW(d, i, Some(&mut b)) } as usize;
+                    path_of(&b[..n])
+                })
+                .collect();
+            unsafe { DragFinish(d) };
+            if finish_composition(h) {
+                act(h, |a| a.open_files(files));
+            }
+        }
+        WM_CLOSE => {
+            if finish_composition(h) {
+                act(h, |a| a.quit_asked());
+            }
+        }
+        WM_QUERYENDSESSION => {
+            // Signing out must not throw away changes or stop in the middle of a save.
+            let unsaved = with(|a| a.unsaved()) != Some(false);
+            if unsaved {
+                let _ = unsafe { ShutdownBlockReasonCreate(h, w!("還有內容沒有存檔")) };
+                // No dialog inside this message: Windows is waiting for the answer to it.
+                post(|a| a.session_ending());
+            }
+            return Some(!unsaved as isize);
+        }
+        WM_ENDSESSION => {
+            let _ = unsafe { ShutdownBlockReasonDestroy(h) };
+        }
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ => return None,
+    }
+    Some(0)
+}
+
+/// Notes where the time of one message goes, so that a measured stall can be explained.
+#[cfg(feature = "bench")]
+pub mod trace {
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    use crate::process_usage::{own_usage, Usage};
+    thread_local! {
+        static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
+        static LABELS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+    }
+    /// None is the direct DrawText fallback, outside the layout cache.
+    pub fn label(reused: Option<bool>) {
+        LABELS.with(|t| {
+            let mut counts = t.get();
+            counts[reused.map_or(2, usize::from)] += 1;
+            t.set(counts);
+        });
+    }
+    pub fn take_labels() -> [u64; 3] {
+        LABELS.with(Cell::take)
+    }
+    pub fn mark(name: &'static str) {
+        STEPS.with(|s| s.borrow_mut().push((name, Instant::now())));
+    }
+    static SCANNED: AtomicU64 = AtomicU64::new(0);
+    pub fn scanned(bytes: u64) {
+        SCANNED.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[derive(Default)]
+    pub struct Sample {
+        cpu: Option<u64>,
+        memory: Option<Usage>,
+        scanned: u64,
+    }
+
+    pub fn start() -> Sample {
+        STEPS.with(|s| s.borrow_mut().clear());
+        now()
+    }
+    fn now() -> Sample {
+        let [mut a, mut b, mut k, mut u] = [FILETIME::default(); 4];
+        let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        // SAFETY: pseudo handle for this thread, distinct writable outputs.
+        let thread = unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
+        Sample {
+            cpu: thread.ok().map(|_| ticks(k) + ticks(u)),
+            memory: own_usage().ok(),
+            scanned: SCANNED.load(Ordering::Relaxed),
+        }
+    }
+    pub fn report(msg: u32, from: Instant, was: Sample) -> String {
+        let is = now();
+        let mut last = from;
+        let steps = STEPS.with(|s| {
+            s.borrow().iter().map(|(n, t)| {
+                let d = (*t - last).as_secs_f64() * 1e3;
+                last = *t;
+                format!(" {n} {d:.1}")
+            }).collect::<String>()
+        });
+        let rest = last.elapsed().as_secs_f64() * 1e3;
+        let cpu = match is.cpu.zip(was.cpu) {
+            Some((end, start)) => format!("{:.1} 毫秒", end.saturating_sub(start) as f64 / 1e4),
+            None => "未知".to_string(),
+        };
+        let memory = match is.memory.zip(was.memory) {
+            Some((end, start)) => format!(
+                "程序分頁錯誤 {}，工作集變化 {:+.1} MiB",
+                end.faults.wrapping_sub(start.faults),
+                end.working - start.working
+            ),
+            None => "程序記憶體未知".to_string(),
+        };
+        let scanned = is.scanned.wrapping_sub(was.scanned) as f64 / 1048576.0;
+        format!("訊息 {msg:#x}：{steps} 其餘 {rest:.1}，畫面執行緒處理器時間 {cpu}，{memory}，完成掃描的常駐檔案 {scanned:.1} MiB")
+    }
+}
+#[cfg(not(feature = "bench"))]
+pub mod trace {
+    pub fn mark(_: &str) {}
+}
+
+extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    #[cfg(feature = "bench")]
+    let (outer, t) = (DEPTH.replace(DEPTH.get() + 1) == 0, Instant::now());
+    note_input(m);
+    if is_work(m, w) {
+        carry_on();
+    }
+    #[cfg(feature = "bench")]
+    let was = if outer { trace::start() } else { Default::default() };
+    let r = handle(h, m, w, l).map_or_else(|| unsafe { DefWindowProcW(h, m, w, l) }, LRESULT);
+    #[cfg(feature = "bench")]
+    {
+        DEPTH.set(DEPTH.get() - 1);
+        // Menus and window dragging run their own loop inside one message.
+        if outer && !matches!(m, WM_SYSCOMMAND | WM_NCLBUTTONDOWN | WM_COMMAND | WM_CONTEXTMENU) {
+            let ms = t.elapsed().as_secs_f32() * 1e3;
+            with(|a| {
+                if ms > a.stats.stall {
+                    a.stats.stall = ms;
+                    a.stats.stall_at = trace::report(m, t, was);
+                    if let Some(tab) = a.tabs.get(a.active).filter(|tab| tab.buf.state == crate::tab::State::Copying) {
+                        let bytes = tab.buf.progress.load(Ordering::Relaxed);
+                        a.stats.stall_at.push_str(&format!("，副本已寫入 {bytes}/{} 位元組", tab.buf.source.len()));
+                    }
+                }
+            });
+        }
+    }
+    r
+}
+
+/// Clears away old private copies, once and off the UI thread: after the first complete
+/// frame, or some seconds after the window if that one does not come.
+pub fn tidy_once() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // Old copies can wait for another run.
+    let _ = background::spawn(|| {
+        if let Some(kept) = crate::files::tidy() {
+            post(move |a| a.kept = Some(format!("先前沒有存成的內容保留在 {}", kept.display())));
+        }
+    });
+}
+
+pub fn install_panic_report() {
+    std::panic::set_hook(Box::new(|i| {
+        let (at, logged) = crate::diagnostics::panic_report(i.location());
+        let note = if logged { r"診斷日誌位於 %LOCALAPPDATA%\FastEdit\Logs" } else { "未能寫入診斷日誌" };
+        let t = wide(format!("程式發生錯誤，必須關閉。請重新開啟 FastEdit 檢查還原的內容。未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}"));
+        // SAFETY: the strings are terminated and live until the dialog closes.
+        unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
+    }));
+}
+
+pub fn run(startup: crate::instance::Start) {
+    #[cfg(feature = "bench")]
+    crate::boot::mark(crate::boot::At::Ready);
+    if let Err(e) = start(startup) {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Start, Some(e.code().0));
+        message(HWND::default(), &format!("無法啟動\n\n{e}"), MB_ICONERROR);
+    }
+}
+
+fn start(mut startup: crate::instance::Start) -> windows::core::Result<()> {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = w!("FastEditMain");
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: inst,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            lpszClassName: class,
+            ..Default::default()
+        });
+        let style = WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN;
+        let (d, menu) = (CW_USEDEFAULT, commands::menus()?);
+        // Takes dropped files without DragAcceptFiles, which would load shell32 now.
+        let h = CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("FastEdit"), style, d, d, d, d, None, Some(menu), Some(inst), None)?;
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Window);
+        let edit = CreateWindowExW(WS_EX_CLIENTEDGE, w!("EDIT"), None, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(h), None, Some(inst), None)?;
+        SendMessageW(edit, WM_SETFONT, Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)), None);
+        FIND.set(edit);
+        let mut app = App::new(h, GetDpiForWindow(h) as f32)?;
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r)?;
+        app.size = (r.right as u32, r.bottom as u32);
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        SetTimer(Some(h), 1, 530, None);
+
+        #[cfg(feature = "bench")]
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        #[cfg(feature = "bench")]
+        let timed = crate::boot::arguments(&args);
+        let _ = ShowWindow(h, SW_SHOWDEFAULT);
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Shown);
+        let _ = SetFocus(Some(h));
+        #[cfg(feature = "bench")]
+        let bench = if args.len() == 1 && args[0] == "--bench-window" {
+            crate::bench::choose(h);
+            true
+        } else {
+            args.first().is_some_and(|a| a == "--bench") && {
+                crate::bench::from_args(&args[1..]);
+                true
+            }
+        };
+        #[cfg(feature = "bench")]
+        crate::bench::drive(&args);
+        let files = std::mem::take(&mut startup.files);
+        #[cfg(feature = "bench")]
+        let files: Vec<PathBuf> = if bench { files } else { args.iter().map(PathBuf::from).collect() };
+        // A timed start names one file among its other words.
+        #[cfg(feature = "bench")]
+        let files = timed.map_or(files, |f| vec![f.into()]);
+        act(h, |a| {
+            if startup.primary() {
+                a.start_session(files);
+            } else {
+                // Separate windows and measurements never own the session.
+                if !cfg!(feature = "bench") {
+                    a.kept = Some("獨立視窗，不記錄工作階段或未儲存的修改".into());
+                }
+                if let Some(request) = startup.window_request.take() {
+                    a.accept_window(request);
+                } else {
+                    a.open_files(files);
+                }
+            }
+        });
+        attach(h);
+        let _ = background::spawn(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            tidy_once();
+        });
+
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            // Keys typed in the find box do not reach the main window.
+            note_input(m.message);
+            // What is done in the find box does not reach the main window either.
+            if m.hwnd == edit && is_work(m.message, m.wParam) {
+                carry_on();
+            }
+            if m.hwnd == edit && matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                match VIRTUAL_KEY(m.wParam.0 as u16) {
+                    VK_RETURN => {
+                        find(h, shift);
+                        continue;
+                    }
+                    VK_ESCAPE => {
+                        show_find(h, None);
+                        continue;
+                    }
+                    VK_F3 => {
+                        find(h, shift);
+                        continue;
+                    }
+                    VK_C if m.message == WM_SYSKEYDOWN => {
+                        act(h, |a| a.match_case = !a.match_case);
+                        find(h, false);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        // Closes the private copies, which deletes them.
+        if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
+            let card = std::mem::replace(&mut app.gfx.card, Card::off());
+            drop(app);
+            // Ending in the middle of a driver's set-up is best avoided. The window is
+            // gone by now, so nothing can be waiting for it.
+            card.finish(Duration::from_secs(3));
+        }
+    }
+    Ok(())
+}

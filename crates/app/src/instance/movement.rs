@@ -1,0 +1,322 @@
+//! A move notification may change a name. It never supplies bytes, opens
+//! a document, or grants permission to overwrite the new file.
+use super::{local, redirect::Redirect, status, status::Identity};
+use crate::app::App;
+use crate::background;
+use crate::files::{store::Store, Stamp};
+use crate::tab::{State, Tab};
+use crate::window;
+use fast_protocol::{Answer, Code, Moved};
+use fastedit_core::{filelist::path_key, session::MAX_BYTES};
+use serde_json::Map;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+mod compare;
+pub(crate) use compare::same as same_saved;
+#[cfg(test)]
+mod tests;
+
+const WAIT: Duration = Duration::from_secs(4);
+
+#[derive(Default)]
+struct Count {
+    followed: usize,
+    kept: usize,
+}
+
+impl Count {
+    fn answer(self) -> Answer {
+        let mut a = Answer::with(Map::from_iter([("followed".into(), self.followed.into()), ("kept".into(), self.kept.into())]));
+        if self.kept != 0 && self.followed == 0 {
+            a.code = Code::CHECK_FAILED;
+        }
+        a
+    }
+}
+
+struct Row {
+    id: u64,
+    token: u64,
+    name: String,
+    stamp: Option<Stamp>,
+    busy: bool,
+}
+
+struct Checked {
+    row: Row,
+    target: Option<Target>,
+}
+
+struct Target {
+    path: String,
+    stamp: Stamp,
+    cross: bool,
+    changed: bool,
+}
+
+fn valid((volume, id): &Identity) -> bool {
+    *volume != 0 && *volume != u64::MAX && *id != [0; 16] && *id != [0xff; 16]
+}
+
+/// A folder's own identifiers say nothing about the files beneath it.
+fn verify(request: &Moved, exact: bool, path: String, old: Stamp, new: Stamp) -> Option<Target> {
+    let before = old.identity.filter(valid)?;
+    let after = new.identity.filter(valid)?;
+    if exact
+        && (status::identity(&request.from).is_some_and(|id| id != before)
+            || status::identity(&request.to).is_some_and(|id| id != after))
+    {
+        return None;
+    }
+    let cross = before.0 != after.0;
+    let changed = (old.len, old.modified) != (new.len, new.modified);
+    if (old.encrypted && !new.encrypted) || (cross && changed) || (!cross && before != after) {
+        return None;
+    }
+    Some(Target { path, stamp: new, cross, changed })
+}
+
+fn check(request: &Moved, rows: Vec<Row>, until: Instant, pins: &mut Vec<local::Pinned>) -> Option<Vec<Checked>> {
+    let mut handles = 16_384usize;
+    let redirect = Redirect::new(&request.from.path, &request.to.path);
+    let mut remaining = MAX_BYTES;
+    let mut checked = Vec::new();
+    for row in rows {
+        if Instant::now() >= until {
+            return None;
+        }
+        let Some((path, exact)) = redirect.target(&row.name) else { continue };
+        let target = row.stamp.filter(|s| !row.busy && s.identity.is_some_and(|id| valid(&id))).and_then(|old| {
+            remaining = remaining.checked_sub(path.len())?;
+            if handles == 0 {
+                return None;
+            }
+            let pin = local::pin(Path::new(&path)).ok()?;
+            let new = Stamp::of(pin.file()).ok()?;
+            let t = verify(request, exact, path, old, new)?;
+            handles = handles.checked_sub(pin.count())?;
+            pins.push(pin);
+            Some(t)
+        });
+        checked.push(Checked { row, target });
+    }
+    (Instant::now() < until).then_some(checked)
+}
+
+/// Rebuilt at commit time, including pending opens and Save As names.
+/// Reserve successful targets as we go. Never assume another tab will
+/// also pass its own checks and move out of the way.
+#[derive(Default)]
+struct Taken {
+    names: HashMap<String, u64>,
+    ids: HashMap<Identity, u64>,
+}
+
+impl Taken {
+    fn add(&mut self, owner: u64, path: &str, stamp: Option<Stamp>) {
+        let name = self.names.entry(path_key(path)).or_insert(owner);
+        if *name != owner {
+            *name = u64::MAX;
+        }
+        if let Some(id) = stamp.and_then(|s| s.identity) {
+            let current = self.ids.entry(id).or_insert(owner);
+            if *current != owner {
+                *current = u64::MAX;
+            }
+        }
+    }
+
+    fn reserve(&mut self, row: &Row, t: &Target, dormant: bool) -> bool {
+        // An unread, possibly plaintext backup cannot be relabelled as
+        // an encrypted one. Doing so could prevent recovery altogether.
+        if dormant && t.stamp.encrypted && row.stamp.is_none_or(|s| !s.encrypted) {
+            return false;
+        }
+        let owner = row.id;
+        if self.names.get(&path_key(&t.path)).is_some_and(|&id| id != owner)
+            || t.stamp.identity.and_then(|id| self.ids.get(&id)).is_some_and(|&id| id != owner)
+        {
+            return false;
+        }
+        self.add(owner, &t.path, Some(t.stamp));
+        true
+    }
+}
+
+fn busy(t: &Tab) -> bool {
+    let b = &t.buf;
+    b.saving
+        || b.changing.is_some()
+        || b.wanted.is_some()
+        || b.restoring
+        || b.comparing
+        || b.after.is_some()
+        || matches!(b.state, State::Copying | State::Incomplete)
+        || (b.state == State::Loading && b.parked.is_none())
+}
+
+fn available(a: &App) -> bool {
+    !a.quit && !a.journal.starting() && a.round.is_none() && a.modals.is_empty() && !window::dialog_open()
+}
+
+fn rows(a: &App) -> Option<Vec<Row>> {
+    let mut remaining = MAX_BYTES;
+    let mut rows = Vec::new();
+    for t in &a.tabs {
+        let Some(path) = t.file().and_then(|p| p.to_str()) else { continue };
+        remaining = remaining.checked_sub(path.len())?;
+        rows.push(Row { id: t.id, token: t.buf.token, name: path.to_owned(), stamp: t.buf.stamp, busy: busy(t) });
+    }
+    Some(rows)
+}
+
+fn apply(a: &mut App, checked: Vec<Checked>) -> Answer {
+    let mut taken = Taken::default();
+    let mut index = HashMap::new();
+    for (i, tab) in a.tabs.iter().enumerate() {
+        index.insert(tab.id, i);
+        let b = &tab.buf;
+        if let Some(path) = &b.path {
+            taken.add(tab.id, &path.to_string_lossy(), b.stamp);
+        }
+        for p in [&b.wanted, &b.saving_to].into_iter().flatten() {
+            taken.add(tab.id, &p.to_string_lossy(), None);
+        }
+    }
+
+    let mut result = Count::default();
+    for Checked { row, target } in checked {
+        let Some(&i) = index.get(&row.id) else { continue };
+        let t = &mut a.tabs[i];
+        if t.buf.token != row.token || t.file().and_then(|p| p.to_str()) != Some(&row.name) {
+            result.kept += 1;
+            continue;
+        }
+        let target = target.filter(|new| !busy(t) && t.buf.stamp == row.stamp && taken.reserve(&row, new, t.buf.dormant_draft()));
+        let b = &mut t.buf;
+        let Some(new) = target else {
+            result.kept += 1;
+            crate::diagnostics::failure(crate::diagnostics::Stage::FileAction, None);
+            b.message = "無法確認移動後的檔案，或檔案正被使用，已保留原路徑".into();
+            continue;
+        };
+        result.followed += 1;
+        let path = PathBuf::from(new.path);
+        b.path = Some(path.clone());
+        b.stamp = Some(new.stamp);
+        b.local_only = true;
+        b.external = None;
+        b.confirm_original |= new.changed;
+        b.message = "已更新移動後的路徑".into();
+        if b.parked.is_none() && !crate::watch::watch(t.id, b.token, path.clone(), new.stamp, true) {
+            b.message = "已更新路徑，系統資源不足，暫時無法監看外部變更".into();
+        }
+        if new.cross {
+            compare::begin(t, path, new.stamp);
+        } else if new.changed {
+            b.message = "檔案已移動且內容可能有變動，存檔前需確認".into();
+        }
+    }
+    result.answer()
+}
+
+// A slow device cannot hold the pipe or create a succession of stranded
+// workers. An expired job is discarded before it can update a tab.
+struct Active;
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+pub(super) fn live(request: Moved) -> Answer {
+    if ACTIVE.swap(true, Ordering::AcqRel) {
+        return Code::BUSY.into();
+    }
+    let guard = Active;
+    let until = Instant::now() + WAIT;
+    let (tx, rx) = mpsc::sync_channel(1);
+    window::post(move |a| {
+        if Instant::now() >= until || !available(a) {
+            return;
+        }
+        let Some(rows) = rows(a) else { return };
+        let _ = background::spawn(move || {
+            // Keep names pinned until the UI commits, even if it is
+            // delayed. Release the handles off the window thread.
+            let _guard = guard;
+            let mut pins = Vec::new();
+            let Some(checked) = check(&request, rows, until, &mut pins) else { return };
+            let (done, completed) = mpsc::sync_channel(1);
+            window::post(move |a| {
+                if Instant::now() < until && available(a) {
+                    let _ = done.send(apply(a, checked));
+                }
+            });
+            if let Ok(answer) = completed.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                drop(pins);
+                let _ = tx.send(answer);
+            }
+        });
+    });
+    rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or_else(|_| Code::BUSY.into())
+}
+
+pub(super) fn cold(request: Moved) -> Answer {
+    match Store::existing() {
+        Ok(mut store) => on_disk(&mut store, &request),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Count::default().answer(),
+        Err(_) => Code::BUSY.into(),
+    }
+}
+
+fn on_disk(store: &mut Store, request: &Moved) -> Answer {
+    let until = Instant::now() + WAIT;
+    let loaded = store.load();
+    if !loaded.warning.is_empty() {
+        return Code::CHECK_FAILED.into();
+    }
+    let mut session = loaded.session;
+    let mut taken = Taken::default();
+    let mut rows = vec![];
+    for (index, entry) in session.tabs.iter().enumerate() {
+        let Some(name) = &entry.path else { continue };
+        let stamp = entry.stamp.map(Into::into);
+        taken.add(index as u64, name, stamp);
+        rows.push(Row { id: index as u64, token: 0, name: name.clone(), stamp, busy: false });
+    }
+    let mut pins = Vec::new();
+    let Some(checked) = check(request, rows, until, &mut pins) else { return Code::BUSY.into() };
+    let mut count = Count::default();
+    for Checked { row, target } in checked {
+        let entry = &mut session.tabs[row.id as usize];
+        let Some(t) = target.filter(|t| taken.reserve(&row, t, entry.backup.is_some())) else {
+            count.kept += 1;
+            continue;
+        };
+        entry.path = Some(t.path);
+        entry.stamp = Some(t.stamp.into());
+        entry.local_only = true;
+        entry.confirm_original |= t.cross || t.changed;
+        if entry.backup.is_none() {
+            entry.top = entry.top.min(t.stamp.len);
+            entry.caret = entry.caret.min(t.stamp.len);
+            entry.anchor = entry.anchor.min(t.stamp.len);
+        }
+        count.followed += 1;
+    }
+    if count.followed > 0 {
+        let dormant = session.tabs.iter().filter_map(|entry| entry.backup).collect();
+        if store.write_checked(&session, &dormant).is_err() {
+            count.kept += count.followed;
+            count.followed = 0;
+        }
+    }
+    count.answer()
+}

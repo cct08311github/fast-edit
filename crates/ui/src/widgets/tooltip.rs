@@ -1,0 +1,89 @@
+use crate::paint::{Font, Painter, Rect, Text};
+use crate::theme::{RADIUS, SPACE};
+use std::time::{Duration, Instant};
+
+/// How long the pointer rests before a tooltip shows.
+const DELAY: Duration = Duration::from_millis(500);
+/// The widest a tooltip gets.
+const WIDEST: f32 = 320.0;
+
+/// A note that shows by what the pointer rests on. It keeps no timer: the caller says
+/// what time it is, and wakes when [`Tooltip::wake`] says.
+#[derive(Clone, Debug, Default)]
+pub struct Tooltip {
+    /// Anchor, words and when to show.
+    target: Option<(Rect, String, Instant)>,
+}
+
+impl Tooltip {
+    /// Says what the pointer is over now, `None` for nothing that has a note. Moving
+    /// within one target does not start the wait again.
+    pub fn over(&mut self, target: Option<(Rect, &str)>, now: Instant) {
+        let same = match (&self.target, target) {
+            (Some((r, s, _)), Some((anchor, text))) => *r == anchor && s == text,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.target = target.filter(|t| !t.1.is_empty()).map(|(r, s)| (r, s.into(), now + DELAY));
+        }
+    }
+
+    /// Takes it away, as on a click or a key.
+    pub fn hide(&mut self) {
+        self.target = None;
+    }
+
+    /// Whether it shows at this time.
+    pub fn visible(&self, now: Instant) -> bool {
+        self.target.as_ref().is_some_and(|t| now >= t.2)
+    }
+
+    /// When to draw again for it to appear.
+    pub fn wake(&self, now: Instant) -> Option<Instant> {
+        self.target.as_ref().map(|t| t.2).filter(|&at| at > now)
+    }
+
+    /// Draws it below the target, or above if there is no room, always inside `bounds`.
+    pub fn paint(&self, p: &mut Painter, bounds: Rect, now: Instant) {
+        let Some((anchor, text, _)) = self.target.as_ref().filter(|_| self.visible(now)) else { return };
+        let t = p.theme;
+        let room = (bounds.w - 4.0 * SPACE).clamp(1.0, WIDEST);
+        let (tw, th) = p.measure(text, Font::Small, Some(room));
+        let (w, h) = (tw.ceil().min(room) + 4.0 * SPACE, th.ceil() + 2.0 * SPACE);
+        let x = anchor.x.min(bounds.right() - w).max(bounds.x);
+        let below = anchor.bottom() + SPACE;
+        let y = if below + h <= bounds.bottom() { below } else { (anchor.y - SPACE - h).max(bounds.y) };
+        let r = Rect::new(x, y, w, h);
+        p.fill(r, RADIUS, t.tip);
+        // In high contrast the fill is the window's own.
+        if t.tip == t.bg {
+            p.frame(r, RADIUS, 1.0, t.on_tip);
+        }
+        let words = Rect::new(r.x + 2.0 * SPACE, r.y + SPACE, w - 4.0 * SPACE, th.ceil());
+        p.text(Text::new(words, text, Font::Small, t.on_tip).wrapped());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_then_shows_until_the_target_changes() {
+        let (a, b) = (Rect::new(0.0, 0.0, 28.0, 28.0), Rect::new(40.0, 0.0, 28.0, 28.0));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut t = Tooltip::default();
+        t.over(Some((a, "新增")), at(0));
+        assert!(!t.visible(at(499)) && t.wake(at(0)) == Some(at(500)));
+        t.over(Some((a, "新增")), at(400));
+        assert!(t.visible(at(500)) && t.wake(at(500)).is_none());
+        t.over(Some((b, "關閉")), at(600));
+        assert!(!t.visible(at(700)));
+        t.hide();
+        assert!(!t.visible(at(5000)) && t.wake(at(0)).is_none());
+        t.over(Some((a, "")), at(0));
+        assert!(!t.visible(at(5000)));
+    }
+}

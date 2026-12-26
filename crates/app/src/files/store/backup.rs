@@ -1,0 +1,575 @@
+//! Immutable drafts and local copies under the session lease. The worker
+//! serializes writing a draft, publishing a session and collecting orphans.
+//! A new draft never overwrites a file needed by either generation.
+use super::{check_file, delete, options, pin, regular, rename, Store};
+use crate::files::{index_threads, is_encrypted, Stamp};
+use fastedit_core::backup::{self, Checksum};
+use fastedit_core::filelist::path_key;
+use fastedit_core::session::{Entry, Session};
+use fastedit_core::{Enc, Snapshot, Source, SMALL_FILE};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
+use windows::Win32::Storage::FileSystem::*;
+use crate::files::new_id;
+
+pub type Id = [u8; 16];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Base {
+    id: Id,
+    len: u64,
+    crc: u32,
+    // Only observed on the live handle. Never trust identity or timestamps
+    // from a session or draft as a substitute for checking the bytes on restore.
+    stamp: Option<Stamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub id: Id,
+    pub base: Option<Base>,
+    pub encrypted: bool,
+    // Bind a live receipt to the payload actually encoded or restored.
+    // A different, internally valid payload is not the same draft.
+    payload_crc: [u8; 4],
+}
+
+pub struct Recovered {
+    pub saved: Saved,
+    pub snap: Snapshot,
+    pub source: Arc<Source>,
+}
+
+const FOLDER: &str = "backups";
+const SYNC: usize = 64 << 20;
+// Bound the page counts allocated by build_index, even for sparse files.
+const MAX_BASE: u64 = 1 << 40;
+const HEADER: usize = 68;
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "備份或本機副本不完整，已保留原檔")
+}
+
+fn observed_efs(meta: &fs::Metadata) -> bool {
+    // The test volume may encrypt everything, even with the request omitted.
+    #[cfg(test)]
+    if crate::files::tests::IGNORE_ENCRYPTION.get() {
+        return false;
+    }
+    is_encrypted(meta)
+}
+
+fn require_encryption(required: bool, actual: bool) -> io::Result<()> {
+    if required && !actual {
+        Err(io::Error::other("無法確認備份及本機副本已加密，已停止讀寫"))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Draft(Id),
+    Copy(Id),
+}
+
+impl Key {
+    fn id(self) -> Id {
+        match self {
+            Self::Draft(id) | Self::Copy(id) => id,
+        }
+    }
+
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Draft(_) => b"FEDIT-D\x01",
+            Self::Copy(_) => b"FEDIT-B\x01",
+        }
+    }
+
+    fn name(self) -> String {
+        let ext = match self {
+            Self::Draft(_) => "draft",
+            Self::Copy(_) => "base",
+        };
+        format!("{:032x}.{ext}", u128::from_be_bytes(self.id()))
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        let (hex, ext) = name.split_once('.')?;
+        let id = u128::from_str_radix(hex, 16).ok()?.to_be_bytes();
+        let key = match ext {
+            "draft" => Self::Draft(id),
+            "base" => Self::Copy(id),
+            _ => return None,
+        };
+        (key.name() == name).then_some(key)
+    }
+}
+
+fn checksum(bytes: &[u8]) -> u32 {
+    let mut sum = Checksum::default();
+    sum.update(bytes);
+    sum.finish()
+}
+
+// Drafts start with this record. Copies end with it so original offsets
+// remain valid and even a copy orphaned before publication identifies itself.
+// The checksum detects damage, not malicious changes by the same user.
+fn record(key: Key, base: Option<Base>, encrypted: bool, bytes: u64) -> [u8; HEADER] {
+    let mut h = [0u8; HEADER];
+    h[..8].copy_from_slice(key.magic());
+    h[8..24].copy_from_slice(&key.id());
+    if let Some(b) = base {
+        h[24..40].copy_from_slice(&b.id);
+        h[40..48].copy_from_slice(&b.len.to_le_bytes());
+        h[48..52].copy_from_slice(&b.crc.to_le_bytes());
+    }
+    h[52] = u8::from(encrypted);
+    h[56..64].copy_from_slice(&bytes.to_le_bytes());
+    let crc = checksum(&h[..64]);
+    h[64..].copy_from_slice(&crc.to_le_bytes());
+    h
+}
+
+fn payload_crc(file: &mut File) -> io::Result<[u8; 4]> {
+    let mut crc = [0; 4];
+    file.seek(SeekFrom::End(-4))?;
+    file.read_exact(&mut crc)?;
+    Ok(crc)
+}
+
+fn inspect(file: &mut File, key: Key, encrypted: bool) -> io::Result<(Saved, u64)> {
+    let meta = file.metadata()?;
+    let bytes = meta.len().checked_sub(HEADER as u64).ok_or_else(invalid)?;
+    let mut h = [0; HEADER];
+    if matches!(key, Key::Copy(_)) {
+        file.seek(SeekFrom::Start(bytes))?;
+    }
+    file.read_exact(&mut h)?;
+    let id = key.id();
+    let base = (h[24..40] != [0; 16]).then(|| Base {
+        id: h[24..40].try_into().unwrap(),
+        len: u64::from_le_bytes(h[40..48].try_into().unwrap()),
+        crc: u32::from_le_bytes(h[48..52].try_into().unwrap()),
+        stamp: None,
+    });
+    // Re-encoding checks the version, both identities, lengths, reserved
+    // fields, flag values and CRC without accepting noncanonical records.
+    let shape = match key {
+        Key::Draft(_) => (4..=backup::MAX_BYTES).contains(&bytes) && !base.is_some_and(|b| b.id == id),
+        Key::Copy(_) => base.is_some_and(|b| b.id == id && b.len == bytes),
+    };
+    if !shape || base.is_some_and(|b| b.len > MAX_BASE) || h != record(key, base, h[52] == 1, bytes) {
+        return Err(invalid());
+    }
+    let actual = observed_efs(&meta);
+    require_encryption(encrypted || h[52] == 1, actual)?;
+    Ok((Saved { id, base, encrypted: actual, payload_crc: [0; 4] }, bytes))
+}
+
+// A codec may write a very large piece in one call. Keep the maximum dirty
+// interval independent of both the piece boundaries and short disk writes.
+struct Synced<'a> {
+    file: &'a mut File,
+    pending: usize,
+}
+
+impl Write for Synced<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Flush before accepting the next chunk. An interrupted flush
+        // may be retried by write_all without repeating a completed write.
+        if self.pending == SYNC {
+            self.file.sync_data()?;
+            self.pending = 0;
+        }
+        let n = self.file.write(&buf[..buf.len().min(SYNC - self.pending)])?;
+        self.pending += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
+}
+
+struct Payload<'a> {
+    file: File,
+    cancel: &'a AtomicBool,
+}
+
+impl Read for Payload<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // read_exact retries Interrupted. Stop the codec first, then map
+        // cancellation back to Interrupted at the public boundary.
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("已取消還原備份"));
+        }
+        self.file.read(buf)
+    }
+}
+
+fn scan(source: &Source, cancel: &AtomicBool, mut consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<u32> {
+    let mut sum = Checksum::default();
+    source.scan_blocks(cancel, |part| {
+        consume(part)?;
+        sum.update(part);
+        Ok(())
+    })?;
+    Ok(sum.finish())
+}
+
+struct Backups {
+    folder: File,
+    path: PathBuf,
+    expected: PathBuf,
+}
+
+impl Backups {
+    fn at(store: &Store, create: bool) -> io::Result<Self> {
+        let path = store.folder.path.join(FOLDER);
+        let expected = store.folder.expected.join(FOLDER);
+        if !create {
+            fs::symlink_metadata(&path)?;
+        }
+        Ok(Self { folder: pin(&path, &expected)?, path, expected })
+    }
+
+    fn open(&self, name: &str, exclusive: bool) -> io::Result<File> {
+        let (access, share) =
+            if exclusive { (FILE_GENERIC_READ | DELETE, FILE_SHARE_NONE) } else { (FILE_GENERIC_READ, FILE_SHARE_READ) };
+        let f = regular(options().access_mode(access.0).share_mode(share.0).open(self.path.join(name))?)?;
+        check_file(&f, &self.expected.join(name))?;
+        if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_DEVICE.0 != 0 {
+            return Err(invalid());
+        }
+        Ok(f)
+    }
+
+    fn publish<T>(&self, key: Key, encrypted: bool, write: impl FnOnce(&mut File, bool) -> io::Result<T>) -> io::Result<T> {
+        let name = key.name();
+        let tmp = format!("{name}.part");
+        let mut o = options();
+        o.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_NONE.0);
+        #[cfg(test)]
+        let ask = encrypted && !crate::files::tests::IGNORE_ENCRYPTION.get();
+        #[cfg(not(test))]
+        let ask = encrypted;
+        if ask {
+            o.attributes(FILE_ATTRIBUTE_ENCRYPTED.0);
+        }
+        let mut f = regular(o.open(self.path.join(&tmp))?)?;
+        let result = (|| {
+            check_file(&f, &self.expected.join(&tmp))?;
+            // Set disposition on this handle (not FILE_FLAG_DELETE_ON_CLOSE).
+            // A killed writer leaves no partial content. Only a complete,
+            // flushed file may survive the gap before the no-replace rename.
+            delete(&f)?;
+            let actual = observed_efs(&f.metadata()?);
+            require_encryption(encrypted, actual)?;
+            let result = write(&mut f, actual)?;
+            f.sync_all()?;
+            let keep = FILE_DISPOSITION_INFO { DeleteFile: false };
+            // SAFETY: the structure and exclusive handle outlive this call.
+            unsafe {
+                SetFileInformationByHandle(
+                    HANDLE(f.as_raw_handle()),
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&keep).cast(),
+                    std::mem::size_of_val(&keep) as u32,
+                )?;
+            }
+            check_file(&f, &self.expected.join(&tmp))?;
+            require_encryption(actual, observed_efs(&f.metadata()?))?;
+            rename(&f, &self.path.join(name), false)?;
+            Ok(result)
+        })();
+        if result.is_err() {
+            let _ = delete(&f);
+        }
+        result
+    }
+
+    fn open_base(&self, base: Base, encrypted: bool) -> io::Result<(Base, File)> {
+        let key = Key::Copy(base.id);
+        let mut file = self.open(&key.name(), false)?;
+        let (footer, _) = inspect(&mut file, key, encrypted)?;
+        if footer.base != Some(Base { stamp: None, ..base }) {
+            return Err(invalid());
+        }
+        let stamp = Stamp::of(&file)?;
+        if base.stamp.is_some_and(|old| old != stamp || old.id.1 == 0) {
+            return Err(invalid());
+        }
+        Ok((Base { stamp: Some(stamp), ..base }, file))
+    }
+
+    fn checked_base(
+        &self,
+        saved: &mut Saved,
+        cancel: &AtomicBool,
+        on_page: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Option<Arc<Source>>> {
+        let Some(b) = saved.base else { return Ok(None) };
+        let (base, file) = self.open_base(b, saved.encrypted)?;
+        saved.base = Some(base);
+        saved.encrypted |= base.stamp.is_some_and(|s| s.encrypted);
+        // Use only the validated handle. A local copy must not use the
+        // shared-file reconnect path after a read error.
+        let src = Source::from_pinned(Path::new(""), file, base.len, on_page);
+        if scan(&src, cancel, |_| Ok(()))? != base.crc {
+            return Err(invalid());
+        }
+        Ok(Some(src))
+    }
+
+    fn save_base(&self, src: &Source, encrypted: bool, reuse: Option<Base>) -> io::Result<(Base, File)> {
+        let len = src.len();
+        if len > MAX_BASE {
+            return Err(io::Error::other("本機副本超過 1 TiB，無法備份"));
+        }
+        // The worker binds reuse to the same immutable source. An absent,
+        // changed or insufficiently protected copy must be rebuilt.
+        if let Some(b) = reuse.filter(|b| b.len == len && b.stamp.is_some()) {
+            if let Ok(opened) = self.open_base(b, encrypted) {
+                return Ok(opened);
+            }
+        }
+        let id = new_id()?;
+        let key = Key::Copy(id);
+        let base = self.publish(key, encrypted, |file, actual| {
+            file.set_len(len + HEADER as u64)?;
+            let mut out = Synced { file, pending: 0 };
+            let crc = scan(src, &AtomicBool::new(false), |b| out.write_all(b))?;
+            let base = Base { id, len, crc, stamp: None };
+            out.write_all(&record(key, Some(base), actual, len))?;
+            Ok(base)
+        })?;
+        self.open_base(base, encrypted)
+    }
+
+    fn draft(&self, id: Id, encrypted: bool) -> io::Result<(Saved, File, u64)> {
+        let key = Key::Draft(id);
+        let mut f = self.open(&key.name(), false)?;
+        let (mut saved, bytes) = inspect(&mut f, key, encrypted)?;
+        saved.payload_crc = payload_crc(&mut f)?;
+        f.seek(SeekFrom::Start(HEADER as u64))?;
+        Ok((saved, f, bytes))
+    }
+
+    // First retire idle drafts. An open draft may still need its base even
+    // if the session has already rotated past it. In that case defer copies.
+    fn collect(&self, keep: &HashSet<Key>) -> io::Result<()> {
+        let mut candidates = Vec::new();
+        for (i, entry) in fs::read_dir(&self.path)?.enumerate() {
+            if i >= 32_768 {
+                return Err(io::Error::other("備份資料夾的檔案過多，已暫停清理"));
+            }
+            let Some(name) = entry?.file_name().into_string().ok() else { continue };
+            let Some(key) = Key::parse(name.strip_suffix(".part").unwrap_or(&name)) else { continue };
+            if !keep.contains(&key) {
+                candidates.push((key, name));
+            }
+        }
+        candidates.sort_unstable_by_key(|(k, _)| matches!(k, Key::Copy(_)));
+        let mut copies_safe = true;
+        for (key, name) in candidates {
+            if !copies_safe && matches!(key, Key::Copy(_)) {
+                break;
+            }
+            let mut file = match self.open(&name, true) {
+                Ok(file) => file,
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => {
+                    copies_safe &= !matches!(key, Key::Draft(_));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // A name alone never authorizes deletion. Check the record and
+            // remove through the same exclusive, non-reparse handle.
+            if inspect(&mut file, key, false).is_ok() {
+                delete(&file)?;
+            } else {
+                copies_safe &= !matches!(key, Key::Draft(_));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    pub fn write_backup(&self, snap: &Snapshot, source: &Source, encrypted: bool, reuse: Option<Base>) -> io::Result<Saved> {
+        let dir = Backups::at(self, true)?;
+        let encrypted =
+            encrypted || reuse.and_then(|b| b.stamp).is_some_and(|s| s.encrypted) || observed_efs(&dir.folder.metadata()?);
+        let large = snap.len() > SMALL_FILE;
+        // Keep the base open without write/delete sharing through publication.
+        let copy = large.then(|| dir.save_base(source, encrypted, reuse)).transpose()?;
+        let base = copy.as_ref().map(|(b, _)| *b);
+        let encrypted = encrypted || base.and_then(|b| b.stamp).is_some_and(|s| s.encrypted);
+        let id = new_id()?;
+        let key = Key::Draft(id);
+        dir.publish(key, encrypted, |file, actual| {
+            // Directory encryption may have changed since the copy opened.
+            if let Some(b) = base {
+                require_encryption(actual, b.stamp.is_some_and(|s| s.encrypted))?;
+            }
+            file.seek(SeekFrom::Start(HEADER as u64))?;
+            {
+                let mut out = BufWriter::with_capacity(64 << 10, Synced { file, pending: 0 });
+                backup::write(&mut out, snap, large.then_some(source))?;
+                out.flush()?;
+            }
+            let bytes = file.stream_position()?.checked_sub(HEADER as u64).ok_or_else(invalid)?;
+            file.rewind()?;
+            file.write_all(&record(key, base, actual, bytes))?;
+            Ok(Saved { id, base, encrypted: actual, payload_crc: payload_crc(file)? })
+        })
+    }
+
+    pub fn read_backup(
+        &self,
+        id: Id,
+        enc: Enc,
+        encrypted: bool,
+        cancel: &AtomicBool,
+        on_page: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Recovered> {
+        check_cancel(cancel)?;
+        let dir = Backups::at(self, false)?;
+        let (mut saved, file, bytes) = dir.draft(id, encrypted)?;
+        let source = dir.checked_base(&mut saved, cancel, on_page)?;
+        if let Some(src) = &source {
+            if !src.build_index(enc, index_threads(), cancel, &|_| {}) {
+                check_cancel(cancel)?;
+                return Err(invalid());
+            }
+        }
+        check_cancel(cancel)?;
+        let decoded = backup::read(BufReader::new(Payload { file, cancel }), bytes, source);
+        check_cancel(cancel)?;
+        let (snap, source) = decoded?;
+        if snap.enc != enc || (snap.len() > SMALL_FILE) != saved.base.is_some() {
+            return Err(invalid());
+        }
+        Ok(Recovered { saved, snap, source })
+    }
+
+    // Check the on-disk bytes and encoding without opening the original,
+    // materializing the document or counting lines in the base again.
+    fn verify_draft(&self, id: Id, enc: Enc, encrypted: bool) -> io::Result<Saved> {
+        let dir = Backups::at(self, false)?;
+        let (mut saved, file, bytes) = dir.draft(id, encrypted)?;
+        let len = backup::verify(BufReader::new(&file), bytes, saved.base.map(|b| b.len), enc)?;
+        if (len > SMALL_FILE) != saved.base.is_some() {
+            return Err(invalid());
+        }
+        dir.checked_base(&mut saved, &AtomicBool::new(false), Arc::new(|| {}))?;
+        Ok(saved)
+    }
+
+    pub fn check_backup(&self, saved: Saved, enc: Enc, encrypted: bool) -> io::Result<()> {
+        if self.verify_draft(saved.id, enc, encrypted || saved.encrypted)? != saved {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Only read dormant content if rotating out this slot would discard
+    /// the last reference to a different revision of the same document.
+    pub(super) fn needs_fallback(&self, old: &Session, current: &Session, next: &Session, unverified: &HashSet<Id>) -> bool {
+        if unverified.is_empty() {
+            return false;
+        }
+        let key = |e: &Entry| (e.path.as_deref().map(path_key), e.path.is_none().then_some(e.untitled));
+        // If the rename and a new revision were published together, neither
+        // surviving generation has the old name. A full file ID on the same
+        // volume is a reason to verify the draft, never proof of its contents.
+        let identity = |e: &Entry| e.path.as_ref().and_then(|_| e.stamp?.identity);
+        let kept: HashSet<_> = current.tabs.iter().chain(&next.tabs).filter_map(|e| e.backup).collect();
+        let mut retired_ids = HashSet::new();
+        let mut retired = HashSet::new();
+        let mut retired_files = HashSet::new();
+        for e in &old.tabs {
+            let Some(id) = e.backup.filter(|id| !kept.contains(id)) else { continue };
+            retired_ids.insert(id);
+            retired.insert(key(e));
+            if let Some(file) = identity(e) {
+                retired_files.insert(file);
+            }
+        }
+        if retired.is_empty() {
+            return false;
+        }
+        // Both name and file identity can change in a cross-volume
+        // move. The hint can only require extra verification of a live
+        // draft. Never open a file by that hint or use it to skip a check.
+        let related = |e: &Entry| {
+            e.previous_backup.is_some_and(|id| retired_ids.contains(&id))
+                || identity(e).is_some_and(|file| retired_files.contains(&file))
+                || retired.contains(&key(e))
+        };
+        // A move changes the path without loading the draft. Match the
+        // same backup ID under both its current and its incoming name.
+        let previous_matches: HashSet<_> = current
+            .tabs
+            .iter()
+            .filter_map(|e| e.backup.filter(|id| unverified.contains(id) && related(e)))
+            .collect();
+        next.tabs.iter().any(|e| {
+            let Some(id) = e.backup else { return false };
+            if !unverified.contains(&id) || !(previous_matches.contains(&id) || related(e)) {
+                return false;
+            }
+            let Some(enc) = e.enc else { return true };
+            self.verify_draft(id, enc, e.stamp.is_some_and(|s| s.encrypted)).is_err()
+        })
+    }
+
+    pub fn clean_backups(&self) -> io::Result<()> {
+        let dir = match Backups::at(self, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        let sessions = self.generations()?;
+        if self.generation.is_some_and(|n| n > 1) && sessions.len() < 2 {
+            return Err(io::Error::other("缺少前一代工作階段，已暫停清理備份"));
+        }
+        // Validate every reference before retiring anything, including
+        // copies shared by both generations. Never scan large contents here.
+        let mut keep = HashSet::new();
+        for entry in sessions.iter().flat_map(|s| &s.tabs) {
+            let Some(id) = entry.backup else { continue };
+            let key = Key::Draft(id);
+            let mut header = dir.open(&key.name(), false)?;
+            let (saved, _) = inspect(&mut header, key, entry.stamp.is_some_and(|s| s.encrypted))?;
+            keep.insert(key);
+            if let Some(base) = saved.base {
+                dir.open_base(base, saved.encrypted)?;
+                keep.insert(Key::Copy(base.id));
+            }
+        }
+        dir.collect(&keep)
+    }
+}
+
+#[cfg(test)]
+mod tests;

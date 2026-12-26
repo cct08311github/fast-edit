@@ -1,0 +1,437 @@
+//! Closing tabs and leaving: what is asked, what closes, and that nothing is lost.
+use super::*;
+use crate::app::Modal;
+use crate::files::{SaveError, Stamp};
+use crate::view::UI;
+use fastedit_core::EditKind;
+use windows::Win32::Foundation::HWND;
+
+/// Tabs A to E; typing has gone into those named in `dirty`. The first is on screen.
+fn five(dirty: &[usize]) -> (App, Vec<u64>) {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    for _ in 1..5 {
+        a.add_tab();
+    }
+    for &i in dirty {
+        a.tabs[i].buf.doc.edit(0, 0, format!("text {i}").as_bytes(), 0, EditKind::Single);
+    }
+    let ids: Vec<u64> = a.tabs.iter().map(|t| t.id).collect();
+    a.activate(ids[0]);
+    (a, ids)
+}
+fn open_ids(a: &App) -> Vec<u64> {
+    a.tabs.iter().map(|t| t.id).collect()
+}
+/// The one question waiting, as the window takes it: after showing its tab.
+fn put(a: &mut App) -> u64 {
+    let Modal { tab, ask, .. } = a.modals.pop_front().expect("a question");
+    assert!(matches!(ask, Ask::Dirty(After::Close)) && a.modals.is_empty());
+    assert!(a.present(tab, &ask));
+    assert_eq!(a.id(), tab);
+    tab
+}
+fn text(a: &App, tab: u64) -> Vec<u8> {
+    let s = a.tabs[a.at(tab).unwrap()].buf.doc.snapshot();
+    s.read(0, s.len(), UI).unwrap()
+}
+const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted: false };
+
+#[test]
+fn composition_survives_a_close_and_blocks_logoff_until_the_result_arrives() {
+    let (mut a, ids) = five(&[]);
+    a.tab_mut().view.comp = Some((vec![0x3105], 1));
+    assert!(a.unsaved() && a.tab().view.pending_edits());
+    assert!(a.tab().view.queue.is_empty());
+    a.close_tab(ids[0]);
+    a.close_tab(ids[1]);
+    a.close(Which::All);
+    a.quit_asked();
+    assert_eq!(open_ids(&a), ids);
+    assert!(a.round.is_none() && !a.quit && !a.may_quit());
+    assert_eq!(a.tab().view.comp, Some((vec![0x3105], 1)));
+    a.tab_mut().view.comp = None;
+    a.push(crate::edit::Cmd::Insert("八".into(), EditKind::Single));
+    assert_eq!(text(&a, ids[0]), "八".as_bytes());
+    a.close_tab(ids[0]);
+    assert_eq!(put(&mut a), ids[0]);
+}
+
+#[test]
+fn composition_starting_after_the_close_round_still_prevents_window_destruction() {
+    let (mut a, ids) = five(&[]);
+    a.quit_asked();
+    assert!(a.quit);
+    a.tab_mut().view.comp = Some((vec![0x3105], 1));
+    assert!(!a.may_quit());
+    assert!(!a.quit && a.unsaved() && a.leaving.is_none());
+    a.ask(ids[1], Ask::SaveAs);
+    assert!(a.next_question(None).is_err());
+    assert_eq!(a.id(), ids[0]);
+    a.tab_mut().view.comp = None;
+    assert_eq!(a.next_question(None).ok().unwrap().tab, ids[1]);
+}
+
+#[test]
+fn closing_or_saving_cannot_skip_edits_waiting_for_a_scan() {
+    use crate::edit::Cmd;
+    use crate::tab::State;
+    let (mut a, ids) = five(&[]);
+    a.tabs[0].buf.state = State::Loading;
+    for _ in 0..65 {
+        a.push(Cmd::Insert("x".into(), EditKind::Typing));
+    }
+    assert!(a.unsaved());
+    a.save(ids[0], Some("pending.txt".into()), false);
+    assert!(!a.tabs[0].buf.saving);
+    a.activate(ids[1]);
+    a.close(Which::All);
+    assert_eq!(open_ids(&a), ids);
+    a.quit_asked();
+    assert!(!a.may_quit());
+    a.tabs[0].buf.state = State::Ready;
+    a.activate(ids[0]);
+    a.pump();
+    assert_eq!(text(&a, ids[0]), vec![b'x'; 65]);
+    a.close_tab(ids[0]);
+    assert_eq!(put(&mut a), ids[0]);
+}
+
+#[test]
+fn asking_to_make_a_copy_keeps_the_original_keystroke() {
+    use crate::edit::Cmd;
+    use crate::tab::State;
+    let (mut a, _) = five(&[]);
+    a.tabs[0].buf.state = State::ReadOnly;
+    a.push(Cmd::Insert("abc".into(), EditKind::Single));
+    a.pump();
+    assert_eq!(a.modals.len(), 1);
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Copy));
+    assert!(a.unsaved());
+    a.tabs[0].buf.state = State::Ready;
+    a.pump();
+    assert_eq!(text(&a, a.id()), b"abc");
+}
+
+#[test]
+fn leaving_asks_about_every_unsaved_tab_and_shows_it() {
+    let (mut a, ids) = five(&[1, 3]);
+    a.quit_asked();
+    assert_eq!(put(&mut a), ids[1]);
+    a.discard_then(ids[1], After::Close);
+    assert!(!a.quit);
+    assert_eq!(put(&mut a), ids[3]);
+    a.discard_then(ids[3], After::Close);
+    assert!(a.quit && a.modals.is_empty());
+    // Nothing is closed on the way out.
+    assert_eq!(open_ids(&a), ids);
+}
+
+#[test]
+fn cancelling_leaves_every_tab_and_no_trace_of_leaving() {
+    let (mut a, ids) = five(&[1, 3]);
+    a.quit_asked();
+    let first = put(&mut a);
+    a.discard_then(first, After::Close);
+    let second = put(&mut a);
+    a.stay(second);
+    assert!(!a.quit && a.round.is_none() && a.modals.is_empty());
+    assert_eq!((open_ids(&a), text(&a, ids[1]), text(&a, ids[3])), (ids.clone(), b"text 1".to_vec(), b"text 3".to_vec()));
+    // A save finishing later does not bring the leaving back.
+    a.advance();
+    assert!(!a.quit && a.modals.is_empty());
+    // Asked again, the earlier "no" does not count.
+    a.quit_asked();
+    assert_eq!(put(&mut a), ids[1]);
+}
+
+#[test]
+fn leaving_waits_for_saves_and_stops_if_one_fails() {
+    let (mut a, ids) = five(&[2]);
+    let (revision, token) = (a.tabs[2].buf.doc.revision(), a.tabs[2].buf.token);
+    a.tabs[2].buf.saving = true;
+    a.quit_asked();
+    assert!(!a.quit && a.modals.is_empty());
+    a.save_ended(2, Err(SaveError::Io(std::io::Error::other("full"))), "x.txt".into(), false, revision, token);
+    assert!(!a.quit && a.round.is_none());
+    assert!(matches!(a.modals.pop_front(), Some(Modal { ask: Ask::Error(_), .. })));
+    assert_eq!(text(&a, ids[2]), b"text 2");
+
+    a.tabs[2].buf.saving = true;
+    a.quit_asked();
+    a.save_ended(2, Ok(STAMP.into()), "x.txt".into(), false, revision, token);
+    assert!(a.quit && a.modals.is_empty());
+}
+
+#[test]
+fn a_tab_being_saved_is_not_closed() {
+    let (mut a, ids) = five(&[]);
+    a.tabs[0].buf.saving = true;
+    a.close(Which::One);
+    assert!(a.round.is_none() && open_ids(&a) == ids);
+    assert!(!a.tabs[0].buf.message.is_empty());
+    a.close(Which::All);
+    assert_eq!(open_ids(&a), [ids[0]]);
+}
+
+#[test]
+fn closing_one_shows_the_one_to_its_right_else_to_its_left() {
+    let (mut a, ids) = five(&[]);
+    a.activate(ids[2]);
+    a.close(Which::One);
+    assert_eq!(a.id(), ids[3]);
+    a.activate(ids[4]);
+    a.close(Which::One);
+    assert_eq!(a.id(), ids[3]);
+    // One behind: the screen does not move.
+    a.close_tab(ids[0]);
+    assert_eq!((a.id(), open_ids(&a)), (ids[3], vec![ids[1], ids[3]]));
+}
+
+#[test]
+fn closing_the_last_leaves_an_empty_one() {
+    let (mut a, ids) = five(&[]);
+    a.close(Which::All);
+    assert_eq!(a.tabs.len(), 1);
+    assert!(!ids.contains(&a.id()) && a.tab().buf.is_blank() && a.modals.is_empty());
+}
+
+#[test]
+fn closing_many_asks_one_at_a_time_then_returns() {
+    let (mut a, ids) = five(&[0, 2, 4]);
+    a.activate(ids[1]);
+    a.close(Which::Others);
+    assert_eq!(put(&mut a), ids[0]);
+    a.discard_then(ids[0], After::Close);
+    // Nothing has gone yet.
+    assert_eq!(a.tabs.len(), 5);
+    assert_eq!(put(&mut a), ids[2]);
+    a.discard_then(ids[2], After::Close);
+    assert_eq!(put(&mut a), ids[4]);
+    a.discard_then(ids[4], After::Close);
+    assert_eq!((open_ids(&a), a.id()), (vec![ids[1]], ids[1]));
+}
+
+#[test]
+fn left_right_and_unchanged() {
+    let (mut a, ids) = five(&[0, 4]);
+    a.activate(ids[2]);
+    a.close(Which::Left);
+    let first = put(&mut a);
+    a.stay(first);
+    assert_eq!(open_ids(&a), ids);
+    a.activate(ids[2]);
+    a.close(Which::Unchanged);
+    assert_eq!(open_ids(&a), [ids[0], ids[4]]);
+    a.activate(ids[0]);
+    a.close(Which::Right);
+    let last = put(&mut a);
+    a.discard_then(last, After::Close);
+    assert_eq!((open_ids(&a), a.id()), (vec![ids[0]], ids[0]));
+}
+
+#[test]
+fn content_that_changed_after_the_answer_is_asked_about_again() {
+    let (mut a, ids) = five(&[1, 2]);
+    a.quit_asked();
+    put(&mut a);
+    a.discard_then(ids[1], After::Close);
+    a.tabs[1].buf.doc.edit(0, 0, b"late ", 0, EditKind::Single);
+    put(&mut a);
+    a.discard_then(ids[2], After::Close);
+    assert!(!a.quit);
+    assert_eq!(put(&mut a), ids[1]);
+}
+
+#[test]
+fn a_question_that_no_longer_stands_is_not_put() {
+    let (mut a, ids) = five(&[1]);
+    a.quit_asked();
+    let m = a.modals.pop_front().unwrap();
+    a.call_off();
+    assert!(!a.present(m.tab, &m.ask));
+    assert_eq!(a.id(), ids[0]);
+}
+
+#[test]
+fn a_question_being_shown_or_answered_is_not_asked_again() {
+    let (mut a, ids) = five(&[1]);
+    a.quit_asked();
+    let m = a.next_question(None).ok().expect("a question");
+    // A background result arrives while the dialog is open.
+    a.advance();
+    a.receive(ids[0], crate::tab::Version::Any, |_, _| {});
+    assert!(a.modals.is_empty());
+    a.answer(|a| a.save_then(m.tab, After::Close));
+    // "Save as" is now what is waiting for the person, and then what is open.
+    a.advance();
+    assert!(a.modals.len() == 1 && matches!(a.modals[0].ask, Ask::SaveAs));
+    assert!(a.next_question(None).is_ok());
+    a.advance();
+    assert!(a.modals.is_empty() && !a.quit);
+    a.answer(|a| a.stay(m.tab));
+    assert!(a.round.is_none());
+}
+
+#[test]
+fn what_comes_after_the_decision_to_quit_can_still_stop_it() {
+    let (mut a, ids) = five(&[]);
+    a.quit_asked();
+    assert!(a.quit && a.may_quit());
+    // A question put since then.
+    a.ask(ids[2], Ask::SaveAs);
+    assert!(!a.may_quit() && !a.quit && !a.tab().buf.message.is_empty());
+    a.modals.clear();
+    // Its answer started a save.
+    a.quit_asked();
+    a.tabs[2].buf.saving = true;
+    assert!(!a.may_quit() && !a.quit);
+    a.tabs[2].buf.saving = false;
+    // Or left something unsaved.
+    a.quit_asked();
+    a.tabs[2].buf.doc.edit(0, 0, b"late", 0, EditKind::Single);
+    assert!(!a.may_quit() && !a.quit);
+    // It can still be closed: ask again, and answer.
+    a.quit_asked();
+    assert_eq!(put(&mut a), ids[2]);
+    a.discard_then(ids[2], After::Close);
+    // A notice alone does not hold it up.
+    a.ask(ids[0], Ask::Error("x".into()));
+    assert!(a.may_quit());
+}
+
+#[test]
+fn going_on_working_calls_off_a_quit_that_waits_for_a_save() {
+    let (mut a, _) = five(&[2]);
+    let (revision, token) = (a.tabs[2].buf.doc.revision(), a.tabs[2].buf.token);
+    a.tabs[2].buf.saving = true;
+    a.quit_asked();
+    assert!(a.closing_after_save() && a.modals.is_empty());
+    a.carry_on();
+    assert!(!a.closing_after_save() && a.round.is_none());
+    a.save_ended(2, Ok(STAMP.into()), "x.txt".into(), false, revision, token);
+    assert!(!a.quit && !a.may_quit());
+}
+
+#[test]
+fn the_end_of_the_session_leaves_the_questions_to_be_found() {
+    let (mut a, ids) = five(&[]);
+    a.tabs[2].buf.saving = true;
+    a.session_ending();
+    assert!(a.round.is_none() && !a.quit);
+    a.tabs[2].buf.saving = false;
+    a.tabs[2].buf.doc.edit(0, 0, b"mine", 0, EditKind::Single);
+    a.session_ending();
+    assert!(a.modals.len() == 1 && a.modals[0].background && a.modals[0].tab == ids[2]);
+}
+
+#[test]
+fn a_question_from_the_background_waits_for_a_pause_in_typing() {
+    let (mut a, ids) = five(&[1]);
+    let tab = ids[1];
+    a.receive(tab, crate::tab::Version::Any, move |a, _| a.ask(tab, Ask::Error("full".into())));
+    assert!(a.modals[0].background);
+    let just = Some(std::time::Duration::ZERO);
+    assert!(matches!(a.next_question(just), Err(Some(_))));
+    // One asked for by hand goes ahead of it.
+    a.close_tab(ids[1]);
+    let m = a.next_question(just).ok().expect("at once");
+    assert!(matches!(m.ask, Ask::Dirty(_)) && !m.background);
+    a.answer(|a| a.stay(m.tab));
+    assert!(a.modals.len() == 1 && a.modals[0].background && matches!(a.modals[0].ask, Ask::Error(_)));
+    a.tab_mut().view.comp = Some((vec![0x3105], 1));
+    assert!(a.next_question(None).is_err());
+    a.tab_mut().view.comp = None;
+    let m = a.next_question(Some(std::time::Duration::from_secs(1))).ok().expect("after a pause");
+    assert!(matches!(m.ask, Ask::Error(_)));
+    assert!(matches!(a.next_question(None), Err(None)));
+}
+
+#[test]
+fn a_menu_acts_on_the_tab_it_was_opened_over() {
+    let (mut a, ids) = five(&[]);
+    a.activate(ids[3]);
+    assert!(a.aim(Some(ids[1])) && a.id() == ids[1]);
+    a.close_tab(ids[2]);
+    assert!(!a.aim(Some(ids[2])) && a.id() == ids[1]);
+    assert!(a.aim(None) && a.id() == ids[1]);
+}
+
+#[test]
+fn a_round_goes_on_when_an_answer_fails_on_the_spot() {
+    let (mut a, ids) = five(&[1]);
+    let tab = ids[1];
+    let path = std::path::PathBuf::from("a.txt");
+    // Reloading asks about the changes; closing the same tab then waits behind that.
+    a.leave(tab, After::Open(path.clone()));
+    a.close_tab(tab);
+    let m = a.next_question(None).ok().expect("the question about reloading");
+    assert!(a.modals.is_empty());
+    // "No": drop and reload, which cannot even be started.
+    crate::background::FAIL.set(true);
+    a.answer(|a| a.discard_then(m.tab, After::Open(path)));
+    crate::background::FAIL.set(false);
+    let asked: Vec<bool> = a.modals.iter().map(|m| matches!(m.ask, Ask::Dirty(After::Close))).collect();
+    assert_eq!(asked, [false, true], "the failure, then the question of the round");
+}
+
+#[test]
+fn batch_closing_leaves_pinned_tabs_and_close_still_asks_about_one() {
+    let (mut a, ids) = five(&[0]);
+    a.toggle_pin(ids[0]);
+    a.toggle_pin(ids[1]);
+    a.close(Which::All);
+    assert_eq!(open_ids(&a), [ids[0], ids[1]]);
+    assert!(a.modals.is_empty());
+    a.close(Which::Unpinned);
+    assert!(a.round.is_none() && open_ids(&a) == [ids[0], ids[1]]);
+    a.activate(ids[0]);
+    a.close(Which::One);
+    assert_eq!(put(&mut a), ids[0]);
+    a.stay(ids[0]);
+    assert_eq!((open_ids(&a), text(&a, ids[0])), (vec![ids[0], ids[1]], b"text 0".to_vec()));
+}
+
+#[test]
+fn the_pin_lets_go_and_the_middle_button_passes_a_pinned_tab_by() {
+    let (mut a, ids) = five(&[]);
+    a.toggle_pin(ids[2]);
+    a.middle_close(ids[2]);
+    assert_eq!(a.tabs.len(), 5);
+    a.press_close(ids[2]);
+    assert!(a.tabs.len() == 5 && a.pinned() == 0);
+    a.press_close(ids[2]);
+    a.middle_close(ids[3]);
+    assert_eq!(open_ids(&a), [ids[0], ids[1], ids[4]]);
+}
+
+#[test]
+fn a_refused_save_as_says_why_and_what_to_do() {
+    use crate::files::SaveError;
+    let refused = |why: SaveError| {
+        let (mut a, ids) = five(&[0]);
+        let i = a.at(ids[0]).unwrap();
+        let token = a.tabs[i].buf.token;
+        a.save_ended(i, Err(why), "new.txt".into(), false, 0, token);
+        match a.modals.pop_back().map(|m| m.ask) {
+            Some(Ask::Error(t)) => t,
+            _ => panic!("no message"),
+        }
+    };
+    let (cannot, silent) = (refused(SaveError::MaybeElsewhere), refused(SaveError::NoAnswer));
+    assert!(cannot.contains("無法判斷") && cannot.contains("關閉那個頁籤"), "{cannot}");
+    assert!(silent.contains("沒有回應") && silent.contains("連線"), "{silent}");
+    assert_ne!(cannot, silent);
+}
+
+#[test]
+fn a_batch_close_of_only_pinned_tabs_says_why_nothing_happened() {
+    let (mut a, ids) = five(&[]);
+    a.close(Which::Left);
+    assert!(a.tab().buf.message.is_empty(), "nothing was chosen at all");
+    for &t in &ids {
+        a.toggle_pin(t);
+    }
+    a.close(Which::Others);
+    assert_eq!(a.tabs.len(), 5);
+    assert!(a.tab().buf.message.contains("釘選"), "{}", a.tab().buf.message);
+}

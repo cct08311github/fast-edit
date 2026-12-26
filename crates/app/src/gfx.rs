@@ -1,0 +1,776 @@
+//! Direct2D and DirectWrite.
+use crate::card::Card;
+use fastedit_core::pieces::{self, Piece};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Instant;
+use windows::core::{w, Interface, Result};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+use windows_numerics::Vector2;
+
+/// Height of a line of interface text, which layouts centre it in.
+const UI_LINE: f32 = 28.0;
+
+pub struct Gfx {
+    d2d: ID2D1Factory,
+    shaper: Rc<Shaper>,
+    hwnd: HWND,
+    target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
+    /// What draws while the graphics card is not in use.
+    base: D2D1_RENDER_TARGET_TYPE,
+    pub card: Card,
+    pub on_card: bool,
+    ui: IDWriteTextFormat,
+    labels: Vec<Label>,
+    pub line_height: f32,
+    pub char_width: f32,
+    pub font_size: f32,
+}
+
+pub fn rgb(c: u32) -> D2D1_COLOR_F {
+    let f = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
+    D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: 1.0 }
+}
+
+impl Gfx {
+    pub fn new(hwnd: HWND, font_size: f32) -> Result<Gfx> {
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Gfx);
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            #[cfg(feature = "bench")]
+            crate::boot::mark(crate::boot::At::D2d);
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            #[cfg(feature = "bench")]
+            crate::boot::mark(crate::boot::At::DWrite);
+            let (shaper, ui) = fonts(dw, font_size)?;
+            let (line_height, char_width) = (shaper.line_height, shaper.char_width);
+            let (base, card) = (D2D1_RENDER_TARGET_TYPE_SOFTWARE, Card::new());
+            #[cfg(feature = "bench")]
+            let (base, card) = crate::boot::drawing(base, card);
+            let shaper = Rc::new(shaper);
+            Ok(Gfx { d2d, shaper, hwnd, target: None, base, card, on_card: false, ui, labels: vec![], line_height, char_width, font_size })
+        }
+    }
+
+    /// Changes only what depends on the size: the factory and the target stay.
+    pub fn set_font_size(&mut self, font_size: f32) -> Result<()> {
+        let (shaper, ui) = fonts(self.shaper.dw.clone(), font_size)?;
+        (self.line_height, self.char_width, self.font_size) = (shaper.line_height, shaper.char_width, font_size);
+        (self.shaper, self.ui) = (Rc::new(shaper), ui);
+        self.labels.clear();
+        Ok(())
+    }
+
+    pub fn layout(&self, text: &[u16]) -> Result<IDWriteTextLayout> {
+        self.shaper.layout(text)
+    }
+
+    /// One line of interface text, as high as a tab.
+    pub fn ui_layout(&self, s: &str) -> Option<IDWriteTextLayout> {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        unsafe { self.shaper.dw.CreateTextLayout(&t, &self.ui, 1.0e6, UI_LINE) }.ok()
+    }
+
+    /// Interface text wrapped to `width`, with the size it takes.
+    pub fn wrapped(&self, s: &str, width: f32) -> Option<(IDWriteTextLayout, (f32, f32))> {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let l = self.shaper.dw.CreateTextLayout(&t, &self.ui, width, 1.0e4).ok()?;
+            // Paths have few places to break at.
+            l.SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER).ok()?;
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m).ok()?;
+            Some((l, (m.widthIncludingTrailingWhitespace, m.height)))
+        }
+    }
+
+    /// `None` if DirectWrite cannot lay out a row that stays whole.
+    pub fn line(&self, text: Vec<u16>) -> Option<Line> {
+        Line::new(self.shaper.clone(), text)
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if let Some((t, _)) = &self.target {
+            if unsafe { t.Resize(&pixels((w, h))) }.is_err() {
+                self.target = None;
+                if self.on_card {
+                    self.leave_card();
+                }
+            }
+        }
+    }
+
+    /// Drops the render target; the next frame makes a new one.
+    #[cfg(feature = "bench")]
+    pub fn release_target(&mut self) {
+        self.target = None;
+    }
+
+    /// Draws with the graphics card from the next frame, or no longer does.
+    #[cfg(feature = "bench")]
+    pub fn set_card(&mut self, on: bool) {
+        (self.on_card, self.target) = (on, None);
+    }
+
+    #[cfg(test)]
+    pub fn pixel_size(&self) -> Option<(u32, u32)> {
+        let s = unsafe { self.target.as_ref()?.0.GetPixelSize() };
+        Some((s.width, s.height))
+    }
+
+    /// Starts getting a target on the graphics card ready, if that is due.
+    pub fn prepare_card(&mut self, size: (u32, u32), dpi: f32, now: Instant) {
+        self.card.start(self.hwnd, size, dpi, self.font_size, now);
+    }
+
+    /// Takes over the prepared target, if there is one. What is on screen stays until
+    /// the next frame, which should be drawn at once.
+    pub fn switch(&mut self, size: (u32, u32)) -> bool {
+        let Some(set) = self.card.take() else { return false };
+        let want = pixels(size);
+        if unsafe { set.target.GetPixelSize() } != want && unsafe { set.target.Resize(&want) }.is_err() {
+            self.card.failed();
+            return false;
+        }
+        self.target = Some((set.target, set.brush));
+        self.d2d = set.factory;
+        self.on_card = true;
+        self.card.active();
+        true
+    }
+
+    fn leave_card(&mut self) {
+        (self.on_card, self.target) = (false, None);
+        self.card.lost();
+    }
+
+    /// Draws one frame. If the graphics card is lost, it is drawn again in software at
+    /// once; a lost software target is rebuilt on the next frame.
+    pub fn frame(&mut self, size: (u32, u32), dpi: f32, draw: impl Fn(&Canvas)) -> bool {
+        unsafe {
+            loop {
+                if self.target.is_none() {
+                    let kind = if self.on_card { self.card.kind } else { self.base };
+                    match target(&self.d2d, self.hwnd, kind, size) {
+                        Ok(t) => self.target = Some(t),
+                        Err(_) if self.on_card => {
+                            self.leave_card();
+                            continue;
+                        }
+                        Err(_) => return false,
+                    }
+                    #[cfg(feature = "bench")]
+                    if let Some((t, _)) = &self.target {
+                        crate::boot::mark(crate::boot::At::Target);
+                        crate::boot::drawn_by(t);
+                    }
+                }
+                let (t, brush) = self.target.as_ref().unwrap();
+                t.SetDpi(dpi, dpi);
+                t.BeginDraw();
+                crate::window::trace::mark(if self.on_card { "顯示卡起繪" } else { "軟體起繪" });
+                let canvas = Canvas {
+                    rt: t.cast().unwrap(), brush, dw: &self.shaper.dw, ui: &self.ui,
+                    labels: RefCell::new(&mut self.labels), used: Cell::new(0),
+                };
+                draw(&canvas);
+                let used = canvas.used.get();
+                drop(canvas);
+                self.labels.truncate(used);
+                if t.EndDraw(None, None).is_ok() {
+                    return true;
+                }
+                if !self.on_card {
+                    self.target = None;
+                    return false;
+                }
+                self.leave_card();
+            }
+        }
+    }
+}
+
+fn pixels((w, h): (u32, u32)) -> D2D_SIZE_U {
+    D2D_SIZE_U { width: w.max(1), height: h.max(1) }
+}
+
+/// A render target for the window, and its brush.
+pub fn target(
+    d2d: &ID2D1Factory,
+    hwnd: HWND,
+    r#type: D2D1_RENDER_TARGET_TYPE,
+    size: (u32, u32),
+) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
+    let kind = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type,
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
+        ..Default::default()
+    };
+    let window = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+        hwnd,
+        pixelSize: pixels(size),
+        // Do not wait for vertical sync: a key press shows as soon as it is drawn.
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    };
+    unsafe {
+        let t = d2d.CreateHwndRenderTarget(&kind, &window)?;
+        let b = t.CreateSolidColorBrush(&rgb(0), None)?;
+        Ok((t, b))
+    }
+}
+
+/// The text formats for a font size, with the widths that go with them.
+fn fonts(dw: IDWriteFactory, font_size: f32) -> Result<(Shaper, IDWriteTextFormat)> {
+    unsafe {
+        let format = |name, size| {
+            dw.CreateTextFormat(
+                name,
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("zh-TW"),
+            )
+        };
+        let text = format(w!("Consolas"), font_size)?;
+        text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        // One fixed height, so rows with Chinese do not jump.
+        let line_height = (font_size * 1.4).round();
+        text.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, line_height * 0.78)?;
+        let ui = format(w!("Microsoft JhengHei UI"), 12.0)?;
+        ui.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        ui.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Formats);
+        let mut shaper = Shaper { dw, text, line_height, char_width: 8.0, widths: Default::default() };
+        shaper.char_width = width(&shaper.layout(&[b'0' as u16; 10])?) / 10.0;
+        #[cfg(feature = "bench")]
+        crate::boot::mark(crate::boot::At::Measured);
+        shaper.text.SetIncrementalTabStop(shaper.char_width * 4.0)?;
+        Ok((shaper, ui))
+    }
+}
+
+pub fn width(l: &IDWriteTextLayout) -> f32 {
+    let mut m = DWRITE_TEXT_METRICS::default();
+    let _ = unsafe { l.GetMetrics(&mut m) };
+    m.widthIncludingTrailingWhitespace
+}
+/// Clusters as (first unit, units, x, width), left to right. Used where hit testing is not available.
+fn clusters(l: &IDWriteTextLayout) -> Vec<(usize, usize, f32, f32)> {
+    let mut n = 0;
+    let _ = unsafe { l.GetClusterMetrics(None, &mut n) };
+    let mut v = vec![DWRITE_CLUSTER_METRICS::default(); n as usize];
+    if unsafe { l.GetClusterMetrics(Some(&mut v), &mut n) }.is_err() {
+        return vec![];
+    }
+    let (mut at, mut x) = (0, 0.0);
+    v.iter()
+        .map(|c| {
+            let r = (at, c.length as usize, x, c.width);
+            at += c.length as usize;
+            x += c.width;
+            r
+        })
+        .collect()
+}
+fn locate(l: &IDWriteTextLayout, unit: usize) -> (f32, usize, usize) {
+    let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+    if unsafe { l.HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut m) }.is_ok() {
+        return (x, m.textPosition as usize, (m.length as usize).max(1));
+    }
+    let all = clusters(l);
+    match all.iter().find(|c| unit < c.0 + c.1) {
+        Some(c) => (c.2, c.0, c.1.max(1)),
+        None => (all.last().map_or(0.0, |c| c.2 + c.3), unit, 1),
+    }
+}
+/// X of a text position.
+pub fn x_of(l: &IDWriteTextLayout, unit: usize) -> f32 {
+    locate(l, unit).0
+}
+/// The cluster (start, length) at a text position.
+fn cluster(l: &IDWriteTextLayout, unit: usize) -> (usize, usize) {
+    let (_, a, n) = locate(l, unit);
+    (a, n)
+}
+/// The caret position nearest to `x`.
+fn unit_at(l: &IDWriteTextLayout, x: f32) -> usize {
+    let (mut trailing, mut inside) = Default::default();
+    let mut m = DWRITE_HIT_TEST_METRICS::default();
+    if unsafe { l.HitTestPoint(x, 1.0, &mut trailing, &mut inside, &mut m) }.is_ok() {
+        return m.textPosition as usize + if trailing.as_bool() { m.length as usize } else { 0 };
+    }
+    clusters(l).iter().take_while(|c| c.2 + c.3 / 2.0 <= x).last().map_or(0, |c| c.0 + c.1)
+}
+
+/// What laying out rows needs. Another font size makes another one, and new widths.
+struct Shaper {
+    dw: IDWriteFactory,
+    text: IDWriteTextFormat,
+    line_height: f32,
+    char_width: f32,
+    /// Advance of each character seen in a simple piece.
+    widths: RefCell<HashMap<u16, f32>>,
+}
+impl Shaper {
+    fn layout(&self, text: &[u16]) -> Result<IDWriteTextLayout> {
+        unsafe { self.dw.CreateTextLayout(text, &self.text, 1.0e6, self.line_height) }
+    }
+
+    /// Width of a simple piece without laying it out: unknown characters are measured
+    /// together, once. `None` if they do not come back as one cluster each.
+    fn sum(&self, text: &[u16]) -> Option<f32> {
+        let mut widths = self.widths.borrow_mut();
+        let mut new: Vec<u16> = text.iter().filter(|u| !widths.contains_key(u)).copied().collect();
+        if !new.is_empty() {
+            new.sort_unstable();
+            new.dedup();
+            let found = clusters(&self.layout(&new).ok()?);
+            if found.len() != new.len() || found.iter().any(|c| c.1 != 1) {
+                return None;
+            }
+            widths.extend(new.iter().zip(&found).map(|(&u, c)| (u, c.3)));
+        }
+        Some(text.iter().map(|u| widths[u]).sum())
+    }
+
+    /// A guess for text that DirectWrite would not lay out.
+    fn estimate(&self, text: &[u16]) -> f32 {
+        let widths = self.widths.borrow();
+        text.iter().map(|u| widths.get(u).copied().unwrap_or(self.char_width)).sum()
+    }
+}
+
+/// The shown text of a row. A long one is laid out piece by piece, only where needed.
+pub struct Line {
+    shaper: Rc<Shaper>,
+    text: Vec<u16>,
+    pieces: Vec<Piece>,
+    layouts: Vec<OnceCell<Option<IDWriteTextLayout>>>,
+    /// X of the pieces measured so far, then of the end of the last of them.
+    starts: RefCell<Vec<f32>>,
+}
+impl Line {
+    fn new(shaper: Rc<Shaper>, text: Vec<u16>) -> Option<Line> {
+        let pieces = pieces::split(&text);
+        let layouts: Vec<OnceCell<Option<IDWriteTextLayout>>> = pieces.iter().map(|_| OnceCell::new()).collect();
+        if pieces.len() == 1 {
+            let _ = layouts[0].set(Some(shaper.layout(&text).ok()?));
+        }
+        Some(Line { shaper, text, pieces, layouts, starts: RefCell::new(vec![0.0]) })
+    }
+
+    fn layout(&self, k: usize) -> Option<&IDWriteTextLayout> {
+        let p = self.pieces[k];
+        self.layouts[k].get_or_init(|| self.shaper.layout(&self.text[p.start..p.end]).ok()).as_ref()
+    }
+
+    /// X of piece `k`, or of the end of the row if there are `k` pieces.
+    fn start(&self, k: usize) -> f32 {
+        let mut starts = self.starts.borrow_mut();
+        while starts.len() <= k {
+            let j = starts.len() - 1;
+            let p = self.pieces[j];
+            let t = &self.text[p.start..p.end];
+            let simple = if p.simple { self.shaper.sum(t) } else { None };
+            let w = simple.unwrap_or_else(|| self.layout(j).map_or_else(|| self.shaper.estimate(t), width));
+            let next = starts[j] + w;
+            starts.push(next);
+        }
+        starts[k]
+    }
+
+    /// The piece holding a text position; the last one for the end of the row.
+    fn piece(&self, unit: usize) -> usize {
+        self.pieces.partition_point(|p| p.start <= unit) - 1
+    }
+
+    /// X of a text position. That of the end is the width of the row.
+    pub fn x_of(&self, unit: usize) -> f32 {
+        if self.pieces.len() > 1 && unit >= self.text.len() {
+            return self.start(self.pieces.len());
+        }
+        let k = self.piece(unit);
+        let (x, from) = (self.start(k), self.pieces[k].start);
+        // Where pieces meet is known without laying anything out.
+        if self.pieces.len() > 1 && unit == from {
+            return x;
+        }
+        x + self.layout(k).map_or_else(|| self.shaper.estimate(&self.text[from..unit]), |l| x_of(l, unit - from))
+    }
+
+    /// The cluster (start, length) at a text position.
+    pub fn cluster(&self, unit: usize) -> (usize, usize) {
+        let k = self.piece(unit);
+        let from = self.pieces[k].start;
+        self.layout(k).map_or((unit, 1), |l| {
+            let (s, n) = cluster(l, unit - from);
+            (from + s, n)
+        })
+    }
+
+    /// The caret position nearest to `x`.
+    pub fn unit_at(&self, x: f32) -> usize {
+        let mut k = 0;
+        while k + 1 < self.pieces.len() && self.start(k + 1) <= x {
+            k += 1;
+        }
+        let (p, x) = (self.pieces[k], x - self.start(k));
+        match self.layout(k) {
+            Some(l) => p.start + unit_at(l, x),
+            None => {
+                let mut at = p.start;
+                while at < p.end && self.shaper.estimate(&self.text[p.start..=at]) <= x {
+                    at += 1;
+                }
+                at
+            }
+        }
+    }
+
+    /// Layouts, with their x, of the pieces that reach into `from..to`. A whole row always does.
+    fn shown(&self, from: f32, to: f32) -> impl Iterator<Item = (f32, &IDWriteTextLayout)> {
+        let whole = self.pieces.len() == 1;
+        (0..self.pieces.len())
+            .take_while(move |&k| whole || self.start(k) < to)
+            .filter(move |&k| whole || self.start(k + 1) > from)
+            .filter_map(move |k| Some((self.start(k), self.layout(k)?)))
+    }
+
+    #[cfg(test)]
+    fn laid_out(&self) -> usize {
+        self.layouts.iter().filter(|l| l.get().is_some()).count()
+    }
+}
+
+// DirectWrite layouts are independent of the Direct2D target. Keep only
+// short, single-line UI labels from the last frame, once per window.
+const LABELS: usize = 256;
+const LABEL_BYTES: usize = 512;
+struct Label {
+    text: String,
+    size: (f32, f32),
+    layout: IDWriteTextLayout,
+}
+
+pub struct Canvas<'a> {
+    rt: ID2D1RenderTarget,
+    brush: &'a ID2D1SolidColorBrush,
+    dw: &'a IDWriteFactory,
+    ui: &'a IDWriteTextFormat,
+    labels: RefCell<&'a mut Vec<Label>>,
+    used: Cell<usize>,
+}
+impl Canvas<'_> {
+    pub fn clear(&self, c: D2D1_COLOR_F) {
+        unsafe { self.rt.Clear(Some(&c)) }
+    }
+    pub fn rect(&self, x: f32, y: f32, w: f32, h: f32, c: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&c);
+            self.rt.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.brush);
+        }
+    }
+    pub fn stroke(&self, from: (f32, f32), to: (f32, f32), c: D2D1_COLOR_F, width: f32) {
+        let at = |p: (f32, f32)| Vector2 { X: p.0, Y: p.1 };
+        unsafe {
+            self.brush.SetColor(&c);
+            self.rt.DrawLine(at(from), at(to), self.brush, width, None);
+        }
+    }
+    pub fn dot(&self, x: f32, y: f32, radius: f32, c: D2D1_COLOR_F) {
+        let e = D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: radius, radiusY: radius };
+        unsafe {
+            self.brush.SetColor(&c);
+            self.rt.FillEllipse(&e, self.brush);
+        }
+    }
+    pub fn layout(&self, x: f32, y: f32, l: &IDWriteTextLayout, c: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&c);
+            self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, l, self.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+    }
+    /// Draws a row starting at `x`, as far as it shows between `left` and `right`.
+    pub fn line(&self, x: f32, y: f32, l: &Line, c: D2D1_COLOR_F, (left, right): (f32, f32)) {
+        // Glyphs may reach a little outside their advance.
+        let spare = l.shaper.line_height;
+        for (at, piece) in l.shown(left - x - spare, right - x + spare) {
+            self.layout(x + at, y, piece, c);
+        }
+    }
+    /// The slot is only a hint. Check the exact text and rectangle even
+    /// when a find bar, a wrapped line or a status message comes and goes.
+    fn label(&self, s: &str, size: (f32, f32)) -> Option<IDWriteTextLayout> {
+        let slot = self.used.get();
+        if slot >= LABELS || s.len() > LABEL_BYTES { return None }
+        let mut labels = self.labels.borrow_mut();
+        let same = labels.get(slot).is_some_and(|l| l.text == s && l.size == size);
+        if !same {
+            let t: Vec<u16> = s.encode_utf16().collect();
+            // SAFETY: DirectWrite copies this slice, using its exact length.
+            let layout = unsafe { self.dw.CreateTextLayout(&t, self.ui, size.0, size.1) }.ok()?;
+            let next = Label { text: s.to_owned(), size, layout };
+            match labels.get_mut(slot) {
+                Some(old) => *old = next,
+                None => labels.push(next),
+            }
+        }
+        #[cfg(feature = "bench")]
+        crate::window::trace::label(Some(same));
+        self.used.set(slot + 1);
+        Some(labels[slot].layout.clone())
+    }
+
+    pub fn text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, c: D2D1_COLOR_F) {
+        if s.is_empty() || w <= 0.0 || h <= 0.0 { return }
+        let layout = self.label(s, (w, h));
+        // SAFETY: all resources are live for this frame. Preserve DrawText's
+        // natural measurements and clipping, also on a software redraw.
+        unsafe {
+            self.brush.SetColor(&c);
+            if let Some(layout) = layout {
+                self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, &layout, self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                return;
+            }
+            #[cfg(feature = "bench")]
+            crate::window::trace::label(None);
+            let t: Vec<u16> = s.encode_utf16().collect();
+            self.rt.DrawText(
+                &t,
+                self.ui,
+                &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+    pub fn clip(&self, x: f32, y: f32, w: f32, h: f32, f: impl FnOnce()) {
+        unsafe {
+            let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+            self.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+            f();
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+}
+
+/// A hidden window to draw into.
+#[cfg(test)]
+pub fn test_window(w: i32, h: i32) -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+    let (ex, class) = (WINDOW_EX_STYLE(0), w!("STATIC"));
+    unsafe { CreateWindowExW(ex, class, None, WS_POPUP, 0, 0, w, h, None, None, None, None) }.unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastedit_core::pieces::WHOLE;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    fn gfx() -> Gfx {
+        Gfx::new(HWND::default(), 15.0).unwrap()
+    }
+    fn repeat(s: &str) -> Vec<u16> {
+        s.encode_utf16().cycle().take(2048).collect()
+    }
+    /// Rows of about 2,048 units; never ending inside a surrogate pair.
+    fn rows() -> Vec<Vec<u16>> {
+        let parts = ["a", "W", " ", ".", "中", "文", "，", "\t", "é", "e\u{301}", "😀", "\u{2400}", "\u{2421}", "\u{2424}"];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut rows: Vec<Vec<u16>> = [
+            "0123456789 abcdefghij, WMil. ",
+            "交易編號=123 處理完成 elapsed=45ms ",
+            "id\t金額\t12345\t完成 ok\t",
+            "ok 😀 e\u{301} 葛\u{E0100} ❤\u{FE0F} 👨\u{200D}👩 done ",
+            "abc אבגד 123 العربية xyz ",
+            "a\u{2400}b\u{2401}\u{241B}[0m\u{2421}\u{2424} ",
+        ]
+        .into_iter()
+        .map(|s| {
+            let n = s.encode_utf16().count();
+            s.repeat(2048 / n).encode_utf16().collect()
+        })
+        .collect();
+        for kinds in [7, parts.len()] {
+            let mut s = String::new();
+            while s.encode_utf16().count() < 2048 {
+                s.push_str(parts[next(kinds)]);
+            }
+            rows.push(s.encode_utf16().collect());
+        }
+        rows
+    }
+
+    #[test]
+    fn label_reuse_requires_equal_text_size_and_format_and_is_bounded() {
+        let hwnd = test_window(480, 120);
+        let mut g = gfx();
+        g.hwnd = hwnd;
+        let draw = |g: &mut Gfx, text: &str, w: f32, h: f32| {
+            assert!(g.frame((480, 120), 96.0, |c| {
+                c.clear(rgb(0xFFFFFF));
+                c.text("24", 0.0, 0.0, 40.0, 18.0, rgb(0));
+                c.text(text, 0.0, 48.0, w, h, rgb(0));
+            }));
+        };
+        draw(&mut g, "正在建立本機副本 3%", 240.0, 22.0);
+        let line = g.labels[0].layout.clone();
+        let initial = g.labels[1].layout.clone();
+        for _ in 0..100 {
+            draw(&mut g, "正在建立本機副本 3%", 240.0, 22.0);
+            assert_eq!(g.labels.len(), 2);
+            assert_eq!(g.labels[0].layout, line);
+            assert_eq!(g.labels[1].layout, initial);
+        }
+        draw(&mut g, "正在建立本機副本 4%", 240.0, 22.0);
+        assert_eq!(g.labels[0].layout, line);
+        assert_ne!(g.labels[1].layout, initial);
+        let next = g.labels[1].layout.clone();
+        draw(&mut g, "正在建立本機副本 4%", 230.0, 22.0);
+        assert_ne!(g.labels[1].layout, next);
+        let narrow = g.labels[1].layout.clone();
+        draw(&mut g, "正在建立本機副本 4%", 230.0, 24.0);
+        assert_ne!(g.labels[1].layout, narrow);
+        draw(&mut g, &"a".repeat(LABEL_BYTES + 1), 230.0, 24.0);
+        assert_eq!(g.labels.len(), 1);
+        g.set_font_size(18.0).unwrap();
+        assert!(g.labels.is_empty());
+        draw(&mut g, "", 0.0, 0.0);
+        assert_ne!(g.labels[0].layout, line);
+        assert!(g.frame((480, 120), 144.0, |c| {
+            for n in 0..LABELS + 8 {
+                c.text(&n.to_string(), 0.0, 0.0, 40.0, 18.0, rgb(0));
+            }
+        }));
+        assert_eq!(g.labels.len(), LABELS);
+        assert!(g.frame((480, 120), 96.0, |c| c.clear(rgb(0xFFFFFF))));
+        assert!(g.labels.is_empty());
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn another_font_size_keeps_the_target() {
+        let hwnd = test_window(200, 100);
+        let mut g = gfx();
+        g.hwnd = hwnd;
+        let draw = |g: &mut Gfx| assert!(g.frame((200, 100), 96.0, |c| c.clear(rgb(0xFFFFFF))));
+        draw(&mut g);
+        let kept = |g: &Gfx| (g.d2d.as_raw(), g.target.as_ref().unwrap().0.as_raw());
+        let (was, height) = (kept(&g), g.line_height);
+        g.set_font_size(20.0).unwrap();
+        draw(&mut g);
+        assert_eq!(kept(&g), was);
+        assert!(g.line_height > height && g.font_size == 20.0);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn a_frame_lost_on_the_card_is_drawn_again_in_software() {
+        let hwnd = test_window(200, 100);
+        let mut g = gfx();
+        g.hwnd = hwnd;
+        // Stands for having moved to the card.
+        g.card.kind = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        g.on_card = true;
+        g.card.active();
+        let drawn = std::cell::Cell::new(0);
+        assert!(g.frame((200, 100), 96.0, |c| {
+            drawn.set(drawn.get() + 1);
+            c.text("副本", 0.0, 0.0, 100.0, 22.0, rgb(0));
+            // A clip left open makes EndDraw fail, as a lost device does.
+            if drawn.get() == 1 {
+                let r = D2D_RECT_F { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 };
+                unsafe { c.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) };
+            }
+        }));
+        assert_eq!(drawn.get(), 2);
+        assert_eq!(g.labels.len(), 1);
+        assert_eq!(g.labels[0].text, "副本");
+        assert!(!g.on_card && g.target.is_some());
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn pieces_match_one_layout() {
+        let g = gfx();
+        let mut cut = 0;
+        for (row, text) in rows().into_iter().enumerate() {
+            assert!(text.len() > WHOLE);
+            let whole = g.layout(&text).unwrap();
+            let line = g.line(text.clone()).unwrap();
+            cut += (line.pieces.len() > 1) as usize;
+            let mut at: Vec<usize> = clusters(&whole).iter().map(|c| c.0).collect();
+            assert!(!at.is_empty());
+            at.push(text.len());
+            for u in at {
+                let (got, want) = (line.x_of(u), x_of(&whole, u));
+                assert!((got - want).abs() <= 0.5, "row {row} unit {u}: x {got}, whole {want}");
+                if u < text.len() {
+                    assert_eq!(line.cluster(u), cluster(&whole, u), "row {row} unit {u}");
+                }
+            }
+        }
+        // All but the right-to-left row.
+        assert!(cut >= 6, "only {cut} rows were cut");
+    }
+
+    #[test]
+    fn hits_match_one_layout() {
+        let g = gfx();
+        for (row, text) in rows().into_iter().enumerate() {
+            let whole = g.layout(&text).unwrap();
+            let line = g.line(text.clone()).unwrap();
+            let end = width(&whole);
+            let mut xs = vec![-10.0, end + 100.0];
+            for k in 0..line.pieces.len() {
+                let (a, b) = (line.start(k), line.start(k + 1));
+                for d in [-9.0, -3.0, -1.0, 1.0, 3.0, 9.0] {
+                    xs.push(a + d);
+                }
+                xs.extend((1..8).map(|i| a + (b - a) * i as f32 / 8.0 + 0.3));
+            }
+            for x in xs {
+                let (got, want) = (line.unit_at(x), unit_at(&whole, x));
+                if got != want {
+                    let middle = (x_of(&whole, got) + x_of(&whole, want)) / 2.0;
+                    assert!((x - middle).abs() <= 0.5, "row {row} at {x}: unit {got}, whole {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn far_right_lays_out_only_what_shows() {
+        let g = gfx();
+        for s in ["0123456789 abcdefghij ", "交易編號=123 處理完成 elapsed=45ms "] {
+            let line = g.line(repeat(s)).unwrap();
+            assert!(line.pieces.len() > 4);
+            let end = line.x_of(line.text.len());
+            assert!(end > 10_000.0);
+            assert_eq!(line.laid_out(), 0);
+            let shown: Vec<f32> = line.shown(end - 1000.0, end + 20.0).map(|p| p.0).collect();
+            assert!(!shown.is_empty() && shown[0] > 0.0);
+            assert_eq!(line.laid_out(), shown.len());
+            assert!(shown.len() <= 2, "{} pieces for 1,000 DIP", shown.len());
+            assert!(line.layouts[0].get().is_none());
+        }
+    }
+}

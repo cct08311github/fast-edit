@@ -1,0 +1,329 @@
+use super::*;
+use crate::window::{posted_alone, run_posted};
+use fastedit_core::EditKind;
+use std::path::PathBuf;
+use windows::Win32::Foundation::HWND;
+
+struct TestFile(PathBuf);
+impl TestFile {
+    fn new(bytes: &[u8]) -> Self {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("fe-park-{}-{}.txt", std::process::id(), Tab::new().id));
+        let mut f = std::fs::File::create_new(&path).unwrap();
+        f.write_all(bytes).unwrap();
+        Self(path)
+    }
+
+    fn open(&self) -> App {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        a.open_file(self.0.clone());
+        run_posted(&mut a, |a| a.tab().buf.digest.is_some());
+        assert_eq!(a.tab().buf.state, State::Ready);
+        a
+    }
+}
+impl Drop for TestFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn reload_keeps_bytes_selection_encoding_and_pending_input() {
+    let _one = posted_alone();
+    let bytes = b"\xef\xbb\xbfab\r\nc\xff";
+    let f = TestFile::new(bytes);
+    let mut a = f.open();
+    let first = a.id();
+    let token = a.tab().buf.token;
+    let enc = a.tab().buf.doc.snapshot().enc;
+    a.tab_mut().view.caret = 5;
+    a.tab_mut().view.anchor = 4;
+    a.tab_mut().view.x = 42.;
+    a.trim_to(0);
+    assert!(a.tab().buf.parked.is_none());
+    a.new_tab();
+    a.trim_to(0);
+    assert!(matches!(a.tabs[0].buf.parked, Some(Parked::Verified(_))));
+    assert!(a.tabs[0].buf.source.is_empty());
+    assert!(!a.tabs[0].buf.can_save());
+    assert!(!a.tabs[0].is(Version::Content(token)));
+    a.activate(first);
+    assert!(a.tab().buf.wanted.is_some());
+    a.push(Cmd::Insert("K".into(), EditKind::Typing));
+    assert!(a.tab().view.pending_edits());
+    run_posted(&mut a, |a| a.tab().buf.parked.is_none());
+    let t = a.tab();
+    assert_eq!((t.view.caret, t.view.anchor, t.view.x), (5, 4, 42.));
+    assert_eq!(t.buf.doc.snapshot().enc, enc);
+    assert_eq!(t.buf.doc.snapshot().read(0, bytes.len() as u64, Access::Cached).unwrap(), bytes);
+    a.pump();
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, bytes.len() as u64, Access::Cached).unwrap(), b"\xef\xbb\xbfaK\r\nc\xff");
+    assert_eq!(std::fs::read(&f.0).unwrap(), bytes);
+    watch::unwatch(first);
+}
+
+#[test]
+fn same_size_and_timestamp_are_not_enough_and_input_survives() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"known");
+    let mut a = f.open();
+    let first = a.id();
+    a.new_tab();
+    a.trim_to(0);
+    std::fs::write(&f.0, b"other").unwrap();
+    // Simulate a replacement which also passes every metadata check.
+    a.tabs[0].buf.stamp = Some(Stamp::of_path(&f.0).unwrap());
+    a.activate(first);
+    a.push(Cmd::Insert("保留\r\n".into(), EditKind::Single));
+    a.push(Cmd::Delete);
+    run_posted(&mut a, |a| a.tabs[0].buf.wanted.is_none());
+    let b = &a.tabs[0].buf;
+    assert!(b.parked.is_some() && !b.can_save() && b.message.contains("內容已變更"));
+    assert!(b.doc.snapshot().is_empty());
+    assert_eq!(a.tabs.len(), 3);
+    let d = &a.tab().buf.doc;
+    assert!(d.dirty() && a.tab().buf.path.is_none());
+    assert_eq!(d.snapshot().read(0, d.snapshot().len(), Access::Cached).unwrap(), "保留\r\n".as_bytes());
+    assert_eq!(std::fs::read(&f.0).unwrap(), b"other");
+}
+
+#[test]
+fn never_reclaim_uncertain_unsaved_or_redoable_bytes() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"test");
+    let mut a = f.open();
+    a.new_tab();
+    let id = a.tabs[0].id;
+    let digest = a.tabs[0].buf.digest.take();
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none());
+    a.tabs[0].buf.digest = digest;
+    a.tabs[0].buf.saving = true;
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none());
+    a.tabs[0].buf.saving = false;
+    a.tabs[0].buf.external = Some("已變更");
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none());
+    a.tabs[0].buf.external = None;
+    a.tabs[0].view.queue.push_back(Cmd::Delete);
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none());
+    a.tabs[0].view.queue.clear();
+    a.tabs[0].buf.doc.edit(0, 0, b"text", 0, EditKind::Single);
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none());
+    assert!(a.tabs[0].buf.doc.undo(4).is_some());
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none());
+    assert!(a.tabs[0].buf.doc.redo(0).is_some());
+    watch::unwatch(id);
+}
+
+#[test]
+fn an_unconfirmed_target_never_becomes_the_only_copy() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"original");
+    let mut a = f.open();
+    let tab = a.id();
+    a.new_tab();
+    std::fs::write(&f.0, b"external").unwrap();
+    let b = &mut a.tabs[0].buf;
+    b.stamp = Some(Stamp::of_path(&f.0).unwrap());
+    b.confirm_original = true;
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none());
+    assert_eq!(a.tabs[0].buf.doc.snapshot().read(0, 8, Access::Cached).unwrap(), b"original");
+    watch::unwatch(tab);
+}
+
+#[test]
+fn failure_to_start_never_makes_a_placeholder_writable() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"test");
+    let mut a = f.open();
+    let first = a.id();
+    a.new_tab();
+    a.trim_to(0);
+    background::FAIL.set(true);
+    a.activate(first);
+    background::FAIL.set(false);
+    assert!(a.tab().buf.parked.is_some());
+    assert!(a.tab().buf.wanted.is_none() && !a.tab().buf.can_save());
+    assert!(a.tab().buf.message.contains("F5"));
+    assert!(a.tab().buf.message.contains("無法確認與原檔相同"));
+    assert!(!a.tab().buf.message.contains("正在重讀"));
+    a.push(Cmd::Insert("draft".into(), EditKind::Single));
+    assert!(a.tab().buf.doc.dirty());
+    a.activate(first);
+    run_posted(&mut a, |a| a.tab().buf.parked.is_none());
+    assert!(a.tab().buf.can_save());
+    assert_eq!(a.tab().buf.doc.snapshot().len(), 4);
+    watch::unwatch(first);
+}
+
+#[test]
+fn typing_during_manual_reload_of_a_parked_tab_never_gets_stuck() {
+    let _one = posted_alone();
+    for ok in [true, false] {
+        let f = TestFile::new(b"source");
+        let mut a = f.open();
+        let first = a.id();
+        a.new_tab();
+        a.trim_to(0);
+        a.tabs[0].buf.stamp.as_mut().unwrap().encrypted = true;
+        a.activate(first);
+        // As if F5 superseded the automatic read and the user typed while it ran.
+        a.tab_mut().buf.opening += 1;
+        a.push(Cmd::Insert("kept".into(), EditKind::Typing));
+        let result = if ok { files::open(&f.0, repaint_later()) } else { Err(io::ErrorKind::NotFound.into()) };
+        a.open_ended(0, result, f.0.clone(), 0, (0, 0), crate::opening::Load::Here);
+        assert!(a.tabs[0].buf.parked.is_some() && a.tabs[0].buf.wanted.is_none());
+        assert!(!a.tabs[0].view.pending_edits());
+        assert!(a.tab().buf.doc.dirty() && a.tab().buf.stamp.unwrap().encrypted);
+        assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"kept");
+        assert_eq!(std::fs::read(&f.0).unwrap(), b"source");
+    }
+}
+
+#[test]
+fn a_deferred_header_cannot_be_swapped_even_with_the_same_metadata() {
+    let f = TestFile::new(b"\xef\xbb\xbftext");
+    let first = files::open(&f.0, repaint_later()).unwrap();
+    let why = Parked::First(first.head_hash.unwrap());
+    std::fs::write(&f.0, b"newtext").unwrap();
+    let stamp = Stamp::of_path(&f.0).unwrap();
+    let result = checked(&f.0, stamp, why, first.enc, &AtomicBool::new(false), false);
+    assert!(matches!(result, Err(e) if e.to_string().contains("開頭已變更")));
+}
+
+#[test]
+fn deferred_checks_cover_the_last_byte_read_beyond_the_encoding_sample() {
+    let mut bytes = vec![b'x'; fastedit_core::source::PAGE + 1];
+    let f = TestFile::new(&bytes);
+    let first = files::open(&f.0, repaint_later()).unwrap();
+    let why = Parked::First(first.head_hash.unwrap());
+    bytes[fastedit_core::source::PAGE - 1] = b'y';
+    std::fs::write(&f.0, &bytes).unwrap();
+    // Even if the stamp is indistinguishable, the full first page was observed.
+    let stamp = Stamp::of_path(&f.0).unwrap();
+    let result = checked(&f.0, stamp, why, first.enc, &AtomicBool::new(false), false);
+    assert!(matches!(result, Err(e) if e.to_string().contains("開頭已變更")));
+}
+
+#[test]
+fn incomplete_scans_keep_queued_typing_private_and_block_writes_until_reload() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"original");
+    let mut a = f.open();
+    let first = a.id();
+    let b = &mut a.tab_mut().buf;
+    // Simulate a temporary encrypted source while the result is in flight.
+    b.state = State::Loading;
+    b.temporary = true;
+    b.stamp.as_mut().unwrap().encrypted = true;
+    a.push(Cmd::Insert("甲".into(), EditKind::Single));
+    a.push(Cmd::Delete);
+    a.push(Cmd::Insert("乙".into(), EditKind::Single));
+    assert!(a.tab().view.pending_edits());
+    a.scanned(0, Scan::Failed, None);
+    assert_eq!(a.tabs.len(), 2);
+    assert_ne!(a.id(), first);
+    let d = &a.tab().buf;
+    assert!(d.temporary && d.stamp.unwrap().encrypted && d.path.is_none() && d.doc.dirty());
+    assert_eq!(d.doc.snapshot().read(0, 6, Access::Cached).unwrap(), "甲乙".as_bytes());
+    assert!(a.tab().session_entry().unwrap().is_none());
+    a.activate(first);
+    // Even with a complete index, no command may turn an unverified
+    // source into a copy that the user can save over the original.
+    assert!(!a.tab().buf.can_save() && !a.can_manage_file());
+    a.make_copy(first);
+    a.save(first, Some(f.0.with_extension("copy")), true);
+    a.push(Cmd::Delete);
+    let t = a.tab();
+    assert_eq!(t.buf.state, State::Incomplete);
+    assert!(!t.buf.saving && !t.buf.doc.dirty() && !t.view.pending_edits());
+    assert!(!t.buf.copy_asked && a.modals.is_empty());
+    assert_eq!(std::fs::read(&f.0).unwrap(), b"original");
+    a.leave(first, crate::tab::After::Open(f.0.clone()));
+    run_posted(&mut a, |a| a.tab().buf.state == State::Ready);
+    assert_eq!(a.id(), first);
+    assert!(a.tab().buf.can_save());
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 8, Access::Cached).unwrap(), b"original");
+    watch::unwatch(first);
+}
+
+#[test]
+fn incomplete_open_without_a_scan_worker_rescues_later_typing() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"text");
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let o = files::open(&f.0, repaint_later()).unwrap();
+    let first = a.id();
+    let revision = a.tab().buf.doc.revision();
+    background::FAIL.set(true);
+    a.open_ended(0, Ok(o), f.0.clone(), revision, (0, 0), crate::opening::Load::Here);
+    background::FAIL.set(false);
+    assert_eq!(a.tab().buf.state, State::Incomplete);
+    assert!(!a.tab().buf.can_save());
+    assert_eq!(a.tab().session_entry().unwrap().unwrap().enc, None);
+    a.push(Cmd::Insert("kept".into(), EditKind::Typing));
+    assert_ne!(a.id(), first);
+    assert!(a.tab().buf.doc.dirty() && !a.tab().buf.temporary);
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"kept");
+    assert_eq!(std::fs::read(&f.0).unwrap(), b"text");
+    watch::unwatch(first);
+}
+
+#[test]
+fn a_parked_request_retries_its_position_but_a_recoded_one_drops_it() {
+    let _one = posted_alone();
+    let f = TestFile::new("一二三\n4".as_bytes());
+    let mut a = f.open();
+    let first = a.id();
+    a.request_position(0, Some((2, 1)));
+    a.new_tab();
+    a.trim_to(0);
+    assert!(matches!(a.tabs[0].buf.parked, Some(Parked::Verified(_))));
+    assert_eq!(a.tabs[0].buf.destination.at, Some((2, 1)));
+    a.activate(first);
+    run_posted(&mut a, |a| a.tab().buf.destination.at.is_none());
+    assert_eq!(a.tab().view.caret, 10);
+    a.request_position(0, Some((1, 2)));
+    a.tab_mut().set_encoding(Enc::Big5);
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+    run_posted(&mut a, |a| a.tab().buf.destination.at.is_none());
+    assert_eq!(a.tab().view.caret, 10);
+    watch::unwatch(first);
+}
+
+#[test]
+fn late_encoding_detection_does_not_reorder_queued_typing() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tab_mut().buf.state = State::Loading;
+    a.push(Cmd::Insert("A".into(), EditKind::Typing));
+    assert!(a.tab().view.pending_edits());
+    a.scanned(0, Scan::Done { enc: Enc::Big5, stray: false }, None);
+    a.pump();
+    a.push(Cmd::Insert("B".into(), EditKind::Typing));
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 2, Access::Cached).unwrap(), b"AB");
+    assert_eq!(a.tab().view.caret, 2);
+}
+
+#[test]
+fn system_digest_covers_the_whole_binary_input() {
+    assert_eq!(sha256(b"").unwrap(), [
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+    ]);
+    assert_eq!(
+        sha256(b"abc").unwrap(),
+        [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3,
+            0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+        ]
+    );
+    assert_ne!(sha256(b"a\0b").unwrap(), sha256(b"a\0c").unwrap());
+}

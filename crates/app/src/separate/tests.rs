@@ -1,0 +1,282 @@
+use super::*;
+use crate::edit::Cmd;
+use crate::session::tests::Area;
+use crate::window::{posted_alone, run_posted};
+use fastedit_core::{Document, EditKind, Enc, Source};
+use std::cell::Cell;
+use std::fs::File;
+use windows::Win32::Foundation::HWND;
+
+thread_local! {
+    pub(super) static REPLY: Cell<bool> = const { Cell::new(false) };
+}
+
+const TEXT: &[u8] = b"abc\r\n\xe9xyz\r\n";
+
+fn app() -> App {
+    App::new(HWND::default(), 96.0).unwrap()
+}
+
+/// Only synthetic data under target/. An extension that the shell would
+/// recognise must not become executable or even appear on the command line.
+fn fixture() -> (Area, App) {
+    let area = Area::new();
+    let path = area.0.join("範例 & 01.cmd");
+    File::create_new(&path).unwrap().write_all(TEXT).unwrap();
+    let mut a = app();
+    let t = a.tab_mut();
+    let enc = Enc::Windows1252;
+    let source = Source::from_bytes(TEXT.to_vec(), enc);
+    t.buf.doc = Document::new(Snapshot::from_source(source.clone(), enc));
+    t.buf.source = source;
+    t.buf.stamp = Some(Stamp::of_path(&path).unwrap());
+    t.buf.path = Some(path);
+    t.buf.read_only = true;
+    t.buf.digest = crate::memory::fingerprint(&t.buf.source);
+    (t.view.top, t.view.caret, t.view.anchor, t.view.x) = (5, 8, 6, 17.0);
+    (area, a)
+}
+
+#[test]
+fn only_the_current_executable_can_be_the_program_and_neither_path_nor_text_is_an_argument() {
+    let (command, _pin) = own_command().unwrap();
+    assert_eq!(command.get_program(), std::env::current_exe().unwrap());
+    assert!(command.get_args().eq(["--new-window", "--from-tab"]));
+}
+
+#[test]
+fn input_requires_a_single_verified_local_entry_without_drafts() {
+    let (_area, a) = fixture();
+    let origin = Origin::capture(a.tab()).unwrap();
+    let mut bytes = origin.encode().unwrap();
+    let request = decode(&bytes).unwrap();
+    assert_eq!(request.entry, origin.entry);
+    assert!(request.read_only);
+    assert!(!bytes.windows(TEXT.len()).any(|b| b == TEXT));
+    assert!((0..bytes.len()).all(|i| decode(&bytes[..i]).is_none()));
+    bytes[1] = 1;
+    assert!(decode(&bytes).is_none());
+    bytes[0] = 2;
+    bytes[1] = 0;
+    assert!(decode(&bytes).is_none());
+    assert!(decode(&vec![0; MAX_INPUT + 1]).is_none());
+
+    let mut bad = Vec::new();
+    let e = origin.entry.clone();
+    let mut journal = vec![0, 0];
+    journal.extend(Session { tabs: vec![e.clone()], ..Default::default() }.encode_generation(1).unwrap());
+    assert!(decode(&journal).is_none());
+    for entry in [
+        Entry { local_only: false, ..e.clone() },
+        Entry { path: Some(r"\\host\share\sample.txt".into()), ..e.clone() },
+        Entry { confirm_original: true, ..e.clone() },
+        Entry { backup: Some([7; 16]), ..e.clone() },
+        Entry { enc: None, ..e.clone() },
+        Entry { stamp: Some(fastedit_core::session::FileState { identity: None, ..e.stamp.unwrap() }), ..e.clone() },
+    ] {
+        bad.push(Session { tabs: vec![entry], ..Default::default() });
+    }
+    let other = Entry { path: Some(r"C:\another.txt".into()), ..e.clone() };
+    bad.push(Session { tabs: vec![e.clone(), other], ..Default::default() });
+    bad.push(Session { tabs: vec![e.clone()], recent: vec![e.path.unwrap()], active: 0 });
+    for record in bad {
+        let mut bytes = vec![0, 0];
+        bytes.extend(record.encode().unwrap());
+        assert!(decode(&bytes).is_none());
+    }
+}
+
+#[test]
+fn both_streams_must_be_pipes_and_the_reply_is_only_a_fixed_marker() {
+    let (area, a) = fixture();
+    let origin = Origin::capture(a.tab()).unwrap();
+    let bytes = origin.encode().unwrap();
+    let disk = area.0.join("input.dat");
+    File::create_new(&disk).unwrap().write_all(&bytes).unwrap();
+    let feed = || {
+        let (input, mut writer) = io::pipe().unwrap();
+        writer.write_all(&bytes).unwrap();
+        input
+    };
+    let (mut read, output) = io::pipe().unwrap();
+    assert!(receive_from(File::open(&disk).unwrap(), &output).is_none());
+    let plain = File::options().append(true).open(&disk).unwrap();
+    assert!(receive_from(feed(), &plain).is_none());
+    send_reply(plain);
+    assert_eq!(std::fs::read(&disk).unwrap(), bytes);
+    assert_eq!(receive_from(feed(), &output).unwrap().entry, origin.entry);
+    send_reply(output);
+    let mut data = Vec::new();
+    read.read_to_end(&mut data).unwrap();
+    assert_eq!(data, READY);
+}
+
+#[test]
+fn a_spawn_empty_pipe_wrong_reply_or_timeout_cannot_confirm_a_move() {
+    let cancel = AtomicBool::new(false);
+    let (read, mut write) = io::pipe().unwrap();
+    assert!(pipe(&read));
+    assert!(!acknowledged(&read).unwrap());
+    assert_eq!(wait(&read, &cancel, Instant::now(), || Ok(true)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    write.write_all(&READY).unwrap();
+    assert!(wait(&read, &cancel, Instant::now() + WAIT, || Ok(false)).is_err());
+    assert!(wait(&read, &cancel, Instant::now() + WAIT, || Ok(true)).is_ok());
+    cancel.store(true, Ordering::Relaxed);
+    assert!(wait(&read, &cancel, Instant::now() + WAIT, || Ok(true)).is_err());
+    for bad in [b"F".as_slice(), b"FE0", b"FE1X"] {
+        let (read, mut write) = io::pipe().unwrap();
+        write.write_all(bad).unwrap();
+        assert!(acknowledged(&read).is_err());
+    }
+}
+
+#[test]
+fn a_confirmation_requires_the_exact_saved_bytes_and_an_unchanged_path() {
+    let (_area, a) = fixture();
+    let t = a.tab();
+    let origin = Origin::capture(t).unwrap();
+    let snap = t.buf.doc.snapshot();
+    let path = t.buf.path.as_ref().unwrap();
+    let cancel = AtomicBool::new(false);
+    let pin = origin.checked(snap, &cancel).unwrap();
+    assert!(File::options().write(true).open(path).is_err());
+    let different = Snapshot::from_source(Source::from_bytes(vec![b'x'; TEXT.len()], snap.enc), snap.enc);
+    assert!(origin.checked(&different, &cancel).is_err());
+    drop(pin);
+    assert!(!pipe(&File::open(path).unwrap()));
+    let other = path.with_extension("txt");
+    std::fs::rename(path, other).unwrap();
+    File::create_new(path).unwrap().write_all(TEXT).unwrap();
+    assert!(origin.checked(snap, &cancel).is_err());
+}
+
+#[test]
+fn the_actual_scan_restores_encoding_selection_and_read_only_before_replying() {
+    let _one = posted_alone();
+    let (_area, parent) = fixture();
+    let origin = Origin::capture(parent.tab()).unwrap();
+    let pin = origin.checked(parent.tab().buf.doc.snapshot(), &AtomicBool::new(false)).unwrap();
+    let mut child = app();
+    let request = decode(&origin.encode().unwrap()).unwrap();
+    REPLY.set(false);
+    child.accept_window(request);
+    assert!(!REPLY.get());
+    run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
+    assert!(REPLY.get());
+    assert!(child.window_request.is_none());
+    let t = child.tab();
+    assert!(t.buf.local_only && t.buf.read_only);
+    assert_eq!(t.buf.doc.snapshot().enc, Enc::Windows1252);
+    assert_eq!((t.view.top, t.view.caret, t.view.anchor, t.view.x), (5, 8, 6, 17.0));
+    assert_eq!(t.buf.doc.snapshot().read(0, TEXT.len() as u64, fastedit_core::Access::Cached).unwrap(), TEXT);
+    REPLY.set(false);
+    child.window_loaded(0);
+    assert!(!REPLY.get());
+    crate::watch::unwatch(child.id());
+    drop(pin);
+}
+
+#[test]
+fn a_changed_file_is_never_acknowledged() {
+    let _one = posted_alone();
+    let (_area, parent) = fixture();
+    let origin = Origin::capture(parent.tab()).unwrap();
+    let mut child = app();
+    let request = decode(&origin.encode().unwrap()).unwrap();
+    std::fs::write(parent.tab().buf.path.as_ref().unwrap(), b"changed after the request").unwrap();
+    assert!(pinned(&request.entry).is_err());
+    REPLY.set(false);
+    child.accept_window(request);
+    run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
+    assert!(!REPLY.get());
+    assert!(child.tab().buf.parked.is_some());
+}
+
+#[test]
+fn a_successful_scan_with_a_different_bom_or_adjusted_caret_cannot_close_the_original() {
+    let _one = posted_alone();
+    let (_area, parent) = fixture();
+    let origin = Origin::capture(parent.tab()).unwrap();
+    for bom in [true, false] {
+        let mut request = decode(&origin.encode().unwrap()).unwrap();
+        if bom {
+            request.start = 3;
+        } else {
+            // This offset splits a CRLF and must move during restoration.
+            request.entry.caret = 4;
+        }
+        let mut child = app();
+        REPLY.set(false);
+        child.accept_window(request);
+        run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
+        assert!(child.tab().buf.state == State::Ready);
+        assert!(child.window_request.is_none());
+        assert!(!REPLY.get());
+        crate::watch::unwatch(child.id());
+    }
+}
+
+#[test]
+fn only_a_confirmed_move_can_close_and_background_edits_always_win() {
+    let (_area, mut a) = fixture();
+    let id = a.id();
+    let before = || Origin::capture(a.tab()).unwrap();
+    let (open, uncertain, transfer) = (before(), before(), before());
+    a.finish_window(0, open, false, true);
+    assert_eq!(a.id(), id);
+    a.finish_window(0, uncertain, true, false);
+    assert_eq!(a.id(), id);
+    a.new_tab();
+    let home = a.id();
+    a.finish_window(0, transfer, true, true);
+    assert!(a.at(id).is_none());
+    assert_eq!(a.id(), home);
+
+    for change in 0..17 {
+        let (_area, mut a) = fixture();
+        let id = a.id();
+        let transfer = Origin::capture(a.tab()).unwrap();
+        let t = a.tab_mut();
+        match change {
+            0 => t.buf.doc.edit(0, 0, b"new", 0, EditKind::Single),
+            1 => t.view.comp = Some((vec![0x4e00], 1)),
+            2 => t.view.queue.push_back(Cmd::Insert("待輸入".into(), EditKind::Single)),
+            3 => t.buf.saving = true,
+            4 => t.buf.stamp.as_mut().unwrap().modified ^= 1,
+            5 => t.buf.path = Some(t.buf.path.as_ref().unwrap().with_extension("new")),
+            6 => t.buf.token += 1,
+            7 => t.buf.opening += 1,
+            8 => t.buf.read_only = false,
+            9 => t.buf.locked = true,
+            10 => t.buf.temporary = true,
+            11 => t.buf.external = Some("已變更"),
+            12 => t.view.caret += 1,
+            13 => t.buf.copy_asked = true,
+            14 => t.buf.location_ticket += 1,
+            15 => t.buf.local_only = !t.buf.local_only,
+            _ => t.buf.comparing = true,
+        }
+        a.finish_window(0, transfer, true, true);
+        assert_eq!(a.id(), id, "change {change}");
+        assert_eq!(a.tab().buf.message, UNCERTAIN);
+    }
+}
+
+#[test]
+fn never_launch_for_a_draft_or_temporary_or_unknown_file() {
+    assert!(Origin::capture(&Tab::new()).is_none());
+    let (_area, mut a) = fixture();
+    let t = a.tab_mut();
+    t.buf.temporary = true;
+    assert!(Origin::capture(t).is_none());
+    t.buf.temporary = false;
+    t.buf.path = Some(r"\\host\share\doc.txt".into());
+    assert!(Origin::capture(t).is_none());
+    t.buf.path = Some(r"C:\work\doc.txt".into());
+    t.buf.doc.unsaved();
+    assert!(Origin::capture(t).is_none());
+    t.buf.path = None;
+    t.buf.stamp = None;
+    a.separate_window(true);
+    assert_eq!(a.tab().buf.message, if cfg!(feature = "bench") { BENCH } else { SAVE_FIRST });
+}

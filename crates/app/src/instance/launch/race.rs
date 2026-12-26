@@ -1,0 +1,215 @@
+//! Exercise the normal command line's election without opening windows,
+//! files or a session. Each contender is a fresh copy of this test binary.
+use super::{direct, elect, Election, EDITOR};
+use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Files, Receiver, Request, Server};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+// The protocol reserves one name per user, session and integrity level.
+pub(super) static PIPE: Mutex<()> = Mutex::new(());
+const COUNT: usize = 50;
+const CONTENDER: &str = "FASTEDIT_TEST_CONTENDER";
+const ARGS: [&str; 3] = ["--exact", "instance::launch::race::fifty_cold_starts", "--test-threads=1"];
+const DEADLINE: Duration = Duration::from_secs(30);
+
+fn name(index: usize) -> String {
+    format!(r"C:\FastEdit-test\open-{index}.txt")
+}
+
+struct Inbox(Mutex<[usize; COUNT]>);
+
+impl Inbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new([0; COUNT])))
+    }
+}
+
+impl Receiver for Inbox {
+    fn offers(&self, action: &str) -> bool {
+        action == "open"
+    }
+
+    fn take(&self, action: Action) -> Answer {
+        let Action::Open(open) = action else { return Code::ACTION.into() };
+        let [place] = open.files.as_slice() else { return Code::MALFORMED.into() };
+        let Some(i) = (0..COUNT).find(|&i| place.file.path == name(i)) else { return Code::PATH.into() };
+        self.0.lock().unwrap()[i] += 1;
+        Code::TAKEN.into()
+    }
+}
+
+// Only single-byte signals cross the private pipes. Stdout belongs to
+// libtest. Losing the parent closes stdin, including at the owner's gate.
+fn contender(index: usize) {
+    assert!(std::env::args_os().skip(1).eq(ARGS));
+    assert!(index < COUNT);
+    let exe = std::env::current_exe().unwrap();
+    let request = direct(&[name(index).into()]).unwrap();
+    let inbox = Inbox::new();
+    let gate = |expected| {
+        let mut byte = [0];
+        io::stdin().read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [expected]);
+    };
+    io::stderr().write_all(b"R").unwrap();
+    gate(b'G');
+    match elect(&exe, &request, inbox.clone()) {
+        Election::Owner(server) => {
+            io::stderr().write_all(b"O").unwrap();
+            gate(b'D');
+            drop(server);
+            // The owner handles its own file locally. Every other file
+            // must have reached this receiver exactly once.
+            let mut expected = [1; COUNT];
+            expected[index] = 0;
+            assert_eq!(*inbox.0.lock().unwrap(), expected);
+        }
+        Election::Answer(answer) if answer.code == Code::TAKEN => io::stderr().write_all(b"A").unwrap(),
+        _ => panic!("not elected or forwarded"),
+    }
+}
+
+struct Contender(Child);
+
+impl Drop for Contender {
+    fn drop(&mut self) {
+        // On a timeout or failed assertion, reap only the child we started.
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn collect(events: &mpsc::Receiver<(usize, io::Result<u8>)>) -> [u8; COUNT] {
+    let end = Instant::now() + DEADLINE;
+    let mut reports = [0; COUNT];
+    for _ in 0..COUNT {
+        let (i, byte) = events.recv_timeout(end.saturating_duration_since(Instant::now())).expect("contender timeout");
+        let byte = byte.unwrap_or_else(|e| panic!("contender {i} failed to report: {e}"));
+        assert_ne!(byte, 0);
+        assert_eq!(reports[i], 0, "duplicate report from contender {i}");
+        reports[i] = byte;
+    }
+    reports
+}
+
+#[test]
+fn fifty_cold_starts() {
+    if let Some(index) = std::env::var_os(CONTENDER) {
+        return contender(index.to_str().unwrap().parse().unwrap());
+    }
+    let _pipe = PIPE.lock().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        // Drop these handles before joining the readers even on failure.
+        let mut children = Vec::with_capacity(COUNT);
+        for index in 0..COUNT {
+            let mut child = Contender(
+                Command::new(&exe)
+                    .args(ARGS)
+                    .env(CONTENDER, index.to_string())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut output = child.0.stderr.take().unwrap();
+            let tx = tx.clone();
+            scope.spawn(move || {
+                for _ in 0..2 {
+                    let mut byte = [0];
+                    let report = output.read_exact(&mut byte).map(|()| byte[0]);
+                    let failed = report.is_err();
+                    if tx.send((index, report)).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            children.push(child);
+        }
+        drop(tx);
+        assert_eq!(collect(&rx), [b'R'; COUNT]);
+        for child in &mut children {
+            child.0.stdin.as_mut().unwrap().write_all(b"G").unwrap();
+        }
+        let results = collect(&rx);
+        assert_eq!(results.iter().filter(|&&r| r == b'O').count(), 1);
+        assert_eq!(results.iter().filter(|&&r| r == b'A').count(), COUNT - 1);
+        let owner = results.iter().position(|&r| r == b'O').unwrap();
+        children[owner].0.stdin.take().unwrap().write_all(b"D").unwrap();
+        let end = Instant::now() + DEADLINE;
+        for (i, child) in children.iter_mut().enumerate() {
+            while child.0.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < end, "contender {i} did not exit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(child.0.wait().unwrap().success(), "contender {i} failed");
+        }
+    });
+}
+
+#[test]
+fn another_program_image_gets_no_request() {
+    let _pipe = PIPE.lock().unwrap();
+    let inbox = Inbox::new();
+    let server = Server::start(EDITOR, inbox.clone()).unwrap();
+    let request = direct(&[name(0).into()]).unwrap();
+    // Compare two real images. Never execute the other program.
+    let mut directory = [0u16; 512];
+    // SAFETY: the wrapper passes the length of this writable slice.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
+    assert!((1..directory.len()).contains(&length));
+    let other = PathBuf::from(String::from_utf16(&directory[..length]).unwrap()).join("cmd.exe");
+    assert!(other.is_file());
+    assert!(matches!(ask(EDITOR, &other, &request), Err(Failed::NotAllowed(_))));
+    assert!(matches!(elect(&other, &request, Inbox::new()), Election::NotSent));
+    assert_eq!(ask(EDITOR, &std::env::current_exe().unwrap(), &request).unwrap().code, Code::TAKEN);
+    drop(server);
+    let mut expected = [0; COUNT];
+    expected[0] = 1;
+    assert_eq!(*inbox.0.lock().unwrap(), expected);
+}
+
+struct Slow {
+    calls: AtomicUsize,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Receiver for Slow {
+    fn offers(&self, action: &str) -> bool {
+        action == "status"
+    }
+
+    fn take(&self, _: Action) -> Answer {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(4));
+        Code::BUSY.into()
+    }
+}
+
+#[test]
+fn status_times_out_after_one_second_without_resending() {
+    let _pipe = PIPE.lock().unwrap();
+    let (release, wait) = mpsc::channel();
+    let slow = Arc::new(Slow { calls: 0.into(), release: Mutex::new(wait) });
+    let server = Server::start(EDITOR, slow.clone()).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let request = Request { id: "slow".into(), action: Action::Status(Files { files: vec![FileRef::new(name(0))] }) };
+    let start = Instant::now();
+    let result = elect(&exe, &request, Inbox::new());
+    let elapsed = start.elapsed();
+    drop(release);
+    drop(server);
+    assert!(matches!(result, Election::NoAnswer));
+    // Allow scheduling jitter, but reject both the 2 s and 5 s deadlines.
+    assert!((Duration::from_millis(900)..Duration::from_millis(1800)).contains(&elapsed), "{elapsed:?}");
+    assert_eq!(slow.calls.load(Ordering::Relaxed), 1);
+}

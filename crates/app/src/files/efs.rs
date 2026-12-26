@@ -1,0 +1,172 @@
+//! Keep the destination's existing EFS grants across an atomic save.
+//! Only Windows handles key material. Never log names or certificate hashes.
+use super::{access::Descriptor, information, is_encrypted, long_id, regular, wide, PendingFile, Stamp};
+use std::fs::OpenOptions;
+use std::io;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::*;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Grants {
+    users: Vec<Vec<u8>>,
+    recovery: Vec<Vec<u8>>,
+}
+
+fn refused() -> io::Error {
+    io::Error::other("無法確認原檔的 EFS 授權完整保留，已停止存檔。請另存新檔並確認加密授權。")
+}
+
+fn status(stage: &str, code: u32) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{}（{stage}，Windows 錯誤 {code}）", refused())))
+    }
+}
+
+struct List(*mut ENCRYPTION_CERTIFICATE_HASH_LIST);
+
+impl Drop for List {
+    fn drop(&mut self) {
+        // SAFETY: only a non-null list returned by a successful Windows
+        // query is wrapped. All pointed-to data was copied before this drop.
+        unsafe { FreeEncryptionCertificateHashList(self.0) };
+    }
+}
+
+/// Copy certificate identifiers only. The order of entries is not significant.
+/// No deduplication: a malformed or changed list must fail closed.
+///
+/// # Safety
+/// The list and all non-null array, certificate and hash pointers must
+/// remain valid for their declared lengths for the duration of this call.
+unsafe fn identities(list: &ENCRYPTION_CERTIFICATE_HASH_LIST) -> io::Result<Vec<Vec<u8>>> {
+    if list.nCert_Hash == 0 {
+        return Ok(Vec::new());
+    }
+    if list.pUsers.is_null() || list.nCert_Hash > 65_536 {
+        return Err(refused());
+    }
+    // SAFETY: see contract. Bound both allocation and offset arithmetic.
+    let entries = unsafe { std::slice::from_raw_parts(list.pUsers, list.nCert_Hash as usize) };
+    let mut result = Vec::with_capacity(entries.len());
+    for &entry in entries {
+        // SAFETY: the OS owns the complete list until List::drop.
+        let cert = unsafe { entry.as_ref() }.ok_or_else(refused)?;
+        let hash = unsafe { cert.pHash.as_ref() }.ok_or_else(refused)?;
+        if hash.pbData.is_null() || !(1..=256).contains(&hash.cbData) {
+            return Err(refused());
+        }
+        // SAFETY: storage belongs to the same live Windows result.
+        let bytes = unsafe { std::slice::from_raw_parts(hash.pbData, hash.cbData as usize) };
+        result.push(bytes.to_vec());
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+
+fn query(path: &Path, recovery: bool) -> io::Result<Vec<Vec<u8>>> {
+    let name = wide(path);
+    let name = PCWSTR(name.as_ptr());
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: this function keeps the terminated name and this output pointer
+    // alive across both synchronous operations.
+    let result = unsafe {
+        if recovery {
+            QueryRecoveryAgentsOnEncryptedFile(name, &mut raw)
+        } else {
+            QueryUsersOnEncryptedFile(name, &mut raw)
+        }
+    };
+    status(if recovery { "查詢復原代理人" } else { "查詢授權" }, result)?;
+    if raw.is_null() {
+        return if recovery { Ok(Vec::new()) } else { Err(refused()) };
+    }
+    let list = List(raw);
+    // SAFETY: the query succeeded and List releases its storage on every exit.
+    unsafe { identities(&*list.0) }
+}
+
+impl Grants {
+    pub(super) fn read(path: &Path) -> io::Result<Self> {
+        let users = query(path, false)?;
+        if users.is_empty() {
+            return Err(refused());
+        }
+        let recovery = query(path, true)?;
+        #[cfg(test)]
+        let users = tests::simulate_change(users);
+        Ok(Self { users, recovery })
+    }
+
+    fn same(&self, actual: &Self) -> io::Result<()> {
+        if self == actual && !self.users.is_empty() {
+            Ok(())
+        } else {
+            Err(refused())
+        }
+    }
+
+    pub(super) fn verify(&self, original: &Path, pending: &Path) -> io::Result<()> {
+        self.same(&Self::read(original)?)?;
+        self.same(&Self::read(pending)?)
+    }
+
+    pub(super) fn duplicate(&self, from: &Path, to: &Path, original: Stamp) -> io::Result<PendingFile> {
+        let id = original.identity.ok_or_else(refused)?;
+        let shield = Self::create_empty(from, to)?;
+        self.acquire(from, to, id, &shield)
+    }
+
+    fn create_empty(from: &Path, to: &Path) -> io::Result<Descriptor> {
+        let (src, dst) = (wide(from), wide(to));
+        let shield = Descriptor::private()?;
+        let security = shield.attributes();
+        // SAFETY: both names are terminated and live. Only CREATE_NEW is
+        // allowed. The target must not be open. Its security descriptor
+        // is owned by shield through the entire call.
+        let code = unsafe {
+            DuplicateEncryptionInfoFile(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                CREATE_NEW.0,
+                FILE_ATTRIBUTE_NORMAL.0,
+                Some(&security),
+            )
+        };
+        status("複製授權", code)?;
+        Ok(shield)
+    }
+
+    fn acquire(&self, from: &Path, to: &Path, id: (u64, [u8; 16]), shield: &Descriptor) -> io::Result<PendingFile> {
+        // Do not truncate, follow a reparse point, or remove an unknown name
+        // if another process interfered before we could acquire the handle.
+        let file = OpenOptions::new()
+            .access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC | DELETE).0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+            .security_qos_flags(SECURITY_IDENTIFICATION.0)
+            .open(to)?;
+        let file = regular(file)?;
+        let meta = file.metadata()?;
+        let new = long_id(&file).ok_or_else(refused)?;
+        if !is_encrypted(&meta)
+            || meta.len() != 0
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || id == new
+            || id.0 != new.0
+            || information(&file)?.nNumberOfLinks != 1
+        {
+            return Err(refused());
+        }
+        shield.require(&file).map_err(|_| io::Error::other("無法核對 EFS 暫存檔的建立權限"))?;
+        let pending = PendingFile { file, published: false };
+        self.verify(from, to)?;
+        Ok(pending)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

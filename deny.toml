@@ -1,0 +1,21 @@
+# Dependencies come from crates.io or the pinned shared repository.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+[advisories]
+yanked = "deny"
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Unlicense"]
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+# Nothing that can talk to a network.
+deny = [
+  { crate = "reqwest" }, { crate = "hyper" }, { crate = "ureq" }, { crate = "curl" }, { crate = "tokio" },
+  { crate = "socket2" }, { crate = "mio" }, { crate = "rustls" }, { crate = "native-tls" }, { crate = "openssl" },
+]
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/cct08311github/fast-common"]
+required-git-spec = "rev"

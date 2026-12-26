@@ -1,0 +1,208 @@
+//! Text diagnostics have a closed schema. Do not add arbitrary messages,
+//! paths, arguments, panic payloads, memory dumps or process addresses.
+use std::fmt::Write;
+use std::panic::Location;
+
+#[cfg(windows)]
+mod platform;
+#[cfg(windows)]
+pub use platform::{failure, finish, install_native, missed, panic_report};
+
+/// Stable event codes are available even when an OS error is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Stage {
+    Start = 1,
+    Open = 2,
+    Read = 3,
+    Save = 4,
+    Copy = 5,
+    FileAction = 6,
+    Convert = 7,
+    Session = 8,
+    Backup = 9,
+    Restore = 10,
+    Input = 11,
+    Command = 12,
+    Search = 13,
+    Clipboard = 14,
+    Watch = 15,
+    Position = 16,
+    Panic = 90,
+    Exception = 91,
+}
+
+/// A static source location is reduced to a known unit and a line number
+/// before crossing the logging boundary. Dependencies may embed build paths.
+fn unit(path: &str) -> &'static str {
+    match path.rsplit(['/', '\\']).next() {
+        Some("main.rs") => "main",
+        Some("window.rs") => "window",
+        Some("app.rs") => "app",
+        Some("opening.rs") => "opening",
+        Some("tab.rs") => "tab",
+        Some("files.rs") => "files",
+        Some("file_actions.rs") => "file_actions",
+        Some("conversion.rs") => "conversion",
+        Some("commands.rs") => "commands",
+        Some("session.rs") => "session",
+        Some("shelving.rs") => "shelving",
+        Some("manual.rs") => "manual",
+        Some("checkpoint.rs") => "checkpoint",
+        Some("draft.rs") => "draft",
+        Some("store.rs") => "store",
+        Some("diagnostics.rs") => "diagnostics",
+        Some("edit.rs") => "edit",
+        Some("memory.rs") => "memory",
+        Some("watch.rs") => "watch",
+        Some("find.rs") => "find",
+        Some("draw.rs") => "draw",
+        Some("open.rs") => "open",
+        Some("movement.rs") => "movement",
+        Some("compare.rs") => "compare",
+        _ => "other",
+    }
+}
+
+/// A failing page can be painted many times and retried in the background.
+/// Only the first failure in one uninterrupted wait needs a log entry.
+#[derive(Default)]
+pub(crate) struct ReadWarning(Option<u64>);
+
+impl ReadWarning {
+    pub(crate) fn update(&mut self, failed_source: Option<u64>) -> bool {
+        let report = failed_source.is_some() && failed_source != self.0;
+        self.0 = failed_source;
+        report
+    }
+}
+
+const FRAMES: usize = 12;
+
+#[derive(Clone, Copy, Default)]
+struct Stack {
+    // At most FRAMES offsets into the *main image*; no DLL names or addresses.
+    rvas: [u32; FRAMES],
+    len: usize,
+}
+
+fn rva(base: usize, size: u32, pc: usize) -> Option<u32> {
+    if base == 0 || base.checked_add(size as usize).is_none() { return None }
+    pc.checked_sub(base).filter(|&n| n < size as usize).map(|n| n as u32)
+}
+
+impl Stack {
+    fn in_image(base: usize, size: u32, addresses: impl IntoIterator<Item = usize>) -> Self {
+        let mut stack = Self::default();
+        for pc in addresses {
+            let Some(offset) = rva(base, size, pc) else { continue };
+            stack.rvas[stack.len] = offset;
+            stack.len += 1;
+            if stack.len == FRAMES { break }
+        }
+        stack
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Record {
+    utc: [u16; 7],
+    stage: Stage,
+    error: Option<i32>,
+    source: &'static str,
+    line: u32,
+    stack: Stack,
+}
+
+impl Record {
+    fn new(utc: [u16; 7], stage: Stage, error: Option<i32>, site: Option<&Location<'_>>, stack: Stack) -> Self {
+        let (source, line) = site.map_or(("other", 0), |at| (unit(at.file()), at.line()));
+        Self { utc, stage, error, source, line, stack }
+    }
+
+    pub(crate) fn name(&self) -> String {
+        let [y, m, d, ..] = self.utc;
+        let kind = if matches!(self.stage, Stage::Panic | Stage::Exception) { "crash" } else { "error" };
+        format!("{kind}-{y:04}{m:02}{d:02}.log")
+    }
+
+    fn location(&self) -> String {
+        format!("{}.rs:{}", self.source, self.line)
+    }
+
+    pub(crate) fn line(&self) -> String {
+        let [y, m, d, h, min, s, ms] = self.utc;
+        let mut text = format!(
+            "{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{ms:03}Z FastEdit {} event=E{:03} stage={:?} at={}",
+            env!("CARGO_PKG_VERSION"), self.stage as u16, self.stage, self.location()
+        );
+        if let Some(error) = self.error {
+            let _ = write!(text, " code=0x{error:08X}");
+        }
+        if self.stack.len != 0 {
+            text.push_str(" exe+rva=");
+            for (i, rva) in self.stack.rvas[..self.stack.len].iter().enumerate() {
+                if i != 0 { text.push(',') }
+                let _ = write!(text, "{rva:08X}");
+            }
+        }
+        text.push('\n');
+        text
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn example(crash: bool) -> Record {
+    Record::new([2026, 1, 3, 4, 5, 6, 7], if crash { Stage::Panic } else { Stage::Save }, Some(5), Some(Location::caller()), Stack::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_only_include_known_code_units_and_relative_frames() {
+        assert_eq!(unit(r"generated\user-input.rs"), "other");
+        assert_eq!(unit("build/synthetic/tab.rs"), "tab");
+        assert_eq!(unit("tab.rs\nsecond line"), "other");
+        let mut r = example(false);
+        r.stack = Stack::in_image(0x45670000, 0x2000, [0, 0x4566ffff, 0x45670123, 0x45671fff, 0x45672000, usize::MAX]);
+        assert_eq!(r.name(), "error-20260103.log");
+        let line = r.line();
+        assert!(line.starts_with("2026-01-03T04:05:06.007Z FastEdit "));
+        assert!(line.contains("event=E004 stage=Save at=diagnostics.rs:"));
+        assert!(line.ends_with(" code=0x00000005 exe+rva=00000123,00001FFF\n"));
+        assert_eq!(line.lines().count(), 1);
+        assert!(!line.contains("4567"));
+        assert_eq!(example(true).name(), "crash-20260103.log");
+        assert_eq!(Stack::in_image(0, 400, [1]).len, 0);
+        assert_eq!(Stack::in_image(usize::MAX, 2, [usize::MAX]).len, 0);
+        assert_eq!(Stack::in_image(10, 100, 10..110).len, FRAMES);
+    }
+
+    #[test]
+    fn page_warnings_do_not_flood_the_log_or_follow_the_next_read() {
+        let mut state = ReadWarning::default();
+        assert!(!state.update(None));
+        assert!(state.update(Some(17)));
+        for _ in 1..=1000 {
+            assert!(!state.update(Some(17)));
+        }
+        assert!(!state.update(None));
+        assert!(state.update(Some(17)));
+        assert!(state.update(Some(18)));
+        assert!(!state.update(None));
+    }
+
+    #[test]
+    fn stable_codes_cover_failures_without_os_messages() {
+        use Stage::*;
+        for (stage, id) in [(Start, 1), (Open, 2), (Read, 3), (Save, 4), (Copy, 5), (FileAction, 6), (Convert, 7),
+            (Session, 8), (Backup, 9), (Restore, 10), (Input, 11), (Command, 12),
+            (Search, 13), (Clipboard, 14), (Watch, 15), (Position, 16), (Panic, 90), (Exception, 91)] {
+            let record = Record::new([0; 7], stage, None, None, Stack::default());
+            assert_eq!(stage as u16, id);
+            assert!(record.line().contains(&format!("event=E{id:03} stage={stage:?} at=other.rs:0\n")));
+        }
+    }
+}

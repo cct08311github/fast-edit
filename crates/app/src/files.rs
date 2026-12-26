@@ -1,0 +1,1761 @@
+//! Opening, copying, watching and saving. All disk I/O runs off the UI thread.
+pub mod store;
+pub mod operations;
+mod access;
+mod efs;
+mod transform;
+pub use transform::{converted, local_copy};
+
+use fastedit_core::encoding::detect;
+use crate::background;
+use fastedit_core::source::{open_shared, PAGE};
+use fastedit_core::{filelist, watchplan};
+use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::io::Read;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+/// What tells one version of a file from another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stamp {
+    pub len: u64,
+    pub modified: u64,
+    pub id: (u32, u64),
+    pub identity: Option<(u64, [u8; 16])>,
+    /// EFS encryption; whatever is written from this file must be encrypted too.
+    pub encrypted: bool,
+}
+fn new_id() -> io::Result<[u8; 16]> {
+    // SAFETY: no arguments or COM object lifetimes.
+    Ok(unsafe { windows::Win32::System::Com::CoCreateGuid()? }.to_u128().to_be_bytes())
+}
+
+fn information(f: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns its handle and the output structure is live.
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }?;
+    Ok(i)
+}
+
+impl Stamp {
+    pub fn of(f: &File) -> io::Result<Stamp> {
+        let m = f.metadata()?;
+        let id = match information(f) {
+            Ok(i) => (i.dwVolumeSerialNumber, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64),
+            Err(_) => (0, 0),
+        };
+        Ok(Stamp { len: m.len(), modified: m.last_write_time(), id, identity: long_id(f), encrypted: is_encrypted(&m) })
+    }
+    pub fn of_path(p: &Path) -> io::Result<Stamp> {
+        Stamp::of(&open_shared(p)?)
+    }
+    /// As `of_path`, for watching and telling files apart, which read nothing.
+    pub fn peek(p: &Path) -> io::Result<Stamp> {
+        Self::probe(p, false)
+    }
+    pub(crate) fn probe(p: &Path, local_only: bool) -> io::Result<Stamp> {
+        Stamp::of(&open_to_ask(p, local_only)?)
+    }
+}
+
+fn is_encrypted(m: &std::fs::Metadata) -> bool {
+    m.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED.0 != 0
+}
+
+/// Opens a new file (`o` must say `create_new`). If it has to be encrypted, that is
+/// confirmed before anything is written; otherwise the empty file is removed again.
+fn create(o: &mut OpenOptions, p: &Path, encrypted: bool) -> io::Result<File> {
+    #[cfg(not(test))]
+    let ask = encrypted;
+    // Tests stand in for a system that silently ignores the request.
+    #[cfg(test)]
+    let ask = encrypted && !tests::IGNORE_ENCRYPTION.get();
+    if ask {
+        o.attributes(FILE_ATTRIBUTE_ENCRYPTED.0);
+    }
+    let f = match o.open(p) {
+        Err(e) if encrypted && e.kind() != io::ErrorKind::PermissionDenied => {
+            return Err(io::Error::new(e.kind(), format!("這份內容來自加密的檔案，但無法建立加密的檔案：{e}")));
+        }
+        r => r?,
+    };
+    if encrypted && !f.metadata().is_ok_and(|m| is_encrypted(&m)) {
+        // Only the just-created, still-empty file may be removed. The
+        // path might already have been reused after DELETE_ON_CLOSE.
+        let _ = delete(&f);
+        return Err(io::Error::other("這份內容來自加密的檔案，但這個位置無法建立加密的檔案，已停止以免內容以未加密的方式留在磁碟"));
+    }
+    Ok(f)
+}
+
+/// Whether a private copy has to be encrypted: the file may have been encrypted after it
+/// was opened. If it is gone by now, what was seen when it was opened still counts.
+pub fn must_encrypt(opened: Option<Stamp>, path: Option<&Path>, local_only: bool) -> io::Result<bool> {
+    let now = match path.map(|p| Stamp::probe(p, local_only)) {
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        r => r.and_then(Result::ok),
+    };
+    Ok([opened, now].into_iter().flatten().any(|s| s.encrypted))
+}
+
+pub struct Opened {
+    /// Only large files on a verified fixed volume qualify for read-ahead.
+    pub prefetch_tail: bool,
+    pub path: PathBuf,
+    pub local_only: bool,
+    pub stamp: Stamp,
+    pub source: Arc<Source>,
+    /// Covers every byte read on first open, including those beyond the encoding sample.
+    pub head_hash: Option<[u8; 32]>,
+    pub enc: Enc,
+    /// The head was plain ASCII, so the encoding may still turn out differently.
+    pub guess: bool,
+    /// Marked read-only on disk.
+    pub readonly: bool,
+}
+
+impl Opened {
+    /// A log viewer may jump to the end before indexing even one batch.
+    /// Queue one normal page on the existing reader, ahead of the scan.
+    pub fn warm_tail(&self, foreground: bool) {
+        if foreground && self.prefetch_tail && self.source.len() > SMALL_FILE {
+            let _ = self.source.chunk(self.source.len() - 1, Access::Cached);
+        }
+    }
+}
+
+fn fixed_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(root) = path.ancestors().last() else { return false };
+    let drive = matches!(root.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: wide provides a terminated drive root for this call only.
+    drive && unsafe { GetDriveTypeW(PCWSTR(wide(root).as_ptr())) } == DRIVE_FIXED
+}
+
+pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+pub fn threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8)
+}
+/// Indexing leaves one core to the screen.
+fn index_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, 8)
+}
+
+/// The full path, if it can only be a file on a disk or a share: no devices, pipes or streams.
+pub fn disk_path(p: &Path) -> io::Result<PathBuf> {
+    use std::path::{Component, Prefix};
+    let no = || io::Error::new(io::ErrorKind::InvalidInput, "只能開啟磁碟或網路資料夾裡的一般檔案");
+    let full = std::path::absolute(p)?;
+    let mut parts = full.components();
+    let Some(Component::Prefix(x)) = parts.next() else { return Err(no()) };
+    match x.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+        Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
+            if ["pipe", "mailslot"].iter().any(|s| share.eq_ignore_ascii_case(s)) {
+                return Err(no());
+            }
+        }
+        _ => return Err(no()),
+    }
+    if parts.any(|c| c.as_os_str().encode_wide().any(|u| u == b':' as u16)) {
+        return Err(no());
+    }
+    Ok(full)
+}
+fn open_regular(p: &Path) -> io::Result<File> {
+    regular(open_shared(p)?)
+}
+/// Opens to ask about a file only. Asking for its attributes breaks no other program's
+/// oplock and cannot run into anyone's sharing mode.
+fn open_to_ask(p: &Path, local_only: bool) -> io::Result<File> {
+    if local_only {
+        return crate::instance::local::shared(p, false);
+    }
+    let mut o = OpenOptions::new();
+    // SECURITY_IDENTIFICATION, as for `open_shared`.
+    o.access_mode(FILE_READ_ATTRIBUTES.0).share_mode(1 | 2 | 4).security_qos_flags(1 << 16);
+    regular(o.open(disk_path(p)?)?)
+}
+pub(crate) fn regular(f: File) -> io::Result<File> {
+    if unsafe { GetFileType(HANDLE(f.as_raw_handle())) } != FILE_TYPE_DISK || !f.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "這不是一般檔案"));
+    }
+    Ok(f)
+}
+
+fn open_document(path: &Path, local_only: bool) -> io::Result<File> {
+    if !local_only {
+        return open_regular(path);
+    }
+    let file = crate::instance::local::shared(path, true)?;
+    outside_private(&file)?;
+    Ok(file)
+}
+
+/// Reads just enough to show the first screen.
+#[cfg(test)]
+pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Opened> {
+    open_scoped(path, on_page, false)
+}
+
+pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only: bool) -> io::Result<Opened> {
+    let full = disk_path(path)?;
+    let path = full.as_path();
+    let file = open_document(path, local_only)?;
+    let stamp = Stamp::of(&file)?;
+    let readonly = file.metadata()?.permissions().readonly();
+    let prefetch_tail = stamp.len > SMALL_FILE
+        && fixed_drive(path)
+        && real_path(&file).is_ok_and(|p| crate::instance::local::same_volume(path, &p));
+    let source = if local_only {
+        Source::from_pinned(path, file, stamp.len, on_page)
+    } else {
+        Source::from_file(path, file, stamp.len, on_page)
+    };
+    let page = if stamp.len == 0 {
+        None
+    } else {
+        Some(source.chunk(0, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?)
+    };
+    let head = page.as_deref().unwrap_or_default();
+    let found = detect(&head[..head.len().min(64 * 1024)]);
+    let head_hash = if !head.is_empty() && stamp.len <= SMALL_FILE { crate::memory::sha256(head).ok() } else { None };
+    Ok(Opened { prefetch_tail, path: path.to_owned(), local_only, stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
+}
+
+/// Text origin and first observed line ending, from the same source as the view.
+pub fn header(s: &Snapshot, access: Access) -> Option<(u64, bool)> {
+    let head = s.read(0, s.len().min(65536), access)?;
+    let enc = s.enc;
+    let u = enc.unit();
+    let crlf = match enc.after_nth_newline(&head, 1) {
+        Some(i) if i >= 2 * u => enc.decode(&head[i - 2 * u..i]).text.first() == Some(&13),
+        Some(_) => false,
+        None => s.base().and_then(|source| source.index()?.first_crlf).unwrap_or(true),
+    };
+    Some((s.signature().unwrap_or_else(|| enc.bom(&head) as u64), crlf))
+}
+
+pub enum Scan {
+    /// The file is indexed; small files are in memory too.
+    Done { enc: Enc, stray: bool },
+    Failed,
+}
+/// Loads (small files), indexes, and checks the encoding guess against the whole file.
+pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) -> Scan {
+    let small = o.stamp.len <= SMALL_FILE;
+    if small {
+        let verify = |full: &[u8]| {
+            if let Some(expected) = o.head_hash {
+                if crate::memory::sha256(&full[..full.len().min(PAGE)])? != expected {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            Ok(())
+        };
+        let same = |a: io::Result<Stamp>| a.is_ok_and(|s| s == o.stamp);
+        if o.source.load_all_checked(cancel, verify).is_err() || !same(Stamp::probe(&o.path, o.local_only)) {
+            return Scan::Failed;
+        }
+    }
+    if !o.source.build_index(o.enc, index_threads(), cancel, progress) {
+        return Scan::Failed;
+    }
+    let Some(at) = o.source.not_utf8().filter(|_| o.enc == Enc::Utf8) else {
+        return Scan::Done { enc: o.enc, stray: false };
+    };
+    if !o.guess {
+        return Scan::Done { enc: o.enc, stray: true };
+    }
+    let mut b = vec![0; (o.stamp.len - at).min(256 * 1024) as usize];
+    let enc = o.source.read_at(at, &mut b).ok().and_then(|_| detect(&b)).unwrap_or(Enc::Utf8);
+    // A newline is one 0x0A byte in all of these, so the index stays valid.
+    let enc = if enc.unit() == 1 { enc } else { Enc::Utf8 };
+    // A long ambiguous run must also have character boundaries for the
+    // final decoder, even when the first sample was plain ASCII.
+    if enc != o.enc && !o.source.build_index(enc, index_threads(), cancel, &|_| {}) {
+        return Scan::Failed;
+    }
+    Scan::Done { enc, stray: enc == Enc::Utf8 }
+}
+
+fn local_app_data() -> io::Result<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)?;
+        let s = p.to_string();
+        CoTaskMemFree(Some(p.0 as _));
+        Ok(PathBuf::from(s.map_err(io::Error::other)?))
+    }
+}
+#[cfg(test)]
+fn data_dir() -> io::Result<PathBuf> {
+    let dir = local_app_data()?.join("FastEdit");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Where a handle really is, after every link on the way has been followed. An NT device
+/// path: only for comparing with another result of this, never to open or to show.
+fn real_path(f: &File) -> io::Result<PathBuf> {
+    let mut b = vec![0; 32 * 1024];
+    // Not a drive letter name: a volume may have none, or one the mount manager does not know.
+    // FILE_NAME_NORMALIZED is zero, so long names are still what comes back.
+    let n = unsafe { GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut b, VOLUME_NAME_NT) } as usize;
+    if n == 0 || n >= b.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&b[..n]).into())
+}
+/// Expected device path to a private file or folder. The base can be redirected.
+fn private_path(base: &Path, kind: &str) -> io::Result<PathBuf> {
+    let mut o = OpenOptions::new();
+    o.access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+    Ok(real_path(&o.open(base)?)?.join("FastEdit").join(kind))
+}
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+/// Deletes the file behind this handle, whatever its path leads to by now.
+pub(crate) fn delete(f: &File) -> io::Result<()> {
+    let i = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = std::mem::size_of_val(&i) as u32;
+    unsafe { SetFileInformationByHandle(HANDLE(f.as_raw_handle()), FileDispositionInfo, &i as *const _ as _, size) }?;
+    Ok(())
+}
+/// Creates a new file in a private folder under `base` (`o` as for `create`, with the right
+/// to delete) and makes sure it landed there, before any content goes in.
+fn create_private(base: &Path, kind: &str, name: &str, o: &mut OpenOptions, encrypted: bool) -> io::Result<(File, PathBuf)> {
+    let folder = store::PrivateFolder::open(base, kind, true)?;
+    let path = folder.path.join(name);
+    let f = create(o, &path, encrypted)?;
+    let there = real_path(&f).map(|actual| same_path(&actual, &folder.expected.join(name)));
+    if matches!(there, Ok(true)) {
+        return Ok((f, path));
+    }
+    let _ = delete(&f);
+    let why = there.err().map_or_else(|| "它指向了別的位置（可能是資料夾連結）".into(), |e| format!("無法確認它的實際位置：{e}"));
+    Err(io::Error::other(format!(
+        "不能使用 FastEdit 的私用資料夾 {}：{why}。為免內容寫到別處，已停止。請檢查這個資料夾和它的上一層 FastEdit，若是連結請改名或移除，再試一次",
+        folder.path.display()
+    )))
+}
+
+/// Removes private copies left by a crash or power loss. Returns where content is kept
+/// that an earlier save could not write.
+pub fn tidy() -> Option<PathBuf> {
+    let base = local_app_data().ok()?;
+    tidy_copies(&base);
+    let kept = store::PrivateFolder::open(&base, "saves", false).ok()?;
+    std::fs::read_dir(&kept.path).ok()?.next().map(|_| kept.path)
+}
+fn tidy_copies(base: &Path) {
+    let Ok(folder) = store::PrivateFolder::open(base, "copies", false) else { return };
+    for f in std::fs::read_dir(&folder.path).into_iter().flatten().flatten() {
+        let name = f.file_name();
+        if name.to_str().is_some_and(is_copy_name) {
+            // Anything that cannot be confirmed and removed stays.
+            let _ = remove_copy(&f.path(), &folder.expected.join(&name));
+        }
+    }
+}
+/// Checks and deletes through one handle, so nothing can be swapped in between.
+fn remove_copy(path: &Path, want: &Path) -> io::Result<()> {
+    // A copy in use by another window cannot be opened exclusively.
+    let f = OpenOptions::new()
+        .access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let other = FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0;
+    if f.metadata()?.file_attributes() & other == 0 && same_path(&real_path(&f)?, want) {
+        delete(&f)?;
+    }
+    Ok(())
+}
+pub(crate) fn unique() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    format!("{:x}-{:x}-{:x}", std::process::id(), t, N.fetch_add(1, Ordering::Relaxed))
+}
+/// The name of a private copy. `is_copy_name` must accept exactly what this makes.
+fn copy_name() -> String {
+    format!("{}.tmp", unique())
+}
+fn is_copy_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".tmp") else { return false };
+    let mut parts = stem.split('-');
+    for digits in [8, 16, 16] {
+        let Some(p) = parts.next() else { return false };
+        if p.is_empty()
+            || p.len() > digits
+            || (p.len() > 1 && p.starts_with('0'))
+            || !p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+pub enum SaveError {
+    /// The file on disk is no longer the one that was opened.
+    Changed,
+    /// The target is open in another tab under this or another name.
+    OpenElsewhere,
+    /// It may be, and that cannot be told.
+    MaybeElsewhere,
+    /// It may be, and where the other one is did not answer in time.
+    NoAnswer,
+    /// A safe replacement is impossible. Keep both the original and the edits.
+    NoTemp(io::Error),
+    Io(io::Error),
+}
+impl From<io::Error> for SaveError {
+    fn from(e: io::Error) -> Self {
+        SaveError::Io(e)
+    }
+}
+
+/// How long to wait for files to say which they are.
+const IDENTIFY: Duration = Duration::from_secs(2);
+
+/// The 128-bit identity, where the system and the file system have one.
+fn long_id(f: &File) -> Option<(u64, [u8; 16])> {
+    let mut i = FILE_ID_INFO::default();
+    let size = std::mem::size_of_val(&i) as u32;
+    unsafe { GetFileInformationByHandleEx(HANDLE(f.as_raw_handle()), FileIdInfo, &mut i as *mut _ as _, size) }.ok()?;
+    Some((i.VolumeSerialNumber, i.FileId.Identifier)).filter(|&(v, id)| v != 0 && v != u64::MAX && id != [0; 16] && id != [0xff; 16])
+}
+/// Whether two open handles are of one file. Both are held while they are compared, so
+/// an identity cannot have passed from a deleted file to another, as it can on FAT.
+fn identical(a: &File, b: &File) -> Option<bool> {
+    let by_id = match (long_id(a), long_id(b)) {
+        (Some(x), Some(y)) => Some(x == y),
+        _ => match (Stamp::of(a), Stamp::of(b)) {
+            (Ok(x), Ok(y)) if x.id.1 != 0 && y.id.1 != 0 => Some(x.id == y.id),
+            _ => None,
+        },
+    };
+    match (real_path(a), real_path(b)) {
+        (Ok(x), Ok(y)) => filelist::one_file(by_id, &x.to_string_lossy(), &y.to_string_lossy()),
+        // Where they are cannot be told, so neither can whether a match is a copy.
+        _ => by_id.filter(|&same| !same),
+    }
+}
+/// A background identity check must keep the same path restrictions
+/// as the reads it serves, even for a tab that has not loaded yet.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Probe {
+    path: PathBuf,
+    local_only: bool,
+}
+
+impl Probe {
+    pub fn new(path: &Path, local_only: bool) -> Self {
+        Self { path: path.to_owned(), local_only }
+    }
+
+    /// A known missing file cannot be an alias. Failure to verify a
+    /// location or read its attributes is not evidence of a different file.
+    pub fn same_file(&self, other: &Self) -> Option<bool> {
+        let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable);
+        match (open_to_ask(&self.path, self.local_only), open_to_ask(&other.path, other.local_only)) {
+            (Ok(a), Ok(b)) => identical(&a, &b),
+            (a, b) => [a.err(), b.err()].iter().flatten().any(gone).then_some(false),
+        }
+    }
+}
+/// `same_file` of `path` and each of `others`, in order, as far as it can be told within
+/// `IDENTIFY`. Ends early at the first that is the same.
+pub fn which_are(path: Probe, others: Vec<Probe>) -> Vec<Option<bool>> {
+    ask_each(path, others).into_iter().map(Option::flatten).collect()
+}
+/// `which_are`, telling apart what was never answered (`None`) from what was answered
+/// with "cannot be told" (`Some(None)`).
+fn ask_each(path: Probe, others: Vec<Probe>) -> Vec<Option<Option<bool>>> {
+    let mut found = vec![None; others.len()];
+    // On a thread of their own: one of them may be on a share that does not answer.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asked = background::spawn(move || {
+        for (i, other) in others.iter().enumerate() {
+            if tx.send((i, path.same_file(other))).is_err() {
+                break;
+            }
+        }
+    });
+    if asked.is_err() {
+        return found;
+    }
+    let end = Instant::now() + IDENTIFY;
+    while let Ok((i, same)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        found[i] = Some(same);
+        if same == Some(true) {
+            break;
+        }
+    }
+    found
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Elsewhere {
+    No,
+    Yes,
+    /// Another tab's file looks like it, and whether it is cannot be told.
+    Unsure,
+    /// Another tab's file looks like it, and where that one is did not answer.
+    NoAnswer,
+}
+
+/// Whether `path` leads to a file that another tab has: `open` are those loaded, `loading`
+/// the paths still being opened. An identity that matches is only a hint, confirmed by
+/// `same_file`. If that gets no answer in time, a matching loaded file counts as `Unsure`
+/// and nothing is written: the person can choose another name. A file still being opened
+/// with no answer does not count, or one dead share would stop every "save as".
+pub fn open_elsewhere(path: &Path, open: &[(Stamp, Probe)], loading: Vec<Probe>) -> Elsewhere {
+    let target = Stamp::peek(path).ok().map(|s| s.id).filter(|id| id.1 != 0);
+    let mut others: Vec<Probe> = open.iter().filter(|(s, _)| Some(s.id) == target).map(|(_, p)| p.clone()).collect();
+    let hinted = others.len();
+    others.extend(loading);
+    if others.is_empty() {
+        return Elsewhere::No;
+    }
+    let found = ask_each(Probe::new(path, false), others);
+    if found.contains(&Some(Some(true))) {
+        Elsewhere::Yes
+    } else if found[..hinted].contains(&None) {
+        Elsewhere::NoAnswer
+    } else if found[..hinted].contains(&Some(None)) {
+        Elsewhere::Unsure
+    } else {
+        Elsewhere::No
+    }
+}
+
+/// Both fields describe the exact revision published, even if typing
+/// has already started on another revision by the time the UI hears back.
+#[derive(Clone, Copy, Debug)]
+pub struct FileVersion {
+    pub stamp: Stamp,
+    pub digest: Option<[u8; 32]>,
+}
+
+impl From<Stamp> for FileVersion {
+    fn from(stamp: Stamp) -> Self {
+        Self { stamp, digest: None }
+    }
+}
+
+/// Compare the immutable saved revision with the same open handle that
+/// will be checked at publication. Used for moves and digestless saves.
+pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, cancel: Option<&AtomicBool>) -> io::Result<bool> {
+    const BLOCK: usize = 256 << 10;
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if cancelled() || saved.len() != stamp.len || Stamp::of(file)? != stamp {
+        return Ok(false);
+    }
+    let mut disk = vec![0; BLOCK];
+    let mut original = Vec::with_capacity(BLOCK);
+    let mut at = 0;
+    while at < saved.len() {
+        if cancelled() {
+            return Ok(false);
+        }
+        let end = (at + BLOCK as u64).min(saved.len());
+        let block = &mut disk[..(end - at) as usize];
+        saved.read_into(at, end, &mut original)?;
+        file.read_exact(block)?;
+        if original != block {
+            return Ok(false);
+        }
+        at = end;
+    }
+    Ok(!cancelled() && file.read(&mut disk[..1])? == 0 && Stamp::of(file)? == stamp)
+}
+
+impl FileVersion {
+    /// Observe the destination before asking for consent, even for Save As.
+    /// Missing is an explicit create-only decision. Other failures stop it.
+    pub fn capture(path: &Path, local_only: bool) -> io::Result<Option<Self>> {
+        let path = disk_path(path)?;
+        let file = match open_document(&path, local_only) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let stamp = Stamp::of(&file)?;
+        let digest = Self::hash(&file, stamp.len, None)?;
+        if Stamp::of(&file)? != stamp || Stamp::probe(&path, local_only)? != stamp {
+            return Err(io::Error::other("核對時檔案已變更，請重新儲存"));
+        }
+        Ok(Some(Self { stamp, digest: Some(digest) }))
+    }
+
+    /// Hash a fixed extent in bounded chunks, including large destinations.
+    fn hash(file: &File, len: u64, cancel: Option<&AtomicBool>) -> io::Result<[u8; 32]> {
+        let mut hash = crate::memory::Fingerprint::new()?;
+        let mut buf = vec![0; len.min(1 << 20) as usize];
+        let mut at = 0;
+        while at < len {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = (len - at).min(buf.len() as u64) as usize;
+            fastedit_core::source::read_full_at(file, at, &mut buf[..n])?;
+            hash.update(&buf[..n])?;
+            at += n as u64;
+        }
+        hash.finish()
+    }
+
+    fn matches(&self, file: &File, cancel: Option<&AtomicBool>) -> io::Result<bool> {
+        if Stamp::of(file)? != self.stamp {
+            return Ok(false);
+        }
+        let Some(expected) = self.digest else { return Ok(true) };
+        Ok(Self::hash(file, self.stamp.len, cancel)? == expected && Stamp::of(file)? == self.stamp)
+    }
+
+    pub(crate) fn matches_original(&self, path: &Path, local_only: bool, cancel: &AtomicBool) -> io::Result<bool> {
+        self.matches(&open_document(&disk_path(path)?, local_only)?, Some(cancel))
+    }
+}
+
+fn write_all(s: &Snapshot, f: &mut File) -> io::Result<Option<[u8; 32]>> {
+    use crate::memory::Fingerprint;
+
+    let (mut at, mut buf) = (0, Vec::new());
+    // Draft restore can compare whole-file fingerprints only for resident
+    // files. With no trustworthy digest it requires explicit confirmation.
+    let mut hash = if (1..=SMALL_FILE).contains(&s.len()) { Fingerprint::new().ok() } else { None };
+    while at < s.len() {
+        let end = (at + (4 << 20)).min(s.len());
+        s.read_into(at, end, &mut buf)?;
+        f.write_all(&buf)?;
+        if hash.as_mut().is_some_and(|h| h.update(&buf).is_err()) {
+            hash = None;
+        }
+        at = end;
+    }
+    f.sync_all()?;
+    Ok(hash.and_then(|h| h.finish().ok()))
+}
+
+#[cfg(any(test, feature = "bench"))]
+pub fn access_list(p: &Path) -> io::Result<String> {
+    let file = OpenOptions::new().access_mode(READ_CONTROL.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(p)?;
+    access::Descriptor::of(&file)?.text()
+}
+
+/// Copy the named streams, including the download zone. A partial
+/// enumeration or a short copy is not evidence that all streams survived.
+fn copy_streams(original: &File, from: &Path, to: &Path) -> io::Result<()> {
+    use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER};
+    let w = wide(from);
+    let mut d = WIN32_FIND_STREAM_DATA::default();
+    // SAFETY: both the input name and the output structure live through each call.
+    let h = match unsafe { FindFirstStreamW(PCWSTR(w.as_ptr()), FindStreamInfoStandard, &mut d as *mut _ as _, None) } {
+        Ok(h) => h,
+        Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(()),
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+            let mut flags = 0;
+            // SAFETY: the handle is live and only the flags result is requested.
+            unsafe { GetVolumeInformationByHandleW(HANDLE(original.as_raw_handle()), None, None, None, Some(&mut flags), None) }?;
+            return if flags & FILE_NAMED_STREAMS == 0 { Ok(()) } else { Err(e.into()) };
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let copy = |d: &WIN32_FIND_STREAM_DATA| -> io::Result<()> {
+        let n = d.cStreamName.iter().position(|&c| c == 0).ok_or(io::ErrorKind::InvalidData)?;
+        let name = &d.cStreamName[..n];
+        if name.iter().copied().eq("::$DATA".encode_utf16()) {
+            return Ok(());
+        }
+        if name.first() != Some(&58) || name.iter().any(|&c| matches!(c, 47 | 92)) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let of = |p: &Path| {
+            let mut s = p.as_os_str().to_owned();
+            s.push(std::ffi::OsString::from_wide(name));
+            s
+        };
+        let mut src = open_shared(Path::new(&of(from)))?;
+        let mut dest = OpenOptions::new().create_new(true).write(true).open(of(to))?;
+        let size = u64::try_from(d.StreamSize).map_err(|_| io::ErrorKind::InvalidData)?;
+        if io::copy(&mut src, &mut dest)? != size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        dest.sync_all()
+    };
+    let result = loop {
+        if let Err(e) = copy(&d) {
+            break Err(e);
+        }
+        if let Err(e) = unsafe { FindNextStreamW(h, &mut d as *mut _ as _) } {
+            break if e.code() == ERROR_HANDLE_EOF.to_hresult() { Ok(()) } else { Err(e.into()) };
+        }
+    };
+    let _ = unsafe { FindClose(h) };
+    result
+}
+
+/// Work on the newly created handle throughout. Never clean up or
+/// publish a file merely because it currently has the expected name.
+struct PendingFile {
+    file: File,
+    published: bool,
+}
+
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = delete(&self.file);
+        }
+    }
+}
+
+impl PendingFile {
+    fn new(path: &Path, encrypted: bool) -> io::Result<Self> {
+        let mut o = OpenOptions::new();
+        o.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | WRITE_DAC | DELETE).0).create_new(true).write(true).share_mode(0);
+        let file = create(&mut o, path, encrypted)?;
+        Ok(Self { file, published: false })
+    }
+
+    fn publish(mut self, path: &Path, replace: bool, check: impl Fn(&File) -> Result<(), SaveError>) -> Result<Stamp, SaveError> {
+        self.file.sync_all()?;
+        let stamp = Stamp::of(&self.file)?;
+        for attempt in 0..10 {
+            check(&self.file)?;
+            match store::rename(&self.file, path, replace) {
+                Ok(()) => {
+                    self.published = true;
+                    // A disconnected share after the switch cannot turn a
+                    // successful replacement into an apparent failed save.
+                    return Ok(stamp);
+                }
+                Err(e) if !replace && matches!(e.kind(), io::ErrorKind::AlreadyExists) => {
+                    return Err(SaveError::Io(std::io::Error::other("目標已存在，請換一個名稱")));
+                }
+                Err(e) if replace && attempt < 9 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+}
+
+pub(crate) fn outside_private(f: &File) -> io::Result<()> {
+    let state = private_path(&local_app_data()?, store::FOLDER)?;
+    let root = state.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if real_path(f)?.ancestors().skip(1).any(|parent| same_path(parent, root)) {
+        return Err(io::Error::other("這是編輯器的私用資料夾，請改存到其他位置"));
+    }
+    Ok(())
+}
+
+/// A new name never grants permission to replace an existing file, even
+/// one created after the selection dialog closed.
+pub fn save_new(s: &Snapshot, path: &Path, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
+    save_to(s, disk_path(path)?, None, None, true, keep_encrypted, None)
+}
+
+pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
+    save_to(s, pin.path().to_owned(), None, None, true, keep_encrypted, Some(&mut pin))
+}
+
+#[cfg(test)]
+pub fn save(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
+    save_checked(s, path, expect, None, keep_encrypted, false)
+}
+
+#[cfg(test)]
+pub fn save_local(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
+    save_checked(s, path, expect, None, keep_encrypted, true)
+}
+
+pub fn save_checked(
+    s: &Snapshot,
+    path: &Path,
+    expect: Option<FileVersion>,
+    saved: Option<&Snapshot>,
+    keep_encrypted: bool,
+    local_only: bool,
+) -> Result<FileVersion, SaveError> {
+    if local_only {
+        let mut pin = crate::instance::local::pin_parent(path)?;
+        save_to(s, pin.path().to_owned(), expect, saved, false, keep_encrypted, Some(&mut pin))
+    } else {
+        save_to(s, disk_path(path)?, expect, saved, false, keep_encrypted, None)
+    }
+}
+
+/// Complete and verify the whole temporary file beside the target. Only
+/// the last operation changes the name. Never open the original for writes.
+fn save_to(
+    s: &Snapshot,
+    mut path: PathBuf,
+    expect: Option<FileVersion>,
+    saved: Option<&Snapshot>,
+    new_only: bool,
+    keep_encrypted: bool,
+    local: Option<&mut crate::instance::local::Parent>,
+) -> Result<FileVersion, SaveError> {
+    // Never follow links on behalf of a local-only open. Do not inspect
+    // the leaf at all when publication will require a new name.
+    if !new_only && local.is_none() {
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => path = std::fs::canonicalize(&path)?,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let path = path.as_path();
+    let current = |pin: Option<&crate::instance::local::Parent>| match pin.map_or_else(|| open_regular(path), |pin| pin.existing()) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(SaveError::from(e)),
+    };
+    let old = if new_only { None } else { current(local.as_deref())? };
+    let opened = old.as_ref().map(Stamp::of).transpose()?;
+    if expect.is_some_and(|v| Some(v.stamp) != opened) {
+        return Err(SaveError::Changed);
+    }
+    let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
+    let grants = meta.as_ref().filter(|m| is_encrypted(m)).map(|_| efs::Grants::read(path)).transpose()?;
+    // A UUID also covers the handoff from the path-based EFS creation API.
+    let nonce = u128::from_be_bytes(new_id()?);
+    let tmp = path.with_file_name(format!("~{nonce:032x}.fastedit-tmp"));
+    let rights = old.as_ref().map(access::Descriptor::of).transpose()?;
+    let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File| -> Result<(), SaveError> {
+        // Deny writers during the byte comparison. Hold the handle until
+        // the final identity, authorization and metadata checks are over.
+        let mut checked = None;
+        if let Some(version) = expect.filter(|v| v.digest.is_some() || saved.is_some()) {
+            let f = if let Some(pin) = local {
+                pin.existing()?
+            } else {
+                let mut options = OpenOptions::new();
+                options.read(true).share_mode(FILE_SHARE_READ.0).security_qos_flags(SECURITY_IDENTIFICATION.0);
+                regular(options.open(path)?)?
+            };
+            let same = match saved {
+                Some(snapshot) => matches_snapshot(&f, version.stamp, snapshot, None)?,
+                None => version.matches(&f, None)?,
+            };
+            if !same {
+                return Err(SaveError::Changed);
+            }
+            checked = Some(f);
+        }
+        if let Some(g) = &grants {
+            // A change in authorization may not change the write time.
+            g.verify(path, &tmp)?;
+        }
+        if information(pending)?.nNumberOfLinks != 1 {
+            return Err(SaveError::Io(std::io::Error::other("無法確認暫存檔只有一個名稱")));
+        }
+        let Some(original) = &rights else {
+            return Ok(()); // The kernel enforces create-only publication.
+        };
+        let now = current(local)?.ok_or(SaveError::Changed)?;
+        original.require(pending)?;
+        original.require(&now)?;
+        let info = information(&now)?;
+        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0 != 0
+            || Some(Stamp::of(&now)?) != opened
+        {
+            return Err(SaveError::Changed);
+        }
+        drop(checked);
+        Ok(())
+    };
+    if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err(SaveError::Io(std::io::Error::other("這個檔案設為唯讀")));
+    }
+    if let Some(f) = &old {
+        if information(f)?.nNumberOfLinks != 1 {
+            return Err(SaveError::NoTemp(io::Error::other("無法確認這個檔案只有一個名稱（硬式連結）")));
+        }
+    }
+    let encrypted = keep_encrypted || grants.is_some();
+    let prepared = match (&grants, opened) {
+        (Some(g), Some(stamp)) => g.duplicate(path, &tmp, stamp),
+        _ => PendingFile::new(&tmp, encrypted),
+    };
+    let mut pending = match prepared {
+        Ok(f) => f,
+        Err(e) if meta.is_some() && e.kind() == io::ErrorKind::PermissionDenied => return Err(SaveError::NoTemp(e)),
+        Err(e) => return Err(e.into()),
+    };
+    if keep_encrypted && meta.as_ref().is_some_and(|m| !is_encrypted(m)) {
+        return Err(SaveError::Io(std::io::Error::other("目標檔案沒有加密，請另存至新檔案以保留加密保護")));
+    }
+    let f = &mut pending.file;
+    outside_private(f)?;
+    if let Some(rights) = &rights {
+        rights.copy_to(f).map_err(SaveError::NoTemp)?;
+    }
+    let digest = write_all(s, f)?;
+    if let (Some(m), Some(original)) = (&meta, &old) {
+        copy_streams(original, path, &tmp)?;
+        let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        let flags = m.file_attributes() & keep.0;
+        let info = FILE_BASIC_INFO {
+            FileAttributes: if flags == 0 { FILE_ATTRIBUTE_NORMAL.0 } else { flags },
+            CreationTime: m.creation_time() as i64,
+            ..Default::default()
+        };
+        // SAFETY: the file and the fixed-size information are live for the call.
+        unsafe {
+            SetFileInformationByHandle(HANDLE(f.as_raw_handle()), FileBasicInfo, (&info as *const FILE_BASIC_INFO).cast(), std::mem::size_of_val(&info) as u32)
+        }.map_err(io::Error::from)?;
+    }
+    // Make the version recorded for subsequent saves independent of the
+    // time Windows would otherwise choose on final handle close.
+    let time = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    unsafe { SetFileTime(HANDLE(f.as_raw_handle()), None, None, Some(&time)) }.map_err(io::Error::from)?;
+    if f.metadata()?.len() != s.len() || (encrypted && !is_encrypted(&f.metadata()?)) {
+        return Err(SaveError::Io(std::io::Error::other("無法確認新檔的長度或加密狀態，原檔未變更")));
+    }
+    drop(old);
+    #[cfg(test)]
+    if tests::CHANGE_ACCESS.replace(false) {
+        let file = OpenOptions::new().access_mode((READ_CONTROL | WRITE_DAC).0).open(path)?;
+        access::Descriptor::private()?.copy_to(&file)?;
+    }
+    let stamp = if let Some(pin) = local {
+        pin.prepare_rename()?;
+        pending.publish(path, opened.is_some(), |file| unchanged(Some(pin), file))
+    } else {
+        pending.publish(path, opened.is_some(), |file| unchanged(None, file))
+    }?;
+    Ok(FileVersion { stamp, digest })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::Mutex;
+
+    thread_local! {
+        pub(super) static CHANGE_ACCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static IGNORE_ENCRYPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// Held by tests that look at or add to the private folders.
+    static PRIVATE: Mutex<()> = Mutex::new(());
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fastedit-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn text(c: char) -> Vec<u8> {
+        c.to_string().repeat(3_000_000).into_bytes()
+    }
+    fn snap(b: Vec<u8>) -> Snapshot {
+        Snapshot::from_source(Source::from_bytes(b, Enc::Utf8), Enc::Utf8)
+    }
+    fn wine() -> bool {
+        unsafe {
+            use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+            GetProcAddress(GetModuleHandleW(windows::core::w!("ntdll.dll")).unwrap(), windows::core::s!("wine_get_version")).is_some()
+        }
+    }
+    fn files_in(d: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect()
+    }
+    /// What this process has in a private folder under a name ending in `end`.
+    fn private(kind: &str, end: &str) -> Vec<PathBuf> {
+        let start = format!("{:x}-", std::process::id());
+        let mut v = files_in(&data_dir().unwrap().join(kind));
+        v.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&start) && n.to_string_lossy().ends_with(end)));
+        v.sort();
+        v
+    }
+    fn copy_of(b: &[u8], encrypted: bool) -> io::Result<Arc<Source>> {
+        let src = Source::from_bytes(b.to_vec(), Enc::Utf8);
+        local_copy(&src, Enc::Utf8, &AtomicBool::new(false), &|_| {}, Arc::new(|| {}), encrypted)
+    }
+    fn encrypted(p: &Path) -> bool {
+        is_encrypted(&std::fs::metadata(p).unwrap())
+    }
+
+    #[test]
+    fn nothing_is_written_when_encryption_is_ignored() {
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let d = folder("ignored");
+        let name = format!("ignored-{}.txt", std::process::id());
+        let p = d.join(&name);
+        std::fs::write(&p, "old").unwrap();
+        let (copies, saves) = (private("copies", ".tmp"), private("saves", &name));
+        IGNORE_ENCRYPTION.set(true);
+        let copy = copy_of(b"secret", true);
+        let beside = save(&snap(b"secret".to_vec()), &p, None, true);
+        let recovery = save_new(&snap(b"secret".to_vec()), &d.join("recovery.txt"), true);
+        let elsewhere = save(&snap(b"secret".to_vec()), &d.join("new.txt"), None, true);
+        IGNORE_ENCRYPTION.set(false);
+        // The reason must be this one, not some other failure.
+        let why = "無法建立加密的檔案";
+        assert!(copy.err().is_some_and(|e| e.to_string().contains(why)));
+        for r in [beside, recovery, elsewhere] {
+            assert!(matches!(r, Err(SaveError::Io(e)) if e.to_string().contains(why)));
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), b"old");
+        assert_eq!(files_in(&d), [p]);
+        assert_eq!(private("copies", ".tmp"), copies);
+        assert_eq!(private("saves", &name), saves);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_missing_file_keeps_what_was_seen_when_opened() {
+        let gone = folder("gone").join("gone.txt");
+        for encrypted in [true, false] {
+            let opened = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted };
+            assert_eq!(must_encrypt(Some(opened), Some(&gone), false).unwrap(), encrypted);
+        }
+        let _ = std::fs::remove_dir_all(gone.parent().unwrap());
+    }
+
+    #[test]
+    fn an_encrypted_file_stays_encrypted() {
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let d = folder("efs");
+        let name = format!("efs-{}.txt", std::process::id());
+        let p = d.join(&name);
+        std::fs::write(&p, "old").unwrap();
+        let plain = Stamp::of_path(&p).unwrap();
+        // Written straight to stderr, so it shows even when the test passes.
+        let say = |s: String| writeln!(io::stderr(), "{s}").unwrap();
+        if let Err(e) = unsafe { EncryptFileW(PCWSTR(wide(&p).as_ptr())) } {
+            say(format!("EFS not available: {e}"));
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        // Wine claims success without doing anything.
+        if wine() && !encrypted(&p) {
+            say("EFS not available: Wine".into());
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        say("EFS available".into());
+        let was = open(&p, Arc::new(|| {})).unwrap().stamp;
+        assert!(was.encrypted);
+        // Encrypted after it was opened.
+        assert!(!plain.encrypted && must_encrypt(Some(plain), Some(&p), false).unwrap());
+
+        let before = private("copies", ".tmp");
+        let copy = copy_of(b"secret", true).unwrap();
+        let mut new = private("copies", ".tmp");
+        new.retain(|f| !before.contains(f));
+        assert_eq!(new.len(), 1);
+        assert!(encrypted(&new[0]));
+        drop(copy);
+
+        let grants = efs::Grants::read(&p).unwrap();
+        efs::tests::check_swapped_file(&grants, &p, was);
+        // Mismatches on either side, before data or just before replacement.
+        // The latter cases use force and still must keep the original.
+        for query in 2..=5 {
+            efs::tests::change_at(query);
+            let result = save(&snap(b"should not replace".to_vec()), &p, (query < 4).then_some(was.into()), true);
+            let why = match result {
+                Err(SaveError::Io(e)) => e.to_string(),
+                Err(SaveError::NoTemp(e)) => panic!("EFS query {query}, cannot prepare: {e}"),
+                _ => panic!("EFS query {query}, expected a grant mismatch"),
+            };
+            assert!(why.contains("EFS") && efs::tests::was_observed(), "EFS query {query}: {why}");
+            assert_eq!(Stamp::of_path(&p).unwrap(), was);
+            assert_eq!(std::fs::read(&p).unwrap(), b"old");
+            assert_eq!(files_in(&d), std::slice::from_ref(&p));
+            assert!(grants == efs::Grants::read(&p).unwrap());
+        }
+
+        // Without `keep_encrypted` the target's own attribute decides.
+        for (content, checked, keep) in [("one", true, false), ("two", false, false), ("beside", true, true), ("in place", false, true)] {
+            let now = Stamp::of_path(&p).unwrap();
+            let written = save(&snap(content.into()), &p, checked.then_some(now.into()), keep).unwrap_or_else(|e| {
+                if let SaveError::Io(why) = e {
+                    panic!("EFS replacement failed: {why}");
+                }
+                panic!("EFS replacement failed");
+            });
+            assert!(grants == efs::Grants::read(&p).unwrap());
+            assert_eq!(written.stamp, Stamp::of_path(&p).unwrap());
+            assert_eq!(written.digest, Some(crate::memory::sha256(content.as_bytes()).unwrap()));
+            assert_ne!(now.id, written.stamp.id);
+            assert_eq!(std::fs::read(&p).unwrap(), content.as_bytes());
+            assert!(encrypted(&p), "{content}");
+        }
+
+        let mark = d.join(format!("{name}:mark"));
+        std::fs::write(&mark, "stream").unwrap();
+        save(&snap(b"in place".to_vec()), &p, None, false).ok().unwrap();
+        assert_eq!(std::fs::read(&mark).unwrap(), b"stream");
+        assert!(encrypted(&p));
+
+        let other = d.join("new.txt");
+        save_new(&snap(b"elsewhere".to_vec()), &other, true).ok().unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"elsewhere");
+        assert!(encrypted(&other));
+
+        // Writing into a file that is not encrypted must not happen.
+        let bare_name = format!("bare-{}.txt", std::process::id());
+        let bare = d.join(&bare_name);
+        std::fs::write(&bare, "bare").unwrap();
+        let before = private("saves", &bare_name);
+        let refused = save(&snap(b"secret".to_vec()), &bare, None, true);
+        assert!(matches!(refused, Err(SaveError::Io(e)) if e.to_string().contains("目標檔案沒有加密")));
+        assert_eq!(private("saves", &bare_name), before);
+        assert_eq!(std::fs::read(&bare).unwrap(), b"bare");
+        let safe = d.join("protected-copy.txt");
+        save_new(&snap(b"secret".to_vec()), &safe, true).ok().unwrap();
+        assert!(encrypted(&safe));
+        assert_eq!(std::fs::read(&safe).unwrap(), b"secret");
+
+        // A blocked replacement may not fall back to an in-place write.
+        // Only a separately requested, encrypted copy is left behind.
+        let saves = private("saves", &name);
+        let hold = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&p).unwrap();
+        let failed = save(&snap(b"kept".to_vec()), &p, None, true);
+        drop(hold);
+        assert!(matches!(failed, Err(SaveError::Io(_))));
+        assert_eq!(private("saves", &name), saves);
+        let kept = d.join("kept.txt");
+        save_new(&snap(b"kept".to_vec()), &kept, true).ok().unwrap();
+        assert!(encrypted(&kept));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+        assert!(encrypted(&p));
+        assert_eq!(std::fs::read(&p).unwrap(), b"in place");
+        assert_eq!(std::fs::read(&mark).unwrap(), b"stream");
+
+        // Saving by force after the original was deleted.
+        std::fs::remove_file(&p).unwrap();
+        save(&snap(b"again".to_vec()), &p, None, true).ok().unwrap();
+        assert!(encrypted(&p));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Tidying runs while the program is in use, so it must pass by every copy in use.
+    #[test]
+    fn tidying_never_removes_a_copy_in_use() {
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = data_dir().unwrap().join("copies");
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = private("copies", ".tmp");
+        let stale = dir.join(copy_name());
+        std::fs::write(&stale, "left by a crash").unwrap();
+        let body = b"still in use\n".repeat(10_000);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    tidy();
+                }
+            });
+            // Also stops the other thread when an assertion fails.
+            let _stop = Stop(&done);
+            let mut held = vec![];
+            for n in 1..=30 {
+                held.push(copy_of(&body, false).unwrap());
+                let mut now = private("copies", ".tmp");
+                now.retain(|p| *p != stale && !before.contains(p));
+                assert_eq!(now.len(), n);
+                // Read back from disk, not from what may still be in memory.
+                for p in now {
+                    let mut got = vec![];
+                    open_shared(&p).unwrap().read_to_end(&mut got).unwrap();
+                    assert!(got == body, "{}", p.display());
+                }
+            }
+        });
+        tidy();
+        assert!(!stale.exists());
+    }
+
+    pub(crate) fn junction(link: &Path, target: &Path) {
+        let o = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(o.status.success(), "mklink: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    /// An empty stand-in for LocalAppData.
+    fn base(name: &str) -> PathBuf {
+        let d = folder(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn only_names_of_copies_are_recognised() {
+        assert!(is_copy_name(&copy_name()) && is_copy_name("0-a-f.tmp"));
+        assert!(is_copy_name("ffffffff-ffffffffffffffff-ffffffffffffffff.tmp"));
+        for name in ["01-a-f.tmp", "1-0a-f.tmp", "1-a-00.tmp", "100000000-a-f.tmp", "1-10000000000000000-f.tmp", "1-a-10000000000000000.tmp"] {
+            assert!(!is_copy_name(name), "{name}");
+        }
+        for other in ["a.tmp", "1-2.tmp", "1-2-3-4.tmp", "1--3.tmp", "-2-3.tmp", "1-2-.tmp", "1-2-g.tmp", "A-2-3.tmp", "1-2-3.TMP", "1-2-3.tmp.txt", "1-2-3"] {
+            assert!(!is_copy_name(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn tidying_removes_only_what_is_certainly_ours() {
+        let b = base("tidy");
+        let copies = b.join("FastEdit").join("copies");
+        let outside = b.join("outside");
+        std::fs::create_dir_all(&copies).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let stale = copies.join(copy_name());
+        std::fs::write(&stale, "left by a crash").unwrap();
+        let protected = copies.join(copy_name());
+        std::fs::write(&protected, "left by a crash").unwrap();
+        // Where there is no EFS this is just another leftover.
+        let _ = unsafe { EncryptFileW(PCWSTR(wide(&protected).as_ptr())) };
+        let foreign = copies.join("notes.tmp");
+        std::fs::write(&foreign, "not ours").unwrap();
+        let lookalike = copies.join("feedc0ffeed-1-2.tmp");
+        std::fs::write(&lookalike, "keep").unwrap();
+        let sub = copies.join(copy_name());
+        std::fs::create_dir(&sub).unwrap();
+        let link = copies.join(copy_name());
+        junction(&link, &outside);
+        let original = outside.join("original");
+        std::fs::write(&original, "other name").unwrap();
+        let hard = copies.join(copy_name());
+        std::fs::hard_link(&original, &hard).unwrap();
+        tidy_copies(&b);
+        assert!(!stale.exists() && !protected.exists() && !hard.exists());
+        assert_eq!(std::fs::read(&lookalike).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&original).unwrap(), b"other name");
+        assert!(foreign.exists() && sub.is_dir() && std::fs::symlink_metadata(&link).is_ok() && outside.is_dir());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn cleanup_pins_both_directories_and_never_creates_a_missing_one() {
+        let b = base("tidy-pinned");
+        let root = b.join("FastEdit");
+        tidy_copies(&b);
+        assert!(!root.exists());
+        let copies = root.join("copies");
+        std::fs::create_dir_all(&copies).unwrap();
+        let guard = store::PrivateFolder::open(&b, "copies", false).unwrap();
+        for path in [&copies, &root] {
+            assert!(std::fs::rename(path, b.join("moved")).is_err());
+        }
+        drop(guard);
+        std::fs::rename(&copies, b.join("moved")).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
+    }
+
+    /// A link in place of either folder: nothing behind it is removed or written.
+    #[test]
+    fn a_linked_private_folder_is_left_alone() {
+        for level in ["copies", "FastEdit"] {
+            let b = base(&format!("linked-{level}"));
+            let target = b.join("target");
+            let (link, behind) = match level {
+                "copies" => (b.join("FastEdit").join("copies"), target.clone()),
+                _ => (b.join("FastEdit"), target.join("copies")),
+            };
+            std::fs::create_dir_all(&behind).unwrap();
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            junction(&link, &target);
+            assert!(store::PrivateFolder::open(&b, "copies", false).is_err());
+            let theirs = behind.join(copy_name());
+            std::fs::write(&theirs, "theirs").unwrap();
+            tidy_copies(&b);
+            assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs", "{level}");
+            let mut o = OpenOptions::new();
+            o.read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
+            let made = create_private(&b, "copies", &copy_name(), &mut o, false);
+            assert!(made.is_err_and(|e| e.to_string().contains("別的位置")), "{level}");
+            assert_eq!(files_in(&behind), [theirs], "{level}");
+            let _ = std::fs::remove_dir_all(&b);
+        }
+        // The same for the folder that keeps what could not be saved.
+        let b = base("linked-saves");
+        let target = b.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(b.join("FastEdit")).unwrap();
+        junction(&b.join("FastEdit").join("saves"), &target);
+        let mut o = OpenOptions::new();
+        o.access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0).write(true).create_new(true);
+        assert!(create_private(&b, "saves", "1-2-3-a.txt", &mut o, false).is_err());
+        assert!(files_in(&target).is_empty());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// The folder above the private ones may be redirected by the system or an administrator.
+    #[test]
+    fn a_redirected_base_still_works() {
+        let b = base("redirected");
+        let target = b.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let via = b.join("via");
+        junction(&via, &target);
+        let mut o = OpenOptions::new();
+        o.access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0).write(true).create_new(true);
+        let (f, path) = create_private(&via, "copies", &copy_name(), &mut o, false).unwrap();
+        drop(f);
+        assert!(path.exists());
+        tidy_copies(&via);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    fn same_file(a: &Path, b: &Path) -> Option<bool> {
+        Probe::new(a, false).same_file(&Probe::new(b, false))
+    }
+
+    #[test]
+    fn identity_checks_respect_both_paths_even_while_opening_or_saving_as() {
+        let area = crate::session::tests::Area::new();
+        let dir = area.0.join("original");
+        let link = area.0.join("redirect");
+        std::fs::create_dir(&dir).unwrap();
+        let real = dir.join("sample.txt");
+        std::fs::write(&real, b"sample").unwrap();
+        junction(&link, &dir);
+        let alias = link.join("sample.txt");
+        let stamp = Stamp::of_path(&real).unwrap();
+        let fixed = Probe::new(&real, true);
+        let local = Probe::new(&alias, true);
+        let ordinary = Probe::new(&alias, false);
+        assert_eq!(which_are(fixed.clone(), vec![local.clone(), ordinary.clone()]), [None, Some(true)]);
+        assert_eq!(which_are(local.clone(), vec![fixed.clone()]), [None]);
+        assert_eq!(which_are(ordinary.clone(), vec![fixed]), [Some(true)]);
+        assert_eq!(open_elsewhere(&real, &[(stamp, local.clone())], vec![]), Elsewhere::Unsure);
+        assert_eq!(open_elsewhere(&real, &[], vec![local]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&real, &[], vec![ordinary]), Elsewhere::Yes);
+        assert_eq!(std::fs::read(&real).unwrap(), b"sample");
+        std::fs::remove_dir(link).unwrap();
+    }
+
+    #[test]
+    fn another_name_for_an_open_file_is_recognised_before_writing() {
+        let probe = |p: &Path| Probe::new(p, false);
+        let d = folder("elsewhere");
+        let (a, link, other, new) = (d.join("a.txt"), d.join("link.txt"), d.join("other.txt"), d.join("new.txt"));
+        let _ = std::fs::remove_file(&link);
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&other, "b").unwrap();
+        std::fs::hard_link(&a, &link).unwrap();
+        let held = [(Stamp::of_path(&a).unwrap(), probe(&a))];
+        assert_eq!(open_elsewhere(&link, &held, vec![]), Elsewhere::Yes);
+        assert_eq!(open_elsewhere(&link, &[], vec![probe(&d.join("missing")), probe(&a)]), Elsewhere::Yes);
+        assert_eq!(open_elsewhere(&other, &held, vec![probe(&a)]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&new, &held, vec![probe(&a)]), Elsewhere::No);
+        // No identity, no hint.
+        let unknown = [(Stamp { id: (0, 0), ..held[0].0 }, probe(&a))];
+        assert_eq!(open_elsewhere(&link, &unknown, vec![]), Elsewhere::No);
+        // The identity matches but the files differ, as when FAT gives a new file the
+        // identity of a deleted one, or two file systems happen to agree.
+        let collided = Stamp::of_path(&other).unwrap();
+        assert_eq!(open_elsewhere(&other, &[(collided, probe(&a))], vec![]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&other, &[(collided, probe(&d.join("deleted")))], vec![]), Elsewhere::No);
+        assert_eq!(same_file(&a, &link), Some(true));
+        assert_eq!(same_file(&a, &other), Some(false));
+        assert_eq!(same_file(&a, &d.join("deleted")), Some(false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn asking_about_a_file_gets_in_nobodys_way() {
+        let d = folder("asking");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "one").unwrap();
+        // Another program lets nobody else read, write or delete it.
+        let held = OpenOptions::new().read(true).write(true).share_mode(0).open(&p).unwrap();
+        if !wine() {
+            assert!(Stamp::of_path(&p).is_err());
+        }
+        assert_eq!(Stamp::peek(&p).unwrap().len, 3);
+        assert_eq!(same_file(&p, &p), Some(true));
+        drop(held);
+        assert!(Stamp::peek(&d).is_err() && Stamp::peek(Path::new(r"\\.\NUL")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn private_folders_are_closed_to_others() {
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let real = !wine();
+        for kind in ["copies", "saves"] {
+            let dir = data_dir().unwrap().join(kind);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("{}-access-test.tmp", unique()));
+            std::fs::write(&file, "x").unwrap();
+            let lists = [access_list(&dir), access_list(&file)];
+            std::fs::remove_file(&file).unwrap();
+            for (what, list) in ["folder", "file"].iter().zip(lists) {
+                let list = list.unwrap();
+                writeln!(io::stderr(), "{kind} {what}: {list}").unwrap();
+                if !real {
+                    continue;
+                }
+                // No list at all would let everyone in.
+                assert!(list.contains('('), "{kind} {what}: {list}");
+                for ace in list.split('(').skip(1) {
+                    let field: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
+                    let allows = ["A", "OA", "XA", "ZA"].contains(&field[0]);
+                    assert!(!allows || !["WD", "BU", "AU", "AN", "BG", "IU"].contains(&field[5]), "{kind} {what}: {list}");
+                }
+            }
+        }
+    }
+
+    /// Not a test by itself: the process that gets killed below.
+    #[test]
+    fn save_forever() {
+        let Some(p) = std::env::var_os("FASTEDIT_VICTIM") else { return };
+        loop {
+            for c in ['A', 'B'] {
+                let _ = save(&snap(text(c)), Path::new(&p), None, false);
+            }
+        }
+    }
+    #[test]
+    fn a_killed_save_leaves_a_whole_file() {
+        let d = folder("kill");
+        let p = d.join("target.txt");
+        std::fs::write(&p, text('A')).unwrap();
+        let mut seen = [0, 0];
+        for i in 0..60u64 {
+            let mut c = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "files::tests::save_forever", "--test-threads=1"])
+                .env("FASTEDIT_VICTIM", &p)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(40 + i * 7 % 90));
+            c.kill().unwrap();
+            c.wait().unwrap();
+            let now = std::fs::read(&p).expect("the file must always exist");
+            assert!(now == text('A') || now == text('B'), "round {i}: {} bytes", now.len());
+            seen[(now[0] == b'B') as usize] += 1;
+        }
+        println!("ended with A, B: {seen:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_that_cannot_read_its_source_changes_nothing() {
+        let d = folder("source");
+        let (p, q) = (d.join("source.txt"), d.join("target.txt"));
+        std::fs::write(&p, text('S')).unwrap();
+        std::fs::write(&q, "old").unwrap();
+        let s = Source::from_file(&p, open_shared(&p).unwrap(), 3_000_000, Arc::new(|| {}));
+        OpenOptions::new().write(true).open(&p).unwrap().set_len(10).unwrap();
+        assert!(save(&Snapshot::from_source(s, Enc::Utf8), &q, None, false).is_err());
+        assert_eq!(std::fs::read(&q).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_late_change_of_access_is_not_undone_by_a_save() {
+        let d = folder("grant-change");
+        let path = d.join("source.txt");
+        std::fs::write(&path, b"initial").unwrap();
+        let old = Stamp::of_path(&path).unwrap();
+        let before = access_list(&path).unwrap();
+        CHANGE_ACCESS.set(true);
+        let result = save(&snap(b"edit".to_vec()), &path, Some(old.into()), false);
+        assert!(!CHANGE_ACCESS.get());
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.to_string().contains("存取權限")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"initial");
+        assert_eq!(Stamp::of_path(&path).unwrap(), old);
+        assert_ne!(access_list(&path).unwrap(), before);
+        assert_eq!(files_in(&d), [path]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_save_keeps_what_belongs_to_the_file() {
+        let d = folder("keep");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "old").unwrap();
+        let icacls = Command::new("icacls").arg(&p).args(["/inheritance:r", "/grant", "*S-1-1-0:F", "/deny", "*S-1-5-7:R"]).output();
+        // Under Wine there are no real permissions, streams or creation times.
+        let wine = wine();
+        let real = !wine;
+        assert!(wine || icacls.unwrap().status.success());
+        let mark = d.join("a.txt:Zone.Identifier");
+        if real {
+            std::fs::write(&mark, "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        }
+        unsafe { SetFileAttributesW(PCWSTR(wide(&p).as_ptr()), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE) }.unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let look = || std::fs::metadata(&p).map(|m| (m.creation_time(), m.file_attributes())).unwrap();
+        let (before, acl) = (look(), access_list(&p).unwrap());
+        save(&snap(b"new".to_vec()), &p, Some(Stamp::of_path(&p).unwrap().into()), false).ok().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert_eq!(access_list(&p).unwrap(), acl);
+        if real {
+            assert_eq!(look(), before);
+            assert!(acl.starts_with('P') && acl.contains(";AN)"), "{acl}");
+            assert!(std::fs::read_to_string(&mark).unwrap().contains("ZoneId=3"));
+        }
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        println!("checked with real permissions and streams: {real}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_files_on_disks_and_shares() {
+        for bad in [r"\\.\pipe\x", r"\\localhost\pipe\x", r"\\.\C:", r"\\?\GLOBALROOT\Device\Null", "COM1", "NUL", r"C:\a.txt:hidden"] {
+            assert!(disk_path(Path::new(bad)).is_err(), "{bad}");
+            assert!(open(Path::new(bad), Arc::new(|| {})).is_err(), "{bad}");
+            assert!(save(&snap(b"x".to_vec()), Path::new(bad), None, false).is_err(), "{bad}");
+        }
+        for good in ["a.txt", r"C:\a b\c.txt", r"\\server\share\x.log", r"\\?\C:\x"] {
+            assert!(disk_path(Path::new(good)).is_ok(), "{good}");
+        }
+        assert!(open(&std::env::temp_dir(), Arc::new(|| {})).is_err());
+    }
+
+    #[test]
+    fn overwriting_in_place() {
+        let d = folder("place");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "a longer old content").unwrap();
+        let was = Stamp::of_path(&p).unwrap();
+        let alias = d.join("alias.txt");
+        std::fs::hard_link(&p, &alias).unwrap();
+        let new = snap(b"new".to_vec());
+        assert!(matches!(save(&new, &p, Some(was.into()), false), Err(SaveError::NoTemp(_))));
+        assert!(save_new(&new, &p, false).is_err());
+        for file in [&p, &alias] {
+            assert_eq!(std::fs::read(file).unwrap(), b"a longer old content");
+            assert_eq!(Stamp::of_path(file).unwrap(), was);
+        }
+        std::fs::remove_file(alias).unwrap();
+        let written = save(&new, &p, Some(was.into()), false).ok().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert_eq!(Stamp::of_path(&p).unwrap(), written.stamp);
+        assert_ne!(written.stamp.id, was.id);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_name_cannot_take_a_file_that_arrives_during_the_write() {
+        let d = folder("late");
+        let name = d.join("result.txt");
+        let temp = d.join("pending");
+        let mut pending = PendingFile::new(&temp, false).unwrap();
+        pending.file.write_all(b"mine").unwrap();
+        assert!(pending.publish(&name, false, |_| {
+            std::fs::write(&name, b"theirs")?;
+            Ok(())
+        }).is_err());
+        assert_eq!(std::fs::read(&name).unwrap(), b"theirs");
+        assert!(!temp.exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn pinned_saves_keep_the_next_version_and_refuse_a_redirected_parent() {
+        let d = folder("pinned-save");
+        let base = d.join("real");
+        std::fs::create_dir(&base).unwrap();
+        let name = base.join("edit.txt");
+        std::fs::write(&name, b"unchanged").unwrap();
+        let before = Stamp::of_path(&name).unwrap();
+        let write = |p: &Path, value: &[u8], stamp: Stamp| save_local(&snap(value.to_vec()), p, Some(stamp.into()), false).map(|w| w.stamp);
+        let next = write(&name, b"one", before).ok().unwrap();
+        assert_eq!(next, Stamp::of_path(&name).unwrap());
+        let last = write(&name, b"two", next).ok().unwrap();
+        assert_eq!(last, Stamp::of_path(&name).unwrap());
+        let alias = d.join("alias");
+        junction(&alias, &base);
+        assert!(write(&alias.join("edit.txt"), b"wrong", last).is_err());
+        assert_eq!(std::fs::read(&name).unwrap(), b"two");
+        std::fs::remove_dir(&alias).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn saved_fingerprint_covers_every_buffer_and_the_short_last_write() {
+        let d = folder("fingerprint");
+        let path = d.join("data.bin");
+        let mut input = vec![b'z'; (4 << 20) + 3];
+        input[0] = 0;
+        input[(4 << 20) - 1] = 0xff;
+        input[(4 << 20)..].copy_from_slice(b"end");
+        let wanted = crate::memory::sha256(&input).unwrap();
+        // Independently computed for this fixture. Comparing two calls to
+        // the same provider alone could miss a common chunking mistake.
+        assert_eq!(wanted, [
+            0x17, 0x86, 0x00, 0xa5, 0xec, 0xd6, 0x59, 0x90, 0x58, 0xf0, 0xc3, 0x59, 0x79, 0x4b, 0xaa, 0x07,
+            0x00, 0xc9, 0x71, 0x49, 0x9b, 0x46, 0x4b, 0x75, 0x42, 0x72, 0xf3, 0x97, 0x19, 0x93, 0x24, 0x39,
+        ]);
+        let result = save_new(&snap(input.clone()), &path, false).ok().unwrap();
+        assert_eq!(result.digest, Some(wanted));
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn someone_elses_change_is_not_overwritten() {
+        let d = folder("changed");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "one").unwrap();
+        let was = Stamp::of_path(&p).unwrap();
+        std::fs::write(&p, "theirs").unwrap();
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was.into()), false), Err(SaveError::Changed)));
+        assert!(save_new(&snap(b"mine".to_vec()), &p, false).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
+        // Deleted in the meantime counts as changed too.
+        std::fs::remove_file(&p).unwrap();
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was.into()), false), Err(SaveError::Changed)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Gives a drive letter back when the test ends, however it ends.
+    struct Subst(String);
+    impl Drop for Subst {
+        fn drop(&mut self) {
+            let _ = Command::new("subst").args([&self.0, "/d"]).status();
+        }
+    }
+
+    /// A folder given a letter of its own is the folder.
+    #[test]
+    fn a_substituted_drive_is_the_same_disk() {
+        let d = folder("subst");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "x").unwrap();
+        let drive = ('H'..='Z').rev().map(|c| format!("{c}:")).find(|l| !Path::new(&format!("{l}\\")).exists()).expect("a free letter");
+        assert!(Command::new("subst").arg(&drive).arg(&d).status().unwrap().success());
+        let drive = Subst(drive);
+        assert_eq!(same_file(&p, Path::new(&format!("{}\\a.txt", drive.0))), Some(true));
+        drop(drive);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn foreground_tail_does_not_wait_for_another_files_indexer() {
+        use crate::{app::App, opening::Load};
+        use std::sync::mpsc::channel;
+        use windows::Win32::Foundation::HWND;
+
+        let d = folder("busy-scanner");
+        let path = d.join("synthetic.log");
+        let mut f = File::create_new(&path).unwrap();
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(SMALL_FILE)).unwrap();
+        f.write_all(b"end").unwrap();
+        drop(f);
+
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let (page, loaded) = channel();
+        let o = open(&path, Arc::new(move || page.send(()).unwrap())).unwrap();
+        let (ready, started) = channel();
+        let (resume, paused) = channel();
+        let timeout = Duration::from_secs(10);
+        // Hold the one large-file scan slot on this volume until after
+        // the foreground reader has delivered the actual last bytes.
+        background::scan_job(&path, 0, true, move || {
+            ready.send(()).unwrap();
+            let _ = paused.recv();
+        }).unwrap();
+        started.recv_timeout(timeout).unwrap();
+        let seen = a.tab().buf.doc.revision();
+        a.open_ended(a.active, Ok(o), path.clone(), seen, (0, 0), Load::Here);
+        loaded.recv_timeout(timeout).unwrap();
+        let b = &a.tab().buf;
+        assert_eq!(b.progress.load(Ordering::Relaxed), 0);
+        assert_eq!(&*b.source.chunk(SMALL_FILE, Access::Cached).unwrap(), b"end");
+        b.cancel.store(true, Ordering::Relaxed);
+        crate::watch::unwatch(a.id());
+        drop(a);
+        let (done, drained) = channel();
+        background::scan_job(&path, 0, true, move || done.send(()).unwrap()).unwrap();
+        resume.send(()).unwrap();
+        drained.recv_timeout(timeout).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(d).unwrap();
+    }
+
+    #[test]
+    fn only_a_foreground_large_file_reads_a_single_tail_page() {
+        let d = folder("tail");
+        let path = d.join("synthetic.log");
+        let (send, recv) = std::sync::mpsc::channel();
+        let notify = Arc::new(move || send.send(()).unwrap());
+        let f = File::create_new(&path).unwrap();
+        f.set_len(4096).unwrap();
+        drop(f);
+        let small = open(&path, notify.clone()).unwrap();
+        assert!(!small.prefetch_tail);
+        small.warm_tail(true);
+        assert!(recv.try_recv().is_err());
+        drop(small);
+
+        // Extend a zero-filled fixture without writing a large buffer.
+        let tail = 123;
+        OpenOptions::new().write(true).open(&path).unwrap().set_len(SMALL_FILE + tail).unwrap();
+        let large = open(&path, notify).unwrap();
+        assert!(large.prefetch_tail);
+        let initial = large.source.cached_bytes();
+        assert_eq!(initial, fastedit_core::source::PAGE);
+        large.warm_tail(false);
+        assert_eq!(large.source.cached_bytes(), initial);
+        assert!(recv.try_recv().is_err());
+        large.warm_tail(true);
+        recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(large.source.cached_bytes(), initial + tail as usize);
+        assert_eq!(&*large.source.chunk(SMALL_FILE, Access::Cached).unwrap(), &[0; 123]);
+        large.warm_tail(true);
+        assert!(recv.try_recv().is_err());
+        drop(large);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(d).unwrap();
+    }
+
+    /// A mapped drive and the share's own name lead to one file. The share and the drive
+    /// are made by tools/test-with-share.ps1, which names them in the environment.
+    #[test]
+    fn a_mapped_drive_and_its_share_are_one_file() {
+        let (Ok(share), Ok(drive)) = (std::env::var("FASTEDIT_TEST_SHARE"), std::env::var("FASTEDIT_TEST_DRIVE")) else {
+            // Written past the harness, which keeps what `println!` says to itself.
+            let _ = writeln!(io::stderr(), "SKIPPED a_mapped_drive_and_its_share_are_one_file: no FASTEDIT_TEST_SHARE and FASTEDIT_TEST_DRIVE");
+            return;
+        };
+        let name = format!("same-{}.txt", std::process::id());
+        let (mapped, direct) = (Path::new(&drive).join(&name), Path::new(&share).join(&name));
+        std::fs::write(&mapped, "x").unwrap();
+        assert_eq!(same_file(&mapped, &direct), Some(true));
+        assert!(!fixed_drive(&mapped));
+        assert!(!fixed_drive(&direct));
+        let was = Stamp::of_path(&mapped).unwrap();
+        assert_eq!(open_elsewhere(&direct, &[(was, Probe::new(&mapped, false))], vec![]), Elsewhere::Yes);
+        let _ = std::fs::remove_file(&mapped);
+    }
+}

@@ -142,7 +142,7 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
     stall();
     // timed() starts before opening the store. draw::paint only records
     // stats.shown after a complete frame meeting all the conditions above.
-    let elapsed = timed(move |a| a.begin_session(Some(base)), ready);
+    let elapsed = timed(move |a| a.begin_session(Some(base)), |a, visible| visible && ready(a));
     let (pause, detail) = stall();
     let ours: HashSet<_> = paths.iter().cloned().collect();
     let (order, unread, loaded, settings, cleared) = call(move |a| {

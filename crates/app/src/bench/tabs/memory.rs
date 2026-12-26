@@ -161,9 +161,9 @@ fn visit(tabs: &Batch, n: usize, most: &mut u64) -> Result<(f64, u64, Weak<Sourc
     let id = tabs[n].0;
     let ms = timed(
         move |a| a.activate(id),
-        |a| {
+        |a, visible| {
             let t = a.tab();
-            t.buf.parked.is_none() && t.buf.wanted.is_none() && t.buf.state == State::Ready && t.view.pending() == 0
+            visible && t.buf.parked.is_none() && t.buf.wanted.is_none() && t.buf.state == State::Ready && t.view.pending() == 0
         },
     )?;
     let batch = tabs.clone();

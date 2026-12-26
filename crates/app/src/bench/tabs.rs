@@ -14,7 +14,7 @@ fn open_batch(a: &mut App, paths: Vec<PathBuf>) -> (u64, u64) {
     a.open_now(paths);
     // Never count the last frame from the preceding test as this one.
     a.stats.shown = None;
-    a.stats.want = Some(|a| a.tab().buf.path.is_some() && a.tab().buf.wanted.is_none());
+    a.stats.want = Some(|a, visible| located(a, visible) && a.tab().buf.path.is_some() && a.tab().buf.wanted.is_none());
     before
 }
 
@@ -90,7 +90,10 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     for k in 0..40usize {
         // Near and far, so that the rows have to be scrolled too.
         let i = [last, 0, last / 2, 1][k % 4] - if k % 4 == 0 { k } else { 0 };
-        ms.push(timed_at(i)?);
+        ms.push(timed(move |a| a.activate_at(i), located)?);
+        if call(|a| a.active) != i {
+            return Err("沒有切換到指定的測試頁籤".into());
+        }
     }
     ms.sort_by(f64::total_cmp);
     r.check("切換頁籤到畫面完成，40 次中最長", ms[ms.len() - 1], "毫秒", 50.0);
@@ -125,16 +128,4 @@ fn threads() -> usize {
     }
     let _ = unsafe { CloseHandle(all) };
     n
-}
-
-fn timed_at(i: usize) -> Result<f64, String> {
-    let t = call(move |a| {
-        let t = Instant::now();
-        a.stats.shown = None;
-        a.stats.want = Some(|a| a.tab().view.pending() == 0);
-        a.activate_at(i);
-        t
-    });
-    wait("畫面", LIMIT, |a| a.stats.shown.is_some())?;
-    Ok((call(|a| a.stats.shown.unwrap()) - t).as_secs_f64() * 1e3)
 }

@@ -194,8 +194,9 @@ fn start(p: Plan) {
 
 #[derive(Default)]
 pub struct Stats {
-    /// Time of the first complete frame satisfying the requested condition.
-    pub want: Option<fn(&App) -> bool>,
+    /// A complete frame must also satisfy this predicate. Its second
+    /// argument tells whether the caret's text row is visible.
+    pub want: Option<fn(&App, bool) -> bool>,
     pub shown: Option<Instant>,
     typing: Option<KeyFrames>,
     pub stall: f32,
@@ -206,7 +207,7 @@ pub struct Stats {
 }
 
 pub fn frame(a: &mut App, now: Instant, visible: bool) {
-    if a.stats.want.is_some_and(|f| f(a)) {
+    if a.stats.want.is_some_and(|f| f(a, visible)) {
         a.stats.want = None;
         a.stats.shown = Some(now);
     }
@@ -260,8 +261,18 @@ fn wait(what: &str, limit: Duration, mut f: impl FnMut(&mut App) -> bool + Send 
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// Scrolling can deliberately leave the caret outside the viewport.
+fn scrolled(a: &App, _: bool) -> bool {
+    a.tab().view.pending() == 0 && !a.tab().view.rows.is_empty()
+}
+
+fn located(a: &App, visible: bool) -> bool {
+    visible && a.tab().view.pending() == 0
+}
+
 /// Milliseconds from starting an action to the first complete frame that shows it.
-fn timed(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App) -> bool) -> Result<f64, String> {
+fn timed(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App, bool) -> bool) -> Result<f64, String> {
     let t = call(move |a| {
         let t = Instant::now();
         a.stats.shown = None;
@@ -276,7 +287,7 @@ fn timed(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App) -> bool) -
 fn open(p: &Path) -> Result<f64, String> {
     let p = p.to_owned();
     call(|a| a.new_file(a.id()));
-    timed(move |a| a.open(a.id(), p, false), |a| a.tab().buf.path.is_some() && a.tab().view.pending() == 0)
+    timed(move |a| a.open(a.id(), p, false), |a, visible| located(a, visible) && a.tab().buf.path.is_some())
 }
 /// Opening without buffering makes Windows drop the file from its cache.
 fn chill(p: &Path) {
@@ -399,9 +410,12 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
 /// Jumps to the end and to 59 other places, while line numbers are still being counted.
 fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
     call(|a| a.stats.stall = 0.0);
-    let ms = timed(|a| a.push(Cmd::Move(Move::DocEnd, false)), |a| a.tab().view.pending() == 0)?;
-    r.check("跳到檔尾", ms, "毫秒", if far { 500.0 } else { 100.0 });
+    let ms = timed(|a| a.push(Cmd::Move(Move::DocEnd, false)), located)?;
     let t = Instant::now();
+    if !call(move |a| a.tab().view.selection() == (len, len) && a.tab().buf.doc.snapshot().len() == len) {
+        return Err("跳轉後的游標或檔案長度與測試檔尾不符".into());
+    }
+    r.check("跳到檔尾", ms, "毫秒", if far { 500.0 } else { 100.0 });
     wait("建立行號", LIMIT, |a| a.tab().buf.state != State::Loading)?;
     r.line(&format!("參考  行號全部算完：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
     if let Some(([queued, started, loaded], shown)) = call(|a| a.tab().buf.source.first_tail().zip(a.stats.shown)) {
@@ -414,7 +428,7 @@ fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
     }
     for n in 1..60u32 {
         let pos = (n * 37 % 61) as f64 / 61.0;
-        timed(move |a| a.push(Cmd::ScrollTo(pos)), |a| a.tab().view.pending() == 0)?;
+        timed(move |a| a.push(Cmd::ScrollTo(pos)), scrolled)?;
     }
     r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall) as f64, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
@@ -507,7 +521,7 @@ fn zooming(r: &mut Report) -> Result<(), String> {
     let mut v = vec![];
     for i in 0..10 {
         let d = if i % 2 == 0 { 1.0 } else { -1.0 };
-        v.push(timed(move |a| a.zoom(d), |a| a.tab().view.pending() == 0)?);
+        v.push(timed(move |a| a.zoom(d), located)?);
     }
     v.sort_by(f64::total_cmp);
     r.line(&format!("參考  縮放一次到畫面更新的時間中位數：{:.1} 毫秒", v[v.len() / 2]));
@@ -656,14 +670,14 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
         if card {
             call(|a| a.gfx.set_card(true));
         }
-        timed(|a| a.push(Cmd::ScrollTo(0.5)), |a| a.tab().view.pending() == 0)?;
+        timed(|a| a.push(Cmd::ScrollTo(0.5)), scrolled)?;
         if card && !call(|a| a.gfx.on_card) {
             r.line("    顯示卡不可用（未切換），沒有數字");
             return Ok(());
         }
         let mut scroll = vec![];
         for _ in 0..200 {
-            scroll.push(timed(|a| a.push(Cmd::Scroll(3)), |a| a.tab().view.pending() == 0)?);
+            scroll.push(timed(|a| a.push(Cmd::Scroll(3)), scrolled)?);
         }
         // Puts the caret on screen, between two characters.
         let click = |a: &mut App| {
@@ -671,11 +685,11 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
                 a.push(Cmd::Click { row, x, extend: false });
             }
         };
-        timed(click, |a| a.tab().view.pending() == 0)?;
+        timed(click, located)?;
         let mut typing = vec![];
         for i in 0..200 {
             let c = ["a", "中", " ", "z"][i % 4];
-            typing.push(timed(move |a| a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing)), |a| a.tab().view.pending() == 0)?);
+            typing.push(timed(move |a| a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing)), located)?);
         }
         for (what, mut v) in [("捲動", scroll), ("打字", typing)] {
             v.sort_by(f64::total_cmp);
@@ -875,7 +889,7 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), St
     r.line(&format!("參考  建立可編輯的本機副本：{:.1} 秒", t.elapsed().as_secs_f64()));
     // Include the switch to the editable copy. Never accept a frame from
     // before the jump, or reset an unreported stall before the first key.
-    let ms = timed(move |a| a.push(Cmd::GotoLine(line)), |a| a.tab().view.pending() == 0)?;
+    let ms = timed(move |a| a.push(Cmd::GotoLine(line)), located)?;
     let (pause, detail) = stall();
     r.check("建立本機副本至跳到中段的畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));

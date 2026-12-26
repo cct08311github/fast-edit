@@ -304,8 +304,8 @@ fn local_app_data() -> io::Result<PathBuf> {
         Ok(PathBuf::from(s.map_err(io::Error::other)?))
     }
 }
-/// The person's own folder; Windows lets nobody else but administrators read it.
-pub fn data_dir() -> io::Result<PathBuf> {
+#[cfg(test)]
+fn data_dir() -> io::Result<PathBuf> {
     let dir = local_app_data()?.join("FastEdit");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -323,9 +323,8 @@ fn real_path(f: &File) -> io::Result<PathBuf> {
     }
     Ok(std::ffi::OsString::from_wide(&b[..n]).into())
 }
-/// Where `FastEdit\<kind>` under `base` has to be. `base` itself may be redirected, the two
-/// folders below it must not be links.
-fn private_folder(base: &Path, kind: &str) -> io::Result<PathBuf> {
+/// Expected device path to a private file or folder. The base can be redirected.
+fn private_path(base: &Path, kind: &str) -> io::Result<PathBuf> {
     let mut o = OpenOptions::new();
     o.access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
     Ok(real_path(&o.open(base)?)?.join("FastEdit").join(kind))
@@ -765,7 +764,7 @@ impl PendingFile {
 }
 
 pub(crate) fn outside_private(f: &File) -> io::Result<()> {
-    let state = private_folder(&local_app_data()?, store::FOLDER)?;
+    let state = private_path(&local_app_data()?, store::FOLDER)?;
     let root = state.parent().ok_or(io::ErrorKind::InvalidInput)?;
     if real_path(f)?.ancestors().skip(1).any(|parent| same_path(parent, root)) {
         return Err(io::Error::other("這是編輯器的私用資料夾，請改存到其他位置"));

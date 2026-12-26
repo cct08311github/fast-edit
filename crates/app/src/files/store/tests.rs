@@ -40,6 +40,34 @@ fn session(n: u32) -> Session {
 }
 
 #[test]
+fn crash_report_never_replaces_an_existing_file_or_follows_links() {
+    let b = Sandbox::new();
+    let root = b.0.join("FastEdit");
+    let note = root.join("crash.txt");
+    let _store = b.store();
+    crash_at(&b.0, "sample.rs:7").unwrap();
+    assert!(crash_at(&b.0, "later.rs:8").is_err());
+    assert_eq!(fs::read_to_string(&note).unwrap(), format!("FastEdit {}\nsample.rs:7\n", env!("CARGO_PKG_VERSION")));
+    fs::remove_file(&note).unwrap();
+    let original = b.0.join("document.txt");
+    fs::write(&original, b"unchanged").unwrap();
+    fs::hard_link(&original, &note).unwrap();
+    assert!(crash_at(&b.0, "later.rs:9").is_err());
+    assert_eq!(fs::read(&original).unwrap(), b"unchanged");
+    assert_eq!(fs::read(&note).unwrap(), b"unchanged");
+}
+
+#[test]
+fn crash_report_stays_out_of_redirected_application_folders() {
+    let b = Sandbox::new();
+    let outside = b.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    junction(&b.0.join("FastEdit"), &outside);
+    assert!(crash_at(&b.0, "sample.rs:10").is_err());
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+}
+
+#[test]
 fn an_absent_session_is_not_created_by_a_move_notification() {
     let b = Sandbox::new();
     assert!(matches!(Store::lease(b.0.clone(), false), Err(e) if e.kind() == io::ErrorKind::NotFound));

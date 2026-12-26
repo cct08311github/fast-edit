@@ -2,7 +2,7 @@
 //! may restore, publish or inspect backup references. Other windows skip it.
 pub mod backup;
 
-use super::{delete, disk_path, local_app_data, private_folder, real_path, regular, same_path, unique, wide};
+use super::{delete, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide};
 use fastedit_core::{
     session::{self, Session},
     settings::{self, Settings},
@@ -58,10 +58,7 @@ impl Store {
     }
 
     fn lease(base: PathBuf, create: bool) -> io::Result<Self> {
-        let base = disk_path(&base)?;
-        local_drive(&base)?;
-        let base = fs::canonicalize(base)?;
-        local_drive(&base)?;
+        let base = local_base(&base)?;
         let folder = PrivateFolder::open(&base, FOLDER, create)?;
         let lock = options()
             .read(true)
@@ -377,6 +374,41 @@ fn options() -> OpenOptions {
     o
 }
 
+/// Only record the program's location, never the document or panic payload.
+/// Preserve the first report until it is removed. A name is not proof of ownership.
+pub fn record_crash(at: &str) -> io::Result<()> {
+    crash_at(&local_app_data()?, at)
+}
+
+fn crash_at(base: &Path, at: &str) -> io::Result<()> {
+    let base = local_base(base)?;
+    let name = "crash.txt";
+    let expected = private_path(&base, name)?;
+    let root = base.join("FastEdit");
+    let _pin = pin(&root, expected.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let mut file = options()
+        .access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0)
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_NONE.0)
+        .open(root.join(name))?;
+    let saved = check_file(&file, &expected)
+        .and_then(|()| writeln!(file, "FastEdit {}\n{at}", env!("CARGO_PKG_VERSION")))
+        .and_then(|()| file.sync_all());
+    if saved.is_err() {
+        let _ = delete(&file);
+    }
+    saved
+}
+
+fn local_base(base: &Path) -> io::Result<PathBuf> {
+    let base = disk_path(base)?;
+    local_drive(&base)?;
+    let base = fs::canonicalize(base)?;
+    local_drive(&base)?;
+    Ok(base)
+}
+
 fn local_drive(path: &Path) -> io::Result<()> {
     if !super::fixed_drive(path) {
         return Err(io::Error::other("工作階段檔只能存放在本機固定磁碟"));
@@ -394,7 +426,7 @@ pub(super) struct PrivateFolder {
 
 impl PrivateFolder {
     pub(super) fn open(base: &Path, kind: &str, create: bool) -> io::Result<Self> {
-        let expected = private_folder(base, kind)?;
+        let expected = private_path(base, kind)?;
         let parent = base.join("FastEdit");
         let path = parent.join(kind);
         // Check the parent before creating anything underneath it.
@@ -428,8 +460,7 @@ fn pin_existing(path: &Path, expected: &Path) -> io::Result<File> {
 }
 
 fn check_file(file: &File, expected: &Path) -> io::Result<()> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    let info = super::information(file)?;
     let forbidden = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
     if info.nNumberOfLinks != 1 || info.dwFileAttributes & forbidden.0 != 0 || !same_path(&real_path(file)?, expected) {
         return Err(io::Error::other("私用檔案的位置或連結異常，已停止讀寫"));

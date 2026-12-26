@@ -1256,11 +1256,12 @@ pub fn tidy_once() {
 pub fn run(startup: crate::instance::Start) {
     std::panic::set_hook(Box::new(|i| {
         // Only where in the program it happened: never any content.
-        let at = i.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        if let Ok(dir) = crate::files::data_dir() {
-            let _ = std::fs::write(dir.join("crash.txt"), format!("FastEdit {}\n{at}\n", env!("CARGO_PKG_VERSION")));
-        }
-        let t = wide(format!("程式發生錯誤，必須關閉，沒有存檔的內容無法保留。磁碟上的檔案不受影響。\n\n錯誤位置：{at}"));
+        let at = i.location().map(|l| {
+            let source = l.file().rsplit(['/', '\\']).next().unwrap_or_default();
+            format!("{source}:{}", l.line())
+        }).unwrap_or_default();
+        let _ = crate::files::store::record_crash(&at);
+        let t = wide(format!("程式發生錯誤，必須關閉。請重新開啟 FastEdit 檢查還原的內容。未備份的修改可能遺失。\n\n錯誤位置：{at}"));
         unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
     }));
     #[cfg(feature = "bench")]

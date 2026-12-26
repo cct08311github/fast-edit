@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 mod restore;
 #[cfg(test)]
+mod crash;
+#[cfg(test)]
 mod tests;
 
 impl From<Stamp> for FileState {

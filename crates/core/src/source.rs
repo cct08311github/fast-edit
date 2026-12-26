@@ -313,6 +313,11 @@ impl Source {
 
     /// Blocking read that bypasses the page cache, for background scans.
     pub fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        // A source is a fixed prefix, even if its handle can also see
+        // appended log lines or the integrity record of a private copy.
+        if off > self.len || buf.len() as u64 > self.len - off {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         if let Some(m) = self.mem.get() {
             let o = off as usize;
             buf.copy_from_slice(&m[o..o + buf.len()]);
@@ -499,6 +504,22 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn reads_cannot_cross_the_fixed_end_or_wrap_around() {
+        let t = Temp::new("fixed-end", 8);
+        let disk = Source::from_file(&t.path, open_shared(&t.path).unwrap(), 3, Arc::new(|| {}));
+        let mem = Source::from_bytes(b"aaa".to_vec(), Enc::Utf8);
+        for s in [disk, mem] {
+            let mut bytes = [0; 2];
+            s.read_at(1, &mut bytes).unwrap();
+            assert_eq!(&bytes, b"aa");
+            s.read_at(3, &mut []).unwrap();
+            for off in [2, 3, u64::MAX] {
+                assert_eq!(s.read_at(off, &mut bytes).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
         }
     }
 

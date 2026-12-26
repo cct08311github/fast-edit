@@ -1,0 +1,289 @@
+//! Unsaved bytes, without file names or file system access. All integers are
+//! little-endian. After the magic/version, encoding, document length and base
+//! length come either the complete bytes or a sequence of (offset, length)
+//! ranges. A missing base or offset is u64::MAX. A missing offset means the
+//! added bytes follow the range. CRC-32 covers everything except itself.
+//!
+//! The caller retains, verifies and indexes the matching base separately.
+use crate::session::ENCODINGS;
+use crate::tree::Part;
+use crate::{Enc, Snapshot, Source, SMALL_FILE};
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+
+const MAGIC: &[u8; 8] = b"FEDIT-P\x01";
+const ABSENT: u64 = u64::MAX;
+// A format limit, independent of future changes to the page cache.
+const CHUNK: usize = 256 << 10;
+const FIXED: u64 = MAGIC.len() as u64 + 1 + 8 + 8 + 4;
+const MAX_OFFSET: u64 = i64::MAX as u64;
+
+/// Limits for a single delta. Restoring allocates only the added bytes,
+/// the tree, and a bounded scratch buffer, regardless of the base size.
+pub const MAX_ADDED: u64 = 512 << 20;
+/// Maximum number of original ranges and added chunks combined.
+pub const MAX_PARTS: u64 = 262_144;
+/// Maximum payload size including the header, range descriptors and CRC.
+pub const MAX_BYTES: u64 = FIXED + MAX_ADDED + 16 * MAX_PARTS;
+
+// Eight successive zero-byte shifts of every byte value. Process a whole
+// word at a time when checking a large local copy.
+const TABLE: [[u32; 256]; 8] = {
+    let mut table = [[0; 256]; 8];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut i = 0;
+        while i < 64 {
+            crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0xedb8_8320 };
+            if i % 8 == 7 {
+                table[i / 8][byte] = crc;
+            }
+            i += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// Streaming IEEE CRC-32. Detects accidental damage, not forgery.
+#[derive(Default)]
+pub struct Checksum(u32);
+
+impl Checksum {
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut crc = !self.0;
+        let (words, tail) = bytes.as_chunks::<8>();
+        for &[a, b, c, d, e, f, g, h] in words {
+            let [w, x, y, z] = crc.to_le_bytes();
+            crc = TABLE[7][(a ^ w) as usize]
+                ^ TABLE[6][(b ^ x) as usize]
+                ^ TABLE[5][(c ^ y) as usize]
+                ^ TABLE[4][(d ^ z) as usize]
+                ^ TABLE[3][e as usize]
+                ^ TABLE[2][f as usize]
+                ^ TABLE[1][g as usize]
+                ^ TABLE[0][h as usize];
+        }
+        for &b in tail {
+            crc = (crc >> 8) ^ TABLE[0][(crc as u8 ^ b) as usize];
+        }
+        self.0 = !crc;
+    }
+
+    pub fn finish(self) -> u32 {
+        self.0
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "備份內容不完整或格式錯誤")
+}
+
+struct Stream<T> {
+    io: T,
+    crc: Checksum,
+}
+
+impl<W: Write> Stream<W> {
+    fn put(&mut self, b: &[u8]) -> io::Result<()> {
+        self.io.write_all(b)?;
+        self.crc.update(b);
+        Ok(())
+    }
+}
+
+impl<R: Read> Stream<R> {
+    fn fill(&mut self, b: &mut [u8]) -> io::Result<()> {
+        self.io.read_exact(b)?;
+        self.crc.update(b);
+        Ok(())
+    }
+
+    fn get<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut b = [0; N];
+        self.fill(&mut b)?;
+        Ok(b)
+    }
+}
+
+/// Splits and deletions preserve the order of the original file. Never
+/// allow a range to replay the same bytes or to overflow the logical size.
+#[derive(Default)]
+struct Ranges {
+    parts: u64,
+    added: u64,
+    end: u64,
+}
+
+impl Ranges {
+    fn check(&mut self, off: u64, n: u64, remaining: u64, base: u64, enc: Enc) -> io::Result<()> {
+        if self.parts == MAX_PARTS {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("備份片段超過 {MAX_PARTS} 個")));
+        }
+        self.parts += 1;
+        if n == 0 || n > remaining {
+            return Err(invalid());
+        }
+        let unit = enc.unit() as u64;
+        if off == ABSENT {
+            if n > CHUNK as u64 || !n.is_multiple_of(unit) {
+                return Err(invalid());
+            }
+            self.added += n;
+            if self.added > MAX_ADDED {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("備份新增內容超過 {} MiB", MAX_ADDED >> 20),
+                ));
+            }
+        } else {
+            let end = off.checked_add(n).ok_or_else(invalid)?;
+            if off < self.end || end > base || !off.is_multiple_of(unit) {
+                return Err(invalid());
+            }
+            // Preserve an incomplete final UTF-16 unit present in the file.
+            if !end.is_multiple_of(unit) && (end != base || n != remaining) {
+                return Err(invalid());
+            }
+            self.end = end;
+        }
+        Ok(())
+    }
+}
+
+/// Stream a complete small document, or just the edits to `base`. The caller
+/// must discard the partial output on any failure.
+pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Result<()> {
+    if base.is_none() && snap.len() > SMALL_FILE {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "大型檔案備份需要本機副本"));
+    }
+    if snap.len() > MAX_OFFSET || base.is_some_and(|s| s.len() > MAX_OFFSET) {
+        return Err(invalid());
+    }
+    let code = ENCODINGS.iter().position(|&e| e == Some(snap.enc)).ok_or_else(invalid)?;
+    let mut out = Stream { io: out, crc: Checksum::default() };
+    out.put(MAGIC)?;
+    out.put(&[code as u8])?;
+    out.put(&snap.len().to_le_bytes())?;
+    out.put(&base.map_or(ABSENT, Source::len).to_le_bytes())?;
+    if let Some(base) = base {
+        let mut ranges = Ranges::default();
+        let mut remaining = snap.len();
+        let mut range = |off: u64, n: u64, added: &[u8]| {
+            ranges.check(off, n, remaining, base.len(), snap.enc)?;
+            remaining -= n;
+            out.put(&off.to_le_bytes())?;
+            out.put(&n.to_le_bytes())?;
+            out.put(added)
+        };
+        for part in snap.parts() {
+            match part {
+                Part::File(s, off, n) if std::ptr::eq(s.as_ref(), base) => range(off, n, &[])?,
+                Part::File(..) => return Err(invalid()),
+                Part::Added(b) => {
+                    for chunk in b.chunks(CHUNK) {
+                        range(ABSENT, chunk.len() as u64, chunk)?;
+                    }
+                }
+            }
+        }
+        if remaining != 0 {
+            return Err(invalid());
+        }
+    } else {
+        let mut buf = Vec::new();
+        for off in (0..snap.len()).step_by(CHUNK) {
+            snap.read_into(off, (off + CHUNK as u64).min(snap.len()), &mut buf)?;
+            out.put(&buf)?;
+        }
+    }
+    out.io.write_all(&out.crc.finish().to_le_bytes())?;
+    out.io.flush()
+}
+
+/// Read exactly one payload through EOF. `bytes` includes its checksum.
+/// Supply a verified, indexed copy for deltas and no base for full backups.
+pub fn read(input: impl Read, bytes: u64, base: Option<Arc<Source>>) -> io::Result<(Snapshot, Arc<Source>)> {
+    if !(FIXED..=MAX_BYTES).contains(&bytes) {
+        return Err(invalid());
+    }
+    let mut input = Stream { io: input.take(bytes - 4), crc: Checksum::default() };
+    if &input.get()? != MAGIC {
+        return Err(invalid());
+    }
+    let [code] = input.get()?;
+    let enc = ENCODINGS.get(code as usize).copied().flatten().ok_or_else(invalid)?;
+    let len = u64::from_le_bytes(input.get()?);
+    let original = u64::from_le_bytes(input.get()?);
+    if len > MAX_OFFSET || original != base.as_deref().map_or(ABSENT, Source::len) {
+        return Err(invalid());
+    }
+    let mut buf = Vec::new();
+    let mut snap = Snapshot::empty(enc);
+    if let Some(src) = &base {
+        if original > MAX_OFFSET || src.index().is_none() || len > original + MAX_ADDED {
+            return Err(invalid());
+        }
+        let mut ranges = Ranges::default();
+        while snap.len() < len {
+            let off = u64::from_le_bytes(input.get()?);
+            let n = u64::from_le_bytes(input.get()?);
+            ranges.check(off, n, len - snap.len(), original, enc)?;
+            if off == ABSENT {
+                if n > input.io.limit() {
+                    return Err(invalid());
+                }
+                buf.resize(n as usize, 0);
+                input.fill(&mut buf)?;
+                snap.append_part(Part::Added(&buf))?;
+            } else {
+                snap.append_part(Part::File(src, off, n))?;
+            }
+        }
+    } else {
+        if len > SMALL_FILE || len != input.io.limit() {
+            return Err(invalid());
+        }
+        buf.try_reserve_exact(len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        while buf.len() < len as usize {
+            let at = buf.len();
+            buf.resize((at + CHUNK).min(len as usize), 0);
+            input.fill(&mut buf[at..])?;
+        }
+    }
+    if input.io.limit() != 0 {
+        return Err(invalid());
+    }
+    let mut tail = input.io.into_inner();
+    let mut crc = [0; 4];
+    tail.read_exact(&mut crc)?;
+    if input.crc.finish() != u32::from_le_bytes(crc) || tail.take(1).read_to_end(&mut Vec::new())? != 0 {
+        return Err(invalid());
+    }
+    if let Some(src) = base {
+        Ok((snap, src))
+    } else {
+        let src = Source::from_bytes(buf, enc);
+        Ok((Snapshot::from_source(src.clone(), enc), src))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_limits_are_allowed_but_never_exceeded() {
+        let mut r = Ranges::default();
+        for _ in 0..MAX_ADDED / CHUNK as u64 {
+            r.check(ABSENT, CHUNK as u64, CHUNK as u64, 0, Enc::Utf8).unwrap();
+        }
+        assert!(r.check(ABSENT, 1, 1, 0, Enc::Utf8).is_err());
+        let mut r = Ranges::default();
+        for off in 0..MAX_PARTS {
+            r.check(off, 1, MAX_PARTS - off, MAX_PARTS, Enc::Utf8).unwrap();
+        }
+        assert!(r.check(ABSENT, 1, 1, MAX_PARTS, Enc::Utf8).is_err());
+    }
+}

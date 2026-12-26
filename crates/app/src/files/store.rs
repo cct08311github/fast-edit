@@ -1,5 +1,7 @@
 //! Per-user session and preferences. Only the worker that holds the lease
 //! may restore, publish or inspect backup references. Other windows skip it.
+pub mod backup;
+
 use super::{create_private, delete, disk_path, local_app_data, private_folder, real_path, regular, same_path, unique, wide};
 use fastedit_core::{
     session::{self, Session},
@@ -160,13 +162,42 @@ impl Store {
     /// Once the new generation is safe, honour a clear request in the
     /// fallback too. Do not change its tabs, drafts or generation number.
     pub fn forget_old_recent(&self) -> io::Result<()> {
+        self.edit_fallback(|s| {
+            let changed = !s.recent.is_empty();
+            s.recent.clear();
+            changed
+        })
+    }
+
+    /// Disabling backup requires a confirmed session without draft
+    /// references first. Keep the previous generation usable for files.
+    pub fn forget_old_drafts(&self) -> io::Result<()> {
+        self.edit_fallback(|s| {
+            if s.tabs.iter().all(|t| t.backup.is_none()) {
+                return false;
+            }
+            let active = s.tabs[s.active].path.clone();
+            s.tabs.retain(|t| t.path.is_some());
+            s.active = s.tabs.iter().position(|t| t.path == active).unwrap_or(0);
+            for t in &mut s.tabs {
+                if t.backup.take().is_some() {
+                    let len = t.stamp.map_or(0, |f| f.len);
+                    t.top = t.top.min(len);
+                    t.caret = t.caret.min(len);
+                    t.anchor = t.anchor.min(len);
+                }
+            }
+            true
+        })
+    }
+
+    fn edit_fallback(&self, change: impl Fn(&mut Session) -> bool) -> io::Result<()> {
         for name in SLOTS {
             let Some(slot) = self.slot(name, true)? else { continue };
             let (generation, mut session) = slot.decoded?;
-            if Some(generation) >= self.generation || session.recent.is_empty() {
+            if Some(generation) >= self.generation || !change(&mut session) {
                 continue;
             }
-            session.recent.clear();
             let bytes = session.encode_generation(generation)?;
             self.publish(
                 name,

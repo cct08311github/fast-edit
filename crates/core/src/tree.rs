@@ -156,7 +156,59 @@ pub struct Snapshot {
     added_bound: u64,
 }
 
+/// Borrow just the live part of each buffer. A backup never includes deleted bytes.
+pub(crate) enum Part<'a> {
+    File(&'a Arc<Source>, u64, u64),
+    Added(&'a [u8]),
+}
+
 impl Snapshot {
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Part<'_>> {
+        let mut stack = Vec::new();
+        let mut next = self.root.as_deref();
+        std::iter::from_fn(move || {
+            while let Some(n) = next {
+                stack.push(n);
+                next = n.left.as_deref();
+            }
+            let n = stack.pop()?;
+            next = n.right.as_deref();
+            let Piece { text, off, len, .. } = &n.piece;
+            Some(match text {
+                Text::File(src) => Part::File(src, *off, *len),
+                Text::Added(b) => Part::Added(&b[*off as usize..(*off + *len) as usize]),
+            })
+        })
+    }
+
+    pub(crate) fn empty(enc: Enc) -> Self {
+        Self { root: None, enc, added_bound: 0 }
+    }
+
+    /// Append a checked, nonempty range without creating undo states.
+    pub(crate) fn append_part(&mut self, part: Part<'_>) -> io::Result<()> {
+        let (text, off, len) = match part {
+            Part::File(src, off, len) => (Text::File(src.clone()), off, len),
+            Part::Added(b) => (Text::Added(b.into()), 0, b.len() as u64),
+        };
+        let mut piece = Piece { text, off, len, newlines: None };
+        // Many short ranges can share one page. Count each directly rather
+        // than scanning the prefix of that page again for every endpoint.
+        let page = crate::source::PAGE as u64;
+        piece.newlines = match &piece.text {
+            Text::File(src) if off / page == (off + len - 1) / page => {
+                src.chunk(off, Access::Block).map(|c| self.enc.count_newlines(&c[..len as usize]))
+            }
+            _ => piece.newlines_in(len, self.enc, Access::Block),
+        };
+        if piece.newlines.is_none() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.root = join(self.root.take(), node(None, piece, None, rand()), &mut 0);
+        self.added_bound = added(&self.root);
+        Ok(())
+    }
+
     pub fn from_source(src: Arc<Source>, enc: Enc) -> Snapshot {
         let (len, newlines) = (src.len(), src.index().map(|i| i.total));
         let root = if len == 0 {

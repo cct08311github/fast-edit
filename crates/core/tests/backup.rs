@@ -1,0 +1,290 @@
+use fastedit_core::backup::{self, Checksum};
+use fastedit_core::source::PAGE;
+use fastedit_core::{Access, Document, EditKind, Enc, Snapshot, Source, SMALL_FILE};
+use std::io::{self, Read, Write};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+fn checksum(data: &[u8]) -> u32 {
+    let mut c = Checksum::default();
+    c.update(data);
+    c.finish()
+}
+
+#[test]
+fn crc_is_independent_of_chunk_boundaries() {
+    assert_eq!(checksum(&[]), 0);
+    assert_eq!(checksum(b"123456789"), 0xcbf4_3926);
+    let data: Vec<_> = (0..=255).collect();
+    for n in 1..=data.len() {
+        let mut c = Checksum::default();
+        for chunk in data.chunks(n) {
+            c.update(chunk);
+            c.update(&[]);
+        }
+        assert_eq!(c.finish(), 0x2905_8c73);
+    }
+}
+
+fn encode(s: &Snapshot, base: Option<&Source>) -> Vec<u8> {
+    let mut out = Vec::new();
+    backup::write(&mut out, s, base).unwrap();
+    out
+}
+
+fn decode(data: &[u8], base: Option<&Arc<Source>>) -> io::Result<(Snapshot, Arc<Source>)> {
+    backup::read(data, data.len() as u64, base.cloned())
+}
+
+fn round_trip(s: &Snapshot, base: Option<&Arc<Source>>) {
+    let payload = encode(s, base.map(Arc::as_ref));
+    let (restored, src) = decode(&payload, base).unwrap();
+    if let Some(base) = base {
+        assert!(Arc::ptr_eq(&src, base));
+    } else {
+        assert_eq!(src.len(), s.len());
+        assert!(src.in_memory());
+    }
+    let expected = s.read(0, s.len(), Access::Block).unwrap();
+    assert_eq!(restored.enc, s.enc);
+    assert_eq!(restored.len(), s.len());
+    assert_eq!(restored.read(0, s.len(), Access::Block).unwrap(), expected);
+    let n = s.enc.count_newlines(&expected);
+    assert_eq!(restored.newlines(), Some(n));
+    for line in 1..=n + 1 {
+        let off = s.enc.after_nth_newline(&expected, line).map(|v| v as u64);
+        assert_eq!(restored.line_start(line, Access::Block), off);
+        if let Some(off) = off {
+            assert_eq!(restored.line_of(off, Access::Block), Some(line));
+        }
+    }
+    assert_eq!(encode(&restored, base.map(Arc::as_ref)), payload);
+    let mut doc = Document::new(restored);
+    doc.edit(0, s.len(), &s.enc.encode("a").unwrap(), 0, EditKind::Single);
+    assert_eq!(doc.undo(0), Some(0));
+    assert_eq!(doc.snapshot().read(0, s.len(), Access::Block).unwrap(), expected);
+}
+
+#[test]
+fn edits_keep_bytes_index_and_undo_for_all_encodings() {
+    for enc in Enc::ALL {
+        let mut bytes = enc.encode("中文\r\na\nbc\n").unwrap();
+        bytes.push(0xff); // Preserve even an incomplete final unit.
+        let base = Source::from_bytes(bytes, enc);
+        let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
+        let u = enc.unit() as u64;
+        doc.edit(0, 0, &enc.encode("new\ntext").unwrap(), 0, EditKind::Single);
+        doc.edit(u, 3 * u, &enc.encode("x\n").unwrap(), u, EditKind::Single);
+        let end = doc.snapshot().len() - 1;
+        doc.edit(end - 4 * u, end - 2 * u, b"", end, EditKind::Single);
+        round_trip(doc.snapshot(), None);
+        round_trip(doc.snapshot(), Some(&base));
+        doc.edit(0, doc.snapshot().len(), b"", 0, EditKind::Single);
+        round_trip(doc.snapshot(), None);
+        round_trip(doc.snapshot(), Some(&base));
+    }
+}
+
+#[test]
+fn empty_base_and_added_bytes_cross_page_boundaries() {
+    let base = Source::from_bytes(vec![], Enc::Utf8);
+    let mut doc = Document::new(Snapshot::from_source(base.clone(), Enc::Utf8));
+    let mut data = vec![b'x'; PAGE * 3 + 1];
+    for i in [0, PAGE - 1, PAGE, 2 * PAGE, 3 * PAGE] {
+        data[i] = b'\n';
+    }
+    doc.edit(0, 0, &data, 0, EditKind::Single);
+    doc.edit(2, 5, b"new\n", 0, EditKind::Single);
+    round_trip(doc.snapshot(), None);
+    round_trip(doc.snapshot(), Some(&base));
+}
+
+#[test]
+fn large_file_uses_only_ranges_and_edits() {
+    let path = std::env::temp_dir().join(format!("fastedit-backup-{}", std::process::id()));
+    let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _temp = Temp(path.clone());
+    let len = SMALL_FILE + 111;
+    f.set_len(len).unwrap();
+    let unindexed = Source::from_file(&path, f.try_clone().unwrap(), len, Arc::new(|| {}));
+    let base = Source::from_file(&path, f, len, Arc::new(|| {}));
+    assert!(base.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|_| {}));
+    let mut doc = Document::new(Snapshot::from_source(base.clone(), Enc::Utf8));
+    doc.edit(7, 11, b"x\ny", 0, EditKind::Single);
+    doc.edit(len - 8, len - 5, b"end\n", 0, EditKind::Single);
+    assert!(backup::write(io::sink(), doc.snapshot(), None).is_err());
+    base.drop_pages();
+    let payload = encode(doc.snapshot(), Some(&base));
+    assert!(payload.len() < 256);
+    assert_eq!(base.cached_bytes(), 0);
+    assert!(decode(&payload, Some(&unindexed)).is_err());
+    let (s, source) = decode(&payload, Some(&base)).unwrap();
+    assert!(Arc::ptr_eq(&base, &source));
+    assert!(!source.in_memory());
+    assert!(source.cached_bytes() <= 2 * PAGE);
+    assert_eq!(s.len(), len);
+    assert_eq!(s.newlines(), Some(2));
+    assert_eq!(s.line_start(2, Access::Block), Some(len - 4));
+    for at in [0, len / 2, len - 16] {
+        assert_eq!(s.read(at, at + 16, Access::Block), doc.snapshot().read(at, at + 16, Access::Block));
+    }
+    // A formerly large document is eligible for a full backup exactly at the limit.
+    doc.edit(SMALL_FILE, len, b"", 0, EditKind::Single);
+    backup::write(io::sink(), doc.snapshot(), None).unwrap();
+}
+
+#[test]
+fn damaged_truncated_or_extended_backups_never_return_partial_content() {
+    let base = Source::from_bytes(b"one\ntwo".to_vec(), Enc::Utf8);
+    let mut doc = Document::new(Snapshot::from_source(base.clone(), Enc::Utf8));
+    doc.edit(2, 5, b"draft", 0, EditKind::Single);
+    for original in [None, Some(&base)] {
+        let payload = encode(doc.snapshot(), original.map(Arc::as_ref));
+        let len = payload.len() as u64;
+        for i in 0..payload.len() {
+            let mut bad = payload.clone();
+            bad[i] ^= 1;
+            assert!(decode(&bad, original).is_err());
+            assert!(decode(&payload[..i], original).is_err());
+            assert!(backup::read(&payload[..i], len, original.cloned()).is_err());
+            assert!(backup::write(&mut bad[..i], doc.snapshot(), original.map(Arc::as_ref)).is_err());
+        }
+        let extended = [&payload[..], b"x"].concat();
+        assert!(decode(&extended, original).is_err());
+        assert!(backup::read(&extended[..], len, original.cloned()).is_err());
+        for size in [0, len - 1, len + 1, backup::MAX_BYTES + 1, u64::MAX] {
+            assert!(backup::read(&payload[..], size, original.cloned()).is_err());
+        }
+        assert!(decode(&payload, if original.is_none() { Some(&base) } else { None }).is_err());
+    }
+    let other = Source::from_bytes(b"one\ntwo".to_vec(), Enc::Utf8);
+    assert!(backup::write(io::sink(), doc.snapshot(), Some(&other)).is_err());
+}
+
+#[test]
+fn valid_checksum_does_not_excuse_invalid_ranges_or_metadata() {
+    let base = Source::from_bytes(b"abcdefgh".to_vec(), Enc::Utf16Le);
+    let s = Snapshot::from_source(base.clone(), Enc::Utf16Le);
+    let mut bytes = encode(&s, Some(&base));
+    bytes.truncate(25);
+    let fixture = |header: &[u8], ranges: &[(u64, u64)], literal: &[u8]| {
+        let mut data = header.to_vec();
+        for (off, len) in ranges {
+            data.extend(off.to_le_bytes());
+            data.extend(len.to_le_bytes());
+        }
+        data.extend(literal);
+        data.extend(checksum(&data).to_le_bytes());
+        data
+    };
+    let ok = [(0, 4), (4, 4)];
+    assert!(decode(&fixture(&bytes, &ok, &[]), Some(&base)).is_ok());
+    for (pos, value) in [(7, 2), (8, 0), (8, 255), (9, 0), (17, 7)] {
+        let mut header = bytes.clone();
+        header[pos] = value;
+        assert!(decode(&fixture(&header, &ok, &[]), Some(&base)).is_err());
+    }
+    let mut huge = bytes.clone();
+    huge[9..17].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(decode(&fixture(&huge, &ok, &[]), Some(&base)).is_err());
+    for ranges in [
+        [(0, 0), (0, 8)],
+        [(0, 6), (4, 2)],
+        [(4, 4), (0, 4)],
+        [(0, 4), (6, 4)],
+        [(0, 4), (u64::MAX - 1, 4)],
+        [(0, 4), (4, u64::MAX)],
+        [(1, 2), (2, 6)],
+        [(0, 3), (3, 5)],
+        [(0, 8), (0, 2)],
+    ] {
+        assert!(decode(&fixture(&bytes, &ranges, &[]), Some(&base)).is_err());
+    }
+    for literal in [&b"short"[..], b"extra byte"] {
+        assert!(decode(&fixture(&bytes, &[(u64::MAX, 8)], literal), Some(&base)).is_err());
+    }
+    let mut full = encode(&s, None);
+    full.truncate(25);
+    full[9..17].copy_from_slice(&(SMALL_FILE + 1).to_le_bytes());
+    assert!(decode(&fixture(&full, &[], &[]), None).is_err());
+}
+
+#[test]
+fn short_io_is_retried_and_flush_errors_propagate() {
+    struct Short(Vec<u8>, bool);
+    impl Write for Short {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            assert!(b.len() <= PAGE);
+            let n = b.len().min(31);
+            self.0.extend(&b[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.1 {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    struct Reader<'a>(&'a [u8]);
+    impl Read for Reader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(buf.len() <= PAGE);
+            let n = buf.len().min(17);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    let base = Source::from_bytes(b"zero".to_vec(), Enc::Utf8);
+    let mut doc = Document::new(Snapshot::from_source(base.clone(), Enc::Utf8));
+    doc.edit(1, 3, &vec![b'z'; PAGE * 2 + 9], 1, EditKind::Single);
+    for original in [None, Some(&base)] {
+        let mut out = Short(Vec::new(), false);
+        backup::write(&mut out, doc.snapshot(), original.map(Arc::as_ref)).unwrap();
+        let data = out.0;
+        assert_eq!(data, encode(doc.snapshot(), original.map(Arc::as_ref)));
+        let (restored, _) = backup::read(Reader(&data), data.len() as u64, original.cloned()).unwrap();
+        assert_eq!(restored.len(), doc.snapshot().len());
+        let err = backup::write(Short(Vec::new(), true), doc.snapshot(), original.map(Arc::as_ref)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    }
+}
+
+#[test]
+fn repeated_edits_restore_the_selected_revision() {
+    let mut state = 0xABCDE12345u64;
+    let mut random = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    for enc in Enc::ALL {
+        let mut data = enc.encode(&"a\n小b\r\n".repeat(200)).unwrap();
+        let base = Source::from_bytes(data.clone(), enc);
+        let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
+        let u = enc.unit() as u64;
+        for i in 0..500 {
+            let len = data.len() as u64;
+            let start = random(len / u + 1) * u;
+            let end = (start + random(5) * u).min(len);
+            let text = enc.encode(["", "文", "xy", "\n", "a\r\n"][random(5) as usize]).unwrap();
+            doc.edit(start, end, &text, start, EditKind::Single);
+            data.splice(start as usize..end as usize, text);
+            if i % 31 == 0 || i == 499 {
+                let payload = encode(doc.snapshot(), Some(&base));
+                let (snap, _) = decode(&payload, Some(&base)).unwrap();
+                assert_eq!(snap.read(0, snap.len(), Access::Block).unwrap(), data);
+                assert_eq!(snap.newlines(), Some(enc.count_newlines(&data)));
+                let line = random(snap.newlines().unwrap() + 1) + 1;
+                assert_eq!(snap.line_start(line, Access::Block), enc.after_nth_newline(&data, line).map(|v| v as u64));
+            }
+        }
+    }
+}

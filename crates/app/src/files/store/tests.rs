@@ -80,6 +80,22 @@ fn clearing_recent_also_reaches_the_fallback_without_removing_its_tabs() {
 }
 
 #[test]
+fn switching_off_backup_retires_old_drafts_without_losing_file_tabs() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let mut old = session(17);
+    old.tabs[0].backup = Some([7; 16]);
+    old.tabs[0].caret = 23;
+    old.tabs.insert(0, Entry { backup: Some([9; 16]), ..Default::default() });
+    old.active = 1;
+    s.write_session(&old).unwrap();
+    let latest = session(21);
+    s.write_session(&latest).unwrap();
+    s.forget_old_drafts().unwrap();
+    assert_eq!(s.generations().unwrap(), [session(17), latest]);
+}
+
+#[test]
 fn rotation_rechecks_both_versions_and_falls_back_by_generation() {
     let b = Sandbox::new();
     let mut store = b.store();

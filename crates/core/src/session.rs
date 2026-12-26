@@ -21,7 +21,7 @@ const HEADER: usize = MAGIC.len() + 4 + 8 + 3 * 4;
 const CRC: usize = 4;
 
 // The order on disk is independent of menu order and enum discriminants.
-const ENCODINGS: [Option<Enc>; 6] =
+pub(crate) const ENCODINGS: [Option<Enc>; 6] =
     [None, Some(Enc::Utf8), Some(Enc::Utf16Le), Some(Enc::Utf16Be), Some(Enc::Big5), Some(Enc::Gb18030)];
 const PINNED: u8 = 1;
 const CRLF: u8 = 2;
@@ -69,14 +69,9 @@ fn invalid() -> io::Error {
 }
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0xedb8_8320 };
-        }
-    }
-    !crc
+    let mut crc = crate::backup::Checksum::default();
+    crc.update(data);
+    crc.finish()
 }
 
 // DOS devices are reserved even before a dot, including the superscript forms.

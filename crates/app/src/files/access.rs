@@ -27,7 +27,7 @@ impl Descriptor {
             GetSecurityInfo(
                 HANDLE(file.as_raw_handle()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
                 None,
                 None,
                 None,
@@ -38,13 +38,25 @@ impl Descriptor {
         if e.is_err() {
             return Err(io::Error::from_raw_os_error(e.0 as i32));
         }
-        Ok(Self(sd))
+        let captured = Self(sd);
+        captured.owner()?.ok_or(io::ErrorKind::InvalidData)?;
+        Ok(captured)
     }
 
     /// Windows creates the empty EFS destination by name. Restrict that
     /// brief handoff to its owner and the system, ignoring folder inheritance.
     pub(super) fn private() -> io::Result<Self> {
-        let name = wide("D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+        // DuplicateEncryptionInfoFile returns no handle. Bind its ACL to
+        // this creation with an independent, one-use deny-only SID. It
+        // creates no account and grants no rights. The original file's
+        // access list replaces this template before any content is written.
+        let tag = windows::core::GUID::new()?.to_u128();
+        let [a, b, c, d] = [0, 32, 64, 96].map(|n| (tag >> n) as u32);
+        Self::parse(&format!("D:P(D;;FA;;;S-1-5-21-{a}-{b}-{c}-{d})(A;;FA;;;OW)(A;;FA;;;SY)"))
+    }
+
+    fn parse(sddl: &str) -> io::Result<Self> {
+        let name = wide(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: terminated UTF-16 input, live output pointer.
         unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(name.as_ptr()), SDDL_REVISION_1, &mut sd, None) }?;
@@ -81,8 +93,29 @@ impl Descriptor {
         Ok(format!("{}{list}", if flags.contains('P') { "P" } else { "" }))
     }
 
+    // The owning SID can have implicit rights as well as explicit
+    // OWNER RIGHTS entries. A matching ACL alone is not sufficient.
+    fn owner(&self) -> io::Result<Option<PSID>> {
+        let mut id = PSID::default();
+        let mut defaulted = false.into();
+        // SAFETY: the SID borrows this descriptor, which is held for all uses.
+        unsafe { GetSecurityDescriptorOwner(self.0, &mut id, &mut defaulted)? };
+        Ok((!id.0.is_null()).then_some(id))
+    }
+
+    fn same_owner(&self, other: &Self) -> io::Result<()> {
+        // Only a creation template (never a captured file) omits the owner.
+        let Some(expected) = self.owner()? else { return Ok(()) };
+        let actual = other.owner()?.ok_or(io::ErrorKind::InvalidData)?;
+        // SAFETY: both descriptors own their respective SIDs throughout.
+        unsafe { EqualSid(expected, actual) }
+            .map_err(|_| io::Error::other("無法保留檔案擁有者，請另存新檔"))
+    }
+
     pub(super) fn require(&self, file: &File) -> io::Result<()> {
-        if self.text()? == Self::of(file)?.text()? {
+        let actual = Self::of(file)?;
+        self.same_owner(&actual)?;
+        if self.text()? == actual.text()? {
             Ok(())
         } else {
             Err(io::Error::other("無法確認檔案的存取權限與原先一致"))
@@ -91,7 +124,9 @@ impl Descriptor {
 
     pub(super) fn copy_to(&self, file: &File) -> io::Result<()> {
         let want = self.text()?;
-        if Self::of(file)?.text()? == want {
+        let actual = Self::of(file)?;
+        self.same_owner(&actual)?;
+        if actual.text()? == want {
             return Ok(());
         }
         let protection =
@@ -119,5 +154,21 @@ impl Descriptor {
             return Err(io::Error::from_raw_os_error(e.0 as i32));
         }
         self.require(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_owner_rights_entries_do_not_make_a_different_owner_safe() {
+        // Standard well-known SIDs in memory only, without changing ownership.
+        let system = Descriptor::parse("O:SYD:P(A;;FA;;;OW)").unwrap();
+        let group = Descriptor::parse("O:BAD:P(A;;FA;;;OW)").unwrap();
+        assert_eq!(system.text().unwrap(), group.text().unwrap());
+        assert!(system.same_owner(&system).is_ok());
+        assert!(system.same_owner(&group).is_err());
+        assert!(group.same_owner(&system).is_err());
     }
 }

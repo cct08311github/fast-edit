@@ -3,6 +3,24 @@ use std::cell::Cell;
 
 thread_local! { static CHANGE: Cell<u8> = const { Cell::new(0) }; }
 
+/// A second empty, encrypted sibling can have exactly the same grants
+/// and effective permissions. Only the matching creation may claim it.
+pub(in crate::files) fn check_swapped_file(grants: &Grants, source: &Path, stamp: Stamp) {
+    let first = source.with_file_name("first.tmp");
+    let moved = source.with_file_name("moved.tmp");
+    let original = Grants::create_empty(source, &first).unwrap();
+    std::fs::rename(&first, &moved).unwrap();
+    let second = Grants::create_empty(source, &first).unwrap();
+    let other = Stamp::of_path(&first).unwrap();
+    let id = stamp.identity.unwrap();
+    assert!(grants.acquire(source, &first, id, &original).is_err());
+    assert_eq!(Stamp::of_path(&first).unwrap(), other);
+    assert_eq!(Stamp::of_path(source).unwrap(), stamp);
+    drop(grants.acquire(source, &first, id, &second).unwrap());
+    drop(grants.acquire(source, &moved, id, &original).unwrap());
+    assert!(!first.exists() && !moved.exists());
+}
+
 /// Add a synthetic extra recipient to one otherwise real Windows query.
 /// This changes only the observation, never a certificate or a grant.
 pub(super) fn simulate_change(mut users: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
@@ -100,7 +118,8 @@ fn two_accounts_keep_access_after_save() {
     };
     let (old, grants) = verify(b"before");
     let snap = Snapshot::from_source(Source::from_bytes(b"after".to_vec(), Enc::Utf8), Enc::Utf8);
-    let saved = save(&snap, &path, Some(old.into()), true).ok().expect("editor replacement failed");
+    let expected = crate::files::FileVersion { stamp: old, digest: Some(crate::memory::sha256(b"before").unwrap()) };
+    let saved = save(&snap, &path, Some(expected), true).ok().expect("editor replacement failed");
     let (new, now) = verify(b"after");
     assert!(saved.stamp == new && old.identity != new.identity);
     assert_eq!(saved.digest, Some(crate::memory::sha256(b"after").unwrap()));

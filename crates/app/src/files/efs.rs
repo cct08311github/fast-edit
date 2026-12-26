@@ -1,6 +1,6 @@
 //! Keep the destination's existing EFS grants across an atomic save.
 //! Only Windows handles key material. Never log names or certificate hashes.
-use super::{information, is_encrypted, long_id, regular, wide, PendingFile, Stamp};
+use super::{access::Descriptor, information, is_encrypted, long_id, regular, wide, PendingFile, Stamp};
 use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -116,8 +116,13 @@ impl Grants {
 
     pub(super) fn duplicate(&self, from: &Path, to: &Path, original: Stamp) -> io::Result<PendingFile> {
         let id = original.identity.ok_or_else(refused)?;
+        let shield = Self::create_empty(from, to)?;
+        self.acquire(from, to, id, &shield)
+    }
+
+    fn create_empty(from: &Path, to: &Path) -> io::Result<Descriptor> {
         let (src, dst) = (wide(from), wide(to));
-        let shield = super::access::Descriptor::private()?;
+        let shield = Descriptor::private()?;
         let security = shield.attributes();
         // SAFETY: both names are terminated and live. Only CREATE_NEW is
         // allowed. The target must not be open. Its security descriptor
@@ -132,6 +137,10 @@ impl Grants {
             )
         };
         status("複製授權", code)?;
+        Ok(shield)
+    }
+
+    fn acquire(&self, from: &Path, to: &Path, id: (u64, [u8; 16]), shield: &Descriptor) -> io::Result<PendingFile> {
         // Do not truncate, follow a reparse point, or remove an unknown name
         // if another process interfered before we could acquire the handle.
         let file = OpenOptions::new()

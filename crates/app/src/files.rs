@@ -736,7 +736,7 @@ fn save_to(
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
     let grants = meta.as_ref().filter(|m| is_encrypted(m)).map(|_| efs::Grants::read(path)).transpose()?;
     // A UUID also covers the handoff from the path-based EFS creation API.
-    let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid() }.map_err(io::Error::from)?.to_u128();
+    let nonce = windows::core::GUID::new().map_err(io::Error::from)?.to_u128();
     let tmp = path.with_file_name(format!("~{nonce:032x}.fastedit-tmp"));
     let rights = old.as_ref().map(access::Descriptor::of).transpose()?;
     let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File| -> Result<(), SaveError> {
@@ -963,6 +963,7 @@ pub(crate) mod tests {
         drop(copy);
 
         let grants = efs::Grants::read(&p).unwrap();
+        efs::tests::check_swapped_file(&grants, &p, was);
         // Mismatches on either side, before data or just before replacement.
         // The latter cases use force and still must keep the original.
         for query in 2..=5 {

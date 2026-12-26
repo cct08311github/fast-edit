@@ -10,7 +10,7 @@ use crate::edit::Cmd;
 use crate::gfx::Gfx;
 use crate::tabs::{self, Strip};
 use crate::view::STATUS_H;
-use crate::tab::{After, Tab, Version};
+use crate::tab::{After, State, Tab, Version};
 use crate::view::{Pane, FIND_H};
 use crate::window::post;
 use crate::shelving::Gone;
@@ -279,6 +279,10 @@ impl App {
         b.location_ticket += 1;
         if b.path.is_some() {
             b.destination.at = None;
+        }
+        if b.state == State::Incomplete && matches!(c, Cmd::Insert(..)) {
+            self.tab_mut().view.queue.push_back(c);
+            return self.rescue_typing(self.active);
         }
         self.here().push(c);
         if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() && !self.tab().buf.restoring {

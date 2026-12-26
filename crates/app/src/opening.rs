@@ -470,11 +470,7 @@ impl App {
             deliver(tab, of, move |a, i| a.scanned(i, r, digest));
         });
         match queued {
-            Err(e) => {
-                let buf = &mut self.tabs[i].buf;
-                buf.state = State::ReadOnly;
-                buf.message = format!("{e}目前只能檢視，稍後按 F5 重新載入");
-            }
+            Err(e) => self.scan_failed(i, format!("{e}目前只能檢視，稍後按 F5 重新載入")),
             Ok(()) if tab == self.id() => background::first(tab),
             Ok(()) => {}
         }
@@ -502,12 +498,16 @@ impl App {
                 self.position_if_ready(i);
                 self.trim_files();
             }
-            Scan::Failed => {
-                let buf = &mut self.tabs[i].buf;
-                buf.state = State::ReadOnly;
-                buf.message = "檔案讀取不完整，目前只能檢視；按 F5 重新載入".into();
-            }
+            Scan::Failed => self.scan_failed(i, "無法完整讀取及核對檔案，目前只能檢視，按 F5 重新載入".into()),
         }
+    }
+
+    fn scan_failed(&mut self, i: usize, message: String) {
+        let buf = &mut self.tabs[i].buf;
+        buf.state = State::Incomplete;
+        buf.message = message;
+        buf.destination.at = None;
+        self.rescue_typing(i);
     }
 }
 

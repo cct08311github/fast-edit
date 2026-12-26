@@ -296,7 +296,7 @@ impl Strip {
         if let Some(e) = t.buf.external {
             text = format!("{text}\n{e}");
         }
-        if t.buf.locked || matches!(t.buf.state, State::ReadOnly) {
+        if t.buf.locked || matches!(t.buf.state, State::ReadOnly | State::Incomplete) {
             text += "\n唯讀";
         }
         let room = (self.width - 24.0).clamp(80.0, 640.0);
@@ -385,7 +385,7 @@ impl Strip {
                 c.stroke((mx + 8.5, my + 8.0), (mx - 0.5, my + 8.0), color, 1.2);
                 c.stroke((mx - 0.5, my + 8.0), (mx + 4.0, my), color, 1.2);
                 c.stroke((mx + 4.0, my + 3.0), (mx + 4.0, my + 5.5), color, 1.2);
-            } else if tab.buf.locked || matches!(tab.buf.state, State::ReadOnly) {
+            } else if tab.buf.locked || matches!(tab.buf.state, State::ReadOnly | State::Incomplete) {
                 // A padlock: shackle, then body.
                 let color = rgb(COLOR.mark);
                 c.stroke((mx + 2.0, my + 4.0), (mx + 2.0, my), color, 1.2);

@@ -212,6 +212,70 @@ fn deferred_checks_cover_the_last_byte_read_beyond_the_encoding_sample() {
 }
 
 #[test]
+fn incomplete_scans_keep_queued_typing_private_and_block_writes_until_reload() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"original");
+    let mut a = f.open();
+    let first = a.id();
+    let b = &mut a.tab_mut().buf;
+    // Simulate a temporary encrypted source while the result is in flight.
+    b.state = State::Loading;
+    b.temporary = true;
+    b.stamp.as_mut().unwrap().encrypted = true;
+    a.push(Cmd::Insert("甲".into(), EditKind::Single));
+    a.push(Cmd::Delete);
+    a.push(Cmd::Insert("乙".into(), EditKind::Single));
+    assert!(a.tab().view.pending_edits());
+    a.scanned(0, Scan::Failed, None);
+    assert_eq!(a.tabs.len(), 2);
+    assert_ne!(a.id(), first);
+    let d = &a.tab().buf;
+    assert!(d.temporary && d.stamp.unwrap().encrypted && d.path.is_none() && d.doc.dirty());
+    assert_eq!(d.doc.snapshot().read(0, 6, Access::Cached).unwrap(), "甲乙".as_bytes());
+    assert!(a.tab().session_entry().unwrap().is_none());
+    a.activate(first);
+    // Even with a complete index, no command may turn an unverified
+    // source into a copy that the user can save over the original.
+    assert!(!a.tab().buf.can_save() && !a.can_manage_file());
+    a.make_copy(first);
+    a.save(first, Some(f.0.with_extension("copy")), true);
+    a.push(Cmd::Delete);
+    let t = a.tab();
+    assert_eq!(t.buf.state, State::Incomplete);
+    assert!(!t.buf.saving && !t.buf.doc.dirty() && !t.view.pending_edits());
+    assert!(!t.buf.copy_asked && a.modals.is_empty());
+    assert_eq!(std::fs::read(&f.0).unwrap(), b"original");
+    a.leave(first, crate::tab::After::Open(f.0.clone()));
+    run_posted(&mut a, |a| a.tab().buf.state == State::Ready);
+    assert_eq!(a.id(), first);
+    assert!(a.tab().buf.can_save());
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 8, Access::Cached).unwrap(), b"original");
+    watch::unwatch(first);
+}
+
+#[test]
+fn incomplete_open_without_a_scan_worker_rescues_later_typing() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"text");
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let o = files::open(&f.0, repaint_later()).unwrap();
+    let first = a.id();
+    let revision = a.tab().buf.doc.revision();
+    background::FAIL.set(true);
+    a.open_ended(0, Ok(o), f.0.clone(), revision, (0, 0), crate::opening::Load::Here);
+    background::FAIL.set(false);
+    assert_eq!(a.tab().buf.state, State::Incomplete);
+    assert!(!a.tab().buf.can_save());
+    assert_eq!(a.tab().session_entry().unwrap().unwrap().enc, None);
+    a.push(Cmd::Insert("kept".into(), EditKind::Typing));
+    assert_ne!(a.id(), first);
+    assert!(a.tab().buf.doc.dirty() && !a.tab().buf.temporary);
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"kept");
+    assert_eq!(std::fs::read(&f.0).unwrap(), b"text");
+    watch::unwatch(first);
+}
+
+#[test]
 fn a_parked_request_retries_its_position_but_a_recoded_one_drops_it() {
     let _one = posted_alone();
     let f = TestFile::new("一二三\n4".as_bytes());

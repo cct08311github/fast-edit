@@ -84,7 +84,7 @@ impl Tab {
             Some(Parked::Session(enc)) => enc,
             Some(Parked::Verified(_) | Parked::Draft(_)) => Some(b.doc.snapshot().enc),
             Some(Parked::First(_)) => None,
-            None if b.path.is_none() || b.guessing => None,
+            None if b.path.is_none() || b.guessing || b.state == State::Incomplete => None,
             // Without a draft the bytes on disk may predate a conversion.
             None if b.doc.dirty() => b.doc.saved_snapshot().map(|s| s.enc),
             None => Some(b.doc.snapshot().enc),

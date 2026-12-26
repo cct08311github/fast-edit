@@ -192,6 +192,7 @@ impl Pane<'_> {
             State::Loading if self.buf.source.len() > 1 << 20 => left.push(format!("背景載入 {}%", pct())),
             State::Copying => left.push(format!("正在建立本機副本 {}%", pct())),
             State::ReadOnly => left.push("大型檔案，唯讀檢視".into()),
+            State::Incomplete => left.push("檔案未核對，按 F5 重新載入".into()),
             _ => {}
         }
         if self.buf.temporary {

@@ -153,6 +153,10 @@ impl Pane<'_> {
         match self.buf.state {
             State::Ready => Some(true),
             State::Loading | State::Copying => None,
+            State::Incomplete => {
+                self.buf.message = "無法核對檔案，按 F5 重新載入後才能編輯".into();
+                Some(false)
+            }
             State::ReadOnly => {
                 if !self.buf.copy_asked {
                     self.buf.copy_asked = true;

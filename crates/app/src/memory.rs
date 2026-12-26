@@ -246,10 +246,12 @@ impl App {
         }
         let name = self.tabs[i].name();
         let encrypted = self.tabs[i].buf.stamp.filter(|s| s.encrypted);
+        let temporary = self.tabs[i].buf.temporary_file();
         let id = self.add_tab();
         let draft = self.tabs.last_mut().unwrap();
         // As with detached closed drafts, never drop EFS protection.
         draft.buf.stamp = encrypted;
+        draft.buf.temporary = temporary;
         draft.buf.doc.edit(0, 0, input.as_bytes(), 0, fastedit_core::EditKind::Single);
         draft.view.caret = input.len() as u64;
         draft.view.anchor = draft.view.caret;

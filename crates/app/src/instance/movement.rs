@@ -155,7 +155,7 @@ fn busy(t: &Tab) -> bool {
         || b.restoring
         || b.comparing
         || b.after.is_some()
-        || b.state == State::Copying
+        || matches!(b.state, State::Copying | State::Incomplete)
         || (b.state == State::Loading && b.parked.is_none())
 }
 

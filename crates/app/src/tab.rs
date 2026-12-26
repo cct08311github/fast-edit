@@ -51,6 +51,8 @@ pub enum State {
     Ready,
     /// Too big for memory; a private copy is needed before editing.
     ReadOnly,
+    /// Could not validate the read. Never turn this view into an editable copy.
+    Incomplete,
     Copying,
 }
 
@@ -157,7 +159,11 @@ impl Buffer {
     /// Reject a blank placeholder for both Save and Save As. Text typed while
     /// opening the file belongs to a separate draft and can still be saved.
     pub fn can_save(&self) -> bool {
-        self.parked.is_none() && !self.saving && self.fixed.is_none() && (self.wanted.is_none() || self.path.is_some() || self.doc.dirty())
+        self.state != State::Incomplete
+            && self.parked.is_none()
+            && !self.saving
+            && self.fixed.is_none()
+            && (self.wanted.is_none() || self.path.is_some() || self.doc.dirty())
     }
     /// Stops what runs for it, and hands over what takes time to free.
     pub fn close(self) {

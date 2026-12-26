@@ -205,14 +205,14 @@ pub struct Stats {
     pub job_timers: u64,
 }
 
-pub fn frame(a: &mut App, now: Instant) {
+pub fn frame(a: &mut App, now: Instant, visible: bool) {
     if a.stats.want.is_some_and(|f| f(a)) {
         a.stats.want = None;
         a.stats.shown = Some(now);
     }
     if let Some(sample) = &mut a.stats.typing {
         let t = &a.tabs[a.active];
-        sample.shown((t.id, t.buf.token), t.buf.doc.revision(), now);
+        sample.shown((t.id, t.buf.token), t.buf.doc.revision(), now, visible);
     }
 }
 
@@ -372,7 +372,7 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
             }
         }
         if i == 0 {
-            typing(r)?;
+            typing(r, f(0), len, &text)?;
             zooming(r)?;
         }
         // Last, so that taking things apart changes none of the numbers above.
@@ -866,7 +866,8 @@ fn search(q: &str) -> Result<f64, String> {
     Ok(t.elapsed().as_secs_f64())
 }
 
-fn typing(r: &mut Report) -> Result<(), String> {
+fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), String> {
+    let (line, start) = crate::key_timing::middle(block, len).ok_or("測試記錄檔長度不符")?;
     stall();
     let t = Instant::now();
     call(|a| a.make_copy(a.id()));
@@ -874,35 +875,37 @@ fn typing(r: &mut Report) -> Result<(), String> {
     r.line(&format!("參考  建立可編輯的本機副本：{:.1} 秒", t.elapsed().as_secs_f64()));
     // Include the switch to the editable copy. Never accept a frame from
     // before the jump, or reset an unreported stall before the first key.
-    let ms = timed(
-        |a| a.push(Cmd::GotoLine(a.tab().buf.doc.snapshot().newlines().unwrap_or(0) / 2)),
-        |a| a.tab().view.pending() == 0,
-    )?;
+    let ms = timed(move |a| a.push(Cmd::GotoLine(line)), |a| a.tab().view.pending() == 0)?;
     let (pause, detail) = stall();
     r.check("建立本機副本至跳到中段的畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
     r.line(&format!("參考  跳到檔案中段至畫面完成：{ms:.1} 毫秒"));
-    type_keys(r, call(|a| a.hwnd.0 as isize), "檔案中段")
+    type_keys(r, "檔案中段", &[file], len, start)
 }
 
 /// A thousand edits to a fresh, generated document. Verify the bytes as
 /// well as the revision count before using the timing samples.
-fn type_keys(r: &mut Report, hwnd: isize, place: &str) -> Result<(), String> {
-    let ((start, end), len, eol) = call(|a| {
+fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: u64) -> Result<(), String> {
+    let targets = targets.iter().map(|p| files::disk_path(p)).collect::<std::io::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    let hwnd = call(move |a| {
         let t = a.tab();
         let doc = &t.buf.doc;
-        let sample = KeyFrames::new((t.id, t.buf.token), doc.revision());
-        let eol = if doc.snapshot().cr_only() { "\r" } else if t.buf.crlf { "\r\n" } else { "\n" };
-        let before = (t.view.selection(), doc.snapshot().len(), eol);
-        a.stats.typing = Some(sample);
-        before
-    });
+        let snap = doc.snapshot();
+        if !t.buf.path.as_ref().is_some_and(|p| targets.contains(p)) || t.buf.state != State::Ready
+            || doc.dirty() || snap.len() != len || snap.enc != Enc::Utf8 || snap.cr_only() || !t.buf.crlf
+            || t.view.pending() != 0 || t.view.comp.is_some() || t.view.selection() != (start, start)
+        {
+            return None;
+        }
+        a.stats.typing = Some(KeyFrames::new((t.id, t.buf.token), doc.revision()));
+        Some(a.hwnd.0 as isize)
+    }).ok_or("輸入前的檔案、編碼或游標位置與測試資料不符")?;
     let mut expected = String::new();
     let mut sent = Vec::with_capacity(KEYS);
     for i in 0..KEYS {
         let c = if i % 50 == 49 { '\r' } else { ['a', '中', ' ', 'z'][i % 4] };
         if c == '\r' {
-            expected.push_str(eol);
+            expected.push_str("\r\n");
         } else {
             expected.push(c);
         }
@@ -916,18 +919,19 @@ fn type_keys(r: &mut Report, hwnd: isize, place: &str) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(200));
-    let (sample, typed, snap, (pause, detail)) = call(|a| {
+    let (sample, id, revision, typed, snap, (pause, detail)) = call(|a| {
         let sample = a.stats.typing.take();
-        let doc = &a.tab().buf.doc;
-        (sample, doc.dirty(), doc.snapshot().clone(), take_stall(a))
+        let t = a.tab();
+        let doc = &t.buf.doc;
+        (sample, (t.id, t.buf.token), doc.revision(), doc.dirty(), doc.snapshot().clone(), take_stall(a))
     });
-    let Some((mut keys, mut frames)) = sample.and_then(|s| s.elapsed(&sent)) else {
+    let Some((mut keys, mut frames)) = sample.and_then(|s| s.elapsed(&sent, id, revision)) else {
         return Err("未能核對每次按鍵和顯示畫面".into());
     };
-    let bytes = snap.enc.encode(&expected).map_err(|_| "測試文字無法編碼")?;
+    let bytes = expected.as_bytes();
     let mut actual = Vec::new();
     snap.read_into(start, start + bytes.len() as u64, &mut actual).map_err(|e| e.to_string())?;
-    if !typed || frames.len() < 100 || snap.len() != len - (end - start) + bytes.len() as u64 || actual != bytes {
+    if !typed || frames.len() < 100 || snap.enc != Enc::Utf8 || snap.len() != len + bytes.len() as u64 || actual != bytes {
         return Err("輸入測試未完成或內容不符".into());
     }
     keys.sort_by(f64::total_cmp);

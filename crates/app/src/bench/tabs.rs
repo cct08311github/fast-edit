@@ -56,8 +56,9 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
 }
 
 fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let text = "第一行 line one\r\n".repeat(200);
     for f in files {
-        std::fs::write(f, "第一行 line one\r\n".repeat(200)).map_err(|e| e.to_string())?;
+        std::fs::write(f, &text).map_err(|e| e.to_string())?;
     }
     stall();
     let t = Instant::now();
@@ -82,7 +83,9 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     r.check("閒置 5 秒內的重畫次數", painted as f64, "次", 20.0);
     r.check("閒置時的執行緒數", threads as f64, "條", 40.0);
 
-    let last = call(|a| a.tabs.len() - 1);
+    let total = call(|a| a.tabs.len());
+    r.line(&format!("參考  測試檔 {COUNT} 份，含先前已開啟的檔案共 {total} 個頁籤"));
+    let last = total - 1;
     let mut ms = vec![];
     for k in 0..40usize {
         // Near and far, so that the rows have to be scrolled too.
@@ -103,7 +106,7 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     std::thread::sleep(Duration::from_millis(200));
     let (scrolling, _) = stall();
     r.check("捲動期間畫面最長停頓", scrolling, "毫秒", 50.0);
-    type_keys(r, hwnd, "200 個頁籤時")?;
+    type_keys(r, "200 個頁籤時", files, text.len() as u64, 0)?;
     r.fact("打字與捲動時頁籤列沒有重新排版", call(|a| a.strip.layouts_made) == before);
     // What was typed is thrown away with the tab.
     Ok(())

@@ -160,7 +160,7 @@ impl App {
                 crate::window::tidy_once();
             }
             #[cfg(feature = "bench")]
-            crate::bench::frame(self, now);
+            crate::bench::frame(self, now, crate::key_timing::in_view(caret, gutter, w, y0, body, lh));
             // Fetch the neighbouring pages now, so scrolling or typing into them
             // does not wait for a busy disk.
             let tab = self.tab();

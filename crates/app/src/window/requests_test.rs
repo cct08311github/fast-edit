@@ -9,7 +9,7 @@ const CLASS: PCWSTR = w!("FastEditShowRequestTest");
 // Leave painting to Windows: a complete editor frame would start tidy_once.
 extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        WM_APP | WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS => wndproc(h, m, w, l),
+        WM_APP | WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS | WM_CHAR => wndproc(h, m, w, l),
         WM_TIMER if w.0 == JOB_TIMER => wndproc(h, m, w, l),
         // SAFETY: forward the original parameters of this window's message.
         _ => unsafe { DefWindowProcW(h, m, w, l) },
@@ -37,7 +37,25 @@ impl Drop for Window {
 
 #[test]
 fn show_restores_the_minimized_window_and_updates_the_editor() {
-    let _one = posted_alone();
+    // Other tests have background workers that can still post to the global
+    // queue after their assertions. Give this window its own queue and timer.
+    const ARGS: [&str; 4] = [
+        "--exact",
+        "window::requests_test::show_restores_the_minimized_window_and_updates_the_editor",
+        "--test-threads=1",
+        "--nocapture",
+    ];
+    const DONE: &str = "editor window queue verified";
+    if !std::env::args_os().skip(1).eq(ARGS) {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(ARGS)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains(DONE));
+        return;
+    }
+    assert!(JOBS.lock().unwrap().is_empty());
     assert_eq!(MAIN.load(Ordering::Relaxed), 0);
     assert!(with(|_| ()).is_none());
     // SAFETY: the class name and procedure are static. Only this thread's
@@ -69,13 +87,17 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         let received = early.clone();
         post(move |_| received.store(true, Ordering::Relaxed));
         attach(h);
+        let mut first = MSG::default();
+        assert!(PeekMessageW(&mut first, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+        DispatchMessageW(&first);
+        assert!(early.load(Ordering::Relaxed));
+
         assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
         assert!(IsIconic(h).as_bool());
         let mut message = MSG::default();
         assert!(PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
         assert_eq!((message.hwnd, message.message), (h, WM_APP));
         DispatchMessageW(&message);
-        assert!(early.load(Ordering::Relaxed));
 
         assert!(IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
         let mut client = RECT::default();
@@ -91,6 +113,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
 
         exercise_queue(h);
     }
+    println!("{DONE}");
 }
 
 // There is no periodic blink timer on this test window: the continuation
@@ -100,10 +123,12 @@ fn exercise_queue(h: HWND) {
     let n = 2 * JOB_BATCH + 1;
     for i in 0..n {
         let results = seen.clone();
-        post(move |_| {
+        post(move |a| {
             results.lock().unwrap().push(i);
             if i == 0 {
                 post(move |_| results.lock().unwrap().push(n));
+                // SAFETY: send one ordinary character to this test window.
+                unsafe { PostMessageW(Some(a.hwnd), WM_CHAR, WPARAM(b'x' as usize), LPARAM(0)) }.unwrap();
                 std::thread::sleep(JOB_TIME);
             }
         });
@@ -117,14 +142,23 @@ fn exercise_queue(h: HWND) {
         assert!(!PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
         let start = Instant::now();
         let mut done = 0;
+        let (mut typed, mut painted) = (false, false);
         while done < n + 1 {
             assert!(start.elapsed() < Duration::from_secs(10), "unfinished jobs: {done}");
-            if !PeekMessageW(&mut message, Some(h), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+            if !PeekMessageW(&mut message, Some(h), 0, 0, PM_REMOVE).as_bool() {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
             DispatchMessageW(&message);
-            if message.wParam.0 != JOB_TIMER {
+            if message.message == WM_CHAR {
+                assert!(done > 0 && done < n);
+                assert_eq!(with(|a| a.tab().buf.doc.snapshot().len()), Some(1));
+                typed = true;
+            }
+            if message.message == WM_PAINT && done > 0 && done < n {
+                painted = true;
+            }
+            if message.message != WM_TIMER || message.wParam.0 != JOB_TIMER {
                 continue;
             }
             let total = seen.lock().unwrap().len();
@@ -134,6 +168,7 @@ fn exercise_queue(h: HWND) {
             assert!(total - done <= JOB_BATCH);
             done = total;
         }
+        assert!(typed && painted);
     }
     assert_eq!(*seen.lock().unwrap(), (0..=n).collect::<Vec<_>>());
 }

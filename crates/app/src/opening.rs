@@ -93,6 +93,15 @@ impl App {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
         if let Some(tab) = self.holder(&path.to_string_lossy()) {
+            // Selecting a dormant tab can initiate a read. Do not use a
+            // less restricted session entry to service a local-only request.
+            if destination.local_only && self.at(tab).is_some_and(|i| {
+                let b = &self.tabs[i].buf;
+                b.parked.is_some() && !b.local_only
+            }) {
+                self.open_failed(plain(&path.to_string_lossy()), "請直接切換到原頁籤，確認檔案位置後再讀取".into());
+                return;
+            }
             self.activate(tab);
             if let Some(i) = self.at(tab) {
                 // A second open never turns an existing document into a
@@ -145,6 +154,9 @@ impl App {
             Load::Back(back) => back.local_only,
             Load::Asked { .. } => buf.destination.local_only,
         };
+        // A checkpoint or closing this tab can precede the first reply.
+        // Keep the pending path's policy even when reopening a closed tab.
+        buf.destination.local_only = local_only;
         let queued = background::open_job(&asked, tab, move || {
             // Closed while it was waiting its turn.
             if cancel.load(Ordering::Relaxed) {

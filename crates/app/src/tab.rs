@@ -142,6 +142,12 @@ impl Buffer {
         }.into();
     }
 
+    /// The selected file and a pending open can belong to different
+    /// documents when typing or saving while the request is in flight.
+    pub(crate) fn local_only_for(&self, path: &Path) -> bool {
+        if self.path.as_deref() == Some(path) { self.local_only } else { self.destination.local_only }
+    }
+
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
     pub fn is_blank(&self) -> bool {
         self.path.is_none() && self.fixed.is_none() && self.wanted.is_none() && !self.doc.dirty()

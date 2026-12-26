@@ -105,7 +105,7 @@ impl Tab {
             backup: None,
             digest: b.digest,
             confirm_original: b.confirm_original,
-            local_only: b.local_only,
+            local_only: b.local_only_for(path),
         }))
     }
 
@@ -288,6 +288,16 @@ impl App {
         self.merge_tabs(s);
     }
 
+    /// Loaded, still opening or about to be saved. A late restore cannot
+    /// claim any of these names, even before the first write completes.
+    fn claimed_paths(&self) -> HashSet<String> {
+        self.tabs.iter()
+            .flat_map(|t| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to])
+            .flatten()
+            .map(|p| path_key(&p.to_string_lossy()))
+            .collect()
+    }
+
     fn merge_tabs(&mut self, s: &Session) {
         if s.tabs.is_empty() {
             return;
@@ -296,7 +306,7 @@ impl App {
         // keeps both its tab and the focus. Do not revive duplicate paths.
         let pristine = self.pristine();
         let current = self.id();
-        let mut known: HashSet<_> = self.tabs.iter().filter_map(Tab::file).map(|p| path_key(&p.to_string_lossy())).collect();
+        let mut known = self.claimed_paths();
         let mut untitled: HashSet<_> = self
             .tabs
             .iter()

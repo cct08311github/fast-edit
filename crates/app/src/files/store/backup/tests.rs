@@ -464,6 +464,67 @@ fn a_healthy_or_unrelated_dormant_draft_does_not_stop_cleanup() {
 }
 
 #[test]
+fn a_draft_renamed_before_the_last_checkpoint_keeps_its_recoverable_predecessor() {
+    use fastedit_core::session::FileState;
+
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let named = |saved: Saved, path: &str, volume, id| Entry {
+        path: Some(path.into()),
+        stamp: Some(FileState { identity: Some((volume, id)), ..FileState::default() }),
+        enc: Some(Enc::Utf8),
+        backup: Some(saved.id),
+        ..Entry::default()
+    };
+    let old = save(&s, b"recoverable", false).unwrap();
+    let closed = save(&s, b"closed", false).unwrap();
+    let mut prior = Session::default();
+    prior.tabs.push(named(old, r"C:\samples\before.txt", 11, [1; 16]));
+    prior.tabs.push(named(closed, r"D:\samples\closed.txt", 12, [2; 16]));
+    s.write_session(&prior).unwrap();
+
+    // A new revision was already under the new name when the editor closed.
+    let damaged = save(&s, b"new revision", false).unwrap();
+    let other_file = save(&s, b"same volume", false).unwrap();
+    let other_volume = save(&s, b"same file ID", false).unwrap();
+    let mut latest = Session::default();
+    latest.tabs.push(named(other_file, r"C:\samples\other.txt", 11, [2; 16]));
+    latest.tabs.push(named(other_volume, r"D:\samples\other.txt", 12, [1; 16]));
+    latest.tabs.push(named(damaged, r"C:\samples\after.txt", 11, [1; 16]));
+    s.write_session(&latest).unwrap();
+    // Sharing only one half of the identity must never trigger a read.
+    let held = [other_file, other_volume].map(|d| {
+        OpenOptions::new().read(true).share_mode(0).open(path(&s, Key::Draft(d.id))).unwrap()
+    });
+    let unchecked = HashSet::from([other_file.id, other_volume.id, damaged.id]);
+    assert!(!s.needs_fallback(&prior, &latest, &latest, &unchecked));
+    drop(held);
+
+    let p = path(&s, Key::Draft(damaged.id));
+    let mut bytes = fs::read(&p).unwrap();
+    let at = bytes.len() - 5;
+    bytes[at] ^= 1;
+    fs::write(p, bytes).unwrap();
+    drop(s);
+
+    let mut s = b.store();
+    let mut next = s.load().session;
+    assert_eq!(next, latest);
+    next.tabs[2].mark.color = 1;
+    s.write_checked(&next, &unchecked).unwrap();
+    assert_eq!(s.load().session, next);
+    assert!(s.clean_backups().is_err());
+    let archive = fs::read_dir(&s.dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "bad"))
+        .unwrap();
+    assert_eq!(Session::decode_generation(&fs::read(archive).unwrap()).unwrap(), (1, prior));
+    s.check_backup(old, Enc::Utf8, false).unwrap();
+    assert!(read(&s, damaged.id, false).is_err());
+}
+
+#[test]
 fn moving_a_dormant_draft_checks_the_retiring_revision_under_either_name() {
     let from = r"C:\samples\before.txt";
     let to = r"C:\samples\after.txt";

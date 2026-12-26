@@ -506,21 +506,33 @@ impl Store {
             return false;
         }
         let key = |e: &Entry| (e.path.as_deref().map(path_key), e.path.is_none().then_some(e.untitled));
+        // If the rename and a new revision were published together, neither
+        // surviving generation has the old name. A full file ID on the same
+        // volume is a reason to verify the draft, never proof of its contents.
+        let identity = |e: &Entry| e.path.as_ref().and_then(|_| e.stamp?.identity);
         let kept: HashSet<_> = current.tabs.iter().chain(&next.tabs).filter_map(|e| e.backup).collect();
-        let retired: HashSet<_> = old.tabs.iter().filter(|e| e.backup.is_some_and(|id| !kept.contains(&id))).map(key).collect();
+        let mut retired = HashSet::new();
+        let mut retired_files = HashSet::new();
+        for e in old.tabs.iter().filter(|e| e.backup.is_some_and(|id| !kept.contains(&id))) {
+            retired.insert(key(e));
+            if let Some(file) = identity(e) {
+                retired_files.insert(file);
+            }
+        }
         if retired.is_empty() {
             return false;
         }
+        let related = |e: &Entry| identity(e).is_some_and(|file| retired_files.contains(&file)) || retired.contains(&key(e));
         // A move changes the path without loading the draft. Match the
         // same backup ID under both its current and its incoming name.
         let previous_matches: HashSet<_> = current
             .tabs
             .iter()
-            .filter_map(|e| e.backup.filter(|id| unverified.contains(id) && retired.contains(&key(e))))
+            .filter_map(|e| e.backup.filter(|id| unverified.contains(id) && related(e)))
             .collect();
         next.tabs.iter().any(|e| {
             let Some(id) = e.backup else { return false };
-            if !unverified.contains(&id) || !(previous_matches.contains(&id) || retired.contains(&key(e))) {
+            if !unverified.contains(&id) || !(previous_matches.contains(&id) || related(e)) {
                 return false;
             }
             let Some(enc) = e.enc else { return true };

@@ -102,6 +102,57 @@ fn restore_reads_only_the_selected_file_and_rechecks_before_exit() {
 }
 
 #[test]
+fn pending_local_open_and_reopen_preserve_scope_through_a_checkpoint() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = PathBuf::from(d.entry(1).path.unwrap());
+    let mut a = app();
+    a.open_requested(path.clone(), crate::instance::Destination { local_only: true, ..Default::default() });
+    let entry = a.tab().session_entry().unwrap().unwrap();
+    assert!(entry.local_only);
+    assert_eq!(entry.path.as_deref(), path.to_str());
+    a.close_tab(a.id());
+    a.reopen();
+    assert_eq!(a.tab().buf.wanted.as_ref(), Some(&path));
+    let reopened = a.tab().session_entry().unwrap().unwrap();
+    assert!(reopened.local_only);
+    d.seed(&Session { tabs: vec![reopened], ..Default::default() });
+    run_posted(&mut a, |a| a.tab().buf.path.as_ref() == Some(&path) && a.tab().buf.state == State::Ready);
+    assert!(a.tab().buf.local_only);
+    watch::unwatch(a.id());
+    drop(a);
+
+    let mut a = app();
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+    assert!(a.tab().buf.local_only);
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn a_local_request_does_not_follow_a_redirect_through_an_older_session_tab() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let dir = d.0.join("data");
+    let link = d.0.join("link");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("test.txt"), "unrequested").unwrap();
+    files::tests::junction(&link, &dir);
+    let path = link.join("test.txt");
+    let mut a = app();
+    let first = a.id();
+    a.push(Cmd::Insert("keep".into(), EditKind::Typing));
+    let entry = Entry { path: Some(spelling(&path).unwrap()), ..Default::default() };
+    a.merge_tabs(&Session { tabs: vec![entry], ..Default::default() });
+    a.open_requested(path, crate::instance::Destination { local_only: true, ..Default::default() });
+    assert_eq!(a.id(), first);
+    assert_eq!(a.tabs.len(), 2);
+    assert!(a.tabs[1].buf.parked.is_some() && a.tabs[1].buf.wanted.is_none());
+    fs::remove_dir(link).unwrap();
+}
+
+#[test]
 fn input_and_composition_win_over_a_late_session() {
     for ime in [false, true] {
         let mut a = app();

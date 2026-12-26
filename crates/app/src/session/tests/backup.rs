@@ -276,6 +276,47 @@ fn typing_during_a_write_can_never_authorize_quit_on_the_old_revision() {
 }
 
 #[test]
+fn restoring_during_save_as_detaches_the_older_draft_and_keeps_both_revisions() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = PathBuf::from(d.entry(2).path.unwrap());
+    let mut a = start(&d);
+    a.open_file(path.clone());
+    run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.path.is_some());
+    insert(&mut a, "older draft");
+    let previous = bytes(&a);
+    durable(&mut a);
+    assert!(a.tab().buf.protected());
+    watch::unwatch(a.id());
+    drop(a);
+
+    let mut store = Store::at(d.0.clone()).unwrap();
+    let loaded = store.load();
+    fs::remove_file(&path).unwrap();
+    let mut a = app();
+    insert(&mut a, "newer");
+    let newer = bytes(&a);
+    a.save(a.id(), Some(path.clone()), false);
+    assert_eq!(a.tab().buf.saving_to.as_ref(), Some(&path));
+    // The writer's reply cannot be delivered until we pump the queue.
+    a.got_session(Ok((store, loaded)));
+    assert_eq!(a.tabs.len(), 2);
+    assert!(a.tabs[1].buf.dormant_draft() && a.tabs[1].buf.path.is_none());
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+    assert_eq!(fs::read(&path).unwrap(), newer);
+    durable(&mut a);
+    assert_eq!(a.journal.last.as_ref().unwrap().tabs.iter().filter(|t| t.path.is_some()).count(), 1);
+    let saved = a.id();
+    a.activate(a.tabs[1].id);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert_eq!(bytes(&a), previous);
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
+    assert_eq!(fs::read(&path).unwrap(), newer);
+    watch::unwatch(saved);
+}
+
+#[test]
 fn modified_removed_and_unchanged_originals_never_receive_an_automatic_write() {
     let _one = posted_alone();
     for condition in ["changed", "removed", "same"] {

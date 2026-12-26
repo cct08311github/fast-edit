@@ -203,13 +203,7 @@ impl App {
 
     fn import_tabs(&mut self, mut session: Session) -> io::Result<()> {
         // Include names claimed while the file or a prompt was open.
-        let known: HashSet<_> = self
-            .tabs
-            .iter()
-            .flat_map(|t| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to])
-            .flatten()
-            .map(|p| path_key(&p.to_string_lossy()))
-            .collect();
+        let known = self.claimed_paths();
         if !known.is_empty() {
             session.tabs.retain(|t| t.path.as_ref().is_some_and(|p| !known.contains(&path_key(p))));
             // The current document keeps focus, even if the saved active

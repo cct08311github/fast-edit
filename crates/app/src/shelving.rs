@@ -92,11 +92,11 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
         let gone = Gone {
             index,
             mark: t.mark,
+            local_only: path.as_deref().is_some_and(|p| t.buf.local_only_for(p)),
             path,
             stamp: t.buf.stamp,
             digest: t.buf.digest,
             confirm_original: t.buf.confirm_original,
-            local_only: t.buf.local_only,
             enc: snap.enc,
             crlf: t.buf.crlf,
             start: t.buf.start,

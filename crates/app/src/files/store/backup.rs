@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Com::CoCreateGuid;
+use crate::files::new_id;
 
 pub type Id = [u8; 16];
 
@@ -113,11 +113,6 @@ impl Key {
         };
         (key.name() == name).then_some(key)
     }
-}
-
-fn new_id() -> io::Result<Id> {
-    // SAFETY: no arguments or COM object lifetimes.
-    Ok(unsafe { CoCreateGuid()? }.to_u128().to_be_bytes())
 }
 
 fn checksum(bytes: &[u8]) -> u32 {

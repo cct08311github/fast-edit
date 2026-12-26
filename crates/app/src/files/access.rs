@@ -50,7 +50,7 @@ impl Descriptor {
         // this creation with an independent, one-use deny-only SID. It
         // creates no account and grants no rights. The original file's
         // access list replaces this template before any content is written.
-        let tag = windows::core::GUID::new()?.to_u128();
+        let tag = u128::from_be_bytes(super::new_id()?);
         let [a, b, c, d] = [0, 32, 64, 96].map(|n| (tag >> n) as u32);
         Self::parse(&format!("D:P(D;;FA;;;S-1-5-21-{a}-{b}-{c}-{d})(A;;FA;;;OW)(A;;FA;;;SY)"))
     }

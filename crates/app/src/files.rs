@@ -39,6 +39,11 @@ pub struct Stamp {
     /// EFS encryption; whatever is written from this file must be encrypted too.
     pub encrypted: bool,
 }
+fn new_id() -> io::Result<[u8; 16]> {
+    // SAFETY: no arguments or COM object lifetimes.
+    Ok(unsafe { windows::Win32::System::Com::CoCreateGuid()? }.to_u128().to_be_bytes())
+}
+
 fn information(f: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut i = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the file owns its handle and the output structure is live.
@@ -736,7 +741,7 @@ fn save_to(
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
     let grants = meta.as_ref().filter(|m| is_encrypted(m)).map(|_| efs::Grants::read(path)).transpose()?;
     // A UUID also covers the handoff from the path-based EFS creation API.
-    let nonce = windows::core::GUID::new().map_err(io::Error::from)?.to_u128();
+    let nonce = u128::from_be_bytes(new_id()?);
     let tmp = path.with_file_name(format!("~{nonce:032x}.fastedit-tmp"));
     let rights = old.as_ref().map(access::Descriptor::of).transpose()?;
     let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File| -> Result<(), SaveError> {

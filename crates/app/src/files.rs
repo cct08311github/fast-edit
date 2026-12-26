@@ -343,11 +343,10 @@ pub(crate) fn delete(f: &File) -> io::Result<()> {
 /// Creates a new file in a private folder under `base` (`o` as for `create`, with the right
 /// to delete) and makes sure it landed there, before any content goes in.
 fn create_private(base: &Path, kind: &str, name: &str, o: &mut OpenOptions, encrypted: bool) -> io::Result<(File, PathBuf)> {
-    let dir = base.join("FastEdit").join(kind);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(name);
+    let folder = store::PrivateFolder::open(base, kind, true)?;
+    let path = folder.path.join(name);
     let f = create(o, &path, encrypted)?;
-    let there = private_folder(base, kind).and_then(|want| Ok(real_path(&f)?.parent().is_some_and(|d| same_path(d, &want))));
+    let there = real_path(&f).map(|actual| same_path(&actual, &folder.expected.join(name)));
     if matches!(there, Ok(true)) {
         return Ok((f, path));
     }
@@ -355,7 +354,7 @@ fn create_private(base: &Path, kind: &str, name: &str, o: &mut OpenOptions, encr
     let why = there.err().map_or_else(|| "它指向了別的位置（可能是資料夾連結）".into(), |e| format!("無法確認它的實際位置：{e}"));
     Err(io::Error::other(format!(
         "不能使用 FastEdit 的私用資料夾 {}：{why}。為免內容寫到別處，已停止。請檢查這個資料夾和它的上一層 FastEdit，若是連結請改名或移除，再試一次",
-        dir.display()
+        folder.path.display()
     )))
 }
 
@@ -364,16 +363,16 @@ fn create_private(base: &Path, kind: &str, name: &str, o: &mut OpenOptions, encr
 pub fn tidy() -> Option<PathBuf> {
     let base = local_app_data().ok()?;
     tidy_copies(&base);
-    let kept = base.join("FastEdit").join("saves");
-    std::fs::read_dir(&kept).ok()?.next().map(|_| kept)
+    let kept = store::PrivateFolder::open(&base, "saves", false).ok()?;
+    std::fs::read_dir(&kept.path).ok()?.next().map(|_| kept.path)
 }
 fn tidy_copies(base: &Path) {
-    let Ok(want) = private_folder(base, "copies") else { return };
-    for f in std::fs::read_dir(base.join("FastEdit").join("copies")).into_iter().flatten().flatten() {
+    let Ok(folder) = store::PrivateFolder::open(base, "copies", false) else { return };
+    for f in std::fs::read_dir(&folder.path).into_iter().flatten().flatten() {
         let name = f.file_name();
         if name.to_str().is_some_and(is_copy_name) {
             // Anything that cannot be confirmed and removed stays.
-            let _ = remove_copy(&f.path(), &want.join(&name));
+            let _ = remove_copy(&f.path(), &folder.expected.join(&name));
         }
     }
 }
@@ -401,8 +400,19 @@ fn copy_name() -> String {
     format!("{}.tmp", unique())
 }
 fn is_copy_name(name: &str) -> bool {
-    let hex = |p: &str| !p.is_empty() && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    name.strip_suffix(".tmp").is_some_and(|s| s.split('-').count() == 3 && s.split('-').all(hex))
+    let Some(stem) = name.strip_suffix(".tmp") else { return false };
+    let mut parts = stem.split('-');
+    for digits in [8, 16, 16] {
+        let Some(p) = parts.next() else { return false };
+        if p.is_empty()
+            || p.len() > digits
+            || (p.len() > 1 && p.starts_with('0'))
+            || !p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return false;
+        }
+    }
+    parts.next().is_none()
 }
 
 pub enum SaveError {
@@ -1206,6 +1216,10 @@ pub(crate) mod tests {
     #[test]
     fn only_names_of_copies_are_recognised() {
         assert!(is_copy_name(&copy_name()) && is_copy_name("0-a-f.tmp"));
+        assert!(is_copy_name("ffffffff-ffffffffffffffff-ffffffffffffffff.tmp"));
+        for name in ["01-a-f.tmp", "1-0a-f.tmp", "1-a-00.tmp", "100000000-a-f.tmp", "1-10000000000000000-f.tmp", "1-a-10000000000000000.tmp"] {
+            assert!(!is_copy_name(name), "{name}");
+        }
         for other in ["a.tmp", "1-2.tmp", "1-2-3-4.tmp", "1--3.tmp", "-2-3.tmp", "1-2-.tmp", "1-2-g.tmp", "A-2-3.tmp", "1-2-3.TMP", "1-2-3.tmp.txt", "1-2-3"] {
             assert!(!is_copy_name(other), "{other}");
         }
@@ -1226,6 +1240,8 @@ pub(crate) mod tests {
         let _ = unsafe { EncryptFileW(PCWSTR(wide(&protected).as_ptr())) };
         let foreign = copies.join("notes.tmp");
         std::fs::write(&foreign, "not ours").unwrap();
+        let lookalike = copies.join("feedc0ffeed-1-2.tmp");
+        std::fs::write(&lookalike, "keep").unwrap();
         let sub = copies.join(copy_name());
         std::fs::create_dir(&sub).unwrap();
         let link = copies.join(copy_name());
@@ -1236,9 +1252,27 @@ pub(crate) mod tests {
         std::fs::hard_link(&original, &hard).unwrap();
         tidy_copies(&b);
         assert!(!stale.exists() && !protected.exists() && !hard.exists());
+        assert_eq!(std::fs::read(&lookalike).unwrap(), b"keep");
         assert_eq!(std::fs::read(&original).unwrap(), b"other name");
         assert!(foreign.exists() && sub.is_dir() && std::fs::symlink_metadata(&link).is_ok() && outside.is_dir());
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn cleanup_pins_both_directories_and_never_creates_a_missing_one() {
+        let b = base("tidy-pinned");
+        let root = b.join("FastEdit");
+        tidy_copies(&b);
+        assert!(!root.exists());
+        let copies = root.join("copies");
+        std::fs::create_dir_all(&copies).unwrap();
+        let guard = store::PrivateFolder::open(&b, "copies", false).unwrap();
+        for path in [&copies, &root] {
+            assert!(std::fs::rename(path, b.join("moved")).is_err());
+        }
+        drop(guard);
+        std::fs::rename(&copies, b.join("moved")).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
     }
 
     /// A link in place of either folder: nothing behind it is removed or written.
@@ -1254,6 +1288,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&behind).unwrap();
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             junction(&link, &target);
+            assert!(store::PrivateFolder::open(&b, "copies", false).is_err());
             let theirs = behind.join(copy_name());
             std::fs::write(&theirs, "theirs").unwrap();
             tidy_copies(&b);

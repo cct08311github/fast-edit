@@ -2,7 +2,7 @@
 //! may restore, publish or inspect backup references. Other windows skip it.
 pub mod backup;
 
-use super::{create_private, delete, disk_path, local_app_data, private_folder, real_path, regular, same_path, unique, wide};
+use super::{delete, disk_path, local_app_data, private_folder, real_path, regular, same_path, unique, wide};
 use fastedit_core::{
     session::{self, Session},
     settings::{self, Settings},
@@ -22,10 +22,7 @@ pub const SETTINGS: &str = "settings.txt";
 
 pub struct Store {
     _lock: File,
-    _folders: [File; 2],
-    base: PathBuf,
-    dir: PathBuf,
-    expected: PathBuf,
+    folder: PrivateFolder,
     settings: Option<Vec<u8>>,
     settings_missing: bool,
     generation: Option<u64>,
@@ -65,19 +62,14 @@ impl Store {
         local_drive(&base)?;
         let base = fs::canonicalize(base)?;
         local_drive(&base)?;
-        let expected = private_folder(&base, FOLDER)?;
-        let parent = base.join("FastEdit");
-        let dir = parent.join(FOLDER);
-        // Check the parent before creating anything underneath it.
-        let hold = if create { pin } else { pin_existing };
-        let folders = [hold(&parent, expected.parent().unwrap())?, hold(&dir, &expected)?];
+        let folder = PrivateFolder::open(&base, FOLDER, create)?;
         let lock = options()
             .read(true)
             .write(true)
             .create(create)
             .truncate(false)
             .share_mode(FILE_SHARE_NONE.0)
-            .open(dir.join(LOCK))
+            .open(folder.path.join(LOCK))
             .map_err(|e| {
                 if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
                     io::Error::new(io::ErrorKind::WouldBlock, "另一個視窗正在管理工作階段")
@@ -85,12 +77,8 @@ impl Store {
                     e
                 }
             })?;
-        check_file(&lock, &expected.join(LOCK))?;
-        Ok(Self { _lock: lock, _folders: folders, base, dir, expected, settings: None, settings_missing: false, generation: None })
-    }
-
-    pub fn base(&self) -> &Path {
-        &self.base
+        check_file(&lock, &folder.expected.join(LOCK))?;
+        Ok(Self { _lock: lock, folder, settings: None, settings_missing: false, generation: None })
     }
 
     /// Defaults should only be saved automatically on a confirmed absence.
@@ -173,7 +161,7 @@ impl Store {
                     let Some(slot) = slot else { continue };
                     if slot.decoded.is_err() || (i == target && archive) {
                         let name = format!("{}.{}.bad", SLOTS[i], unique());
-                        rename(&slot.file, &self.dir.join(name), false)?;
+                        rename(&slot.file, &self.folder.path.join(name), false)?;
                     }
                 }
                 Ok(slots[target].take().is_some_and(|s| s.decoded.is_ok() && !archive))
@@ -288,7 +276,7 @@ impl Store {
     /// If a damaged file was preserved, its references are still unknown.
     /// No published record means no basis for discarding backup files.
     pub fn generations(&self) -> io::Result<Vec<Session>> {
-        for (n, entry) in fs::read_dir(&self.dir)?.enumerate() {
+        for (n, entry) in fs::read_dir(&self.folder.path)?.enumerate() {
             if n >= 4096 {
                 return Err(io::Error::other("工作階段資料夾的檔案過多，已暫停清理備份"));
             }
@@ -331,12 +319,12 @@ impl Store {
 
     fn open(&self, name: &str, updating: bool) -> io::Result<Option<File>> {
         let access = if updating { FILE_GENERIC_READ | DELETE } else { FILE_GENERIC_READ };
-        let opened = options().access_mode(access.0).share_mode(FILE_SHARE_READ.0).open(self.dir.join(name));
+        let opened = options().access_mode(access.0).share_mode(FILE_SHARE_READ.0).open(self.folder.path.join(name));
         let file = match opened {
             Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32) => return Ok(None),
             result => regular(result?)?,
         };
-        check_file(&file, &self.expected.join(name))?;
+        check_file(&file, &self.folder.expected.join(name))?;
         Ok(Some(file))
     }
 
@@ -352,13 +340,13 @@ impl Store {
             .write(true)
             .create_new(true)
             .share_mode(FILE_SHARE_NONE.0);
-        let (mut file, _) = create_private(self.base(), FOLDER, &tmp, &mut opts, false)?;
+        let mut file = super::create(&mut opts, &self.folder.path.join(&tmp), false)?;
         let result = (|| {
-            check_file(&file, &self.expected.join(&tmp))?;
+            check_file(&file, &self.folder.expected.join(&tmp))?;
             write(&mut file)?;
             file.sync_all()?;
             let replace = prepare()?;
-            rename(&file, &self.dir.join(name), replace)
+            rename(&file, &self.folder.path.join(name), replace)
         })();
         if result.is_err() {
             let _ = delete(&file);
@@ -394,6 +382,26 @@ fn local_drive(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("工作階段檔只能存放在本機固定磁碟"));
     }
     Ok(())
+}
+
+/// Keep both directories pinned before inspecting their contents. The
+/// system may redirect the base, but neither application directory.
+pub(super) struct PrivateFolder {
+    _pins: [File; 2],
+    pub(super) path: PathBuf,
+    pub(super) expected: PathBuf,
+}
+
+impl PrivateFolder {
+    pub(super) fn open(base: &Path, kind: &str, create: bool) -> io::Result<Self> {
+        let expected = private_folder(base, kind)?;
+        let parent = base.join("FastEdit");
+        let path = parent.join(kind);
+        // Check the parent before creating anything underneath it.
+        let hold = if create { pin } else { pin_existing };
+        let pins = [hold(&parent, expected.parent().unwrap())?, hold(&path, &expected)?];
+        Ok(Self { _pins: pins, path, expected })
+    }
 }
 
 // Hold both private directories without delete sharing. Neither can be

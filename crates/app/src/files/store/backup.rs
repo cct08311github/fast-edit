@@ -248,8 +248,8 @@ struct Backups {
 
 impl Backups {
     fn at(store: &Store, create: bool) -> io::Result<Self> {
-        let path = store.dir.join(FOLDER);
-        let expected = store.expected.join(FOLDER);
+        let path = store.folder.path.join(FOLDER);
+        let expected = store.folder.expected.join(FOLDER);
         if !create {
             fs::symlink_metadata(&path)?;
         }

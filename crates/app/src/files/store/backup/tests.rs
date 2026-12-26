@@ -28,7 +28,7 @@ impl Drop for Sandbox {
 }
 
 fn path(s: &Store, k: Key) -> PathBuf {
-    s.dir.join(FOLDER).join(k.name())
+    s.folder.path.join(FOLDER).join(k.name())
 }
 
 fn session(saved: Saved) -> Session {
@@ -51,7 +51,7 @@ fn a_full_draft_survives_reopening_and_detects_damage() {
     let mut s = b.store();
     s.clean_backups().unwrap();
     assert!(read(&s, [0; 16], false).is_err());
-    assert!(!s.dir.join(FOLDER).exists());
+    assert!(!s.folder.path.join(FOLDER).exists());
     let bytes = b"one\r\ntwo\xff\0";
     let saved = save(&s, bytes, false).unwrap();
     assert!(saved.base.is_none());
@@ -125,7 +125,7 @@ fn cleanup_requires_both_generations_and_a_valid_header_for_each_reference() {
     assert!(s.clean_backups().is_err());
     s.write_session(&session(old)).unwrap();
     s.write_session(&session(current)).unwrap();
-    let slot = s.dir.join(SLOTS[0]);
+    let slot = s.folder.path.join(SLOTS[0]);
     let held = OpenOptions::new().read(true).share_mode(0).open(&slot).unwrap();
     assert!(s.clean_backups().is_err());
     drop(held);
@@ -184,7 +184,7 @@ fn a_link_cannot_redirect_reads_publication_or_collection() {
     let mut s = b.store();
     let outside = b.0.join("outside");
     fs::create_dir(&outside).unwrap();
-    let dir = s.dir.join(FOLDER);
+    let dir = s.folder.path.join(FOLDER);
     let id = new_id().unwrap();
     let other = outside.join(Key::Draft(id).name());
     fs::write(&other, b"external").unwrap();
@@ -427,7 +427,7 @@ fn rotating_past_a_damaged_dormant_draft_preserves_the_previous_session() {
         let mut s = b.store();
         assert_eq!(s.load().session, next);
         assert!(s.clean_backups().is_err());
-        let archived: Vec<_> = fs::read_dir(&s.dir)
+        let archived: Vec<_> = fs::read_dir(&s.folder.path)
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|e| e == "bad"))
@@ -536,7 +536,7 @@ fn renamed_draft(cross_volume: bool) {
     s.write_checked(&next, &unchecked).unwrap();
     assert_eq!(s.load().session, next);
     assert!(s.clean_backups().is_err());
-    let archive = fs::read_dir(&s.dir)
+    let archive = fs::read_dir(&s.folder.path)
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.extension().is_some_and(|ext| ext == "bad"))
@@ -581,7 +581,7 @@ fn moving_a_dormant_draft_checks_the_retiring_revision_under_either_name() {
         assert_eq!(s.load().session, moved);
         if damaged {
             assert!(s.clean_backups().is_err());
-            let archive = fs::read_dir(&s.dir)
+            let archive = fs::read_dir(&s.folder.path)
                 .unwrap()
                 .map(|e| e.unwrap().path())
                 .find(|p| p.extension().is_some_and(|ext| ext == "bad"))

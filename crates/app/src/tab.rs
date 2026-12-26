@@ -40,6 +40,8 @@ pub struct Buffer {
     pub path: Option<PathBuf>,
     pub stamp: Option<Stamp>,
     pub state: State,
+    /// The encoding is provisional until the initial scan completes.
+    pub guessing: bool,
     /// Empty document until we have verified the bytes in the background.
     pub parked: Option<crate::memory::Parked>,
     /// Only available for an original source completely read and checked.
@@ -132,6 +134,7 @@ impl Tab {
             path: None,
             stamp: None,
             state: State::Ready,
+            guessing: false,
             parked: None,
             digest: None,
             token: 0,
@@ -205,6 +208,7 @@ impl Tab {
         let b = &mut self.buf;
         b.parked = None;
         b.digest = None;
+        b.guessing = false;
         b.start = 0;
         b.external = None;
         b.locked = false;
@@ -433,6 +437,9 @@ impl App {
                 buf.path = Some(path.clone());
                 self.recent_files.add(&path);
                 buf.stamp = Some(stamp);
+                if id != 0 {
+                    buf.digest = None;
+                }
                 buf.external = None;
                 buf.locked = false;
                 buf.message = "已存檔".into();

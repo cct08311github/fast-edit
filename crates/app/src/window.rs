@@ -196,6 +196,14 @@ fn modals(h: HWND) {
             Ask::Error(t) => {
                 message(h, &t, MB_ICONERROR);
             }
+            Ask::SessionError(why) => {
+                let prompt = format!("{why}\n\n下次可能無法還原最新的頁籤與設定。仍要結束程式嗎？");
+                if message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                    answer(|a| a.allow_failed_exit());
+                } else {
+                    answer(|a| a.carry_on());
+                }
+            }
             Ask::Copy => {
                 let t = format!("{}\n\n目前是唯讀檢視。要在這台電腦建立副本，並套用等待中的編輯嗎？原檔在存檔前不會變動。\n\n選「否」會放棄等待中的輸入。", name.unwrap_or_default());
                 match message(h, &t, MB_YESNO | MB_ICONQUESTION) {
@@ -607,7 +615,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             jobs();
             with(|a| {
                 a.blink = !a.blink || !a.focused;
-                a.in_background(|a| a.pump())
+                a.in_background(|a| {
+                    a.pump();
+                    a.checkpoint(false);
+                })
             });
             invalidate(h);
             // A minimised window is not painted, so a question or the end of the program
@@ -989,9 +1000,14 @@ fn start() -> windows::core::Result<()> {
         crate::boot::mark(crate::boot::At::Shown);
         let _ = SetFocus(Some(h));
         #[cfg(feature = "bench")]
-        let bench = args.first().is_some_and(|a| a == "--bench") && {
-            crate::bench::from_args(&args[1..]);
+        let bench = if args.len() == 1 && args[0] == "--bench-window" {
+            crate::bench::choose(h);
             true
+        } else {
+            args.first().is_some_and(|a| a == "--bench") && {
+                crate::bench::from_args(&args[1..]);
+                true
+            }
         };
         #[cfg(not(feature = "bench"))]
         let bench = false;
@@ -1001,7 +1017,14 @@ fn start() -> windows::core::Result<()> {
         // A timed start names one file among its other words.
         #[cfg(feature = "bench")]
         let files = timed.map_or(files, |f| vec![f.into()]);
-        act(h, |a| a.open_files(files));
+        act(h, |a| {
+            // A benchmark must never read or replace a real session.
+            if cfg!(feature = "bench") {
+                a.open_files(files);
+            } else {
+                a.start_session(files);
+            }
+        });
         let _ = background::spawn(|| {
             std::thread::sleep(Duration::from_secs(5));
             tidy_once();

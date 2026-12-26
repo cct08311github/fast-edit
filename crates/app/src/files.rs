@@ -1,4 +1,6 @@
 //! Opening, copying, watching and saving. Everything here runs off the UI thread.
+pub mod store;
+
 use fastedit_core::encoding::detect;
 use crate::background;
 use fastedit_core::source::open_shared;
@@ -171,6 +173,19 @@ pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Ope
     Ok(Opened { path: path.to_owned(), stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
 }
 
+/// Text origin and first observed line ending, from the same source as the view.
+pub fn header(s: &Snapshot, access: Access) -> Option<(u64, bool)> {
+    let head = s.read(0, s.len().min(65536), access)?;
+    let enc = s.enc;
+    let u = enc.unit();
+    let crlf = match enc.after_nth_newline(&head, 1) {
+        Some(i) if i >= 2 * u => enc.decode(&head[i - 2 * u..i]).text.first() == Some(&13),
+        Some(_) => false,
+        None => true,
+    };
+    Some((enc.bom(&head) as u64, crlf))
+}
+
 pub enum Scan {
     /// The file is indexed; small files are in memory too.
     Done { enc: Enc, stray: bool },
@@ -245,7 +260,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
 /// Deletes the file behind this handle, whatever its path leads to by now.
-fn delete(f: &File) -> io::Result<()> {
+pub(crate) fn delete(f: &File) -> io::Result<()> {
     let i = FILE_DISPOSITION_INFO { DeleteFile: true };
     let size = std::mem::size_of_val(&i) as u32;
     unsafe { SetFileInformationByHandle(HANDLE(f.as_raw_handle()), FileDispositionInfo, &i as *const _ as _, size) }?;
@@ -302,7 +317,7 @@ fn remove_copy(path: &Path, want: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn unique() -> String {
+pub(crate) fn unique() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     format!("{:x}-{:x}-{:x}", std::process::id(), t, N.fetch_add(1, Ordering::Relaxed))
@@ -920,7 +935,7 @@ mod tests {
         assert!(!stale.exists());
     }
 
-    fn junction(link: &Path, target: &Path) {
+    pub(super) fn junction(link: &Path, target: &Path) {
         let o = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
         assert!(o.status.success(), "mklink: {}", String::from_utf8_lossy(&o.stderr));
     }

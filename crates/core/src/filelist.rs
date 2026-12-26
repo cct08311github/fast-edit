@@ -14,14 +14,16 @@ pub fn chosen(buf: &[u16]) -> Vec<(&[u16], Option<&[u16]>)> {
 /// Whether two full Windows paths are spelled for the same place. Only the text is
 /// compared; another route to the same file is found by its identity instead.
 pub fn same_path(a: &str, b: &str) -> bool {
-    let plain = |p: &str| {
-        let p = p.replace('/', "\\").to_lowercase();
-        match p.strip_prefix(r"\\?\unc\") {
-            Some(share) => format!(r"\\{share}"),
-            None => p.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(p),
-        }
-    };
-    plain(a) == plain(b)
+    path_key(a) == path_key(b)
+}
+
+/// The same spelling test for sets of tabs and recent files.
+pub fn path_key(p: &str) -> String {
+    let p = p.replace('/', "\\").to_lowercase();
+    match p.strip_prefix(r"\\?\unc\") {
+        Some(share) => format!(r"\\{share}"),
+        None => p.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(p),
+    }
 }
 
 /// Whether two open files are one, from what their identities say (`None` if there are

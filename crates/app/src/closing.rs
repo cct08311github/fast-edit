@@ -75,6 +75,7 @@ impl App {
     /// The window is to close.
     pub fn quit_asked(&mut self) {
         if !self.round.as_ref().is_some_and(|r| r.plan.is_quit()) {
+            self.journal.allow_failed_exit = false;
             self.round = Some(Round { plan: Closing::quit(), home: self.id() });
         }
         self.advance();
@@ -121,7 +122,7 @@ impl App {
         let tabs = self.tabs.iter().map(|t| (t.id, t.facts()));
         let settled = self.leaving.as_ref().is_none_or(|p| p.step(tabs) == Step::Done);
         if settled && !self.tabs.iter().any(|t| t.view.pending_edits()) && self.modals.iter().all(|m| m.ask.is_notice()) {
-            return true;
+            return self.checkpoint(true);
         }
         (self.quit, self.leaving) = (false, None);
         self.tab_mut().buf.message = "還有尚未處理完的項目，沒有結束程式".into();
@@ -139,6 +140,7 @@ impl App {
         if self.round.as_ref().is_some_and(|r| r.plan.is_quit()) {
             self.call_off();
         }
+        self.journal.allow_failed_exit = false;
         if self.leaving.take().is_some() {
             self.quit = false;
         }
@@ -163,6 +165,7 @@ impl App {
         match ask {
             // Worth reading even when its tab is gone, and no reason to move.
             Ask::Error(_) => return true,
+            Ask::SessionError(_) => return self.quit,
             Ask::Copy if !self.at(tab).is_some_and(|i| self.tabs[i].buf.copy_asked) => return false,
             // About no tab at all.
             Ask::ManyFiles(_) => return true,

@@ -290,22 +290,13 @@ impl App {
     fn opened(&mut self, i: usize, o: Opened, at: (u64, u64)) {
         let t = &mut self.tabs[i];
         t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
-        let Tab { id: tab, buf, view, .. } = t;
-        let tab = *tab;
+        let Tab { buf, view, .. } = t;
         buf.path = Some(o.path.clone());
         self.recent_files.add(&o.path);
         buf.stamp = Some(o.stamp);
         buf.locked = o.readonly;
         buf.state = State::Loading;
-        let snap = buf.doc.snapshot();
-        let head = snap.read(0, snap.len().min(65536), UI).unwrap_or_default();
-        buf.start = o.enc.bom(&head) as u64;
-        let u = o.enc.unit();
-        buf.crlf = match o.enc.after_nth_newline(&head, 1) {
-            Some(i) if i >= 2 * u => o.enc.decode(&head[i - 2 * u..i]).text.first() == Some(&13),
-            Some(_) => false,
-            None => true,
-        };
+        (buf.start, buf.crlf) = files::header(buf.doc.snapshot(), UI).unwrap_or((0, true));
         (view.caret, view.anchor) = (buf.start, buf.start);
         if at != (0, 0) {
             // Offsets may have moved; row_start snaps them to something valid.
@@ -315,8 +306,14 @@ impl App {
             background::release(o);
             return;
         }
+        self.start_scan(i, o);
+    }
+
+    pub(crate) fn start_scan(&mut self, i: usize, o: Opened) {
         self.trim_files();
+        let tab = self.tabs[i].id;
         let buf = &mut self.tabs[i].buf;
+        buf.guessing = o.guess;
         let of = Version::Content(buf.token);
         if !watch::watch(tab, buf.token, o.path.clone(), o.stamp) {
             buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
@@ -357,6 +354,7 @@ impl App {
                 let buf = &mut self.tabs[i].buf;
                 buf.doc.index_ready();
                 buf.digest = digest;
+                buf.guessing = false;
                 let small = buf.source.len() <= SMALL_FILE;
                 buf.state = if small { State::Ready } else { State::ReadOnly };
                 self.trim_files();

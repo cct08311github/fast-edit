@@ -1,8 +1,9 @@
-//! Switching, typing and scrolling with 200 tabs, then memory with 100 larger files.
+//! Switching, typing and scrolling with 200 tabs, memory with 100 larger files, and session restore.
 use super::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 
 mod memory;
+mod session;
 
 const COUNT: usize = 200;
 const SUB: &str = "fe-tabs";
@@ -30,7 +31,8 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
     }
     let _ = std::fs::remove_dir(&sub);
     result?;
-    memory::run(r, dir)
+    memory::run(r, dir)?;
+    session::run(r, dir)
 }
 
 fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> {

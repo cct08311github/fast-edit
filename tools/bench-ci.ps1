@@ -6,10 +6,19 @@ $exe = (Resolve-Path exe/fastedit.exe).Path
 $bench = (Resolve-Path exe/fastedit-bench.exe).Path
 choco install notepadplusplus -y --no-progress | Select-Object -Last 3
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-function Shot($name) {
-    $s = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+# Keep the desktop, other programs and the taskbar out of public artifacts.
+function Shot($name, [IntPtr]$handle) {
+    $r = New-Object Win+Rect
+    $p0 = New-Object Win+Point
+    if (-not [Win]::GetClientRect($handle, [ref]$r) -or -not [Win]::ClientToScreen($handle, [ref]$p0)) {
+        throw "$name : no visible window to capture"
+    }
+    $client = New-Object Drawing.Rectangle $p0.X, $p0.Y, $r.Right, $r.Bottom
+    $s = [Drawing.Rectangle]::Intersect($client, [System.Windows.Forms.Screen]::PrimaryScreen.Bounds)
+    if ($s.Width -lt 1 -or $s.Height -lt 1) { throw "$name : window outside the desktop" }
     $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height
-    [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)
+    $g = [System.Drawing.Graphics]::FromImage($b)
+    try { $g.CopyFromScreen($s.X, $s.Y, 0, 0, $b.Size) } finally { $g.Dispose() }
     $b.Save("$dir/$name.png")
     # A small copy in the log, so the picture can be checked without a download.
     $small = New-Object System.Drawing.Bitmap $b, ([int]($s.Width * 0.8)), ([int]($s.Height * 0.8))
@@ -17,18 +26,17 @@ function Shot($name) {
     $small.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
     "picture $name " + [Convert]::ToBase64String($m.ToArray())
 }
-function Opens($path, $what) {
-    $p = Start-Process $path "`"$PWD/README.md`"" -PassThru
+function Opens($path, $what, $document = "$PWD/README.md") {
+    $p = Start-Process $path "`"$document`"" -PassThru
     Start-Sleep 4
     $p.Refresh()
-    $ok = -not $p.HasExited -and $p.MainWindowTitle -like 'README.md*'
+    $ok = -not $p.HasExited -and $p.MainWindowTitle.StartsWith([IO.Path]::GetFileName($document))
     "$what : window title '$($p.MainWindowTitle)'"
-    Shot $what
+    if ($ok) { Shot $what $p.MainWindowHandle }
     if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
     if (-not $p.HasExited) { $p.Kill() }
     if (-not $ok) { throw "$what : did not open" }
 }
-Opens $exe 'window'
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -42,6 +50,8 @@ public static class Win {
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint what);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect r);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -64,6 +74,7 @@ public static class Win {
     }
 }
 '@
+Opens $exe 'window'
 # A window with many tabs, for looking at: long names in traditional and simplified
 # Chinese, the same name in different folders, and a read-only file.
 $demo = New-Item -ItemType Directory -Force tabs-demo
@@ -138,7 +149,7 @@ catch {
 }
 finally {
     try {
-        Shot 'tabs'
+        Shot 'tabs' $main
     } finally {
         try {
             if ($held) { Stop-TabDrag }
@@ -217,7 +228,7 @@ function Dialog($folder, $picture) {
         [Win]::PostMessage($main, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
         $dialog = Appears $p '#32770' $main
         Start-Sleep 3
-        if ($picture) { Shot $picture | Out-Host }
+        if ($picture) { Shot $picture $dialog | Out-Host }
         $modules = @(Settled $p)
         $own = $p.MainModule.FileName
         # WM_CLOSE, to the dialog and then to the program.
@@ -261,9 +272,9 @@ if ($missing) { throw "planted dialog: loaded from a clean folder but not beside
 $previous = @(Get-ChildItem -LiteralPath $dir -File -Force -Filter 'FastEdit-量測結果-*.txt' | ForEach-Object FullName)
 $p = Start-Process $bench "--bench `"$dir`" 1" -PassThru
 $done = $p.WaitForExit(900000)
-Shot 'after-bench'
 if (-not $done) { $p.Kill() }
-Get-ChildItem "$env:LOCALAPPDATA/FastEdit" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { "left behind: $($_.FullName)" }
+$remaining = @(Get-ChildItem "$env:LOCALAPPDATA/FastEdit" -Recurse -File -ErrorAction SilentlyContinue)
+"FastEdit local data files including preferences and session records: $($remaining.Count)"
 $report = Join-Path $dir "FastEdit-量測結果-$($p.Id).txt"
 if ($report -in $previous) { throw 'bench: the report already existed before this run' }
 $t = Get-Content -LiteralPath $report -Raw -Encoding UTF8
@@ -283,3 +294,4 @@ if ($t -cnotmatch '(?m)^未達標或未完成的項目：0\r?\n\z' -or
     [regex]::Matches($t, '(?m)^未達標或未完成的項目：').Count -ne 1) {
     throw 'bench: targets were missed or the final count is missing or invalid'
 }
+Opens $bench 'after-bench' $report

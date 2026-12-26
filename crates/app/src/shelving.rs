@@ -213,7 +213,7 @@ impl App {
     /// Empties the recent list and forgets the closed tabs, with any content kept.
     pub fn forget(&mut self) {
         self.recent_shown.clear();
-        self.recent_files.files.clear();
+        self.clear_recent();
         self.closed.clear();
     }
 

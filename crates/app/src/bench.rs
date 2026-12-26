@@ -43,7 +43,7 @@ struct Plan {
 
 fn remote(p: &Path) -> bool {
     let s = p.to_string_lossy();
-    s.starts_with(r"\\") || unsafe { GetDriveTypeW(PCWSTR(wide(&s[..s.len().min(3)]).as_ptr())) } == 4
+    s.starts_with(r"\\") || s.get(..3).is_none_or(|root| unsafe { GetDriveTypeW(PCWSTR(wide(root).as_ptr())) } == 4)
 }
 fn free_space(p: &Path) -> u64 {
     let mut n = 0;
@@ -72,8 +72,20 @@ fn with_unsaved() -> bool {
     crate::window::with(|a| a.unsaved()) != Some(false)
 }
 
-/// Menu entry: explains, asks where, and starts.
+/// The benchmark takes over a window. Never put it in the process that
+/// owns a person's tabs, even if all of them were saved when they began.
 pub fn ask(h: HWND) {
+    if RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    let child = std::env::current_exe().and_then(|exe| Command::new(exe).arg("--bench-window").spawn());
+    if let Err(e) = child {
+        message(h, &format!("無法建立獨立量測視窗（{e}）"), MB_ICONWARNING);
+    }
+}
+
+/// Menu-driven run inside a fresh, isolated benchmark process.
+pub fn choose(h: HWND) {
     if RUNNING.load(Ordering::Relaxed) {
         return;
     }
@@ -107,8 +119,10 @@ pub fn ask(h: HWND) {
             }
         }
     }
-    // In a tab of its own, so that the files already open stay as they are.
-    crate::window::with(|a| a.new_tab());
+    if crate::window::with(|a| a.tabs.len() == 1 && a.tab().buf.is_blank() && a.tab().view.comp.is_none()) != Some(true) {
+        message(h, "請在空白的獨立視窗重新執行量測。", MB_ICONWARNING);
+        return;
+    }
     start(Plan { dir, scale, editors, quit: false });
 }
 
@@ -136,7 +150,20 @@ fn start(p: Plan) {
             r.line(&format!("\r\n量測中斷：{e}"));
             r.bad += 1;
         }
-        call(|a| a.new_file(a.id()));
+        let folder = dir.clone();
+        let safe = call(move |a| {
+            let t = a.tab();
+            let ours = t.file().is_some_and(|path| path.starts_with(&folder));
+            if !a.unsaved() && t.view.comp.is_none() && (t.buf.is_blank() || ours) {
+                a.new_file(a.id());
+                true
+            } else {
+                false
+            }
+        });
+        if !safe {
+            r.fact("量測結束時仍有輸入或其他頁籤內容，已保留", false);
+        }
         std::thread::sleep(Duration::from_millis(300));
         if ours {
             for f in FILES {
@@ -154,7 +181,13 @@ fn start(p: Plan) {
         let _ = File::create_new(&out).and_then(|mut f| f.write_all(format!("\u{FEFF}{}", r.text).as_bytes()));
         RUNNING.store(false, Ordering::Relaxed);
         let quit = p.quit;
-        post(move |a| if quit { a.quit = true } else { a.open(a.id(), out, false) });
+        post(move |a| {
+            if quit && safe && !a.unsaved() {
+                a.quit = true;
+            } else if !quit {
+                a.open_file(out);
+            }
+        });
     });
 }
 

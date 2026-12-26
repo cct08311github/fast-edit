@@ -12,6 +12,8 @@ pub mod pieces;
 pub mod pool;
 pub mod rows;
 pub mod search;
+pub mod session;
+pub mod settings;
 pub mod shelf;
 pub mod source;
 pub mod tabs;

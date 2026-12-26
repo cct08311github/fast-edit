@@ -39,6 +39,7 @@ const GATHERED: u64 = 0;
 const LISTED: usize = 10;
 pub enum Ask {
     Error(String),
+    SessionError(String),
     Copy,
     Dirty(After),
     SaveChanged(PathBuf),
@@ -110,6 +111,7 @@ pub struct App {
     /// Closed tabs that can be brought back.
     pub closed: Shelf<Gone>,
     pub recent_files: RecentFiles,
+    pub journal: crate::session::Journal,
     /// The recent list as its menu last showed it.
     pub recent_shown: Vec<PathBuf>,
     /// Tabs being closed, or the program being left.
@@ -153,6 +155,7 @@ impl App {
             recent,
             closed: Default::default(),
             recent_files: Default::default(),
+            journal: Default::default(),
             recent_shown: vec![],
             round: None,
             selecting: None,

@@ -21,6 +21,8 @@ pub const RESIDENT_LIMIT: u64 = 64 << 20;
 pub enum Parked {
     /// Only its header has ever been read. Still needs encoding detection.
     First([u8; 32]),
+    /// Not opened in this process. Positions are untrusted until checked.
+    Session(Option<Enc>),
     /// Read in full before eviction. Content must match before it is shown.
     Verified([u8; 32]),
 }
@@ -54,7 +56,7 @@ impl Tab {
         let b = &self.buf;
         if b.parked.is_some() {
             // Reserve for a re-read already on the way.
-            return if b.wanted.is_some() { b.stamp.map_or(0, |s| s.len) } else { 0 };
+            return if b.wanted.is_some() { b.stamp.filter(|s| s.len <= SMALL_FILE).map_or(0, |s| s.len) } else { 0 };
         }
         if b.path.is_none() {
             return 0;
@@ -157,6 +159,9 @@ impl App {
     /// Only the active tab asks to come back. Opening and verification run in
     /// the same background job. No unverified bytes reach the display.
     pub fn resume_file(&mut self) {
+        if let Some(Parked::Session(enc)) = self.tab().buf.parked {
+            return self.resume_session_entry(enc);
+        }
         let t = self.tab_mut();
         let b = &mut t.buf;
         let (Some(why), Some(path), Some(stamp), None) = (b.parked, b.path.clone(), b.stamp, &b.wanted) else { return };
@@ -178,7 +183,7 @@ impl App {
         }
     }
 
-    fn resumed(&mut self, i: usize, result: io::Result<(Opened, Scan, Option<[u8; 32]>)>) {
+    pub(crate) fn resumed(&mut self, i: usize, result: io::Result<(Opened, Scan, Option<[u8; 32]>)>) {
         let t = &mut self.tabs[i];
         t.buf.wanted = None;
         match result {
@@ -243,6 +248,7 @@ fn checked(path: &Path, stamp: Stamp, why: Parked, enc: Enc, cancel: &AtomicBool
             return Err(io::Error::other("檔案開頭已變更或無法核對"));
         }
         Parked::First(_) => {}
+        Parked::Session(_) => return Err(io::ErrorKind::InvalidInput.into()),
     }
     let scan = files::scan(&o, cancel, &|_| {});
     if matches!(scan, Scan::Failed) {

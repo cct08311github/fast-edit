@@ -251,6 +251,12 @@ impl Strip {
         self.first = tabstrip::clamp_scroll((self.first as i64 + by).max(0) as usize, self.rows(), self.shown());
     }
 
+    /// Include labels outside the current viewport, which are reachable by scrolling.
+    #[cfg(feature = "bench")]
+    pub fn all_laid_out(&self, tabs: &[Tab]) -> bool {
+        self.items.len() == tabs.len() && self.items.iter().zip(tabs).all(|(item, t)| item.id == t.id && item.text.is_some())
+    }
+
     /// Where a tab is on screen: x, y and width.
     pub fn rect_of(&self, tab: u64) -> Option<(f32, f32, f32)> {
         let p = self.items.iter().find(|i| i.id == tab)?.place;

@@ -45,6 +45,8 @@
   - `5b766ba` 的 Windows build 通過，原先 6 項失敗全部通過，應用程式 290、執行檔 3（含實際啟動獨立視窗）、共用管道 6、畫面元件 37 項。量測待核。`2ee270c` 的 engine、supply-chain 與 Windows 程式測試步驟通過，完整建置和量測待核。
   - 議題 5 已改為使用 Windows 複製原有 EFS 資料。對照授權憑證與復原代理人，寫入前及每次換檔前核對，異動就保留原檔與修改。以控制代碼複製及重驗檔案權限，核對硬式連結數。另存至新名稱保持加密，不自動將原檔的其他使用者加入新複本。
   - 加入授權異動、一般權限中途變更與隔離雙使用者 EFS 測試。後者只在一次性 Windows CI 中執行，使用合成檔案，讀取前後核實兩位使用者都能開啟，檢查清理結果。Mac 核心 174、元件 34、應用程式 26、工具 9 項、授權、Windows 一般／bench／efs-ci 型別檢查通過。Clippy 有既有警告。未在本機執行 PowerShell，Windows 結果待核。
+  - `5b766ba` 和 `2ee270c` 的四項 CI 都通過，量測未達標或未完成皆 0，畫面比對相同。後者 Windows 應用程式 293 項，200 頁籤還原 11.6 ms、按鍵 p99 1.4 ms，2 GB UTF-8／Big5 記憶體 77.5／77.8 MB。另列大視窗超長行 p99 25.4／23.8 ms，仍未達 16 ms。
+  - `25e5e20` 的 engine、supply-chain 通過，Windows 應用程式 297 項含單人 EFS、權限異動均通過。雙使用者測試在建立臨時設定檔階段失敗，build 失敗，未量測。改由首次登入建立，限定清除該次建立的身分與設定檔。僅記錄執行階段、程式行號及數字錯誤資訊。本機無 PowerShell，待 Windows 重跑。
 - 四個提早做好的核心功能在 `wip/core-diff`、`wip/core-table`、`wip/core-syntax`、`wip/core-folding`，都還沒併入，也沒在 Windows 跑過。只有 `wip/core-diff` 審過，有 3 項必修。`wip/ui-crate` 只供查歷史，不要接著改。
 - 畫面元件 fast-ui 已複製到 fast-common 的分支 `claude/fast-ui`（草稿 PR 4），給其他 Rust 工具使用。
 - 審查：Fable 審過計畫與第 0 步的安全；Gemini 完全沒審過。

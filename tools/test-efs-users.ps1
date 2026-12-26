@@ -33,6 +33,16 @@ function New-PrivateProcess([string] $Program, [string] $Directory) {
     return $info
 }
 
+function New-SubjectProcess([string] $Program) {
+    $info = New-PrivateProcess ([IO.Path]::Combine($system, $Program)) $system
+    $info.UserName = $name
+    $info.Domain = [Environment]::MachineName
+    $info.Password = $password
+    $info.LoadUserProfile = $true
+    $info.Environment['Path'] = $system
+    return $info
+}
+
 function Read-PrivateResult([Diagnostics.ProcessStartInfo] $Info, [int] $Limit) {
     $process = [Diagnostics.Process]::Start($Info)
     try {
@@ -103,54 +113,65 @@ function Invoke-EditorTest([string] $Fixture) {
 $probe = @'
 $ErrorActionPreference = 'Stop'
 try {
-    if (-not [Console]::IsInputRedirected -or -not [Console]::IsOutputRedirected) { exit 1 }
+    $step = 11
+    if (-not [Console]::IsInputRedirected -or -not [Console]::IsOutputRedirected) { exit $step }
     $who = [Security.Principal.WindowsIdentity]::GetCurrent()
-    if ($who.User.Value -cne $env:FASTEDIT_EFS_SUBJECT) { exit 1 }
+    if ($who.User.Value -cne $env:FASTEDIT_EFS_SUBJECT) { exit $step }
     foreach ($group in $who.Groups) {
-        if ($group.Value -ceq 'S-1-5-32-544') { exit 1 }
+        if ($group.Value -ceq 'S-1-5-32-544') { exit $step }
     }
     $sample = $env:FASTEDIT_EFS_SAMPLE
     $phase = $env:FASTEDIT_EFS_PHASE
+    $step = 12
     $homeDir = [Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
-    if (-not $homeDir -or $homeDir -ne $env:USERPROFILE) { exit 1 }
+    if (-not $homeDir -or $homeDir -ne $env:USERPROFILE) { exit $step }
+    $step = 13
     $flags = [IO.File]::GetAttributes($sample)
-    if (($flags -band [IO.FileAttributes]::ReparsePoint) -or -not ($flags -band [IO.FileAttributes]::Encrypted)) { exit 1 }
+    if (($flags -band [IO.FileAttributes]::ReparsePoint) -or -not ($flags -band [IO.FileAttributes]::Encrypted)) { exit $step }
     if ($phase -ceq 'setup') {
+        $step = 14
         $seed = [IO.Path]::Combine($homeDir, 'witness.txt')
         $handle = [IO.File]::Open($seed, [IO.FileMode]::CreateNew)
         try { $handle.WriteByte(1) } finally { $handle.Dispose() }
         try {
+            $step = 15
             [IO.File]::Encrypt($seed)
-            if (-not ([IO.File]::GetAttributes($seed) -band [IO.FileAttributes]::Encrypted)) { exit 1 }
+            if (-not ([IO.File]::GetAttributes($seed) -band [IO.FileAttributes]::Encrypted)) { exit $step }
+            $step = 16
             $store = [Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
             try {
                 $store.Open('ReadOnly, OpenExistingOnly')
                 $certs = @($store.Certificates.Find('FindByApplicationPolicy', '1.3.6.1.4.1.311.10.3.4', $false) |
                     Where-Object { $_.HasPrivateKey })
-                if ($certs.Count -ne 1) { exit 1 }
+                if ($certs.Count -ne 1) { exit $step }
                 $public = [Convert]::ToBase64String($certs[0].RawData)
             } finally { $store.Dispose() }
         } finally { [IO.File]::Delete($seed) }
+        $step = 17
         # The DACL already permits reading. Only the EFS grant is missing.
-        try { $null = [IO.File]::ReadAllBytes($sample); exit 1 }
+        try { $null = [IO.File]::ReadAllBytes($sample); exit $step }
         catch {
             $errorCode = $_.Exception.GetBaseException().HResult -band 65535
-            if ($errorCode -notin 5, 6001) { exit 1 }
+            if ($errorCode -notin 5, 6001) { exit $step }
         }
         [Console]::Out.WriteLine($public)
     } elseif ($phase -cin 'before', 'after') {
+        $step = 18
         $bytes = [IO.File]::ReadAllBytes($sample)
-        if ([BitConverter]::ToString($bytes) -cne [BitConverter]::ToString([Text.Encoding]::ASCII.GetBytes($phase))) { exit 1 }
+        if ([BitConverter]::ToString($bytes) -cne [BitConverter]::ToString([Text.Encoding]::ASCII.GetBytes($phase))) { exit $step }
         [Console]::Out.WriteLine('ok')
-    } else { exit 1 }
+    } else { exit $step }
     exit 0
-} catch { exit 1 }
+} catch { exit $step }
 '@
 
 function Read-Probe([string] $Phase) {
     $start.Environment['FASTEDIT_EFS_PHASE'] = $Phase
     $result = Read-PrivateResult $start 45000
-    if ($result.Code -ne 0 -or $result.Errors -ne 0 -or -not $result.Text) { throw 'probe' }
+    if ($result.Code -ne 0 -or $result.Errors -ne 0 -or -not $result.Text) {
+        [Console]::Error.WriteLine("EFS probe exit $($result.Code), stderr length $($result.Errors).")
+        throw 'probe'
+    }
     return $result.Text.Trim()
 }
 
@@ -209,13 +230,8 @@ try {
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using System.Text;
 
 public static class EfsFixture {
-    [DllImport("userenv.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    public static extern int CreateProfile(string sid, string name, StringBuilder path, uint length);
-
     [DllImport("userenv.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     static extern bool DeleteProfileW(string sid, string path, string computer);
@@ -275,12 +291,23 @@ public static class EfsFixture {
         Add-LocalGroupMember -SID $users -Member $account
     }
 
-    $stage = 'temporary profile'
-    $buffer = [Text.StringBuilder]::new(32768)
-    if ([EfsFixture]::CreateProfile($sid.Value, $name, $buffer, $buffer.Capacity) -ne 0) { throw 'profile' }
-    $madeProfile = $true
-    $profilePath = $buffer.ToString()
+    # A first sign-in lets Windows create and load the account's own profile.
+    # Only touch a previously absent profile registered to our new SID.
+    $stage = 'first logon'
+    $system = [Environment]::SystemDirectory
+    $key = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid.Value
+    if ([Microsoft.Win32.Registry]::GetValue($key, 'ProfileImagePath', $null)) { throw 'existing profile' }
+    $first = New-SubjectProcess 'cmd.exe'
+    foreach ($arg in '/d', '/q', '/c', 'exit', '0') { $first.ArgumentList.Add($arg) }
+    try {
+        $signIn = Read-PrivateResult $first 45000
+    } finally {
+        $profilePath = [Microsoft.Win32.Registry]::GetValue($key, 'ProfileImagePath', $null)
+        $madeProfile = [bool]$profilePath
+    }
+    if ($signIn.Code -ne 0 -or $signIn.Errors -ne 0 -or -not $madeProfile) { throw 'logon' }
     Assert-LocalDirectory $profilePath
+    if ([IO.Path]::GetFileName($profilePath) -ne $name) { throw 'profile' }
 
     $stage = 'fixture'
     $directory = [IO.Path]::Combine($target, ('efs-' + [Guid]::NewGuid().ToString('N')))
@@ -306,16 +333,9 @@ public static class EfsFixture {
     [IO.File]::Encrypt($sample)
 
     $stage = 'second identity'
-    $system = [Environment]::SystemDirectory
-    $shell = [IO.Path]::Combine($system, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    $start = New-PrivateProcess $shell $system
-    $start.UserName = $name
-    $start.Domain = [Environment]::MachineName
-    $start.Password = $password
-    $start.LoadUserProfile = $true
+    $start = New-SubjectProcess 'WindowsPowerShell\v1.0\powershell.exe'
     $start.RedirectStandardInput = $true
     $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
-    $start.Environment['Path'] = $system
     $start.Environment['USERPROFILE'] = $profilePath
     $start.Environment['APPDATA'] = [IO.Path]::Combine($profilePath, 'AppData', 'Roaming')
     $start.Environment['LOCALAPPDATA'] = [IO.Path]::Combine($profilePath, 'AppData', 'Local')
@@ -330,7 +350,11 @@ public static class EfsFixture {
     $sid.GetBinaryForm($sidBytes, 0)
     $stage = 'EFS grant'
     try {
-        if ([EfsFixture]::Grant($sample, $sidBytes, $der) -ne 0) { throw 'grant' }
+        $result = [EfsFixture]::Grant($sample, $sidBytes, $der)
+        if ($result -ne 0) {
+            [Console]::Error.WriteLine("EFS grant status $result.")
+            throw 'grant'
+        }
     } finally {
         [Array]::Clear($der, 0, $der.Length)
         $public = $null
@@ -343,7 +367,9 @@ public static class EfsFixture {
     Assert-Readers 'after'
     $passed = $true
 } catch {
-    [Console]::Error.WriteLine("EFS test failed during $stage.")
+    $number = $_.InvocationInfo.ScriptLineNumber
+    $code = $_.Exception.GetBaseException().HResult -band 65535
+    [Console]::Error.WriteLine("EFS test failed during $stage (line $number, code $code).")
 } finally {
     if ($password) {
         try { $password.Dispose() } catch { $clean = $false }
@@ -364,7 +390,7 @@ public static class EfsFixture {
     }
     if ($madeProfile) {
         try {
-            $key = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid.Value
+            if ([IO.Path]::GetFileName($profilePath) -ne $name) { throw 'profile' }
             for ($retry = 0; $retry -lt 40; $retry++) {
                 Assert-LocalDirectory $profilePath
                 if ([Microsoft.Win32.Registry]::GetValue($key, 'ProfileImagePath', '') -ne $profilePath) { throw 'owner' }
@@ -387,6 +413,6 @@ public static class EfsFixture {
     }
 }
 if (-not $clean) { [Console]::Error.WriteLine('EFS fixture cleanup failed.'); exit 1 }
-if (-not $passed) { exit 1 }
+if (-not $passed) { exit $step }
 [Console]::WriteLine('EFS test passed. Both users read the encrypted file before and after saving. Cleanup succeeded.')
 exit 0

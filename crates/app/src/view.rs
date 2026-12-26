@@ -65,6 +65,7 @@ pub struct View {
     /// UTF-16 units of all rows in `texts`.
     units: usize,
     pub frame: u64,
+    pub read_warning: crate::diagnostics::ReadWarning,
     /// The rows on screen: where each starts, and its y.
     pub rows: Vec<(u64, f32)>,
     pub gutter: f32,
@@ -88,6 +89,7 @@ impl Default for View {
             texts: HashMap::new(),
             units: 0,
             frame: 0,
+            read_warning: Default::default(),
             rows: vec![],
             gutter: 50.0,
             comp: None,
@@ -99,9 +101,15 @@ impl Default for View {
 }
 
 impl View {
+    /// Search matches and counts describe exactly one document revision.
+    pub fn invalidate_find(&mut self) {
+        self.find_cancel.store(true, Ordering::Relaxed);
+        self.find_note.clear();
+    }
+
     /// Goes back to the start of another document.
     pub fn reset(&mut self) {
-        self.find_cancel.store(true, Ordering::Relaxed);
+        self.invalidate_find();
         // Layouts are keyed by bytes alone, and the encoding may differ now.
         self.forget_texts();
         (self.top, self.x, self.caret, self.anchor) = (0, 0.0, 0, 0);
@@ -109,7 +117,6 @@ impl View {
         self.goal_x = None;
         self.reveal = false;
         self.comp = None;
-        self.find_note.clear();
     }
     pub fn forget_texts(&mut self) {
         self.texts.clear();

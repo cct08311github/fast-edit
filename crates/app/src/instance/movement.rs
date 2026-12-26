@@ -200,6 +200,7 @@ fn apply(a: &mut App, checked: Vec<Checked>) -> Answer {
         let b = &mut t.buf;
         let Some(new) = target else {
             result.kept += 1;
+            crate::diagnostics::failure(crate::diagnostics::Stage::FileAction, None);
             b.message = "無法確認移動後的檔案，或檔案正被使用，已保留原路徑".into();
             continue;
         };

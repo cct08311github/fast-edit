@@ -63,6 +63,9 @@ pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp, local_only: bool) 
         w.start(&group)
     });
     WAKE.notify_all();
+    if !ok {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Watch, None);
+    }
     ok
 }
 pub fn unwatch(tab: u64) {
@@ -117,8 +120,8 @@ fn run(group: String) {
     while let Some((tab, token, path, was, local_only)) = next(&group, &mut last) {
         let found = Stamp::probe(&path, local_only);
         let away = found.as_ref().is_err_and(|e| e.raw_os_error().is_some_and(watchplan::unreachable));
-        let note = match found {
-            Ok(now) if now == was => None,
+        let note = match &found {
+            Ok(now) if *now == was => None,
             Ok(now) if now.id != was.id => Some("檔案已被換成另一個新檔"),
             Ok(now) if now.len > was.len => Some("檔案有新增內容"),
             Ok(now) if now.len < was.len => Some("檔案已被截短"),
@@ -149,6 +152,11 @@ fn run(group: String) {
         });
         if !news {
             continue;
+        }
+        if let Err(e) = found {
+            if away || e.kind() != std::io::ErrorKind::NotFound {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Watch, e.raw_os_error());
+            }
         }
         deliver(tab, Version::Content(token), move |a, i| {
             let buf = &mut a.tabs[i].buf;

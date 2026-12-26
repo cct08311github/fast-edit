@@ -138,6 +138,7 @@ pub struct Source {
     index: OnceLock<LineIndex>,
     characters: OnceLock<CharacterMap>,
     failures: AtomicU64,
+    failed_lookups: AtomicU64,
     /// Lowest offset found not to be UTF-8 while indexing, or `u64::MAX`.
     not_utf8: AtomicU64,
 }
@@ -209,6 +210,7 @@ impl Source {
             index: OnceLock::new(),
             characters: OnceLock::new(),
             failures: AtomicU64::new(0),
+            failed_lookups: AtomicU64::new(0),
             not_utf8: AtomicU64::new(u64::MAX),
         };
         let _ = s.mem.set(bytes);
@@ -255,6 +257,7 @@ impl Source {
             index: OnceLock::new(),
             characters: OnceLock::new(),
             failures: AtomicU64::new(0),
+            failed_lookups: AtomicU64::new(0),
             not_utf8: AtomicU64::new(u64::MAX),
         })
     }
@@ -328,6 +331,12 @@ impl Source {
     }
     pub fn read_failures(&self) -> u64 {
         self.failures.load(Ordering::Relaxed)
+    }
+    /// A cached lookup actually encountered a page with an outstanding
+    /// error. Does not count background reads, retries that recovered, or
+    /// a page that is simply not in memory yet.
+    pub fn failed_lookups(&self) -> u64 {
+        self.failed_lookups.load(Ordering::Relaxed)
     }
     /// Where indexing as UTF-8 met bytes that are not UTF-8.
     pub fn not_utf8(&self) -> Option<u64> {
@@ -431,7 +440,10 @@ impl Source {
             let data = self.load_page(page)?;
             return Some(Chunk { start, end: data.len(), data });
         }
-        let waiting = c.failed.get(&page).is_some_and(|t| t.elapsed() < RETRY);
+        let waiting = c.failed.get(&page).is_some_and(|t| {
+            self.failed_lookups.fetch_add(1, Ordering::Relaxed);
+            t.elapsed() < RETRY
+        });
         if !waiting && c.pending.insert(page) {
             drop(c);
             self.request(p, page);
@@ -795,6 +807,27 @@ mod tests {
         assert!(convert(&s, target, [0; 3], &mut out, &no).is_err());
         assert!(out.len() >= 2 * 65536 && (out.len() as u64) < expected.bytes);
         assert!(t.src.read_failures() > 0);
+    }
+
+    #[test]
+    fn only_a_lookup_of_the_failed_page_counts_as_a_visible_error() {
+        let t = Temp::new("visible-read", PAGE + 1);
+        let s = &t.src;
+        let end = PAGE as u64;
+        let file = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+        file.set_len(end).unwrap();
+        assert!(s.chunk(end, Access::Block).is_none());
+        assert!(s.read_failures() > 0);
+        assert_eq!(s.failed_lookups(), 0);
+        assert!(s.chunk(0, Access::Block).is_some());
+        assert!(s.chunk(0, Access::Cached).is_some());
+        assert_eq!(s.failed_lookups(), 0);
+        assert!(s.chunk(end, Access::Cached).is_none());
+        assert_eq!(s.failed_lookups(), 1);
+        file.set_len(end + 1).unwrap();
+        assert!(s.chunk(end, Access::Block).is_some());
+        assert!(s.chunk(end, Access::Cached).is_some());
+        assert_eq!(s.failed_lookups(), 1);
     }
 
     /// A paged source over a temporary file, removed again on drop.

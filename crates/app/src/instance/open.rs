@@ -267,12 +267,14 @@ impl App {
                     view.reveal = true;
                     tab.buf.doc.break_group();
                 } else {
+                    crate::diagnostics::failure(crate::diagnostics::Stage::Position, None);
                     tab.buf.message = "無法讀取指定位置，已保留游標".into();
                 }
             });
         });
         if let Err(e) = job {
             b.destination.at = None;
+            crate::diagnostics::failure(crate::diagnostics::Stage::Position, e.raw_os_error());
             b.message = format!("無法定位至指定行列（{e}）");
         }
     }

@@ -21,7 +21,12 @@ pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
     let Some(saved) = b.doc.saved_snapshot().filter(|s| s.len() == expected.len).cloned() else { return };
     let (id, token, cancel) = (t.id, b.token, b.cancel.clone());
     let job = background::scan_job(&path.clone(), id, saved.len() > SMALL_FILE, move || {
-        let verified = same(&saved, &path, expected, &cancel).unwrap_or(false);
+        let verified = same(&saved, &path, expected, &cancel).unwrap_or_else(|e| {
+            if !cancel.load(Ordering::Relaxed) {
+                crate::diagnostics::failure(crate::diagnostics::Stage::FileAction, e.raw_os_error());
+            }
+            false
+        });
         deliver(id, Version::Content(token), move |a, i| {
             let b = &a.tabs[i].buf;
             if b.comparing {
@@ -30,9 +35,12 @@ pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
             }
         });
     });
-    if job.is_ok() {
-        b.comparing = true;
-        b.message = "正在比對移動前後的內容…".into();
+    match job {
+        Ok(()) => {
+            b.comparing = true;
+            b.message = "正在比對移動前後的內容…".into();
+        }
+        Err(e) => crate::diagnostics::failure(crate::diagnostics::Stage::FileAction, e.raw_os_error()),
     }
 }
 

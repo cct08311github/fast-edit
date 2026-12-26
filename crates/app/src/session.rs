@@ -220,6 +220,7 @@ impl App {
         }
         if session.tabs.iter().any(|t| t.backup.is_some() && t.enc.is_none()) {
             // Do not overwrite a session containing drafts we could not read.
+            crate::diagnostics::failure(crate::diagnostics::Stage::Restore, None);
             self.kept = Some("工作階段含有無法還原的備份，已保留原檔並停止更新".into());
             return;
         }

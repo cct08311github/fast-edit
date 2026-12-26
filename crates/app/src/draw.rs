@@ -50,9 +50,12 @@ impl App {
         let mut out: Vec<Line> = vec![];
         let (mut at, mut y) = (loaded.then_some(p.view.top), y0);
         let mut waiting = (!loaded && p.buf.wanted.is_some()).then_some(y0);
+        let mut unreadable = false;
         while y < y0 + body {
             let Some(start) = at else { break };
+            let failures = p.buf.source.failed_lookups();
             let Some(row) = p.row(start) else {
+                unreadable = p.buf.source.failed_lookups() != failures;
                 waiting = Some(y);
                 complete = false;
                 break;
@@ -93,7 +96,10 @@ impl App {
                 .map(|l| (tx + l.row.x(p.view.caret), l.y));
         }
         let (left, right) = p.status(kept.as_deref(), closing);
-        let wait_text = if p.buf.source.read_failures() > 0 { "目前讀不到這一段，連線恢復後會自動顯示" } else { "載入中…" };
+        if p.view.read_warning.update(unreadable.then_some(p.buf.source.id())) {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Read, None);
+        }
+        let wait_text = if unreadable { "目前讀不到這一段，連線恢復後會自動顯示" } else { "載入中…" };
         let show_caret = focused && blink;
         let find = find_open.map(|goto| {
             if goto {

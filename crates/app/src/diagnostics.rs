@@ -24,6 +24,10 @@ pub enum Stage {
     Restore = 10,
     Input = 11,
     Command = 12,
+    Search = 13,
+    Clipboard = 14,
+    Watch = 15,
+    Position = 16,
     Panic = 90,
     Exception = 91,
 }
@@ -48,7 +52,28 @@ fn unit(path: &str) -> &'static str {
         Some("draft.rs") => "draft",
         Some("store.rs") => "store",
         Some("diagnostics.rs") => "diagnostics",
+        Some("edit.rs") => "edit",
+        Some("memory.rs") => "memory",
+        Some("watch.rs") => "watch",
+        Some("find.rs") => "find",
+        Some("draw.rs") => "draw",
+        Some("open.rs") => "open",
+        Some("movement.rs") => "movement",
+        Some("compare.rs") => "compare",
         _ => "other",
+    }
+}
+
+/// A failing page can be painted many times and retried in the background.
+/// Only the first failure in one uninterrupted wait needs a log entry.
+#[derive(Default)]
+pub(crate) struct ReadWarning(Option<u64>);
+
+impl ReadWarning {
+    pub(crate) fn update(&mut self, failed_source: Option<u64>) -> bool {
+        let report = failed_source.is_some() && failed_source != self.0;
+        self.0 = failed_source;
+        report
     }
 }
 
@@ -156,10 +181,25 @@ mod tests {
     }
 
     #[test]
+    fn page_warnings_do_not_flood_the_log_or_follow_the_next_read() {
+        let mut state = ReadWarning::default();
+        assert!(!state.update(None));
+        assert!(state.update(Some(17)));
+        for _ in 1..=1000 {
+            assert!(!state.update(Some(17)));
+        }
+        assert!(!state.update(None));
+        assert!(state.update(Some(17)));
+        assert!(state.update(Some(18)));
+        assert!(!state.update(None));
+    }
+
+    #[test]
     fn stable_codes_cover_failures_without_os_messages() {
         use Stage::*;
         for (stage, id) in [(Start, 1), (Open, 2), (Read, 3), (Save, 4), (Copy, 5), (FileAction, 6), (Convert, 7),
-            (Session, 8), (Backup, 9), (Restore, 10), (Input, 11), (Command, 12), (Panic, 90), (Exception, 91)] {
+            (Session, 8), (Backup, 9), (Restore, 10), (Input, 11), (Command, 12),
+            (Search, 13), (Clipboard, 14), (Watch, 15), (Position, 16), (Panic, 90), (Exception, 91)] {
             let record = Record::new([0; 7], stage, None, None, Stack::default());
             assert_eq!(stage as u16, id);
             assert!(record.line().contains(&format!("event=E{id:03} stage={stage:?} at=other.rs:0\n")));

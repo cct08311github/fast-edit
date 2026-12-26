@@ -4,7 +4,7 @@
 use super::{image, utc, Record, Stack, Stage};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
@@ -40,7 +40,7 @@ struct Signals {
     wake: Event,
     done: Event,
     image: Option<(usize, u32)>,
-    claimed: AtomicBool,
+    slot: AtomicU8,
     code: AtomicI32,
     offset: AtomicU32,
 }
@@ -49,18 +49,39 @@ static SIGNALS: OnceLock<Signals> = OnceLock::new();
 static PREVIOUS: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 const OUTSIDE: u32 = u32::MAX;
 
+const FREE: u8 = 0;
+const BUSY: u8 = 1;
+const LATE: u8 = 2;
+
 impl Signals {
-    fn notify(&self, code: i32, pc: usize, timeout: u32) {
-        if self.claimed.swap(true, Ordering::Acquire) { return }
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            registered: Event::new(true)?, wake: Event::new(false)?, done: Event::new(false)?,
+            image: image(), slot: AtomicU8::new(FREE),
+            code: AtomicI32::new(0), offset: AtomicU32::new(OUTSIDE),
+        })
+    }
+
+    fn notify(&self, code: i32, pc: usize, timeout: u32) -> bool {
+        match self.slot.swap(BUSY, Ordering::AcqRel) {
+            BUSY => return false,
+            // Only the new owner may consume a late acknowledgement.
+            LATE if !self.done.wait(0) => {
+                self.slot.store(LATE, Ordering::Release);
+                return false;
+            }
+            _ => {}
+        }
         let offset = self.image.and_then(|(base, size)| super::super::rva(base, size, pc));
         self.code.store(code, Ordering::Relaxed);
         self.offset.store(offset.unwrap_or(OUTSIDE), Ordering::Release);
         // The previous filter may continue execution. Reuse the slot only
         // after the worker acknowledged it: a timeout cannot acknowledge
         // some later event and cause its data to be overwritten.
-        if !self.wake.signal() || self.done.wait(timeout) {
-            self.claimed.store(false, Ordering::Release);
-        }
+        let sent = self.wake.signal();
+        let finished = sent && self.done.wait(timeout);
+        self.slot.store(if sent && !finished { LATE } else { FREE }, Ordering::Release);
+        finished
     }
 
     fn record(&self) {
@@ -73,7 +94,9 @@ impl Signals {
             }
             let code = self.code.load(Ordering::Relaxed);
             let record = Record::new(utc(), Stage::Exception, Some(code), None, stack);
-            let _ = crate::files::store::diagnostic(&record);
+            if crate::files::store::diagnostic(&record).is_err() {
+                super::MISSED.store(true, Ordering::Relaxed);
+            }
             self.done.signal();
         }
     }
@@ -93,9 +116,10 @@ unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
         } else {
             0
         };
-        if let Some(r) = record.filter(|_| budget != 0) {
-            s.notify(r.ExceptionCode.0, r.ExceptionAddress as usize, budget);
-        }
+        let logged = record.is_some_and(|r| {
+            budget != 0 && s.notify(r.ExceptionCode.0, r.ExceptionAddress as usize, budget)
+        });
+        if !logged { super::MISSED.store(true, Ordering::Relaxed) }
     }
     // Never mask the fault or resume execution. Keep the existing policy.
     if let Some(Some(previous)) = PREVIOUS.get() {
@@ -108,12 +132,7 @@ unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
 /// Called once, for the editor process only. A failed setup leaves the
 /// original exception policy alone and cannot prevent opening documents.
 pub fn install() -> io::Result<()> {
-    let signals = Signals {
-        registered: Event::new(true)?, wake: Event::new(false)?, done: Event::new(false)?,
-        image: image(), claimed: AtomicBool::new(false),
-        code: AtomicI32::new(0), offset: AtomicU32::new(OUTSIDE),
-    };
-    SIGNALS.set(signals).map_err(|_| io::ErrorKind::AlreadyExists)?;
+    SIGNALS.set(Signals::new()?).map_err(|_| io::ErrorKind::AlreadyExists)?;
     let s = SIGNALS.get().ok_or(io::ErrorKind::NotFound)?;
     crate::background::spawn(move || s.record())?;
     // SAFETY: both the filter and its signals live until process exit.
@@ -121,4 +140,32 @@ pub fn install() -> io::Result<()> {
     let _ = PREVIOUS.set(previous);
     s.registered.signal();
     Ok(())
+}
+
+#[test]
+fn an_overdue_write_cannot_acknowledge_a_later_exception_or_disable_reporting() {
+    let s = Signals::new().unwrap();
+    // No worker yet. The first event has timed out but still owns the data.
+    assert!(!s.notify(1, 0, 0));
+    assert!(s.wake.wait(0));
+    assert!(!s.notify(2, 0, 0));
+    assert!(!s.wake.wait(0));
+    assert_eq!(s.code.load(Ordering::Relaxed), 1);
+    assert!(s.done.signal());
+    // A late signal is consumed before sending 3, never mistaken for its reply.
+    assert!(!s.notify(3, 0, 0));
+    assert!(s.wake.wait(0));
+    assert_eq!(s.code.load(Ordering::Relaxed), 3);
+    assert!(s.done.signal());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(s.wake.wait(5000));
+            assert_eq!(s.code.load(Ordering::Relaxed), 4);
+            assert!(!s.notify(5, 0, 0));
+            assert!(s.done.signal());
+        });
+        assert!(s.notify(4, 0, 5000));
+        assert_eq!(s.slot.load(Ordering::Acquire), FREE);
+        assert_eq!(s.code.load(Ordering::Relaxed), 4);
+    });
 }

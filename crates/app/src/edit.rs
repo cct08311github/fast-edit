@@ -173,6 +173,7 @@ impl Pane<'_> {
         }
         self.buf.cancel_change();
         self.buf.doc.edit(a, b, text, self.view.caret, kind);
+        self.view.invalidate_find();
         self.view.caret = a + text.len() as u64;
         self.view.anchor = self.view.caret;
         self.view.goal_x = None;
@@ -235,6 +236,7 @@ impl Pane<'_> {
                 let undo = matches!(c, Cmd::Undo);
                 let to = if undo { self.buf.doc.undo(self.view.caret) } else { self.buf.doc.redo(self.view.caret) };
                 if to.is_some() {
+                    self.view.invalidate_find();
                     self.buf.follow_format(self.view);
                 }
                 self.shrunk();
@@ -297,6 +299,7 @@ impl Pane<'_> {
                     return Some(());
                 }
                 if b - a > COPY_MAX {
+                    crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
                     self.buf.message = "選取範圍超過 100 MB，無法複製到剪貼簿".into();
                     return Some(());
                 }
@@ -313,21 +316,25 @@ impl Pane<'_> {
                     let (id, token, tab) = (self.buf.doc.revision(), self.buf.token, self.tab);
                     let started = background::spawn(move || {
                         let mut v = vec![];
-                        let t = snap.read_into(a, b, &mut v).is_ok().then(|| put(v));
+                        let t = snap.read_into(a, b, &mut v).map(|_| put(v));
                         deliver(tab, Version::Any, move |app, i| {
                             let mut p = app.pane(i);
                             match t {
                                 // Only cut what is still there.
-                                Some(t) => {
+                                Ok(t) => {
                                     let same = (p.buf.doc.revision(), p.buf.token) == (id, token)
                                         && p.view.selection() == (a, b) && p.buf.state == State::Ready && !p.buf.read_only && !p.buf.locked && !p.buf.changing_attribute;
                                     p.copied(t, a, b, cut && same);
                                 }
-                                None => p.buf.message = "讀取失敗，沒有複製".into(),
+                                Err(e) => {
+                                    crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
+                                    p.buf.message = "讀取失敗，沒有複製".into();
+                                }
                             }
                         });
                     });
                     if let Err(e) = started {
+                        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
                         self.buf.message = format!("{e}沒有複製");
                     }
                 }
@@ -341,6 +348,7 @@ impl Pane<'_> {
         let t = match t {
             Ok(text) => text,
             Err(reason) => {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
                 self.buf.message = reason.into();
                 return;
             }
@@ -348,6 +356,7 @@ impl Pane<'_> {
         if !crate::window::set_clipboard(self.hwnd, &t) {
             self.buf.message = "剪貼簿正被其他程式使用，沒有複製".into();
         } else if cut && self.edit(a, b, b"", EditKind::Single).is_none() {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
             self.buf.message = "已複製，但無法核對選取範圍，已保留原文".into();
         }
     }

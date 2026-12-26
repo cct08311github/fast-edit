@@ -481,6 +481,14 @@ pub fn pick_folder(h: HWND) -> Option<PathBuf> {
 }
 
 pub fn set_clipboard(h: HWND, text: &[u16]) -> bool {
+    let copied = offer_text(h, text);
+    if !copied {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+    }
+    copied
+}
+
+fn offer_text(h: HWND, text: &[u16]) -> bool {
     unsafe {
         let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, (text.len() + 1) * 2) else { return false };
         let p = GlobalLock(m) as *mut u16;
@@ -506,15 +514,20 @@ pub fn set_clipboard(h: HWND, text: &[u16]) -> bool {
 const PASTE_MAX: usize = 200 * 1024 * 1024;
 pub fn clipboard(h: HWND) -> Option<String> {
     unsafe {
-        OpenClipboard(Some(h)).ok()?;
+        if let Err(e) = OpenClipboard(Some(h)) {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
+            return None;
+        }
         let s = GetClipboardData(13).ok().and_then(|d| {
             let m = HGLOBAL(d.0);
             if GlobalSize(m) > PASTE_MAX {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
                 with(|a| a.tab_mut().buf.message = "剪貼簿內容超過 200 MB，無法貼上".into());
                 return None;
             }
             let p = GlobalLock(m) as *const u16;
             if p.is_null() {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
                 return None;
             }
             let all = std::slice::from_raw_parts(p, GlobalSize(m) / 2);

@@ -67,8 +67,7 @@ impl Buffer {
 }
 
 fn refresh(v: &mut View) {
-    v.find_cancel.store(true, Ordering::Relaxed);
-    v.find_note.clear();
+    v.invalidate_find();
     v.clear_texts();
     v.rows.clear();
     v.goal_x = None;

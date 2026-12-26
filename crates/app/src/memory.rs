@@ -115,7 +115,7 @@ impl Tab {
         self.replace_bytes(Document::new(Snapshot::from_source(source.clone(), enc)), source);
         self.buf.parked = Some(why);
         self.buf.state = State::Loading;
-        self.view.find_cancel.store(true, Ordering::Relaxed);
+        self.view.invalidate_find();
         self.view.drop_layouts();
         self.view.rows.clear();
         watch::unwatch(self.id);
@@ -215,6 +215,7 @@ impl App {
         t.buf.wanted = None;
         match result {
             Err(e) => {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Read, e.raw_os_error());
                 t.buf.message = format!("無法確認與原檔相同，沒有套用。按 F5 重新載入（{e}）");
                 self.rescue_typing(i);
             }

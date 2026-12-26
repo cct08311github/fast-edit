@@ -10,14 +10,23 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+// Capture the error on the worker. A newer edit may invalidate the UI
+// delivery while the read is already in flight.
+#[track_caller]
+fn observed(hit: std::io::Result<Option<u64>>) -> std::io::Result<Option<u64>> {
+    if let Err(e) = &hit {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Search, e.raw_os_error());
+    }
+    hit
+}
+
 impl App {
     pub fn find(&mut self, text: String, back: bool) {
         let match_case = self.match_case;
         let Tab { id: tab, buf, view, .. } = self.tab_mut();
-        view.find_cancel.store(true, Ordering::Relaxed);
+        view.invalidate_find();
         view.find_cancel = Default::default();
         if text.is_empty() || buf.parked.is_some() {
-            view.find_note.clear();
             return;
         }
         let enc = buf.doc.snapshot().enc;
@@ -33,7 +42,7 @@ impl App {
         let (snap, cancel, tab) = (buf.doc.snapshot().clone(), view.find_cancel.clone(), *tab);
         let of = Version::Revision(buf.token, buf.doc.revision());
         let started = background::spawn(move || {
-            let hit = if back {
+            let hit = observed(if back {
                 q.prev(&snap, a, &cancel).and_then(|h| match h {
                     None => q.prev(&snap, snap.len(), &cancel),
                     h => Ok(h),
@@ -43,47 +52,97 @@ impl App {
                     None => q.next(&snap, 0, &cancel),
                     h => Ok(h),
                 })
-            };
+            });
             let n = q.len();
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let failed = hit.is_err();
-            let hit = hit.ok().flatten();
+            let matched = matches!(hit, Ok(Some(_)));
             let c = cancel.clone();
             deliver(tab, of, move |a, i| {
                 if c.load(Ordering::Relaxed) {
                     return;
                 }
-                a.found(i, hit, n, failed);
+                a.found(i, hit, n);
             });
-            if hit.is_none() {
+            if !matched {
                 return;
             }
             let t = Instant::now();
-            if let Ok(Some(total)) = q.count(&snap, files::threads(), &cancel) {
-                let secs = t.elapsed().as_secs_f32();
-                deliver(tab, Version::Any, move |a, i| {
-                    if !cancel.load(Ordering::Relaxed) {
-                        a.tabs[i].view.find_note = format!("共 {} 筆（{secs:.2} 秒）", commas(total));
-                    }
-                });
-            }
+            let total = observed(q.count(&snap, files::threads(), &cancel));
+            if cancel.load(Ordering::Relaxed) { return }
+            let secs = t.elapsed().as_secs_f32();
+            deliver(tab, of, move |a, i| {
+                if cancel.load(Ordering::Relaxed) { return }
+                a.counted(i, total, secs);
+            });
         });
-        if started.is_err() {
+        if let Err(e) = started {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Search, e.raw_os_error());
             view.find_note = "系統資源不足，無法開始搜尋".into();
         }
     }
 
-    fn found(&mut self, i: usize, hit: Option<u64>, n: u64, failed: bool) {
+    fn found(&mut self, i: usize, hit: std::io::Result<Option<u64>>, n: u64) {
         let mut p = self.pane(i);
         p.view.find_note = match hit {
-            Some(at) => {
+            Ok(Some(at)) => {
                 p.push(Cmd::Select(at, at + n));
                 "計算筆數…".into()
             }
-            None if failed => "讀取失敗".into(),
-            None => "找不到".into(),
+            Err(_) => "讀取失敗".into(),
+            Ok(None) => "找不到".into(),
         };
+    }
+
+    fn counted(&mut self, i: usize, total: std::io::Result<Option<u64>>, secs: f32) {
+        self.tabs[i].view.find_note = match total {
+            Ok(Some(n)) => format!("共 {} 筆（{secs:.2} 秒）", commas(n)),
+            Err(_) => "讀取失敗，無法計算筆數".into(),
+            Ok(None) => return,
+        };
+    }
+}
+
+#[test]
+fn a_read_error_is_not_a_miss_and_a_failed_count_keeps_the_match() {
+    use windows::Win32::Foundation::HWND;
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tabs[0].buf.doc.edit(0, 0, b"abcabc", 0, fastedit_core::EditKind::Single);
+    a.found(0, Ok(Some(1)), 2);
+    assert_eq!(a.tabs[0].view.selection(), (1, 3));
+    assert_eq!(a.tabs[0].view.find_note, "計算筆數…");
+    a.counted(0, Err(std::io::Error::from_raw_os_error(23)), 0.0);
+    assert_eq!(a.tabs[0].view.find_note, "讀取失敗，無法計算筆數");
+    assert_eq!(a.tabs[0].view.selection(), (1, 3));
+    a.found(0, Ok(None), 2);
+    assert_eq!(a.tabs[0].view.find_note, "找不到");
+    a.found(0, Err(std::io::Error::from_raw_os_error(23)), 2);
+    assert_eq!(a.tabs[0].view.find_note, "讀取失敗");
+    assert_eq!(a.tabs[0].view.selection(), (1, 3));
+    a.found(0, Ok(Some(4)), 2);
+    a.counted(0, Ok(Some(2)), 0.5);
+    a.counted(0, Ok(None), 0.0);
+    assert_eq!(a.tabs[0].view.find_note, "共 2 筆（0.50 秒）");
+    assert_eq!(a.tabs[0].view.selection(), (4, 6));
+}
+
+#[test]
+fn editing_cancels_a_pending_count_and_discards_its_late_result() {
+    use windows::Win32::Foundation::HWND;
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tabs[0].buf.doc.edit(0, 0, b"abcabc", 0, fastedit_core::EditKind::Single);
+    for cmd in [Cmd::Insert("x".into(), fastedit_core::EditKind::Single), Cmd::Undo, Cmd::Redo] {
+        a.tabs[0].view.find_cancel = Default::default();
+        let tab = a.tab();
+        let (id, cancel) = (tab.id, tab.view.find_cancel.clone());
+        let of = Version::Revision(tab.buf.token, tab.buf.doc.revision());
+        a.found(0, Ok(Some(0)), 1);
+        assert_eq!(a.tab().view.find_note, "計算筆數…");
+        a.push(cmd);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(a.tab().view.find_note.is_empty());
+        a.receive(id, of, |app, i| app.counted(i, Ok(Some(2)), 0.0));
+        assert!(a.tab().view.find_note.is_empty());
     }
 }

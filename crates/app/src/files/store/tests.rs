@@ -75,6 +75,7 @@ fn native_fault_is_logged_by_a_worker_then_chains_to_the_prior_filter() {
         assert!(!crate::diagnostics::missed());
         unsafe {
             RaiseException(0xE0424A51, 0, Some(&[0x23456789]));
+            assert!(!crate::diagnostics::missed());
             RaiseException(0xE0424A52, 1, Some(&[0x23456789]));
         }
         panic!("exception unexpectedly returned");
@@ -130,6 +131,12 @@ fn errors_and_panics_leave_separate_private_traces() {
     assert!(app.tabs[0].buf.doc.dirty());
     assert!(matches!(&app.modals.front().unwrap().ask, crate::app::Ask::Error(text) if text.contains("synthetic-path.txt")));
     diagnostics::failure(Stage::Backup, None);
+    // Exercise an error shown only in the search bar. The running logger
+    // must still accept events when new worker threads cannot be created.
+    crate::background::FAIL.set(true);
+    app.find("synthetic-content".into(), false);
+    crate::background::FAIL.set(false);
+    assert_eq!(app.tabs[0].view.find_note, "系統資源不足，無法開始搜尋");
     diagnostics::finish();
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| {
@@ -158,6 +165,7 @@ fn errors_and_panics_leave_separate_private_traces() {
     assert_eq!(records.matches("stage=Panic").count(), 2);
     assert_eq!(records.matches("stage=Open").count(), 1);
     assert_eq!(records.matches("stage=Backup").count(), 1);
+    assert_eq!(records.matches("event=E013 stage=Search at=find.rs:").count(), 1);
     assert!(records.contains("code=0x00000002"));
     assert_eq!(records.matches("stage=Save").count(), 1);
     assert!(records.lines().any(|l| l.contains("stage=Save") && l.contains("code=0x00000070")));

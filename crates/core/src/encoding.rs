@@ -10,6 +10,39 @@ pub enum Enc {
     Gb18030,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Eol {
+    CrLf,
+    Lf,
+    Cr,
+}
+
+impl Eol {
+    pub(crate) fn bytes(self, enc: Enc) -> &'static [u8] {
+        match (enc, self) {
+            (Enc::Utf16Le, Self::CrLf) => b"\r\0\n\0",
+            (Enc::Utf16Le, Self::Lf) => b"\n\0",
+            (Enc::Utf16Le, Self::Cr) => b"\r\0",
+            (Enc::Utf16Be, Self::CrLf) => b"\0\r\0\n",
+            (Enc::Utf16Be, Self::Lf) => b"\0\n",
+            (Enc::Utf16Be, Self::Cr) => b"\0\r",
+            (_, Self::CrLf) => b"\r\n",
+            (_, Self::Lf) => b"\n",
+            (_, Self::Cr) => b"\r",
+        }
+    }
+
+    pub(crate) fn at(enc: Enc, b: &[u8]) -> Option<Self> {
+        if b.starts_with(Self::Cr.bytes(enc)) {
+            Some(if b.starts_with(Self::CrLf.bytes(enc)) { Self::CrLf } else { Self::Cr })
+        } else if b.starts_with(Self::Lf.bytes(enc)) {
+            Some(Self::Lf)
+        } else {
+            None
+        }
+    }
+}
+
 /// Decoded text plus, for each UTF-16 unit and the end, its byte offset.
 #[derive(Default, Clone)]
 pub struct Decoded {
@@ -42,7 +75,7 @@ impl Enc {
     pub(crate) fn mbcs(self) -> bool {
         matches!(self, Enc::Big5 | Enc::Gb18030)
     }
-    fn rs(self) -> &'static encoding_rs::Encoding {
+    pub(crate) fn rs(self) -> &'static encoding_rs::Encoding {
         match self {
             Enc::Big5 => encoding_rs::BIG5,
             Enc::Gb18030 => encoding_rs::GB18030,
@@ -58,32 +91,82 @@ impl Enc {
         }
     }
 
-    fn is_nl16(self, u: &[u8]) -> bool {
-        u == if self == Enc::Utf16Le { [0x0A, 0] } else { [0, 0x0A] }
+    fn unit16(self, c: u8) -> [u8; 2] {
+        if self == Enc::Utf16Le {
+            [c, 0]
+        } else {
+            [0, c]
+        }
     }
-    // 0x0A is never a trail byte in Big5, GB18030 or UTF-8, so a byte scan is exact.
+
+    /// A selection or display row must not stop between CR and LF.
+    pub(crate) fn splits_crlf(self, b: &[u8], at: usize) -> bool {
+        let unit = self.unit();
+        at >= unit && b.get(at - unit..at + unit) == Some(Eol::CrLf.bytes(self))
+    }
+
+    /// These three methods always treat LF as the newline, regardless of the source.
     pub fn count_newlines(self, b: &[u8]) -> u64 {
-        if self.unit() == 2 {
-            b.chunks_exact(2).filter(|u| self.is_nl16(u)).count() as u64
-        } else {
-            memchr_iter(b'\n', b).count() as u64
-        }
+        self.count_breaks(b, false)
     }
-    /// Offset just past the n-th newline (from 1).
+    /// Offset just past the n-th LF (from 1).
     pub fn after_nth_newline(self, b: &[u8], n: u64) -> Option<usize> {
-        let k = (n as usize).checked_sub(1)?;
+        self.after_nth_break(b, n, false)
+    }
+    /// Offset just past the last LF.
+    pub fn after_last_newline(self, b: &[u8]) -> Option<usize> {
+        self.after_last_break(b, false)
+    }
+
+    /// Only a CR-only source indexes CR instead of LF. Neither byte can be a
+    /// trail byte in Big5, GB18030 or UTF-8.
+    pub fn count_breaks(self, b: &[u8], cr_only: bool) -> u64 {
+        let c = if cr_only { b'\r' } else { b'\n' };
         if self.unit() == 2 {
-            b.chunks_exact(2).enumerate().filter(|(_, u)| self.is_nl16(u)).nth(k).map(|(i, _)| i * 2 + 2)
+            let unit = self.unit16(c);
+            b.chunks_exact(2).filter(|&u| u == unit).count() as u64
         } else {
-            memchr_iter(b'\n', b).nth(k).map(|i| i + 1)
+            memchr_iter(c, b).count() as u64
         }
     }
-    /// Offset just past the last newline.
-    pub fn after_last_newline(self, b: &[u8]) -> Option<usize> {
+    /// Offset just past the n-th indexed break (from 1).
+    pub fn after_nth_break(self, b: &[u8], n: u64, cr_only: bool) -> Option<usize> {
+        let k = usize::try_from(n).ok()?.checked_sub(1)?;
+        let c = if cr_only { b'\r' } else { b'\n' };
         if self.unit() == 2 {
-            b.chunks_exact(2).enumerate().rev().find(|(_, u)| self.is_nl16(u)).map(|(i, _)| i * 2 + 2)
+            let unit = self.unit16(c);
+            // Skip the prefix with no candidate byte. A hit still needs an aligned unit check.
+            let start = memchr::memchr(c, b)? & !1;
+            b[start..].chunks_exact(2).enumerate().filter(|&(_, u)| u == unit).nth(k).map(|(i, _)| start + i * 2 + 2)
         } else {
-            memrchr_iter(b'\n', b).next().map(|i| i + 1)
+            memchr_iter(c, b).nth(k).map(|i| i + 1)
+        }
+    }
+    /// Offset just past the last indexed break.
+    pub fn after_last_break(self, b: &[u8], cr_only: bool) -> Option<usize> {
+        let c = if cr_only { b'\r' } else { b'\n' };
+        if self.unit() == 2 {
+            let unit = self.unit16(c);
+            b.chunks_exact(2).enumerate().rev().find(|&(_, u)| u == unit).map(|(i, _)| i * 2 + 2)
+        } else {
+            memrchr_iter(c, b).next().map(|i| i + 1)
+        }
+    }
+
+    /// Check inside a page, excluding a leading LF and a trailing CR that may pair across pages.
+    /// Reduce over pairs without branching per character, so this loop can vectorize.
+    pub(crate) fn has_unpaired_break(self, b: &[u8]) -> bool {
+        fn unpaired<T: PartialEq>(units: &[T], cr: T, lf: T) -> bool {
+            let mut found = false;
+            for pair in units.windows(2) {
+                found |= (pair[0] == cr) ^ (pair[1] == lf);
+            }
+            found
+        }
+        if self.unit() == 2 {
+            unpaired(b.as_chunks::<2>().0, self.unit16(b'\r'), self.unit16(b'\n'))
+        } else {
+            unpaired(b, b'\r', b'\n')
         }
     }
 

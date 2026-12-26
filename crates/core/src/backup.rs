@@ -261,6 +261,7 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
     }
     let mut buf = Vec::new();
     let mut snap = Snapshot::empty(enc);
+    snap.base = source.cloned();
     let mut remaining = len;
     if base_len.is_some() {
         if original > MAX_OFFSET || len > original + MAX_ADDED {

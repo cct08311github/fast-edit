@@ -149,7 +149,7 @@ impl Pane<'_> {
                 if !self.may_edit()? {
                     return Some(());
                 }
-                let eol = if self.buf.crlf { "\r\n" } else { "\n" };
+                let eol = if self.snap().cr_only() { "\r" } else if self.buf.crlf { "\r\n" } else { "\n" };
                 let s = if s.contains(['\r', '\n']) {
                     s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol)
                 } else {

@@ -16,7 +16,7 @@ impl Snapshot {
         let e = self.enc;
         let base = p.saturating_sub(3 * CUT) / 2 * 2;
         let b = self.read(base, (p + CUT + 8).min(self.len()), access)?;
-        let mut best = e.after_last_newline(&b[..(p - base) as usize]).map(|i| base + i as u64);
+        let mut best = e.after_last_break(&b[..(p - base) as usize], self.cr_only()).map(|i| base + i as u64);
         if best.is_none() && base == 0 {
             best = Some(0);
         }
@@ -27,7 +27,7 @@ impl Snapshot {
                 continue;
             }
             let i = (k - base) as usize;
-            if e.count_newlines(&b[i - CUT as usize..i]) == 0 {
+            if !e.splits_crlf(&b, i) && e.count_breaks(&b[i - CUT as usize..i], self.cr_only()) == 0 {
                 let cut = k - CUT + e.snap(&b[i - CUT as usize..], CUT as usize) as u64;
                 if cut <= p {
                     best = Some(best.map_or(cut, |x| x.max(cut)));
@@ -48,13 +48,13 @@ impl Snapshot {
         let base = first.saturating_sub(3 * CUT);
         let b = self.read(base, (first + CUT + 8).min(self.len()), access)?;
         let from = (row - base) as usize;
-        let nl = e.after_nth_newline(&b[from..], 1).map(|i| row + i as u64);
+        let nl = e.after_nth_break(&b[from..], 1, self.cr_only()).map(|i| row + i as u64);
         for k in [first, first + CUT] {
             if k >= self.len() || nl.is_some_and(|n| n <= k) {
                 break;
             }
             let i = (k - base) as usize;
-            if k >= CUT && e.count_newlines(&b[i - CUT as usize..i]) == 0 {
+            if k >= CUT && !e.splits_crlf(&b, i) && e.count_breaks(&b[i - CUT as usize..i], self.cr_only()) == 0 {
                 let cut = k - CUT + e.snap(&b[i - CUT as usize..], CUT as usize) as u64;
                 if cut > row {
                     return Some(Some(cut));

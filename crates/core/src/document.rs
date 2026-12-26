@@ -1,4 +1,5 @@
-use crate::tree::{EditCost, Snapshot};
+use crate::encoding::Eol;
+use crate::tree::{EditCost, Format, Snapshot};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,6 +115,40 @@ impl Document {
             _ => false,
         };
         let (next, cost) = self.cur.replace(start, end, text);
+        self.record(next, cost, caret, joins, (kind != EditKind::Single).then_some((kind, after)));
+    }
+
+    /// Install a verified conversion as a single undoable revision. The
+    /// caller built the complete, indexed, immutable result off-thread.
+    pub fn converted(&mut self, expected: &Snapshot, mut result: Snapshot, before: Format, after: Format, caret: u64) -> std::io::Result<()> {
+        if self.cur.enc != expected.enc || !self.cur.same_as(expected) {
+            return Err(std::io::Error::other("轉換期間文件已變更，未套用"));
+        }
+        let valid = |s: &Snapshot, format: Format| {
+            s.signature() == Some(format.start)
+                && s.base().is_some_and(|src| src.index().is_some())
+                && (s.newlines() == Some(0) || s.cr_only() == (format.eol == Eol::Cr))
+        };
+        if !valid(&self.cur, before) || !valid(&result, after) || !result.base().is_some_and(|s| result.is_whole_source(s)) {
+            return Err(std::io::Error::other("轉換內容不完整，未套用"));
+        }
+        let cost = EditCost::conversion(&self.cur, &result);
+        result.format = Some(after);
+        self.single(result, cost, caret)?;
+        self.history[self.cursor - 1].snap.format = Some(before);
+        Ok(())
+    }
+
+    /// Either retain the whole change for a single Undo or do nothing.
+    pub(crate) fn single(&mut self, next: Snapshot, cost: EditCost, caret: u64) -> std::io::Result<()> {
+        if cost.bytes().saturating_add(2 * size_of::<State>() as u64) > HISTORY_BYTES {
+            return Err(std::io::Error::other("整批修改超過可復原的容量，未套用"));
+        }
+        self.record(next, cost, caret, false, None);
+        Ok(())
+    }
+
+    fn record(&mut self, next: Snapshot, cost: EditCost, caret: u64, joins: bool, group: Option<(EditKind, u64)>) {
         if self.cursor < self.history.len() {
             for s in self.history.drain(self.cursor..) {
                 self.held -= s.bytes();
@@ -137,7 +172,7 @@ impl Document {
         self.cur = next;
         self.id = self.next_id;
         self.next_id += 1;
-        self.group = (kind != EditKind::Single).then_some((kind, after));
+        self.group = group;
 
         // Bound a standalone document as well as a long batch of queued edits.
         self.held += self.history[self.cursor - 1].bytes();

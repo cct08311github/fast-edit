@@ -24,7 +24,7 @@ pub(super) fn position(
         return (!cancel.load(Ordering::Relaxed)).then_some(at);
     }
 
-    // As in the view, strip LF and its optional CR, never a standalone CR.
+    // As in the view, CR stands alone only in a CR-only document.
     let end = if line == last {
         s.len()
     } else {
@@ -32,8 +32,9 @@ pub(super) fn position(
         let unit = s.enc.unit() as u64;
         let tail = s.read(next.saturating_sub(2 * unit), next, Access::Block)?;
         match s.enc.decode(&tail).text.as_slice() {
-            [13, 10] => next.checked_sub(2 * unit)?,
-            [.., 10] => next.checked_sub(unit)?,
+            [.., 13] if s.cr_only() => next.checked_sub(unit)?,
+            [13, 10] if !s.cr_only() => next.checked_sub(2 * unit)?,
+            [.., 10] if !s.cr_only() => next.checked_sub(unit)?,
             _ => return None, // The bytes no longer agree with the index.
         }
     };
@@ -200,6 +201,19 @@ mod tests {
         assert_eq!(at(2, 2), Some(7));
         assert_eq!(at(2, u64::MAX), Some(8));
         assert_eq!(at(3, 1), Some(10));
+    }
+
+    #[test]
+    fn cr_only_line_ends_and_adjacent_empty_lines() {
+        for enc in Enc::ALL {
+            let at = locate(enc, enc.encode("a\r\rb\rc").unwrap());
+            let unit = enc.unit() as u64;
+            assert_eq!(at(1, u64::MAX), unit);
+            assert_eq!(at(2, u64::MAX), 2 * unit);
+            assert_eq!(at(3, 1), 3 * unit);
+            assert_eq!(at(3, u64::MAX), 4 * unit);
+            assert_eq!(at(4, 1), 5 * unit);
+        }
     }
 
     #[test]

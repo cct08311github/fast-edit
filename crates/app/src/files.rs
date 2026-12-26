@@ -195,7 +195,7 @@ pub fn header(s: &Snapshot, access: Access) -> Option<(u64, bool)> {
     let crlf = match enc.after_nth_newline(&head, 1) {
         Some(i) if i >= 2 * u => enc.decode(&head[i - 2 * u..i]).text.first() == Some(&13),
         Some(_) => false,
-        None => true,
+        None => s.base().and_then(|source| source.index()?.first_crlf).unwrap_or(true),
     };
     Some((enc.bom(&head) as u64, crlf))
 }

@@ -17,6 +17,7 @@ pub const PAGE: usize = 256 * 1024;
 /// Files up to this size are loaded completely, so nobody can change them under us.
 pub const SMALL_FILE: u64 = 256 * 1024 * 1024;
 const CACHE_PAGES: usize = 96;
+const PER_JOB: usize = 16;
 const RETRY: Duration = Duration::from_secs(1);
 /// The longest one indexing job waits for the screen's pages.
 const YIELD_LIMIT: Duration = Duration::from_secs(1);
@@ -67,7 +68,15 @@ impl std::ops::Deref for Chunk {
 /// Newlines before each page. 8 bytes per 256 KB, so 64 KB for a 2 GB file.
 pub struct LineIndex {
     before: Vec<u64>,
+    // Remember the signature even after the first page has left the cache.
+    pub(crate) head: [u8; 3],
     pub total: u64,
+    /// More than one of CRLF, LF and CR occurred in the source.
+    pub mixed: bool,
+    /// At least one CR and no LF. Only these sources index CR as a line break.
+    pub cr_only: bool,
+    /// Whether the first line ending is CRLF. None if the source has no breaks.
+    pub first_crlf: Option<bool>,
 }
 
 struct PageCache {
@@ -144,10 +153,10 @@ fn first_not_utf8(b: &[u8], first: bool, last: bool) -> Option<usize> {
     }
     let mut end = b.len();
     if !first {
-        i = i.max(memchr::memchr(b'\n', b)? + 1);
+        i = i.max(memchr::memchr2(b'\r', b'\n', b)? + 1);
     }
     if !last {
-        end = memchr::memrchr(b'\n', b)?;
+        end = memchr::memrchr2(b'\r', b'\n', b)?;
     }
     if i >= end {
         return None;
@@ -242,6 +251,21 @@ impl Source {
     /// Bytes held by the page cache.
     pub fn cached_bytes(&self) -> usize {
         self.pager.as_ref().map_or(0, |p| p.cache.lock().unwrap().map.values().map(|v| v.0.capacity()).sum())
+    }
+    /// Charge Undo for the source buffers that can stay resident, including reserved
+    /// capacity and the line index. Transient indexing and reader jobs are not retained.
+    pub(crate) fn retained_bound(&self) -> u64 {
+        let pages = self.len.div_ceil(PAGE as u64);
+        let prefixes = self.index.get().map_or(pages, |ix| ix.before.capacity() as u64);
+        let arc = 2 * size_of::<usize>() as u64;
+        let buffer = arc + size_of::<Vec<u8>>() as u64;
+        let bytes = if let Some(mem) = self.mem.get() {
+            mem.capacity() as u64 + buffer
+        } else {
+            self.len.min((CACHE_PAGES * PAGE) as u64) + pages.min(CACHE_PAGES as u64) * buffer
+        };
+        let names = self.pager.as_ref().map_or(0, |p| p.path.capacity() as u64 + p.group.capacity() as u64);
+        bytes.saturating_add(prefixes * size_of::<u64>() as u64).saturating_add(size_of::<Self>() as u64 + arc + names)
     }
     /// Whether a requested page is still on its way.
     #[cfg(feature = "bench")]
@@ -384,14 +408,16 @@ impl Source {
         cancel: &AtomicBool,
         progress: &(dyn Fn(u64) + Sync),
     ) -> bool {
-        const PER_JOB: usize = 16;
         let pages = self.len.div_ceil(PAGE as u64) as usize;
-        let counts: Vec<AtomicU64> = (0..pages).map(|_| AtomicU64::new(0)).collect();
+        let counts: Vec<_> = (0..pages).map(|_| OnceLock::new()).collect();
+        let head = OnceLock::new();
         let next = AtomicUsize::new(0);
         let ok = AtomicBool::new(true);
         std::thread::scope(|s| {
             let work = || {
-                let mut buf = vec![0; (PER_JOB * PAGE).min(self.len as usize)];
+                // Already resident bytes are immutable. Scan them in place instead of copying a job per thread.
+                let mem = self.mem.get();
+                let mut buf = if mem.is_none() { vec![0; (PER_JOB * PAGE).min(self.len as usize)] } else { Vec::new() };
                 loop {
                     let first = next.fetch_add(PER_JOB, Ordering::Relaxed);
                     if first >= pages {
@@ -400,17 +426,31 @@ impl Source {
                     let off = (first * PAGE) as u64;
                     let n = (self.len - off).min((PER_JOB * PAGE) as u64) as usize;
                     self.yield_to_screen(cancel);
-                    if cancel.load(Ordering::Relaxed) || self.read_at(off, &mut buf[..n]).is_err() {
+                    if cancel.load(Ordering::Relaxed) {
                         ok.store(false, Ordering::Relaxed);
                         return;
                     }
+                    let bytes = if let Some(source) = mem {
+                        &source[off as usize..off as usize + n]
+                    } else if self.read_at(off, &mut buf[..n]).is_ok() {
+                        &buf[..n]
+                    } else {
+                        ok.store(false, Ordering::Relaxed);
+                        return;
+                    };
+                    if off == 0 {
+                        let mut prefix = [0; 3];
+                        let n = prefix.len().min(bytes.len());
+                        prefix[..n].copy_from_slice(&bytes[..n]);
+                        let _ = head.set(prefix);
+                    }
                     if enc == Enc::Utf8 {
-                        if let Some(i) = first_not_utf8(&buf[..n], off == 0, off + n as u64 == self.len) {
+                        if let Some(i) = first_not_utf8(bytes, off == 0, off + n as u64 == self.len) {
                             self.not_utf8.fetch_min(off + i as u64, Ordering::Relaxed);
                         }
                     }
-                    for (i, page) in buf[..n].chunks(PAGE).enumerate() {
-                        counts[first + i].store(enc.count_newlines(page), Ordering::Relaxed);
+                    for (i, page) in bytes.chunks(PAGE).enumerate() {
+                        let _ = counts[first + i].set(PageLines::scan(enc, page));
                     }
                     progress(off + n as u64);
                 }
@@ -424,7 +464,7 @@ impl Source {
         if !ok.load(Ordering::Relaxed) {
             return false;
         }
-        let _ = self.index.set(LineIndex::from_counts(counts.into_iter().map(|c| c.into_inner())));
+        let _ = self.index.set(LineIndex { head: head.into_inner().unwrap_or_default(), ..LineIndex::from_pages(&counts) });
         true
     }
 
@@ -441,7 +481,7 @@ impl Source {
             return Some(base);
         }
         let c = self.chunk(page * PAGE as u64, access)?;
-        Some(base + enc.count_newlines(&c[..inside]))
+        Some(base + enc.count_breaks(&c[..inside], ix.cr_only))
     }
 
     /// Offset just past newline number `n` (counted from 1).
@@ -455,11 +495,92 @@ impl Source {
         let c = self.chunk(start, access)?;
         let c = &c[..c.len().min(PAGE)];
         // A file that changed after it was counted may have fewer lines here; stay in bounds.
-        Some(start + enc.after_nth_newline(c, n - ix.before[page]).unwrap_or(c.len()) as u64)
+        Some(start + enc.after_nth_break(c, n - ix.before[page], ix.cr_only).unwrap_or(c.len()) as u64)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Cr,
+    Lf,
+    CrLf,
+}
+
+/// One summary per page, including the two units that could form CRLF across a page or job.
+#[derive(Default)]
+struct PageLines {
+    lf: u32,
+    cr_if_no_lf: u32,
+    leading_lf: bool,
+    trailing_cr: bool,
+    first_inside: Option<Ending>,
+    mixed_inside: bool,
+}
+
+impl PageLines {
+    fn scan(enc: Enc, bytes: &[u8]) -> Self {
+        let unit = enc.unit();
+        // A truncated UTF-16 unit at EOF cannot make a line break.
+        let b = &bytes[..bytes.len() / unit * unit];
+        if memchr::memchr2(b'\r', b'\n', b).is_none() {
+            return Self::default();
+        }
+        let leading_lf = enc.count_newlines(&b[..unit]) != 0;
+        let trailing_cr = enc.count_breaks(&b[b.len() - unit..], true) != 0;
+        let body = &b[unit * leading_lf as usize..b.len() - unit * trailing_cr as usize];
+        let lf = if memchr::memchr(b'\n', body).is_none() { 0 } else { enc.count_newlines(body) as u32 };
+        let mut page = Self { lf: lf + leading_lf as u32, leading_lf, trailing_cr, ..Self::default() };
+
+        if lf == 0 {
+            let cr = enc.count_breaks(body, true) as u32;
+            page.cr_if_no_lf = cr + trailing_cr as u32;
+            page.first_inside = (cr > 0).then_some(Ending::Cr);
+        } else if let Some(cr) = enc.after_nth_break(body, 1, true) {
+            let lf = enc.after_nth_newline(body, 1).unwrap();
+            // Both units occur, so a single unpaired CR or LF proves a mix.
+            page.first_inside = Some(if lf == cr + unit {
+                Ending::CrLf
+            } else if lf < cr {
+                Ending::Lf
+            } else {
+                Ending::Cr
+            });
+            // Check the full page. A second leading LF or penultimate CR is
+            // already known to be unpaired, even when it is at the edge of the body.
+            page.mixed_inside = enc.has_unpaired_break(b);
+        } else {
+            page.first_inside = Some(Ending::Lf);
+        }
+        page
     }
 }
 
 impl LineIndex {
+    fn from_pages(counts: &[OnceLock<PageLines>]) -> Self {
+        let pages = counts.iter().map(|c| c.get().unwrap());
+        let (mut first, mut mixed, mut pending_cr) = (None, false, false);
+        // Merge in file order, including one empty page to flush a final CR.
+        let eof = PageLines::default();
+        for page in pages.clone().chain(std::iter::once(&eof)) {
+            let boundary = match (pending_cr, page.leading_lf) {
+                (true, true) => Some(Ending::CrLf),
+                (false, true) => Some(Ending::Lf),
+                (true, false) => Some(Ending::Cr),
+                (false, false) => None,
+            };
+            for ending in boundary.into_iter().chain(page.first_inside) {
+                mixed |= *first.get_or_insert(ending) != ending;
+            }
+            mixed |= page.mixed_inside;
+            pending_cr = page.trailing_cr;
+        }
+
+        let cr_only = !mixed && first == Some(Ending::Cr);
+        let counts = pages.map(|p| if cr_only { p.cr_if_no_lf as u64 } else { p.lf as u64 });
+        Self { mixed, cr_only, first_crlf: first.map(|e| e == Ending::CrLf), ..Self::from_counts(counts) }
+    }
+
+    /// Builds an LF-only index when only LF counts are known.
     pub fn from_counts(counts: impl Iterator<Item = u64>) -> LineIndex {
         let mut total = 0;
         let mut before: Vec<u64> = counts
@@ -469,7 +590,7 @@ impl LineIndex {
             })
             .collect();
         before.shrink_to_fit();
-        LineIndex { before, total }
+        LineIndex { before, total, head: [0; 3], mixed: false, cr_only: false, first_crlf: (total > 0).then_some(false) }
     }
 }
 
@@ -587,5 +708,139 @@ mod tests {
         });
         assert_eq!(t.total(), t.lines);
         assert_eq!(t.src.read_failures(), 0);
+    }
+
+    #[test]
+    fn ending_kinds_and_indexed_offsets_in_each_encoding() {
+        for enc in Enc::ALL {
+            for (text, mixed, cr_only, first_crlf, offsets) in [
+                ("", false, false, None, &[][..]),
+                ("abc", false, false, None, &[][..]),
+                ("\r", false, true, Some(false), &[1][..]),
+                ("a\rb\r", false, true, Some(false), &[2, 4][..]),
+                ("\n\n", false, false, Some(false), &[1, 2][..]),
+                ("\r\nx\r\n", false, false, Some(true), &[2, 5][..]),
+                ("\r\nx\n", true, false, Some(true), &[2, 4][..]),
+                ("\r\nx\r", true, false, Some(true), &[2][..]),
+                ("\ra\n", true, false, Some(false), &[3][..]),
+                ("\n\r\n", true, false, Some(false), &[1, 3][..]),
+                ("\r\r\n", true, false, Some(false), &[3][..]),
+                ("\n\n\r\n", true, false, Some(false), &[1, 2, 4][..]),
+                ("\r\n\r\r", true, false, Some(true), &[2][..]),
+                ("a\r\nb\rc\nd", true, false, Some(true), &[3, 7][..]),
+            ] {
+                let src = Source::from_bytes(enc.encode(text).unwrap(), enc);
+                let ix = src.index().unwrap();
+                assert_eq!((ix.mixed, ix.cr_only, ix.first_crlf), (mixed, cr_only, first_crlf), "{enc:?} {text:?}");
+                assert_eq!(ix.total, offsets.len() as u64);
+                assert_eq!(src.after_newline(0, enc, Access::Block), None);
+                assert_eq!(src.after_newline(ix.total + 1, enc, Access::Block), None);
+                for (n, &pos) in offsets.iter().enumerate() {
+                    let end = (pos * enc.unit()) as u64;
+                    assert_eq!(src.after_newline(n as u64 + 1, enc, Access::Block), Some(end));
+                    assert_eq!(src.newlines_before(end - 1, enc, Access::Block), Some(n as u64));
+                    assert_eq!(src.newlines_before(end, enc, Access::Block), Some(n as u64 + 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn break_helpers_keep_lf_semantics_and_only_match_aligned_complete_units() {
+        for enc in Enc::ALL {
+            let u = enc.unit();
+            let mut data = enc.encode("a\rb\nc\r").unwrap();
+            if u == 2 {
+                data.extend(enc.encode("\u{0d0a}\u{0a0d}").unwrap());
+                data.push(b'\n');
+            }
+            assert_eq!(enc.count_newlines(&data), 1);
+            assert_eq!(enc.after_nth_newline(&data, 1), Some(4 * u));
+            assert_eq!(enc.after_last_newline(&data), Some(4 * u));
+            assert_eq!(enc.count_breaks(&data, true), 2);
+            assert_eq!(enc.after_nth_break(&data, 0, true), None);
+            assert_eq!(enc.after_nth_break(&data, 1, true), Some(2 * u));
+            assert_eq!(enc.after_nth_break(&data, 2, true), Some(6 * u));
+            assert_eq!(enc.after_nth_break(&data, 3, true), None);
+            assert_eq!(enc.after_last_break(&data, true), Some(6 * u));
+            let src = Source::from_bytes(data, enc);
+            assert_eq!(src.index().unwrap().total, 1);
+            assert!(src.index().unwrap().mixed);
+        }
+    }
+
+    #[test]
+    fn crlf_across_sample_page_and_parallel_job_edges() {
+        for enc in Enc::ALL {
+            let u = enc.unit();
+            let job = PAGE * PER_JOB;
+            let mut bytes = vec![0; job + u];
+            for split in [64 * 1024, PAGE, job] {
+                bytes[split - u..split + u].copy_from_slice(&enc.encode("\r\n").unwrap());
+            }
+            let t = Temp::new("line-kinds", 0);
+            std::fs::write(&t.path, &bytes).unwrap();
+            let src = Source::from_file(&t.path, open_shared(&t.path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+            assert!(src.build_index(enc, 3, &AtomicBool::new(false), &|_| {}));
+            assert_eq!(src.cached_bytes(), 0);
+            let ix = src.index().unwrap();
+            assert_eq!((ix.total, ix.mixed, ix.cr_only, ix.first_crlf), (3, false, false, Some(true)));
+            for (i, split) in [64 * 1024, PAGE, job].into_iter().enumerate() {
+                assert_eq!(src.newlines_before(split as u64, enc, Access::Block), Some(i as u64));
+                assert_eq!(src.after_newline(i as u64 + 1, enc, Access::Block), Some((split + u) as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn cr_only_pages_use_cr_offsets_unless_another_page_contains_lf() {
+        for enc in Enc::ALL {
+            let u = enc.unit();
+            let mut bytes = vec![0; 2 * PAGE];
+            for end in [PAGE, PAGE + u, 2 * PAGE] {
+                bytes[end - u..end].copy_from_slice(&enc.encode("\r").unwrap());
+            }
+            let src = Source::from_bytes(bytes.clone(), enc);
+            let ix = src.index().unwrap();
+            assert_eq!((ix.total, ix.cr_only, ix.mixed, ix.first_crlf), (3, true, false, Some(false)));
+            assert_eq!(src.newlines_before(PAGE as u64, enc, Access::Cached), Some(1));
+            assert_eq!(src.after_newline(2, enc, Access::Cached), Some((PAGE + u) as u64));
+
+            bytes.extend(enc.encode("\n").unwrap());
+            let src = Source::from_bytes(bytes, enc);
+            let ix = src.index().unwrap();
+            assert_eq!((ix.total, ix.cr_only, ix.mixed, ix.first_crlf), (1, false, true, Some(false)));
+            assert_eq!(src.newlines_before((2 * PAGE) as u64, enc, Access::Cached), Some(0));
+            assert_eq!(src.after_newline(1, enc, Access::Cached), Some(src.len()));
+        }
+    }
+
+    #[test]
+    fn utf8_checks_do_not_skip_cr_only_jobs() {
+        let mut bytes = vec![b'x'; PAGE * PER_JOB];
+        bytes.extend_from_slice(b"x\rx\xff\r");
+        let src = Source::from_bytes(bytes, Enc::Utf8);
+        assert_eq!(src.not_utf8(), Some((PAGE * PER_JOB + 3) as u64));
+        assert!(src.index().unwrap().cr_only);
+    }
+
+    #[test]
+    fn undo_charges_reserved_capacity_and_caps_paged_buffers() {
+        let mut bytes = Vec::with_capacity(2 * PAGE);
+        bytes.push(b'x');
+        let capacity = bytes.capacity() as u64;
+        let mem = Source::from_bytes(bytes, Enc::Utf8);
+        assert!(mem.retained_bound() >= capacity + size_of::<u64>() as u64);
+
+        let t = Temp::new("undo-size", 32);
+        assert!(t.src.retained_bound() < PAGE as u64);
+        // Only the declared length matters here. No need to read or create a large file.
+        let len = 1u64 << 34;
+        let paged = Source::from_file(&t.path, open_shared(&t.path).unwrap(), len, Arc::new(|| {}));
+        let max_buffers = (CACHE_PAGES * PAGE) as u64;
+        let prefixes = len.div_ceil(PAGE as u64) * size_of::<u64>() as u64;
+        assert!(paged.retained_bound() >= max_buffers + prefixes);
+        assert!(paged.retained_bound() < max_buffers + prefixes + PAGE as u64);
+        assert_eq!(paged.cached_bytes(), 0);
     }
 }

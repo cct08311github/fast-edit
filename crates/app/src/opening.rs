@@ -381,6 +381,9 @@ impl App {
                 }
                 let buf = &mut self.tabs[i].buf;
                 buf.doc.index_ready();
+                if let Some(crlf) = buf.source.index().and_then(|ix| ix.first_crlf) {
+                    buf.crlf = crlf;
+                }
                 buf.digest = digest;
                 buf.guessing = false;
                 let small = buf.source.len() <= SMALL_FILE;

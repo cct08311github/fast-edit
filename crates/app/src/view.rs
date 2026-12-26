@@ -195,9 +195,9 @@ impl Pane<'_> {
         let from = start.max(self.buf.start.min(end));
         let mut b = s.read(from, end, UI)?;
         let e = s.enc;
-        if next.is_some() && e.after_last_newline(&b) == Some(b.len()) {
+        if next.is_some() && e.after_last_break(&b, s.cr_only()) == Some(b.len()) {
             b.truncate(b.len() - e.unit());
-            if b.len() >= e.unit() && e.decode(&b[b.len() - e.unit()..]).text == [13] {
+            if !s.cr_only() && b.len() >= e.unit() && e.decode(&b[b.len() - e.unit()..]).text == [13] {
                 b.truncate(b.len() - e.unit());
             }
         }

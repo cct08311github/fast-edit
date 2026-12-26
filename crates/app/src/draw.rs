@@ -57,7 +57,7 @@ impl App {
                 break;
             };
             let u = p.enc().unit() as u64;
-            let first = start == 0 || p.snap().read(start - u, start, UI).is_some_and(|b| p.enc().count_newlines(&b) == 1);
+            let first = start == 0 || p.snap().read(start - u, start, UI).is_some_and(|b| p.enc().count_breaks(&b, p.snap().cr_only()) == 1);
             let number = if first { p.snap().line_of(start, UI).map(|n| n + 1) } else { None };
             at = row.next;
             out.push(Line { y, number, row });
@@ -224,7 +224,15 @@ impl Pane<'_> {
         };
         let (a, b) = self.view.selection();
         let sel = if a < b { format!("（選取 {}）", size(b - a)) } else { String::new() };
-        let eol = if self.buf.crlf { "CRLF" } else { "LF" };
+        let eol = if self.snap().cr_only() {
+            "CR"
+        } else if self.buf.source.index().is_some_and(|index| index.mixed) {
+            "混合換行"
+        } else if self.buf.crlf {
+            "CRLF"
+        } else {
+            "LF"
+        };
         (left.join("　"), format!("{col}{sel}　{}　{}　{eol}", size(self.snap().len()), self.enc().name()))
     }
 }

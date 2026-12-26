@@ -4,11 +4,11 @@ import hashlib, struct, sys
 ALLOWED = {
     "kernel32.dll", "user32.dll", "gdi32.dll", "shell32.dll", "comdlg32.dll", "comctl32.dll", "imm32.dll", "ole32.dll",
     "advapi32.dll", "ntdll.dll", "d2d1.dll", "dwrite.dll", "version.dll", "psapi.dll", "bcryptprimitives.dll",
-    "combase.dll", "oleaut32.dll", "crypt32.dll",
+    "combase.dll", "oleaut32.dll",
 }
 # Must not be in the static import table: delay-loaded, or loaded by name.
 DEFERRED = {
-    "shell32.dll", "comdlg32.dll", "ole32.dll", "oleaut32.dll", "combase.dll", "advapi32.dll", "psapi.dll", "version.dll", "crypt32.dll",
+    "shell32.dll", "comdlg32.dll", "ole32.dll", "oleaut32.dll", "combase.dll", "advapi32.dll", "psapi.dll", "version.dll",
 }
 b = open(sys.argv[1], "rb").read()
 u16 = lambda o: struct.unpack_from("<H", b, o)[0]
@@ -31,21 +31,7 @@ def imports(directory, size, name):
     o = at(rva) if rva else None
     while o and u32(o + name):
         s = at(u32(o + name))
-        library = b[s:b.index(b"\0", s)].decode().lower()
-        # Only the hash API is needed. Reject any other delayed import from this
-        # library, including by ordinal. A static import is rejected below.
-        if directory == 13 and library == "crypt32.dll":
-            table = at(u32(o + 16))
-            names = []
-            while (entry := struct.unpack_from("<Q", b, table)[0]):
-                if entry >> 63:
-                    sys.exit("unexpected crypt32 ordinal")
-                start = at(entry) + 2
-                names.append(b[start:b.index(b"\0", start)])
-                table += 8
-            if names != [b"CryptHashCertificate2"]:
-                sys.exit("unexpected crypt32 imports")
-        yield library
+        yield b[s:b.index(b"\0", s)].decode().lower()
         o += size
 
 

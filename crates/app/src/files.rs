@@ -1575,6 +1575,12 @@ pub(crate) mod tests {
         input[(4 << 20) - 1] = 0xff;
         input[(4 << 20)..].copy_from_slice(b"end");
         let wanted = crate::memory::sha256(&input).unwrap();
+        // Independently computed for this fixture. Comparing two calls to
+        // the same provider alone could miss a common chunking mistake.
+        assert_eq!(wanted, [
+            0x17, 0x86, 0x00, 0xa5, 0xec, 0xd6, 0x59, 0x90, 0x58, 0xf0, 0xc3, 0x59, 0x79, 0x4b, 0xaa, 0x07,
+            0x00, 0xc9, 0x71, 0x49, 0x9b, 0x46, 0x4b, 0x75, 0x42, 0x72, 0xf3, 0x97, 0x19, 0x93, 0x24, 0x39,
+        ]);
         let result = save_new(&snap(input.clone()), &path, false).ok().unwrap();
         assert_eq!(result.digest, Some(wanted));
         assert_eq!(std::fs::read(&path).unwrap(), input);

@@ -19,7 +19,7 @@ fn main() {
         } else {
             &["version"]
         };
-        for n in ["advapi32", "crypt32", "combase", "comdlg32", "ole32", "oleaut32", "shell32"].iter().chain(measuring) {
+        for n in ["advapi32", "combase", "comdlg32", "ole32", "oleaut32", "shell32"].iter().chain(measuring) {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{n}.dll");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");

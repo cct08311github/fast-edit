@@ -15,7 +15,6 @@ use windows::Security::Cryptography::{
     Core::{CryptographicHash, HashAlgorithmNames, HashAlgorithmProvider},
     CryptographicBuffer,
 };
-use windows::Win32::Security::Cryptography::{CryptHashCertificate2, BCRYPT_SHA256_ALGORITHM};
 
 /// Budget for reloadable bytes, including the front tab. A larger front tab
 /// is allowed on its own. Private or edited content must stay available.
@@ -57,20 +56,11 @@ impl Fingerprint {
     }
 }
 
-/// Hash already contiguous bytes directly, without a second allocation.
+/// Use the same bounded buffers and provider for memory and file data.
 pub fn sha256(bytes: &[u8]) -> io::Result<[u8; 32]> {
-    let mut hash = [0u8; 32];
-    let mut n = hash.len() as u32;
-    u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    // SAFETY: both slices live for the synchronous call, with n set to the
-    // capacity of the output, and no input length can be truncated.
-    unsafe {
-        CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, None, Some(bytes), Some(hash.as_mut_ptr()), &mut n)?;
-    }
-    if n != hash.len() as u32 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(hash)
+    let mut hash = Fingerprint::new()?;
+    hash.update(bytes)?;
+    hash.finish()
 }
 
 pub fn fingerprint(source: &Source) -> Option<[u8; 32]> {

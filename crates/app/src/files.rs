@@ -13,7 +13,6 @@ use fastedit_core::{filelist, watchplan};
 use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-#[cfg(test)]
 use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -522,6 +521,33 @@ impl From<Stamp> for FileVersion {
     }
 }
 
+/// Compare the immutable saved revision with the same open handle that
+/// will be checked at publication. Used for moves and digestless saves.
+pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, cancel: Option<&AtomicBool>) -> io::Result<bool> {
+    const BLOCK: usize = 256 << 10;
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if cancelled() || saved.len() != stamp.len || Stamp::of(file)? != stamp {
+        return Ok(false);
+    }
+    let mut disk = vec![0; BLOCK];
+    let mut original = Vec::with_capacity(BLOCK);
+    let mut at = 0;
+    while at < saved.len() {
+        if cancelled() {
+            return Ok(false);
+        }
+        let end = (at + BLOCK as u64).min(saved.len());
+        let block = &mut disk[..(end - at) as usize];
+        saved.read_into(at, end, &mut original)?;
+        file.read_exact(block)?;
+        if original != block {
+            return Ok(false);
+        }
+        at = end;
+    }
+    Ok(!cancelled() && file.read(&mut disk[..1])? == 0 && Stamp::of(file)? == stamp)
+}
+
 impl FileVersion {
     /// Recheck in bounded chunks without loading another copy of a restored
     /// document. Check the handle before and after reading its bytes.
@@ -691,20 +717,37 @@ pub(crate) fn outside_private(f: &File) -> io::Result<()> {
 /// A new name never grants permission to replace an existing file, even
 /// one created after the selection dialog closed.
 pub fn save_new(s: &Snapshot, path: &Path, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_to(s, disk_path(path)?, None, true, keep_encrypted, None)
+    save_to(s, disk_path(path)?, None, None, true, keep_encrypted, None)
 }
 
 pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_to(s, pin.path().to_owned(), None, true, keep_encrypted, Some(&mut pin))
+    save_to(s, pin.path().to_owned(), None, None, true, keep_encrypted, Some(&mut pin))
 }
 
+#[cfg(test)]
 pub fn save(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_to(s, disk_path(path)?, expect, false, keep_encrypted, None)
+    save_checked(s, path, expect, None, keep_encrypted, false)
 }
 
+#[cfg(test)]
 pub fn save_local(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    let mut pin = crate::instance::local::pin_parent(path)?;
-    save_to(s, pin.path().to_owned(), expect, false, keep_encrypted, Some(&mut pin))
+    save_checked(s, path, expect, None, keep_encrypted, true)
+}
+
+pub fn save_checked(
+    s: &Snapshot,
+    path: &Path,
+    expect: Option<FileVersion>,
+    saved: Option<&Snapshot>,
+    keep_encrypted: bool,
+    local_only: bool,
+) -> Result<FileVersion, SaveError> {
+    if local_only {
+        let mut pin = crate::instance::local::pin_parent(path)?;
+        save_to(s, pin.path().to_owned(), expect, saved, false, keep_encrypted, Some(&mut pin))
+    } else {
+        save_to(s, disk_path(path)?, expect, saved, false, keep_encrypted, None)
+    }
 }
 
 /// Complete and verify the whole temporary file beside the target. Only
@@ -713,6 +756,7 @@ fn save_to(
     s: &Snapshot,
     mut path: PathBuf,
     expect: Option<FileVersion>,
+    saved: Option<&Snapshot>,
     new_only: bool,
     keep_encrypted: bool,
     local: Option<&mut crate::instance::local::Parent>,
@@ -748,7 +792,7 @@ fn save_to(
         // Deny writers during the byte comparison. Hold the handle until
         // the final identity, authorization and metadata checks are over.
         let mut checked = None;
-        if let Some(version) = expect.filter(|v| v.digest.is_some()) {
+        if let Some(version) = expect.filter(|v| v.digest.is_some() || saved.is_some()) {
             let f = if let Some(pin) = local {
                 pin.existing()?
             } else {
@@ -756,7 +800,11 @@ fn save_to(
                 options.read(true).share_mode(FILE_SHARE_READ.0).security_qos_flags(SECURITY_IDENTIFICATION.0);
                 regular(options.open(path)?)?
             };
-            if !version.matches(&f, None)? {
+            let same = match saved {
+                Some(snapshot) => matches_snapshot(&f, version.stamp, snapshot, None)?,
+                None => version.matches(&f, None)?,
+            };
+            if !same {
                 return Err(SaveError::Changed);
             }
             checked = Some(f);

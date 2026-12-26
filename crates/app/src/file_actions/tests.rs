@@ -5,6 +5,7 @@ use crate::window::{posted_alone, run_posted};
 use fastedit_core::{Access, Document, EditKind, Enc, Snapshot, Source};
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 use windows::Win32::Foundation::HWND;
 
 fn app() -> App {
@@ -58,6 +59,49 @@ fn save_all_continues_after_a_blocked_file_and_leaves_only_the_failure_dirty() {
     run_posted(&mut a, |a| a.saves.is_none());
     assert_eq!(fs::read(second).unwrap(), b"edited");
     assert!(!a.can_save_all());
+}
+
+fn overwrite_without_changing_stamp(path: &Path, replacement: &[u8]) {
+    let stamp = Stamp::of_path(path).unwrap();
+    let time = fs::metadata(path).unwrap().modified().unwrap();
+    fs::write(path, replacement).unwrap();
+    fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(time).unwrap();
+    assert_eq!(Stamp::of_path(path).unwrap(), stamp);
+}
+
+#[test]
+fn a_second_save_without_a_digest_never_trusts_timestamps_alone() {
+    let _one = posted_alone();
+    for (all, trim) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = Area::new();
+        let mut a = app();
+        let path = named(&mut a, &dir, "repeat.txt");
+        a.tab_mut().buf.local_only = all;
+        a.save(a.id(), None, false, false);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert!(!a.tab().buf.doc.dirty());
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+        // A saved private copy can lack a digest. Its precise revision can
+        // still be available, unless the global undo budget has evicted it.
+        a.tab_mut().buf.digest = None;
+        a.push(Cmd::Insert("more ".into(), EditKind::Single));
+        if trim {
+            fastedit_core::document::trim_history(&mut a.tabs, 0, 0, |t| &mut t.buf.doc);
+        }
+        assert_eq!(a.tab().buf.doc.saved_snapshot().is_none(), trim);
+        overwrite_without_changing_stamp(&path, b"theirs");
+        if all {
+            a.save_all();
+        } else {
+            a.save(a.id(), None, false, false);
+        }
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert!(a.tab().buf.doc.dirty());
+        assert_eq!(bytes(a.tab()), b"more edited");
+        watch::unwatch(a.id());
+    }
 }
 
 #[test]

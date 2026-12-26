@@ -480,7 +480,11 @@ impl App {
         if same && (buf.read_only || buf.locked) {
             return self.give_up_saving(tab, "檔案設為唯讀，請先解除唯讀或另存新檔。".into());
         }
-        if same && buf.confirm_original && !force {
+        // No fingerprint (e.g. a large private copy): compare the saved
+        // snapshot under the final read lock. History can have been trimmed.
+        let needs_bytes = same && !force && buf.digest.is_none() && buf.stamp.is_some_and(|s| s.len != 0);
+        let saved = if needs_bytes { buf.doc.saved_snapshot().cloned() } else { None };
+        if same && !force && (buf.confirm_original || buf.stamp.is_none() || (needs_bytes && saved.is_none())) {
             self.ask(tab, Ask::SaveChanged(path));
             return;
         }
@@ -564,10 +568,8 @@ impl App {
             let keep_encrypted = protected || files::must_encrypt(opened, own.as_deref(), local_only).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
             let r = if copy || fresh {
                 files::save_new(&snap, &path, keep_encrypted)
-            } else if same && local_only {
-                files::save_local(&snap, &path, expect, keep_encrypted)
             } else {
-                files::save(&snap, &path, expect, keep_encrypted)
+                files::save_checked(&snap, &path, expect, saved.as_ref(), keep_encrypted, same && local_only)
             };
             let r = match r {
                 Err(SaveError::Changed) if replace.is_some() => Err(SaveError::Io("確認後目標已變更，請重新選擇另存位置".into())),

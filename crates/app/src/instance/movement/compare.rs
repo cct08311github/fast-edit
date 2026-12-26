@@ -6,11 +6,9 @@ use crate::background;
 use crate::files::Stamp;
 use crate::tab::{State, Tab, Version};
 use fastedit_core::{Snapshot, SMALL_FILE};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-const BLOCK: usize = 256 << 10;
 
 pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
     let b = &mut t.buf;
@@ -42,28 +40,7 @@ pub(crate) fn same(saved: &Snapshot, path: &Path, expected: Stamp, cancel: &Atom
     if cancel.load(Ordering::Relaxed) || saved.len() != expected.len {
         return Ok(false);
     }
-    let mut file = local::open(path, true)?;
-    if Stamp::of(&file)? != expected {
-        return Ok(false);
-    }
-    let mut disk = vec![0; BLOCK];
-    let mut original = Vec::with_capacity(BLOCK);
-    let mut at = 0;
-    while at < saved.len() {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        let end = (at + BLOCK as u64).min(saved.len());
-        let block = &mut disk[..(end - at) as usize];
-        saved.read_into(at, end, &mut original)?;
-        file.read_exact(block)?;
-        if original != block {
-            return Ok(false);
-        }
-        at = end;
-    }
-    Ok(!cancel.load(Ordering::Relaxed)
-        && file.read(&mut disk[..1])? == 0
-        && Stamp::of(&file)? == expected
+    let file = local::open(path, true)?;
+    Ok(crate::files::matches_snapshot(&file, expected, saved, Some(cancel))?
         && Stamp::of(&local::open(path, false)?)? == expected)
 }

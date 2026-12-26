@@ -185,6 +185,48 @@ fn exercise_completion(h: HWND) {
             end();
         }
     }
+
+    // One synchronous notification can deliver several results. A change
+    // due to the other result or to earlier queued input is insufficient.
+    use fastedit_core::Enc;
+    with(|a| {
+        a.new_tab();
+        a.tab_mut().set_encoding(Enc::Big5);
+        assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+    }).unwrap();
+    let send = |text: &str| with(|a| apply_composition(a, GCS_RESULTSTR.0, Some(text.into()), None)).unwrap();
+    for (results, committed, accepted) in [
+        (["八", "🙂"], "八", false),
+        (["🙂", "九"], "八九", false),
+        (["十", "一"], "八九十一", true),
+        (["二", ""], "八九十一二", false),
+    ] {
+        start();
+        let done = request_completion(h, || {
+            for result in results {
+                send(result);
+            }
+            end();
+        });
+        assert_eq!(done, accepted);
+        assert_eq!(bytes(), Enc::Big5.encode(committed).unwrap());
+    }
+    start();
+    with(|a| a.tab_mut().view.queue.push_back(Cmd::Insert("三".into(), EditKind::Typing))).unwrap();
+    assert!(!request_completion(h, || {
+        send("🙂");
+        end();
+    }));
+    assert_eq!(bytes(), Enc::Big5.encode("八九十一二三").unwrap());
+    assert_eq!(with(|a| a.tab().view.pending_edits()), Some(false));
+
+    start();
+    assert!(!request_completion(h, || {
+        send("四");
+        assert_eq!(handle(h, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+        end();
+    }));
+    assert_eq!(bytes(), Enc::Big5.encode("八九十一二三四").unwrap());
 }
 
 // There is no periodic blink timer on this test window: the continuation

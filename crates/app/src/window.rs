@@ -675,16 +675,23 @@ fn composition(h: HWND, flags: u32) {
 fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Option<(Vec<u16>, usize)>) {
     let missing_result = flags & GCS_RESULTSTR.0 != 0 && result.is_none();
     let missing_next = flags & GCS_COMPSTR.0 != 0 && next.is_none();
-    let mut inserted = false;
     if flags == 0 || result.is_some() {
         a.tab_mut().view.comp = None;
     }
-    if let Some(text) = result.filter(|s| !s.is_empty()) {
-        let revision = a.tab().buf.doc.revision();
+    let inserted = result.map(|text| {
+        if text.is_empty() {
+            return false;
+        }
+        // push may also run earlier commands or rescue input in a new
+        // tab. Only this result changing this document counts as success.
+        let t = a.tab();
+        let (tab, token, revision) = (t.id, t.buf.token, t.buf.doc.revision());
+        let alone = t.view.queue.is_empty();
         a.stats.key_at.get_or_insert_with(Instant::now);
         a.push(Cmd::Insert(text, EditKind::Single));
-        inserted = a.tab().buf.doc.revision() != revision;
-    }
+        let t = a.tab();
+        alone && t.id == tab && t.buf.token == token && t.buf.doc.revision() != revision
+    });
     if let Some((text, cur)) = next {
         a.tab_mut().view.comp = (!text.is_empty()).then_some((text, cur));
     } else if missing_next {
@@ -696,9 +703,12 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
         a.ask(a.id(), Ask::Error("無法完整讀取輸入法送出的文字，請重新輸入".into()));
     }
     if matches!(COMPLETION.get(), Completion::Waiting | Completion::Inserted) {
-        if missing_result || missing_next {
+        if missing_result || missing_next || inserted == Some(false) || flags == 0 {
+            // A subsequent success or END must not mask a lost result.
             COMPLETION.set(Completion::Failed);
-        } else if inserted {
+        } else if a.tab().view.comp.is_some() {
+            COMPLETION.set(Completion::Waiting);
+        } else if inserted == Some(true) {
             COMPLETION.set(Completion::Inserted);
         }
     }
@@ -723,10 +733,10 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
     if COMPLETION.get() != Completion::Idle {
         return false;
     }
-    let tab = match with(|a| (a.id(), a.tab().view.comp.is_some())) {
+    let target = match with(|a| ((a.id(), a.tab().buf.token), a.tab().view.comp.is_some())) {
         Some((_, false)) => return true,
         None => return false,
-        Some((tab, true)) => tab,
+        Some((target, true)) => target,
     };
     // A dialog must not take focus from inside the IME callback. An
     // invalidation schedules any queued questions after the call.
@@ -736,7 +746,7 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
     let outcome = COMPLETION.replace(Completion::Idle);
     BUSY.set(busy);
     let done = with(|a| {
-        if a.id() != tab {
+        if (a.id(), a.tab().buf.token) != target {
             return false;
         }
         if a.tab().view.comp.is_some() {
@@ -1080,7 +1090,12 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let l = LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as i32 as isize & 0xFFFF_FFFF));
             return Some(unsafe { DefWindowProcW(h, m, w, l) }.0);
         }
-        WM_IME_STARTCOMPOSITION => act(h, |a| a.tab_mut().view.comp = Some((Vec::new(), 0))),
+        WM_IME_STARTCOMPOSITION => act(h, |a| {
+            if COMPLETION.get() == Completion::Inserted {
+                COMPLETION.set(Completion::Waiting);
+            }
+            a.tab_mut().view.comp = Some((Vec::new(), 0));
+        }),
         WM_IME_COMPOSITION => composition(h, l.0 as u32),
         WM_IME_ENDCOMPOSITION => act(h, |a| a.tab_mut().view.comp = None),
         WM_DROPFILES => {

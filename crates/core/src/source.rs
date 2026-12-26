@@ -523,7 +523,9 @@ impl Source {
                     progress(off + n as u64);
                 }
             };
-            for _ in 1..threads.max(1) {
+            // One worker already runs below. Starting more than one per
+            // batch costs time and extra scratch buffers even for tiny files.
+            for _ in 1..threads.min(pages.div_ceil(PER_JOB)) {
                 // Without one, this thread does that share of the work too.
                 let _ = std::thread::Builder::new().spawn_scoped(s, work);
             }
@@ -719,6 +721,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+
+    #[test]
+    fn one_batch_indexing_runs_on_the_calling_worker() {
+        let t = Temp::new("single-job", PER_JOB * PAGE - 17);
+        let caller = std::thread::current().id();
+        let end = std::sync::atomic::AtomicU64::new(0);
+        assert!(t.src.build_index(Enc::Utf8, 8, &AtomicBool::new(false), &|n| {
+            assert_eq!(caller, std::thread::current().id());
+            end.store(n, Ordering::Relaxed);
+        }));
+        assert_eq!(end.load(Ordering::Relaxed), t.src.len());
+        assert_eq!(t.total(), t.lines);
     }
 
     #[test]

@@ -108,11 +108,15 @@ fn open_and_measure(r: &mut Report, paths: Vec<PathBuf>) -> Result<(), String> {
         let recent = a.recent_files.files.clone();
         a.new_tab();
         a.open_now(paths.clone());
+        // Never count the last frame from the preceding test as this one.
+        a.stats.shown = None;
+        a.stats.want = Some(|a| a.tab().buf.path.is_some() && a.tab().buf.wanted.is_none());
         let tabs: Batch = a.tabs[first..].iter().map(|t| t.id).zip(paths).collect();
         Ok((home, recent, tabs))
     })?;
     let result = measure(r, start, tabs.clone());
     call(move |a| {
+        a.stats.want = None;
         let mut ids = vec![];
         for (id, path) in tabs.iter() {
             let Some(i) = a.at(*id) else { continue };
@@ -190,6 +194,7 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch) -> Result<(), String> {
     let batch = tabs.clone();
     wait("100 個檔案載入與索引", LIMIT, move |a| {
         a.stats.complete
+            && a.stats.shown.is_some()
             && batch.iter().all(|(id, _)| {
                 a.at(*id).is_none_or(|i| {
                     let b = &a.tabs[i].buf;
@@ -200,7 +205,9 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch) -> Result<(), String> {
     let batch = tabs.clone();
     let (_, mut most) = call(move |a| footprint(a, &batch))?;
     r.line(&format!("參考  一次開啟至背景工作完成 {:.0} 毫秒，常駐內容 {:.1} MiB", start.elapsed().as_secs_f64() * 1e3, most as f64 / MIB));
-    r.check("開啟期間畫面最長停頓", stall().0, "毫秒", 50.0);
+    let (pause, detail) = stall();
+    r.check("開啟期間畫面最長停頓", pause, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{detail}"));
 
     // An inactive tab can be parked before being read. Load each one first,
     // so that first reads can never be counted as successful reloads.
@@ -245,6 +252,8 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch) -> Result<(), String> {
     r.check("開啟與逐次切換完成後的常駐內容最大值", most as f64 / MIB, "MiB", RESIDENT_LIMIT as f64 / MIB);
     let longest = ms.iter().copied().fold(0.0, f64::max);
     r.line(&format!("參考  切換至內容載入且畫面完成，中位數 {:.1} 毫秒、最長 {longest:.1} 毫秒", median(ms)));
-    r.check("切換與重讀期間畫面最長停頓", stall().0, "毫秒", 50.0);
+    let (pause, detail) = stall();
+    r.check("切換與重讀期間畫面最長停頓", pause, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{detail}"));
     Ok(())
 }

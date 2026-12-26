@@ -49,6 +49,17 @@ struct Arrival {
     asked: Vec<(u64, PathBuf)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static RELEASED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn discard(o: Opened) {
+    #[cfg(test)]
+    RELEASED.set(RELEASED.get() + 1);
+    background::release_file(Some(&o.path), o.source);
+}
+
 impl App {
     /// What was asked for from outside: the dialog, a drop, the command line.
     pub fn open_files(&mut self, paths: Vec<PathBuf>) {
@@ -183,13 +194,13 @@ impl App {
             // question: it can be asked for again.
             if buf.doc.revision() != seen || view.comp.is_some() || view.pending_edits() {
                 buf.message = "重新載入期間有新的修改，沒有重新載入".into();
-                background::release(o);
+                discard(o);
                 if buf.parked.is_some() {
                     self.rescue_typing(i);
                 }
             } else if buf.saving {
                 buf.message = "正在存檔，沒有重新載入".into();
-                background::release(o);
+                discard(o);
             } else {
                 self.opened(i, o, at);
             }
@@ -229,7 +240,7 @@ impl App {
         if let Some(other) = found {
             self.tabs[i].buf.message.clear();
             // Its handles may take a while to close.
-            background::release(o);
+            discard(o);
             if unused && !(shown && composing) {
                 self.remove_tabs(&[tab], if shown { other } else { self.id() });
             } else if shown && !composing {
@@ -331,7 +342,7 @@ impl App {
             view.queue.push_back(Cmd::ScrollTo(at.0 as f64 / buf.doc.snapshot().len().max(1) as f64));
         }
         if self.defer_scan(i, o.head_hash) {
-            background::release(o);
+            discard(o);
             return;
         }
         self.start_scan(i, o);

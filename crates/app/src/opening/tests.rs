@@ -158,13 +158,13 @@ fn an_identity_alone_does_not_merge_two_files() {
         arrive(&mut a, first, file("a.txt", 1), "a.txt", Load::Asked { made: false });
         a.open_file("b.txt".into());
         let second = a.id();
-        let before = background::RELEASED.get();
+        let before = RELEASED.get();
         arrive(&mut a, second, file("b.txt", 1), "b.txt", ASKED);
         assert_eq!(a.tabs.len(), if answer == Some(true) { 1 } else { 2 });
         assert_eq!(!a.tab().buf.message.is_empty(), told);
         assert!(a.tabs.iter().all(|t| t.buf.wanted.is_none()));
         // The file not taken in is let go away from the screen.
-        assert_eq!(background::RELEASED.get() - before, (answer == Some(true)) as u32);
+        assert_eq!(RELEASED.get() - before, (answer == Some(true)) as u32);
     }
     VERDICT.set(Some(true));
 }

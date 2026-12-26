@@ -143,7 +143,7 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
     // timed() starts before opening the store. draw::paint only records
     // stats.shown after a complete frame meeting all the conditions above.
     let elapsed = timed(move |a| a.begin_session(Some(base)), ready);
-    let (pause, _) = stall();
+    let (pause, detail) = stall();
     let ours: HashSet<_> = paths.iter().cloned().collect();
     let (order, unread, loaded, settings, cleared) = call(move |a| {
         let order = ready(a) && a.tabs.iter().zip(&paths).all(|(t, p)| t.buf.path.as_ref() == Some(p));
@@ -196,6 +196,7 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
         (order, unread, loaded, settings, a.tabs.len() == 1 && a.tab().buf.is_blank())
     });
     r.check("還原期間畫面最長停頓", pause, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{detail}"));
     r.fact("已依設定檔關閉最近開啟紀錄", settings);
     r.fact("全部頁籤順序正確且前景頁籤可見", order);
     r.fact("前景內容與選取位置正確", loaded);

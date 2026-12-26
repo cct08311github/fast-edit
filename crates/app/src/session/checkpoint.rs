@@ -151,7 +151,11 @@ impl Batch {
             };
             match saved {
                 Ok(saved) => {
-                    self.record.tabs[w.index].backup = Some(saved.id);
+                    let entry = &mut self.record.tabs[w.index];
+                    entry.backup = Some(saved.id);
+                    if let Some(old) = w.fallback.filter(|old| old.backup != entry.backup) {
+                        entry.previous_backup = old.backup;
+                    }
                     report.receipts.push((w.tab, w.token, Receipt { revision: w.revision, source: w.source.id(), saved }));
                 }
                 Err(e) => {
@@ -202,6 +206,10 @@ impl App {
         let mut work = vec![];
         let mut unverified = HashSet::new();
         let check_receipts = self.round.as_ref().is_some_and(|r| r.plan.is_quit());
+        let published: std::collections::HashMap<_, _> = self.journal.last.iter()
+            .flat_map(|s| &s.tabs)
+            .filter_map(|e| Some((e.backup?, e)))
+            .collect();
         for (i, tab) in self.tabs.iter().enumerate() {
             let b = &tab.buf;
             if b.temporary {
@@ -222,6 +230,11 @@ impl App {
                 e.enc = Some(b.doc.snapshot().enc);
                 e.crlf = b.crlf;
                 (e.top, e.caret, e.anchor, e.x) = (tab.view.top, tab.view.caret, tab.view.anchor, tab.view.x);
+                let old = match b.parked {
+                    Some(Parked::Draft(id)) => Some(id),
+                    _ => b.receipt.map(|r| r.saved.id),
+                }.and_then(|id| published.get(&id).copied());
+                e.previous_backup = old.and_then(|e| e.previous_backup);
                 match b.parked {
                     Some(Parked::Draft(id)) => {
                         unverified.insert(id);
@@ -230,12 +243,8 @@ impl App {
                     Some(_) => return Err(io::Error::other("尚未讀取的內容不能當作空白草稿")),
                     None if b.protected() && !check_receipts => e.backup = b.receipt.map(|r| r.saved.id),
                     None => {
-                        let old = b
-                            .receipt
-                            .and_then(|r| self.journal.last.as_ref()?.tabs.iter().find(|old| old.backup == Some(r.saved.id)))
-                            .cloned();
                         let fallback = match old {
-                            Some(old) => Some(old),
+                            Some(old) => Some(old.clone()),
                             None if separate => None,
                             None => tab.session_entry()?,
                         };

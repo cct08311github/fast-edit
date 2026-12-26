@@ -103,6 +103,7 @@ impl Tab {
             mark: self.mark,
             untitled: b.untitled,
             backup: None,
+            previous_backup: None,
             digest: b.digest,
             confirm_original: b.confirm_original,
             local_only: b.local_only_for(path),

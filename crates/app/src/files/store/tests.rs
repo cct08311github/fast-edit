@@ -97,6 +97,7 @@ fn switching_off_backup_retires_old_drafts_without_losing_file_tabs() {
     let mut s = b.store();
     let mut old = session(17);
     old.tabs[0].backup = Some([7; 16]);
+    old.tabs[0].previous_backup = Some([6; 16]);
     old.tabs[0].caret = 23;
     old.tabs.insert(0, Entry { backup: Some([9; 16]), ..Default::default() });
     old.active = 1;

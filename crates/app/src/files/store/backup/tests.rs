@@ -465,6 +465,15 @@ fn a_healthy_or_unrelated_dormant_draft_does_not_stop_cleanup() {
 
 #[test]
 fn a_draft_renamed_before_the_last_checkpoint_keeps_its_recoverable_predecessor() {
+    renamed_draft(false);
+}
+
+#[test]
+fn revision_changed_during_a_cross_volume_move_keeps_the_recoverable_predecessor() {
+    renamed_draft(true);
+}
+
+fn renamed_draft(cross_volume: bool) {
     use fastedit_core::session::FileState;
 
     let b = Sandbox::new();
@@ -490,7 +499,13 @@ fn a_draft_renamed_before_the_last_checkpoint_keeps_its_recoverable_predecessor(
     let mut latest = Session::default();
     latest.tabs.push(named(other_file, r"C:\samples\other.txt", 11, [2; 16]));
     latest.tabs.push(named(other_volume, r"D:\samples\other.txt", 12, [1; 16]));
-    latest.tabs.push(named(damaged, r"C:\samples\after.txt", 11, [1; 16]));
+    if cross_volume {
+        let mut draft = named(damaged, r"D:\samples\after.txt", 12, [3; 16]);
+        draft.previous_backup = Some(old.id);
+        latest.tabs.push(draft);
+    } else {
+        latest.tabs.push(named(damaged, r"C:\samples\after.txt", 11, [1; 16]));
+    }
     s.write_session(&latest).unwrap();
     // Sharing only one half of the identity must never trigger a read.
     let held = [other_file, other_volume].map(|d| {
@@ -511,6 +526,13 @@ fn a_draft_renamed_before_the_last_checkpoint_keeps_its_recoverable_predecessor(
     let mut next = s.load().session;
     assert_eq!(next, latest);
     next.tabs[2].mark.color = 1;
+    if cross_volume {
+        // The retiring draft is identified even if only the current
+        // generation retained the hint. An unrelated hint is never read.
+        next.tabs[2].previous_backup = Some([77; 16]);
+        assert!(!s.needs_fallback(&prior, &next, &next, &unchecked));
+        assert!(s.needs_fallback(&prior, &latest, &next, &unchecked));
+    }
     s.write_checked(&next, &unchecked).unwrap();
     assert_eq!(s.load().session, next);
     assert!(s.clean_backups().is_err());

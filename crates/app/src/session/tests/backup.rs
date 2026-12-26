@@ -461,6 +461,12 @@ fn same_length_conversions_keep_the_previous_draft_but_never_reuse_its_bytes() {
     let second = a.tab().buf.receipt.unwrap();
     assert_ne!(first.saved.id, second.saved.id);
     assert_eq!(second.source, a.tab().buf.source.id());
+    let entry = &a.journal.last.as_ref().unwrap().tabs[0];
+    assert_eq!(entry.backup, Some(second.saved.id));
+    assert_eq!(entry.previous_backup, Some(first.saved.id));
+    // A repeated checkpoint does not sever the link or rotate either generation.
+    durable(&mut a);
+    assert_eq!(a.journal.last.as_ref().unwrap().tabs[0].previous_backup, Some(first.saved.id));
     a.push(Cmd::Undo);
     assert_eq!(bytes(&a), le);
     assert!(!a.tab().buf.protected());

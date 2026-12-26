@@ -511,9 +511,12 @@ impl Store {
         // volume is a reason to verify the draft, never proof of its contents.
         let identity = |e: &Entry| e.path.as_ref().and_then(|_| e.stamp?.identity);
         let kept: HashSet<_> = current.tabs.iter().chain(&next.tabs).filter_map(|e| e.backup).collect();
+        let mut retired_ids = HashSet::new();
         let mut retired = HashSet::new();
         let mut retired_files = HashSet::new();
-        for e in old.tabs.iter().filter(|e| e.backup.is_some_and(|id| !kept.contains(&id))) {
+        for e in &old.tabs {
+            let Some(id) = e.backup.filter(|id| !kept.contains(id)) else { continue };
+            retired_ids.insert(id);
             retired.insert(key(e));
             if let Some(file) = identity(e) {
                 retired_files.insert(file);
@@ -522,7 +525,14 @@ impl Store {
         if retired.is_empty() {
             return false;
         }
-        let related = |e: &Entry| identity(e).is_some_and(|file| retired_files.contains(&file)) || retired.contains(&key(e));
+        // Both name and file identity can change in a cross-volume
+        // move. The hint can only require extra verification of a live
+        // draft. Never open a file by that hint or use it to skip a check.
+        let related = |e: &Entry| {
+            e.previous_backup.is_some_and(|id| retired_ids.contains(&id))
+                || identity(e).is_some_and(|file| retired_files.contains(&file))
+                || retired.contains(&key(e))
+        };
         // A move changes the path without loading the draft. Match the
         // same backup ID under both its current and its incoming name.
         let previous_matches: HashSet<_> = current

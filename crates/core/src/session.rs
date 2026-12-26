@@ -67,6 +67,7 @@ const EXTENDED: u8 = 64;
 const IDENTITY: u8 = 1;
 const CONFIRM: u8 = 2;
 const LOCAL_ONLY: u8 = 4;
+const PREVIOUS_BACKUP: u8 = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileState {
@@ -94,6 +95,9 @@ pub struct Entry {
     pub untitled: u32,
     /// Opaque identifier, never an arbitrary backup path.
     pub backup: Option<[u8; 16]>,
+    /// Only a hint for checking the next draft before retiring an older
+    /// session. Never resolve it to a file or treat it as a live reference.
+    pub previous_backup: Option<[u8; 16]>,
     pub digest: Option<[u8; 32]>,
     /// For example a move where the original bytes could no longer be checked.
     pub confirm_original: bool,
@@ -109,6 +113,9 @@ impl Entry {
         }
         if self.confirm_original {
             bits |= CONFIRM;
+        }
+        if self.previous_backup.is_some() {
+            bits |= PREVIOUS_BACKUP;
         }
         if self.local_only {
             bits |= LOCAL_ONLY;
@@ -227,6 +234,12 @@ impl Session {
             } else if entry.path.is_none() {
                 return Err(invalid());
             }
+            if let Some(previous) = entry.previous_backup {
+                if entry.backup.is_none_or(|id| id == previous) {
+                    return Err(invalid());
+                }
+                size += 16;
+            }
             if entry.digest.is_some() {
                 size += 32;
             }
@@ -317,6 +330,9 @@ impl Session {
             if let Some(id) = entry.backup {
                 out.extend(id);
             }
+            if let Some(previous) = entry.previous_backup {
+                out.extend(previous);
+            }
             if let Some(digest) = entry.digest {
                 out.extend(digest);
             }
@@ -394,7 +410,11 @@ impl Reader<'_> {
         }
         let extensions = if has(EXTENDED) {
             let [bits] = self.take()?;
-            if bits == 0 || bits & !(IDENTITY | CONFIRM | LOCAL_ONLY) != 0 || (bits & IDENTITY != 0 && !has(STAMP)) {
+            if bits == 0
+                || bits & !(IDENTITY | CONFIRM | LOCAL_ONLY | PREVIOUS_BACKUP) != 0
+                || (bits & IDENTITY != 0 && !has(STAMP))
+                || (bits & PREVIOUS_BACKUP != 0 && !has(BACKUP))
+            {
                 return Err(invalid());
             }
             bits
@@ -429,6 +449,7 @@ impl Reader<'_> {
             mark: Mark { pinned: has(PINNED), color },
             untitled,
             backup: has(BACKUP).then(|| self.take()).transpose()?,
+            previous_backup: (extensions & PREVIOUS_BACKUP != 0).then(|| self.take()).transpose()?,
             digest: has(DIGEST).then(|| self.take()).transpose()?,
             confirm_original: extensions & CONFIRM != 0,
             local_only: extensions & LOCAL_ONLY != 0,
@@ -477,6 +498,29 @@ mod tests {
     }
 
     #[test]
+    fn predecessor_is_optional_bounded_and_never_the_current_draft() {
+        let mut tab = Entry { path: Some(r"D:\moved.txt".into()), backup: Some([2; 16]), ..Entry::default() };
+        let encode = |e: &Entry| Session { tabs: vec![e.clone()], ..Session::default() }.encode();
+        let old = encode(&tab).unwrap();
+        assert_eq!(Session::decode(&old).unwrap().tabs, [tab.clone()]);
+        tab.previous_backup = Some([1; 16]);
+        let bytes = encode(&tab).unwrap();
+        assert_eq!(bytes.len(), old.len() + 1 + 16);
+        assert_eq!(Session::decode(&bytes).unwrap().tabs, [tab.clone()]);
+        let mut body = bytes[..bytes.len() - CRC].to_vec();
+        let previous = body.len() - 16;
+        body[previous..].fill(2);
+        assert!(Session::decode(&reseal(body.clone())).is_err());
+        for n in previous..body.len() {
+            assert!(Session::decode(&reseal(body[..n].to_vec())).is_err());
+        }
+        tab.previous_backup = tab.backup;
+        assert!(encode(&tab).is_err());
+        tab.backup = None;
+        assert!(encode(&tab).is_err());
+    }
+
+    #[test]
     fn a_valid_checksum_does_not_make_record_fields_trustworthy() {
         let tab = Entry { path: Some(r"C:\abc.txt".into()), ..Entry::default() };
         let session = Session { tabs: vec![tab], active: 0, recent: vec![] };
@@ -491,6 +535,7 @@ mod tests {
             (HEADER, &[EXTENDED, 0, 0, 0]),        // empty extension
             (HEADER, &[EXTENDED, 0, 0, 0x80]),     // reserved extension
             (HEADER, &[EXTENDED, 0, 0, IDENTITY]), // identity without stamp
+            (HEADER, &[EXTENDED, 0, 0, PREVIOUS_BACKUP]), // predecessor without a draft
             (HEADER + 1, &[0xff]),                 // encoding
             (HEADER + 2, &[6]),                    // colour
             (HEADER + 31, &f32::NAN.to_le_bytes()),

@@ -214,6 +214,7 @@ impl Store {
             s.active = s.tabs.iter().position(|t| t.path == active).unwrap_or(0);
             for t in &mut s.tabs {
                 if t.backup.take().is_some() {
+                    t.previous_backup = None;
                     t.enc = t
                         .path
                         .as_deref()

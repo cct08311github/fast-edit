@@ -7,9 +7,11 @@ use crate::files;
 use crate::tab::{Buffer, State, Version};
 use crate::text::plain;
 use fast_protocol::Open;
+use fastedit_core::session::Session;
 use fastedit_core::tabs::ASK_ABOVE;
 use fastedit_core::SMALL_FILE;
 use std::collections::{BTreeSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -51,33 +53,67 @@ impl Batch {
             let destination = Destination { temporary: open.temporary, local_only: server.is_none(), at };
             pending.push_back(Wanted { path, server, destination });
         }
-        let mut prompt = String::new();
-        if pending.len() > ASK_ABOVE {
-            prompt = format!("要求一次開啟 {} 個檔案，需要一些時間和記憶體。\n\n", pending.len());
-        }
-        let mut questions = VecDeque::new();
-        if !servers.is_empty() {
-            // A mapped drive can be disconnected. A name in a tab, even
-            // one recently used, is not evidence of a current login.
-            let servers: Vec<_> = servers.into_iter().collect();
-            for (page, names) in servers.chunks(8).enumerate() {
-                prompt += "開啟下列位置時 Windows 可能自動傳送登入資訊。";
-                for server in names {
-                    prompt.push('\n');
-                    if server.is_empty() {
-                        prompt += "無法辨識的磁碟位置";
-                    } else {
-                        prompt += &plain(server);
-                    }
-                }
-                prompt += &format!("\n\n是否允許連線？（第 {}／{} 組，全部同意才會開啟）", page + 1, servers.len().div_ceil(8));
-                questions.push_back(std::mem::take(&mut prompt));
-            }
-        } else if !prompt.is_empty() {
-            questions.push_back(prompt + "是否開啟這批檔案？");
-        }
+        let questions = questions(pending.len(), servers);
         Some(Self { pending, questions, _slot: slot })
     }
+}
+
+/// Manual sessions may outlive this process. Only an explicit UNC path
+/// keeps the same server name when the tab is eventually selected. Drive
+/// letters must resolve to a direct local device, both now and at each read.
+pub(crate) fn session_questions(s: &mut Session) -> io::Result<VecDeque<String>> {
+    let mut drives = Drives::default();
+    let mut local = BTreeSet::new();
+    let mut servers = BTreeSet::new();
+    for entry in &mut s.tabs {
+        let name = entry.path.as_deref().ok_or(io::ErrorKind::InvalidData)?;
+        if !fast_protocol::is_path_accepted(name) || files::disk_path(Path::new(name))?.as_os_str() != name {
+            return Err(io::Error::other("工作階段含有不支援的檔案路徑"));
+        }
+        // The file cannot grant consent or turn off local pinning.
+        entry.local_only = !name.starts_with(r"\\");
+        if entry.local_only {
+            if local.insert(name.as_bytes()[0].to_ascii_uppercase()) && drives.local_device(name).is_none() {
+                return Err(io::Error::other("無法確認工作階段的磁碟位置。網路檔案請改用完整的 UNC 路徑"));
+            }
+        } else {
+            let host = drives.remote(name).unwrap_or_default();
+            if host.is_empty() || host.chars().any(char::is_whitespace) || plain(&host) != host {
+                return Err(io::Error::other("無法確認工作階段的伺服器名稱"));
+            }
+            servers.insert(host);
+        }
+    }
+    Ok(questions(s.tabs.len(), servers))
+}
+
+fn questions(count: usize, servers: BTreeSet<String>) -> VecDeque<String> {
+    let mut prompt = String::new();
+    if count > ASK_ABOVE {
+        prompt = format!("要求一次開啟 {count} 個檔案，需要一些時間和記憶體。\n\n");
+    }
+    let mut questions = VecDeque::new();
+    if !servers.is_empty() {
+        // A mapped drive can be disconnected. A name in a tab, even
+        // one recently used, is not evidence of a current login.
+        let servers: Vec<_> = servers.into_iter().collect();
+        for (page, names) in servers.chunks(8).enumerate() {
+            prompt += "開啟下列位置時 Windows 可能自動傳送登入資訊。";
+            for server in names {
+                prompt.push('\n');
+                if server.is_empty() {
+                    prompt += "無法辨識的磁碟位置";
+                } else {
+                    prompt += &plain(server);
+                }
+            }
+            prompt += &format!("\n\n是否允許連線？（第 {}／{} 組，全部同意才會開啟）", page + 1, servers.len().div_ceil(8));
+            questions.push_back(std::mem::take(&mut prompt));
+        }
+    } else if !prompt.is_empty() {
+        questions.push_back(prompt + "是否開啟這批檔案？");
+    }
+    questions
 }
 
 impl Buffer {

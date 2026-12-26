@@ -119,7 +119,7 @@ fn a_file_that_changed_since_is_not_written_over() {
     a.reopen();
     assert_eq!((a.tab().buf.path.as_ref(), a.tab().buf.stamp), (Some(&file), Some(was)));
     assert!(a.tab().buf.doc.dirty());
-    let saved = crate::files::save(a.tab().buf.doc.snapshot(), &file, a.tab().buf.stamp, false, false);
+    let saved = crate::files::save(a.tab().buf.doc.snapshot(), &file, a.tab().buf.stamp, false);
     assert!(matches!(saved, Err(SaveError::Changed)));
     assert_eq!(std::fs::read(&file).unwrap(), b"theirs, newer");
 

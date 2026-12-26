@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::io;
 
 pub const MAX_BYTES: usize = 8 << 20;
-const MAX_TABS: usize = 4096;
+pub const MAX_TABS: usize = 4096;
 const MAX_PATH_UNITS: usize = 32767;
 const MAX_OFFSET: u64 = i64::MAX as u64;
 // Above this point f32 cannot represent consecutive pixels.

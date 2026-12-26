@@ -84,6 +84,7 @@ impl App {
 
     /// Asks the next question of the round, or ends it.
     pub fn advance(&mut self) {
+        self.continue_saves();
         let Some(round) = &self.round else { return };
         if let Some(t) = self.tabs.iter().find(|t| round.plan.covers(t.id) && t.view.pending_edits()) {
             let name = t.name();
@@ -141,7 +142,7 @@ impl App {
     /// since the round ended, and their answers may have started a save or left changes.
     /// If anything could be lost, leaving is called off.
     pub fn may_quit(&mut self) -> bool {
-        if !self.quit {
+        if !self.quit || self.journal.manual_writing() {
             return false;
         }
         let tabs = self.tabs.iter().map(|t| (t.id, self.close_facts(t, true)));
@@ -195,9 +196,10 @@ impl App {
             Ask::Error(_) => return true,
             Ask::SessionError(_) => return self.quit,
             Ask::Conversion(w) if !self.check_warning(tab, w) => return false,
+            Ask::SaveChanged(_) | Ask::SaveAs if !self.save_answer_is_current(tab) => return false,
             Ask::Copy if !self.at(tab).is_some_and(|i| self.tabs[i].buf.copy_asked) => return false,
             // About no tab at all.
-            Ask::ManyFiles(_) | Ask::Requested(_, _) => return true,
+            Ask::ManyFiles(_) | Ask::Requested(_, _) | Ask::Import(_, _) => return true,
             Ask::Dirty(After::Close) => {
                 let quit = self.round.as_ref().is_some_and(|r| r.plan.is_quit());
                 let facts = self.at(tab).map(|i| self.close_facts(&self.tabs[i], quit));

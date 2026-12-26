@@ -200,8 +200,11 @@ impl Pane<'_> {
         if let Some(why) = &self.buf.backup_warning {
             left.push(why.clone());
         }
-        if self.buf.fixed.is_some() {
+        if self.buf.fixed.is_some() || self.buf.read_only {
             left.push("唯讀".into());
+        }
+        if self.buf.locked && self.buf.fixed.is_none() {
+            left.push("Windows 唯讀".into());
         }
         if !self.buf.message.is_empty() {
             left.push(self.buf.message.clone());

@@ -11,22 +11,49 @@ use windows::Win32::Storage::FileSystem::*;
 const MAX_DEPTH: usize = 128;
 
 /// The UI keeps the whole chain until it accepts or discards the new name.
-pub(super) struct Pinned {
+pub(crate) struct Pinned {
     file: File,
+    parent: Parent,
+}
+
+/// A fixed chain of local directories for a destination that may not exist yet.
+pub(crate) struct Parent {
     parents: Vec<File>,
+    path: String,
+}
+
+impl Parent {
+    pub(crate) fn path(&self) -> &Path {
+        Path::new(&self.path)
+    }
+
+    /// Recheck this leaf under the very same directories, including just
+    /// before a save. A redirect placed here later must never be followed.
+    pub(crate) fn existing(&self) -> io::Result<File> {
+        files::regular(checked(&self.path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, false)?)
+    }
 }
 
 impl Pinned {
-    pub(super) fn file(&self) -> &File {
+    pub(crate) fn file(&self) -> &File {
         &self.file
     }
 
+    /// The OS device path, valid only while all the parents remain pinned.
+    pub(crate) fn path(&self) -> &Path {
+        self.parent.path()
+    }
+
     pub(super) fn count(&self) -> usize {
-        self.parents.len() + 1
+        self.parent.parents.len() + 1
     }
 }
 
-pub(super) fn pin(path: &Path) -> io::Result<Pinned> {
+pub(crate) fn for_change(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<Pinned> {
+    acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | access, FILE_SHARE_READ)
+}
+
+pub(crate) fn pin(path: &Path) -> io::Result<Pinned> {
     // Attribute access alone does not participate in Windows share checks.
     // Request read access to exclude writers and renames, without reading data.
     acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ)
@@ -49,6 +76,12 @@ fn leaf(path: &Path, read: bool, share: FILE_SHARE_MODE) -> io::Result<File> {
 }
 
 fn acquire(path: &Path, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<Pinned> {
+    let parent = pin_parent(path)?;
+    let file = files::regular(checked(&parent.path, access, share, false)?)?;
+    Ok(Pinned { file, parent })
+}
+
+pub(crate) fn pin_parent(path: &Path) -> io::Result<Parent> {
     let name = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
     if !fast_protocol::is_path_accepted(name)
         || name.starts_with('\\')
@@ -76,8 +109,7 @@ fn acquire(path: &Path, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> i
         current.push('\\');
     }
     current.push_str(leaf);
-    let file = files::regular(checked(&current, access, share, false)?)?;
-    Ok(Pinned { file, parents })
+    Ok(Parent { parents, path: current })
 }
 
 fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, directory: bool) -> io::Result<File> {

@@ -242,13 +242,9 @@ fn modals(h: HWND) {
                     answer(|a| a.stay(tab));
                 }
             }
-            Ask::SaveInPlace { path, force, why } => {
-                let t = format!("{}\n\n無法用安全的方式存檔：{why}。\n\n要直接覆寫這個檔案嗎？覆寫中途若斷線，原檔可能不完整，但完整內容會保留在這台電腦。", plain(&path.to_string_lossy()));
-                if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    answer(|a| a.save(tab, Some(path), force, true));
-                } else {
-                    answer(|a| a.stay(tab));
-                }
+            Ask::Import(batch, text) => {
+                let yes = message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                answer(|a| a.answer_import(batch, yes));
             }
             Ask::Requested(batch, text) => {
                 if message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
@@ -328,7 +324,59 @@ pub fn pick_file(h: HWND) -> Option<PathBuf> {
 /// Where to save the document called `name`.
 fn save_name(h: HWND, name: &str) -> Option<PathBuf> {
     let title = format!("另存新檔：{name}");
-    file_dialog(h, true, OFN_OVERWRITEPROMPT, Some(&title)).map(|b| path_of(&b))
+    file_dialog(h, true, OFN_OVERWRITEPROMPT | OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(&title)).map(|b| path_of(&b))
+}
+/// A system dialog pumps messages. A name selected for one document
+/// must not apply to a different revision or path by the time it returns.
+fn file_question<T>(h: HWND, prompt: impl FnOnce(&str, bool) -> Option<T>, run: impl FnOnce(&mut App, T)) {
+    let Some((id, version, name, path, stamp, locked)) = with(|a| {
+        let t = a.tab();
+        let b = &t.buf;
+        let v = crate::tab::Version::Revision(b.token, b.doc.revision());
+        (t.id, v, t.full_name(), b.path.clone(), b.stamp, b.locked)
+    }) else { return };
+    let Some(answer) = prompt(&name, locked) else { return };
+    act(h, |a| {
+        let t = a.tab();
+        if t.id == id && t.is(version) && t.buf.path == path && t.buf.stamp == stamp && t.buf.locked == locked {
+            run(a, answer);
+        } else {
+            a.ask(a.id(), Ask::Error("頁籤、內容或檔案位置已改變，沒有執行操作。".into()));
+        }
+    });
+}
+
+fn new_name(h: HWND, title: &str) -> Option<PathBuf> {
+    file_dialog(h, true, OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(title)).map(|b| path_of(&b))
+}
+
+pub fn destination(h: HWND, rename: bool) {
+    let label = if rename { "在原資料夾重新命名" } else { "另存複本" };
+    file_question(h, |name, _| new_name(h, &format!("{label}（請用新檔名）　{name}")), |a, path| {
+        if rename {
+            a.change_file(Some(path));
+        } else {
+            a.save(a.id(), Some(path), false, true);
+        }
+    });
+}
+
+pub fn attribute(h: HWND) {
+    file_question(h, |name, locked| {
+        let action = if locked { "取消" } else { "設定" };
+        let text = format!("{name}\n\n要{action}這個檔案的 Windows 唯讀屬性嗎？這會影響其他程式。");
+        (message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(())
+    }, |a, ()| a.change_file(None));
+}
+
+pub fn session_file(h: HWND, save: bool) {
+    if save {
+        if let Some(path) = new_name(h, "儲存工作階段（僅檔案清單與檢視位置，請用新檔名）") {
+            act(h, |a| a.save_session_file(path));
+        }
+    } else if let Some(buf) = file_dialog(h, false, OFN_FILEMUSTEXIST, Some("載入 FastEdit 工作階段")) {
+        act(h, |a| a.load_session_file(path_of(&buf)));
+    }
 }
 /// The files to open; several may be chosen.
 pub fn pick_files(h: HWND) -> Vec<PathBuf> {
@@ -1071,7 +1119,11 @@ fn start(mut startup: crate::instance::Start) -> windows::core::Result<()> {
                 if !cfg!(feature = "bench") {
                     a.kept = Some("獨立視窗，不記錄工作階段或未儲存的修改".into());
                 }
-                a.open_files(files);
+                if let Some(request) = startup.window_request.take() {
+                    a.accept_window(request);
+                } else {
+                    a.open_files(files);
+                }
             }
         });
         // An incoming call can reach the owner before it has an HWND.

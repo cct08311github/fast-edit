@@ -408,7 +408,7 @@ fn check_file(file: &File, expected: &Path) -> io::Result<()> {
 
 // Keep the source exclusively open until the single rename. The destination
 // is an absolute name under the pinned directory, never supplied by a session.
-fn rename(file: &File, to: &Path, replace: bool) -> io::Result<()> {
+pub(super) fn rename(file: &File, to: &Path, replace: bool) -> io::Result<()> {
     let name = wide(to);
     let bytes = std::mem::size_of_val(name.as_slice());
     let size = std::mem::size_of::<FILE_RENAME_INFO>() + bytes;

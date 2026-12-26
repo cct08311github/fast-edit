@@ -92,6 +92,7 @@ fn before(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
 fn changed(key: u16, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
     const NUM: [&str; 9] = ["tab.1", "tab.2", "tab.3", "tab.4", "tab.5", "tab.6", "tab.7", "tab.8", "tab.9"];
     Some(match (key, ctrl, shift, alt) {
+        (0x75, false, false, true) => "file.open_window",
         (0x57, true, false, false) => "file.close",
         (0x57, true, true, false) => "file.close_all",
         (0x54, true, true, false) => "file.reopen",
@@ -122,7 +123,13 @@ fn defaults_do_what_the_keys_did_before_but_for_those_listed() {
                 };
                 let was = before(key, mods.ctrl, mods.shift, mods.alt);
                 assert!(added.is_none() || was.is_none());
-                let want = added.or(was);
+                let want = if key == 0x53 && mods.ctrl && mods.shift && !mods.alt {
+                    // The sole reassignment: Shift used to be ignored for Save.
+                    assert_eq!(was, Some("file.save"));
+                    Some("file.save_all")
+                } else {
+                    added.or(was)
+                };
                 assert_eq!(command(Chord { mods, key }), want, "{}", Chord { mods, key });
             }
         }

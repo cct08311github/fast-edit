@@ -133,6 +133,10 @@ impl Pane<'_> {
             self.buf.message = format!("「{name}」是唯讀內容");
             return Some(false);
         }
+        if self.buf.read_only || self.buf.locked {
+            self.buf.message = "這份文件設為唯讀，未修改內容".into();
+            return Some(false);
+        }
         match self.buf.state {
             State::Ready => Some(true),
             State::Loading | State::Copying => None,
@@ -206,6 +210,10 @@ impl Pane<'_> {
                 }
             }
             Cmd::Undo | Cmd::Redo => {
+                if self.buf.read_only || self.buf.locked {
+                    self.buf.message = "唯讀文件不能復原或重做".into();
+                    return Some(());
+                }
                 self.buf.cancel_change();
                 let undo = matches!(c, Cmd::Undo);
                 let to = if undo { self.buf.doc.undo(self.view.caret) } else { self.buf.doc.redo(self.view.caret) };
@@ -295,7 +303,7 @@ impl Pane<'_> {
                                 // Only cut what is still there.
                                 Some(t) => {
                                     let same = (p.buf.doc.revision(), p.buf.token) == (id, token)
-                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready;
+                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready && !p.buf.read_only && !p.buf.locked;
                                     p.copied(t, a, b, cut && same);
                                 }
                                 None => p.buf.message = "讀取失敗，沒有複製".into(),

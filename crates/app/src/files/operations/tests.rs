@@ -1,0 +1,190 @@
+use super::*;
+use crate::files::{tests::junction, wide};
+use crate::session::tests::Area;
+use std::fs::{self, File};
+use std::os::windows::fs::{symlink_file, MetadataExt};
+use windows::core::PCWSTR;
+
+fn sample(path: &Path) -> Stamp {
+    fs::write(path, b"original").unwrap();
+    Stamp::of_path(path).unwrap()
+}
+
+fn rejected(path: &Path, expected: Stamp) {
+    let to = path.with_file_name("refused");
+    assert!(rename(path, &to, expected).is_err());
+    assert!(attribute(path, expected, true).is_err());
+    assert!(!to.exists());
+    assert!(!fs::metadata(path).unwrap().permissions().readonly());
+}
+
+#[test]
+fn renamed_through_the_pinned_device_with_a_live_reader_and_an_alternate_stream() {
+    let area = Area::new();
+    let from = area.0.join("前.txt");
+    let to = area.0.join("改名後😀.txt");
+    sample(&from);
+    fs::write(area.0.join("前.txt:note"), b"kept").unwrap();
+    let reader = File::open(&from).unwrap();
+    let before = Stamp::of(&reader).unwrap();
+    let after = rename(&from, &to, before).unwrap();
+    assert_eq!(before, after);
+    assert_eq!(Stamp::of_path(&to).unwrap(), after);
+    assert_eq!(Stamp::of(&reader).unwrap(), after);
+    assert!(!from.exists());
+    assert_eq!(fs::read(&to).unwrap(), b"original");
+    assert_eq!(fs::read(area.0.join("改名後😀.txt:note")).unwrap(), b"kept");
+}
+
+#[test]
+fn existing_files_directories_and_ambiguous_or_escaping_names_are_never_replaced() {
+    let area = Area::new();
+    let from = area.0.join("original");
+    let stamp = sample(&from);
+    let other = area.0.join("occupied");
+    fs::write(&other, b"keep this").unwrap();
+    let dir = area.0.join("child");
+    fs::create_dir(&dir).unwrap();
+    for p in [&other, &dir] {
+        assert!(rename(&from, p, stamp).is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists));
+    }
+    for name in ["original", "ORIGINAL", "NUL.txt", "COM¹.log", "new.", "new ", "new:stream", r"child\new", r"child\..\new", "a/b"] {
+        let to = area.0.join(name);
+        assert!(rename(&from, &to, stamp).is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput), "{name}");
+    }
+    assert_eq!(fs::read(&other).unwrap(), b"keep this");
+    assert_eq!(fs::read(&from).unwrap(), b"original");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&area.0).unwrap().count(), 3);
+}
+
+#[test]
+fn competing_renames_cannot_overwrite_the_winner() {
+    let area = Area::new();
+    let a = area.0.join("a");
+    let b = area.0.join("b");
+    let to = area.0.join("winner");
+    let sa = sample(&a);
+    fs::write(&b, b"second").unwrap();
+    let sb = Stamp::of_path(&b).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let race = |from: &Path, stamp| {
+        start.wait();
+        rename(from, &to, stamp)
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| race(&a, sa));
+        let two = race(&b, sb);
+        (one.join().unwrap(), two)
+    });
+    assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+    let (winner, loser) = if first.is_ok() { (sa, &b) } else { (sb, &a) };
+    assert_eq!(Stamp::of_path(&to).unwrap(), winner);
+    assert_eq!(fs::read(loser).unwrap(), if first.is_ok() { &b"second"[..] } else { b"original" });
+    assert_eq!(fs::read_dir(&area.0).unwrap().count(), 2);
+}
+
+#[test]
+fn readonly_changes_preserve_other_flags_times_identity_and_contents() {
+    let area = Area::new();
+    let path = area.0.join("attribute");
+    sample(&path);
+    for attrs in [FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_ARCHIVE] {
+        // SAFETY: the test owns this file and the NUL-terminated name is live for the call.
+        unsafe { SetFileAttributesW(PCWSTR(wide(&path).as_ptr()), attrs) }.unwrap();
+        let stamp = Stamp::of_path(&path).unwrap();
+        let before = fs::metadata(&path).unwrap().file_attributes();
+        let mask = !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_READONLY).0;
+        for readonly in [true, true, false, false] {
+            assert_eq!(attribute(&path, stamp, readonly).unwrap(), stamp);
+            let actual = fs::metadata(&path).unwrap();
+            assert_eq!(actual.permissions().readonly(), readonly);
+            assert_eq!(actual.file_attributes() & mask, before & mask);
+            assert_eq!(Stamp::of_path(&path).unwrap(), stamp);
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+        }
+    }
+}
+
+#[test]
+fn stale_unknown_and_replaced_sources_are_rejected_even_at_the_same_size() {
+    let area = Area::new();
+    let path = area.0.join("source");
+    let old = sample(&path);
+    for wrong in [
+        Stamp { identity: None, ..old },
+        Stamp { modified: old.modified ^ 1, ..old },
+        Stamp { len: old.len + 1, ..old },
+        Stamp { encrypted: !old.encrypted, ..old },
+    ] {
+        rejected(&path, wrong);
+    }
+    let moved = area.0.join("prior");
+    fs::rename(&path, &moved).unwrap();
+    fs::write(&path, b"replaced").unwrap();
+    let current = Stamp::of_path(&path).unwrap();
+    assert_eq!(old.len, current.len);
+    assert_ne!(old.identity, current.identity);
+    rejected(&path, Stamp { modified: current.modified, ..old });
+    assert_eq!(fs::read(&moved).unwrap(), b"original");
+    assert_eq!(fs::read(&path).unwrap(), b"replaced");
+}
+
+#[test]
+fn neither_operation_follows_junctions_or_changes_multiply_linked_files() {
+    let area = Area::new();
+    let real = area.0.join("real");
+    let link = area.0.join("linked");
+    fs::create_dir(&real).unwrap();
+    let path = real.join("sample");
+    let stamp = sample(&path);
+    junction(&link, &real);
+    rejected(&link.join("sample"), stamp);
+    assert!(rename(&path, &link.join("other"), stamp).is_err());
+    fs::remove_dir(&link).unwrap();
+    let alias = real.join("alias");
+    fs::hard_link(&path, &alias).unwrap();
+    let linked = Stamp::of_path(&path).unwrap();
+    rejected(&path, linked);
+    rejected(&alias, linked);
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(fs::read(&alias).unwrap(), b"original");
+}
+
+#[test]
+fn a_file_symlink_and_a_dangling_destination_are_preserved() {
+    let area = Area::new();
+    let path = area.0.join("original");
+    let link = area.0.join("link");
+    let missing = area.0.join("missing");
+    let dangling = area.0.join("dangling");
+    let stamp = sample(&path);
+    symlink_file(&path, &link).unwrap();
+    symlink_file(&missing, &dangling).unwrap();
+    rejected(&link, stamp);
+    assert!(rename(&path, &dangling, stamp).is_err());
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
+    assert!(!missing.exists());
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+}
+
+#[test]
+fn an_active_writer_or_a_parent_swap_cannot_race_a_change() {
+    let area = Area::new();
+    let dir = area.0.join("dir");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("source");
+    let stamp = sample(&path);
+    let writer = OpenOptions::new().write(true).open(&path).unwrap();
+    rejected(&path, stamp);
+    drop(writer);
+    for access in [DELETE, FILE_WRITE_ATTRIBUTES] {
+        let (held, _) = checked(&path, stamp, access).unwrap();
+        assert!(fs::rename(&path, dir.join("other")).is_err());
+        assert!(fs::rename(&dir, area.0.join("swapped")).is_err());
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        drop(held);
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+}

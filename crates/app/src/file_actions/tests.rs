@@ -1,0 +1,205 @@
+use super::*;
+use crate::edit::Cmd;
+use crate::session::tests::Area;
+use crate::window::{posted_alone, run_posted};
+use fastedit_core::{Access, Document, EditKind, Enc, Snapshot, Source};
+use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
+use windows::Win32::Foundation::HWND;
+
+fn app() -> App {
+    App::new(HWND::default(), 96.0).unwrap()
+}
+
+fn named(a: &mut App, dir: &Area, name: &str) -> PathBuf {
+    if !a.tab().buf.is_blank() {
+        a.new_tab();
+    }
+    let path = dir.0.join(name);
+    fs::write(&path, b"initial").unwrap();
+    let t = a.tab_mut();
+    let src = Source::from_bytes(b"initial".to_vec(), Enc::Utf8);
+    t.reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
+    t.buf.path = Some(path.clone());
+    t.buf.stamp = Some(Stamp::of_path(&path).unwrap());
+    t.buf.doc.edit(0, 7, b"edited", 0, EditKind::Single);
+    path
+}
+
+fn bytes(t: &Tab) -> Vec<u8> {
+    let s = t.buf.doc.snapshot();
+    s.read(0, s.len(), Access::Block).unwrap()
+}
+
+#[test]
+fn save_all_continues_after_a_blocked_file_and_leaves_only_the_failure_dirty() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let first = named(&mut a, &dir, "one.txt");
+    let second = named(&mut a, &dir, "two.txt");
+    let third = named(&mut a, &dir, "three.txt");
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&second).unwrap();
+    let focus = a.id();
+    a.save_all();
+    assert!(a.saves.is_some() && !a.can_save_all());
+    assert_eq!(a.tabs.iter().filter(|t| t.buf.saving).count(), 1);
+    run_posted(&mut a, |a| a.saves.is_none());
+    drop(lock);
+    assert_eq!(a.id(), focus);
+    assert_eq!(fs::read(first).unwrap(), b"edited");
+    assert_eq!(fs::read(&second).unwrap(), b"initial");
+    assert_eq!(fs::read(third).unwrap(), b"edited");
+    assert_eq!(a.tabs.iter().map(|t| t.buf.doc.dirty()).collect::<Vec<_>>(), [false, true, false]);
+    assert_eq!(bytes(&a.tabs[1]), b"edited");
+    assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("仍需處理 1 份") && s.contains("two.txt"))));
+    a.modals.clear();
+    a.save_all();
+    run_posted(&mut a, |a| a.saves.is_none());
+    assert_eq!(fs::read(second).unwrap(), b"edited");
+    assert!(!a.can_save_all());
+}
+
+#[test]
+fn waiting_tabs_and_edits_made_after_save_all_are_not_silently_written() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let first = named(&mut a, &dir, "one.txt");
+    let second = named(&mut a, &dir, "two.txt");
+    let third = named(&mut a, &dir, "three.txt");
+    a.tabs[2].buf.read_only = true;
+    a.save_all();
+    for t in &mut a.tabs[..2] {
+        t.buf.doc.edit(0, 0, b"more ", 0, EditKind::Single);
+    }
+    run_posted(&mut a, |a| a.saves.is_none());
+    assert_eq!(fs::read(first).unwrap(), b"edited");
+    assert_eq!(fs::read(second).unwrap(), b"initial");
+    assert_eq!(fs::read(third).unwrap(), b"initial");
+    assert!(a.tabs.iter().all(|t| t.buf.doc.dirty()));
+    assert_eq!(bytes(&a.tabs[0]), b"more edited");
+    assert_eq!(bytes(&a.tabs[1]), b"more edited");
+}
+
+#[test]
+fn cancelled_or_stale_names_do_not_lose_untitled_changes_or_block_other_saves() {
+    let _one = posted_alone();
+    for edit in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let tab = a.id();
+        a.push(Cmd::Insert("draft".into(), EditKind::Single));
+        let other = named(&mut a, &dir, "named.txt");
+        a.save_all();
+        let question = a.modals.pop_front().unwrap();
+        assert!(matches!(question.ask, Ask::SaveAs) && a.present(tab, &question.ask));
+        let stale = dir.0.join("stale.txt");
+        if edit {
+            a.push(Cmd::Insert("!".into(), EditKind::Single));
+            a.answer(|a| a.save(tab, Some(stale.clone()), false, false));
+        } else {
+            a.answer(|a| a.stay(tab));
+        }
+        run_posted(&mut a, |a| a.saves.is_none());
+        assert!(!stale.exists());
+        assert_eq!(fs::read(other).unwrap(), b"edited");
+        assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
+        assert_eq!(bytes(&a.tabs[0]), if edit { &b"draft!"[..] } else { &b"draft"[..] });
+    }
+}
+
+#[test]
+fn save_copy_never_rebinds_the_original_or_changes_undo_recent_and_dirty_state() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let original = named(&mut a, &dir, "before.txt");
+    let copy = dir.0.join("copy.txt");
+    let revision = a.tab().buf.doc.revision();
+    let stamp = a.tab().buf.stamp;
+    a.save(a.id(), Some(copy.clone()), false, true);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.modals.is_empty() && a.recent_files.files.is_empty());
+    assert_eq!(fs::read(&copy).unwrap(), b"edited");
+    assert_eq!(fs::read(&original).unwrap(), b"initial");
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&original));
+    assert_eq!(a.tab().buf.stamp, stamp);
+    assert_eq!(a.tab().buf.doc.revision(), revision);
+    assert!(a.tab().buf.doc.dirty());
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(a.tab()), b"initial");
+    for name in [&copy, &original] {
+        a.save(a.id(), Some(name.clone()), false, true);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    }
+    assert_eq!(fs::read(copy).unwrap(), b"edited");
+    assert_eq!(fs::read(original).unwrap(), b"initial");
+}
+
+#[test]
+fn editor_read_only_blocks_history_cut_and_edit_without_changing_the_attribute() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let path = named(&mut a, &dir, "a.txt");
+    named(&mut a, &dir, "b.txt");
+    a.set_read_only(true, true);
+    assert!(a.tabs.iter().all(|t| t.buf.read_only && !t.buf.locked));
+    a.push(Cmd::SelectAll);
+    for c in [Cmd::Undo, Cmd::Delete, Cmd::Copy { cut: true }, Cmd::Insert("text".into(), EditKind::Single)] {
+        a.push(c);
+        assert_eq!(bytes(a.tab()), b"edited");
+    }
+    assert!(!fs::metadata(path).unwrap().permissions().readonly());
+    a.set_read_only(false, false);
+    assert!(a.tabs[0].buf.read_only && !a.tab().buf.read_only);
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(a.tab()), b"initial");
+    a.tab_mut().buf.locked = true;
+    a.set_read_only(true, false);
+    a.push(Cmd::Redo);
+    assert_eq!(bytes(a.tab()), b"initial");
+    assert!(a.tab().buf.locked && !a.tabs[0].buf.read_only);
+}
+
+#[test]
+fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let original = named(&mut a, &dir, "one.txt");
+    let final_name = dir.0.join("final.txt");
+    let taken = dir.0.join("taken.txt");
+    fs::write(&taken, "not mine").unwrap();
+    a.change_file(Some(taken.clone()));
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    assert_eq!(fs::read(taken).unwrap(), b"not mine");
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&original));
+    a.change_file(Some(final_name.clone()));
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&final_name));
+    assert!(!original.exists());
+    assert_eq!(fs::read(&final_name).unwrap(), b"initial");
+    assert_eq!(bytes(a.tab()), b"edited");
+    assert!(a.tab().buf.doc.dirty());
+    for want in [true, false] {
+        a.change_file(None);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert_eq!(a.tab().buf.locked, want);
+        assert_eq!(fs::metadata(&final_name).unwrap().permissions().readonly(), want);
+        assert_eq!(bytes(a.tab()), b"edited");
+    }
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(a.tab()), b"initial");
+    a.push(Cmd::Redo);
+    a.save(a.id(), None, false, false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert_eq!(fs::read(&final_name).unwrap(), b"edited");
+    assert!(!original.exists() && !a.tab().buf.doc.dirty());
+    assert!(a.tab().buf.local_only);
+    assert!(a.modals.is_empty());
+    watch::unwatch(a.id());
+}

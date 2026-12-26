@@ -38,6 +38,10 @@ mod opening;
 #[cfg(all(windows, test))]
 mod resources;
 #[cfg(windows)]
+mod file_actions;
+#[cfg(windows)]
+mod separate;
+#[cfg(windows)]
 mod session;
 #[cfg(windows)]
 mod shelving;

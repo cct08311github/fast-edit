@@ -15,6 +15,7 @@ const EDITOR: Program = Program::FastEdit;
 #[derive(Default)]
 pub(crate) struct Start {
     pub files: Vec<PathBuf>,
+    pub window_request: Option<crate::separate::Request>,
     // Keep the listener alive until after the window is gone.
     server: Option<Server>,
 }
@@ -65,7 +66,7 @@ fn direct(paths: &[PathBuf]) -> Option<Request> {
 }
 
 fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
-    let independent = Start { files, server: None };
+    let independent = Start { files, ..Start::default() };
     let Some(request) = direct(&independent.files) else { return Some(independent) };
     let Ok(file) = std::env::current_exe() else { return Some(independent) };
     match elect(&file, &request, Arc::new(Listener)) {
@@ -116,7 +117,7 @@ fn cold(action: Action) -> (Option<Start>, Answer) {
                 return (None, Code::BUSY.into());
             };
             let answer = listener.take(action);
-            let start = (answer.code == Code::TAKEN).then_some(Start { files: Vec::new(), server: Some(server) });
+            let start = (answer.code == Code::TAKEN).then_some(Start { server: Some(server), ..Start::default() });
             (start, answer)
         }
         _ => (None, Code::ACTION.into()),
@@ -126,6 +127,10 @@ fn cold(action: Action) -> (Option<Start>, Answer) {
 pub(crate) fn launch() -> Option<Start> {
     // Measurement commands and the user's instance must never meet.
     if cfg!(feature = "bench") {
+        if std::env::args_os().nth(1).is_some_and(|a| a == "--new-window") {
+            window::message(HWND::default(), crate::separate::BENCH, MB_ICONWARNING);
+            return None;
+        }
         return Some(Start::default());
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -145,10 +150,17 @@ pub(crate) fn launch() -> Option<Start> {
         return input().unwrap_or_else(|code| std::process::exit(code));
     }
     let separate = flag("--new-window");
+    if separate && args.get(1).is_some_and(|a| a == crate::separate::FROM_TAB) {
+        if args.len() != 2 {
+            std::process::exit(2);
+        }
+        let request = crate::separate::receive().unwrap_or_else(|| std::process::exit(2));
+        return Some(Start { window_request: Some(request), ..Start::default() });
+    }
     let drop_first = separate || flag("--");
     let files = args.into_iter().skip(usize::from(drop_first)).map(PathBuf::from).collect();
     if separate {
-        Some(Start { files, server: None })
+        Some(Start { files, ..Start::default() })
     } else {
         ordinary(files)
     }

@@ -51,6 +51,7 @@ pub struct Buffer {
     pub comparing: bool,
     pub changing: Option<crate::conversion::Pending>,
     waiting_revision: Option<u64>,
+    save_after_copy: Option<(PathBuf, bool)>,
     pub omit_open: Option<u64>,
     pub omit_save: bool,
     pub temporary: bool,
@@ -82,6 +83,7 @@ pub struct Buffer {
     pub external: Option<&'static str>,
     /// The file was marked read-only when opened.
     pub locked: bool,
+    pub read_only: bool,
     pub message: String,
     pub saving: bool,
     /// Where that save is writing to.
@@ -169,6 +171,7 @@ impl Tab {
             comparing: false,
             changing: None,
             waiting_revision: None,
+            save_after_copy: None,
             omit_open: None,
             omit_save: false,
             temporary: false,
@@ -189,6 +192,7 @@ impl Tab {
             crlf: true,
             external: None,
             locked: false,
+            read_only: false,
             message: String::new(),
             saving: false,
             saving_to: None,
@@ -237,7 +241,7 @@ impl Tab {
         b.token += 1;
         b.comparing = false;
         b.changing = None;
-        if b.waiting_revision.take().is_some() {
+        if b.waiting_revision.take().is_some() || b.save_after_copy.take().is_some() {
             (b.saving, b.saving_to) = (false, None);
         }
         b.receipt = None;
@@ -261,6 +265,7 @@ impl Tab {
         b.start = 0;
         b.external = None;
         b.locked = false;
+        b.read_only = false;
         b.fixed = None;
         b.copy_asked = false;
         b.message.clear();
@@ -359,6 +364,16 @@ impl App {
             }
         }
         self.after_copy(i, same);
+        let b = &mut self.tabs[i].buf;
+        if let Some((to, copy)) = b.save_after_copy.take() {
+            b.saving = false;
+            b.saving_to = None;
+            let id = self.tabs[i].id;
+            if !same || self.tabs[i].buf.state != State::Ready || self.tabs[i].view.pending_edits() {
+                return self.give_up_saving(id, "無法確認大型檔案在複製期間沒有變動，未寫入目標。".into());
+            }
+            self.save(id, Some(to), false, copy);
+        }
     }
 
     pub(crate) fn compared(&mut self, i: usize, verified: bool) {
@@ -386,9 +401,14 @@ impl App {
 
     // ---- Saving --------------------------------------------------------------------
 
-    pub fn save(&mut self, tab: u64, to: Option<PathBuf>, force: bool, in_place: bool) {
+    /// Saving a copy writes a new name and never marks any revision as saved.
+    pub fn save(&mut self, tab: u64, to: Option<PathBuf>, force: bool, copy: bool) {
         let Some(i) = self.at(tab) else { return };
-        if self.tabs[i].view.pending_edits() {
+        if !self.save_answer_is_current(tab) {
+            self.tabs[i].buf.message = "文件已改變，未套用先前的存檔選擇".into();
+            return;
+        }
+        if self.tabs[i].view.pending_edits() || self.tabs[i].view.comp.is_some() {
             self.tabs[i].buf.message = "仍有輸入在等待檔案資料，請等輸入完成後再存檔".into();
             self.stay(tab);
             return;
@@ -411,6 +431,15 @@ impl App {
             self.ask(tab, Ask::SaveAs);
             return;
         };
+        if buf.state == State::ReadOnly && to.is_some() && buf.source.index().is_some() && !buf.guessing && !buf.comparing {
+            buf.saving = true;
+            buf.saving_to = Some(path.clone());
+            buf.save_after_copy = Some((path, copy));
+            return self.make_copy(tab);
+        }
+        if (copy && buf.comparing) || (to.is_some() && buf.state != State::Ready) {
+            return self.give_up_saving(tab, "請先完成讀取、比對或建立本機副本，再另存複本。".into());
+        }
         if buf.comparing {
             buf.waiting_revision = Some(buf.doc.revision());
             buf.saving = true;
@@ -419,6 +448,12 @@ impl App {
             return;
         }
         let same = buf.path.as_ref().is_some_and(|p| same_path(&p.to_string_lossy(), &path.to_string_lossy()));
+        if same && copy {
+            return self.give_up_saving(tab, "複本不能取代原檔，請換一個名稱。".into());
+        }
+        if same && (buf.read_only || buf.locked) {
+            return self.give_up_saving(tab, "檔案設為唯讀，請先解除唯讀或另存新檔。".into());
+        }
         if same && buf.confirm_original && !force {
             self.ask(tab, Ask::SaveChanged(path));
             return;
@@ -443,15 +478,18 @@ impl App {
         buf.message = "正在存檔…".into();
         let expect = if same && !force { buf.stamp } else { None };
         let (opened, own) = (buf.stamp, buf.path.clone());
-        let confirm_alias = !same && !force && buf.confirm_original;
+        let protected_name = buf.read_only || buf.locked;
+        let confirm_alias = !same && (!force && buf.confirm_original || protected_name);
         let local_only = buf.local_only;
         let protected = buf.stamp.is_some_and(|s| s.encrypted);
         let (snap, id, token) = (buf.doc.snapshot().clone(), buf.doc.revision(), buf.token);
         let name = plain(&path.to_string_lossy());
         let started = background::spawn(move || {
             // Save As through a second name cannot bypass the check.
-            if confirm_alias && own.as_ref().is_some_and(|old| files::same_file(&path, old) != Some(false)) {
-                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(SaveError::Changed), path, force, id, token));
+            if confirm_alias && own.as_ref().is_some_and(|old| files::same_source(&path, old, local_only) != Some(false)) {
+                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(if protected_name {
+                    SaveError::Io("這是唯讀文件的另一個名稱，沒有寫入".into())
+                } else { SaveError::Changed }), path, copy, id, token));
                 return;
             }
             let elsewhere = if same { Elsewhere::No } else { files::open_elsewhere(&path, &held, loading) };
@@ -462,16 +500,22 @@ impl App {
                 Elsewhere::NoAnswer => Some(SaveError::NoAnswer),
             };
             if let Some(why) = refused {
-                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(why), path, force, id, token));
+                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(why), path, copy, id, token));
                 return;
             }
             // Encryption follows the content, under whatever name it is saved. If the original
             // cannot be reached (a dropped share), saving elsewhere must still work, so what
             // was seen when it was opened has to do.
             let keep_encrypted = protected || files::must_encrypt(opened, own.as_deref(), local_only).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
-            let r = files::save(&snap, &path, expect, in_place, keep_encrypted);
+            let r = if copy {
+                files::save_new(&snap, &path, keep_encrypted)
+            } else if same && local_only {
+                files::save_local(&snap, &path, expect, keep_encrypted)
+            } else {
+                files::save(&snap, &path, expect, keep_encrypted)
+            };
             // Whatever the tab holds by now, its save is over.
-            deliver(tab, Version::Any, move |a, i| a.save_ended(i, r, path, force, id, token));
+            deliver(tab, Version::Any, move |a, i| a.save_ended(i, r, path, copy, id, token));
         });
         if let Err(e) = started {
             let buf = &mut self.tabs[i].buf;
@@ -481,7 +525,7 @@ impl App {
         }
     }
 
-    fn held_elsewhere(&self, tab: u64, path: &Path) -> bool {
+    pub(crate) fn held_elsewhere(&self, tab: u64, path: &Path) -> bool {
         let text = path.to_string_lossy();
         let mut held = self.tabs.iter().filter(|t| t.id != tab).flat_map(|t| [t.file(), t.buf.saving_to.as_ref()]).flatten();
         held.any(|p| same_path(&p.to_string_lossy(), &text))
@@ -504,7 +548,7 @@ impl App {
         self.ask(tab, Ask::Error(why));
     }
     /// `id` and `token` tell which content was written.
-    pub(crate) fn save_ended(&mut self, i: usize, r: Result<Stamp, SaveError>, path: PathBuf, force: bool, id: u64, token: u64) {
+    pub(crate) fn save_ended(&mut self, i: usize, r: Result<Stamp, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
         (buf.saving, buf.saving_to) = (false, None);
         buf.message.clear();
@@ -526,6 +570,10 @@ impl App {
             return self.advance();
         }
         match r {
+            Ok(_) if copy => {
+                buf.message = "已另存複本，原檔與修改狀態不變".into();
+                self.advance();
+            }
             Ok(stamp) => {
                 buf.doc.saved(id);
                 buf.local_only &= buf.path.as_ref() == Some(&path);
@@ -553,8 +601,9 @@ impl App {
                 }
                 self.advance();
             }
+            Err(SaveError::Changed) if copy => self.give_up_saving(tab, "複本目標已變更，沒有寫入。".into()),
             Err(SaveError::Changed) => self.ask(tab, Ask::SaveChanged(path)),
-            Err(SaveError::NoTemp(e)) => self.ask(tab, Ask::SaveInPlace { path, force, why: e.to_string() }),
+            Err(SaveError::NoTemp(e)) => self.give_up_saving(tab, format!("無法安全存檔，原檔與編輯內容均已保留。請另存新檔。\n\n{e}")),
             Err(SaveError::OpenElsewhere) => self.refuse_save(tab, &path),
             Err(SaveError::MaybeElsewhere) => {
                 let name = plain(&path.to_string_lossy());
@@ -573,7 +622,7 @@ impl App {
     /// Runs `after`, asking first if there are unsaved changes.
     pub fn leave(&mut self, tab: u64, after: After) {
         let Some(i) = self.at(tab) else { return };
-        if self.tabs[i].view.pending_edits() {
+        if self.tabs[i].view.pending_edits() || self.tabs[i].view.comp.is_some() {
             self.tabs[i].buf.message = "仍有輸入在等待檔案資料，沒有重新載入".into();
             return;
         }

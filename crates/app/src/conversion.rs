@@ -260,6 +260,10 @@ impl App {
         }
         let t = self.tab_mut();
         let b = &mut t.buf;
+        if matches!(action, Action::Rewrite(_)) && (b.read_only || b.locked) {
+            b.message = "唯讀文件不能轉換編碼或換行格式".into();
+            return;
+        }
         if matches!(action, Action::Read(_)) && !b.can_reinterpret() {
             b.explain_reinterpret();
             return;

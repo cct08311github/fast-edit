@@ -388,6 +388,7 @@ impl App {
                 buf.guessing = false;
                 let small = buf.source.len() <= SMALL_FILE;
                 buf.state = if small { State::Ready } else { State::ReadOnly };
+                self.window_loaded(i);
                 self.position_if_ready(i);
                 self.trim_files();
             }

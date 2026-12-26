@@ -203,6 +203,11 @@ pub const COMMANDS: &[Command] = commands! { [
     ),
     first(when(|a| a.tab().buf.can_save(), command(4, "file.save", Group::File, "儲存", |h| act(h, |a| a.save(a.id(), None, false, false))))),
     when(|a| a.tab().buf.can_save(), command(5, "file.save_as", Group::File, "另存新檔…", |h| act(h, |a| a.ask(a.id(), Ask::SaveAs)))),
+    when(App::can_save_all, command(150, "file.save_all", Group::File, "全部儲存", |h| act(h, App::save_all))),
+    when(|a| a.tab().buf.can_save(), command(151, "file.save_copy", Group::File, "另存複本…", |h| crate::window::destination(h, false))),
+    when(App::can_manage_file, command(152, "file.rename", Group::File, "重新命名…", |h| crate::window::destination(h, true))),
+    first(command(153, "file.open_window", Group::File, "在新視窗開啟", |h| act(h, |a| a.separate_window(false)))),
+    command(154, "file.move_window", Group::File, "移到新視窗", |h| act(h, |a| a.separate_window(true))),
     first(command(60, "file.close", Group::File, "關閉", |h| close(h, Which::One))),
     command(61, "file.close_all", Group::File, "全部關閉", |h| close(h, Which::All)),
     command(62, "file.close_others", Group::File, "關閉其他頁籤", |h| close(h, Which::Others)),
@@ -226,6 +231,8 @@ pub const COMMANDS: &[Command] = commands! { [
     recent(1008, "recent.8", |h| act(h, |a| a.open_recent(7))),
     recent(1009, "recent.9", |h| act(h, |a| a.open_recent(8))),
     recent(1010, "recent.10", |h| act(h, |a| a.open_recent(9))),
+    first(command(155, "session.load", Group::File, "載入工作階段…", |h| crate::window::session_file(h, false))),
+    command(156, "session.save", Group::File, "儲存工作階段…", |h| crate::window::session_file(h, true)),
     // Alt+F4 is Windows' own way of closing a window.
     first(when(App::can_change_backup, checked(App::backup_enabled, command(123, "file.backup", Group::File, "在本機備份未儲存的修改", |h| {
         let Some(enabled) = with(|a| a.backup_enabled()) else { return };
@@ -249,6 +256,12 @@ pub const COMMANDS: &[Command] = commands! { [
         }
     }),
     first(command(15, "edit.select_all", Group::Edit, "全選", |h| act(h, |a| a.push(Cmd::SelectAll)))),
+    first(when(|a| a.tab().buf.fixed.is_none(), checked(|a| a.tab().buf.read_only,
+        command(157, "readonly.toggle", Group::Edit, "目前文件唯讀", |h| act(h, |a| a.set_read_only(false, !a.tab().buf.read_only)))))),
+    command(158, "readonly.all", Group::Edit, "全部文件唯讀", |h| act(h, |a| a.set_read_only(true, true))),
+    command(159, "readonly.clear_all", Group::Edit, "取消全部文件唯讀", |h| act(h, |a| a.set_read_only(true, false))),
+    when(App::can_manage_file, checked(|a| a.tab().buf.locked,
+        command(160, "readonly.attribute", Group::Edit, "Windows 唯讀屬性…", crate::window::attribute))),
     command(20, "search.find", Group::Search, "尋找…", |h| show_find(h, Some(false))),
     command(21, "search.next", Group::Search, "下一筆", |h| find(h, false)),
     command(22, "search.prev", Group::Search, "上一筆", |h| find(h, true)),

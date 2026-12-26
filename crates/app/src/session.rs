@@ -19,8 +19,10 @@ use std::time::{Duration, Instant};
 
 mod checkpoint;
 mod draft;
+mod manual;
 mod restore;
 pub(crate) use checkpoint::Receipt;
+pub(crate) use manual::Import;
 pub(crate) use restore::position;
 #[cfg(test)]
 mod crash;
@@ -49,6 +51,7 @@ pub struct Journal {
     purge_recent: bool,
     pub(crate) allow_failed_exit: bool,
     writing: bool,
+    manual: manual::Transfer,
     /// Last durable state. Only a successful write advances it.
     last: Option<Session>,
     settings: Option<Settings>,
@@ -71,7 +74,7 @@ fn spelling(path: &Path) -> io::Result<String> {
 }
 
 impl Tab {
-    fn session_entry(&self) -> io::Result<Option<Entry>> {
+    pub(crate) fn session_entry(&self) -> io::Result<Option<Entry>> {
         let b = &self.buf;
         if b.temporary_file() {
             return Ok(None);
@@ -108,7 +111,7 @@ impl Tab {
 
     /// A tab label and saved position only. Even its file attributes wait
     /// until the tab is selected.
-    fn dormant(e: &Entry) -> Self {
+    pub(crate) fn dormant(e: &Entry) -> Self {
         let mut t = Self::new();
         let enc = e.enc.unwrap_or(Enc::Utf8);
         if enc != Enc::Utf8 {
@@ -282,6 +285,10 @@ impl App {
                 self.recent_files.add(p);
             }
         }
+        self.merge_tabs(s);
+    }
+
+    fn merge_tabs(&mut self, s: &Session) {
         if s.tabs.is_empty() {
             return;
         }

@@ -1,0 +1,260 @@
+use super::*;
+use crate::edit::Cmd;
+use crate::session::tests::Area;
+use crate::watch;
+use crate::window::{posted_alone, run_posted};
+use fastedit_core::{Access, EditKind};
+use std::fs;
+use windows::Win32::Foundation::HWND;
+
+fn app() -> App {
+    App::new(HWND::default(), 96.0).unwrap()
+}
+
+fn idle(a: &App) -> bool {
+    a.journal.manual == Transfer::Idle
+}
+
+#[test]
+fn file_roundtrip_is_separate_from_drafts_and_reopens_only_the_selected_file() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("tabs.fes");
+    let mut s = Session { tabs: vec![d.entry(0), d.entry(1), d.entry(2)], active: 1, ..Default::default() };
+    s.tabs[0].digest = Some([7; 32]);
+    let mut a = app();
+    a.merge_tabs(&s);
+    a.tabs[2].buf.temporary = true;
+    a.recent_files.add(&d.0.join("private.txt"));
+    a.add_tab();
+    a.save_session_file(path.clone());
+    assert!(a.journal.manual_writing() && a.unsaved());
+    a.quit_asked();
+    assert!(!a.may_quit());
+    run_posted(&mut a, idle);
+    assert!(a.may_quit() && a.modals.is_empty());
+    let bytes = fs::read(&path).unwrap();
+    let (generation, saved) = Session::decode_generation(&bytes).unwrap();
+    assert_eq!((generation, saved.tabs.len(), saved.active), (0, 2, 1));
+    assert!(saved.recent.is_empty());
+    assert!(saved.tabs.iter().all(|e| e.backup.is_none() && e.digest.is_none() && e.local_only));
+    assert_eq!(saved.tabs[0].mark, s.tabs[0].mark);
+    assert_eq!(saved.tabs[1].stamp, s.tabs[1].stamp);
+
+    let mut b = app();
+    b.toggle_recent();
+    b.load_session_file(path.clone());
+    run_posted(&mut b, |b| idle(b) && b.tab().buf.wanted.is_none());
+    assert!(b.modals.is_empty() && !b.recent_files.on && b.journal.store.is_none());
+    assert_eq!((b.tabs.len(), b.active), (2, 1));
+    assert!(b.tabs[0].buf.parked.is_some() && b.tabs[0].buf.wanted.is_none());
+    assert_eq!(b.tabs[0].buf.opening, 0);
+    assert_eq!(b.tab().buf.state, State::Ready);
+    assert_eq!((b.tab().view.caret, b.tab().view.anchor), (9, 6));
+    watch::unwatch(b.id());
+
+    b.set_color(5);
+    b.save_session_file(path.clone());
+    run_posted(&mut b, idle);
+    assert!(matches!(b.modals.front().map(|m| &m.ask), Some(Ask::Error(_))));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn reading_preserves_new_input_and_all_names_claimed_in_the_meantime() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("tabs.fes");
+    let s = Session { tabs: (0..4).map(|n| d.entry(n)).collect(), ..Default::default() };
+    fs::write(&path, s.encode().unwrap()).unwrap();
+    for ime in [true, false] {
+        let mut a = app();
+        let first = a.id();
+        a.load_session_file(path.clone());
+        if ime {
+            a.tab_mut().view.comp = Some((vec![0x4e2d], 0));
+        } else {
+            a.push(Cmd::Insert("late".into(), EditKind::Typing));
+        }
+        a.add_tab();
+        a.tabs[1].buf.path = s.tabs[1].path.as_ref().map(PathBuf::from);
+        a.tabs[1].buf.wanted = s.tabs[2].path.as_ref().map(PathBuf::from);
+        a.tabs[1].buf.saving_to = s.tabs[3].path.as_ref().map(PathBuf::from);
+        run_posted(&mut a, idle);
+        assert_eq!((a.id(), a.tabs.len()), (first, 3));
+        assert!(a.tabs[0].mark.pinned && a.tabs[0].buf.local_only);
+        assert_eq!(a.tabs[0].buf.opening, 0);
+        assert_eq!(a.tab().view.comp.is_some(), ime);
+        if !ime {
+            assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"late");
+        }
+        assert!(a.manual_session().is_err());
+    }
+}
+
+#[test]
+fn untrusted_lists_cannot_reference_private_backups_or_change_settings() {
+    let d = Area::new();
+    let path = d.0.join("bad.fes");
+    let s = Session { tabs: vec![d.entry(0)], ..Default::default() };
+    let refuse = |bytes: Vec<u8>| {
+        fs::write(&path, bytes).unwrap();
+        assert!(read(&path).is_err());
+    };
+    refuse(s.encode_generation(1).unwrap());
+    refuse(Session::default().encode().unwrap());
+    for e in [
+        Entry { backup: Some([4; 16]), ..Default::default() },
+        Entry { backup: Some([4; 16]), ..s.tabs[0].clone() },
+        Entry { digest: Some([4; 32]), ..s.tabs[0].clone() },
+        Entry { path: Some(r"\\host@SSL\share\file".into()), ..Default::default() },
+        Entry { path: Some(r"\\?\C:\file".into()), ..Default::default() },
+        Entry { path: Some("\\\\ho\u{202e}st\\share\\file".into()), ..Default::default() },
+    ] {
+        refuse(Session { tabs: vec![e], ..Default::default() }.encode().unwrap());
+    }
+    let recent = vec![s.tabs[0].path.clone().unwrap()];
+    refuse(Session { recent, ..s.clone() }.encode().unwrap());
+    let mut corrupt = s.encode().unwrap();
+    corrupt[32] ^= 1;
+    refuse(corrupt);
+    refuse(vec![0; MAX_BYTES + 1]);
+    assert!(read(Path::new(r"\\server.test\share\list.fes")).is_err());
+}
+
+#[test]
+fn a_link_is_not_a_local_session_directory() {
+    let d = Area::new();
+    let folder = d.0.join("real");
+    let link = d.0.join("link");
+    fs::create_dir(&folder).unwrap();
+    let session = Session { tabs: vec![d.entry(0)], ..Default::default() };
+    fs::write(folder.join("old.fes"), session.encode().unwrap()).unwrap();
+    files::tests::junction(&link, &folder);
+    let loaded = read(&link.join("old.fes"));
+    let saved = write(&link.join("new.fes"), session);
+    fs::remove_dir(link).unwrap();
+    assert!(loaded.is_err() && saved.is_err());
+    assert!(!folder.join("new.fes").exists());
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+}
+
+#[test]
+fn network_consent_is_all_or_nothing_and_untrusted_flags_cannot_authorize_reads() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("network.fes");
+    let mut s = Session { tabs: vec![d.entry(0)], ..Default::default() };
+    for n in 0..9 {
+        s.tabs.push(Entry { path: Some(format!(r"\\host{n}.test\share\doc.txt")), local_only: n % 2 == 0, ..Default::default() });
+    }
+    fs::write(&path, s.encode().unwrap()).unwrap();
+    let mut a = app();
+    let first = a.id();
+    a.load_session_file(path.clone());
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    for page in 1..=2 {
+        let m = a.next_question(None).ok().unwrap();
+        assert!(a.present(m.tab, &m.ask));
+        let Ask::Import(batch, text) = m.ask else { panic!() };
+        assert!(text.contains(&format!("第 {page}／2 組")));
+        assert!(text.contains(if page == 1 { "host0.test" } else { "host8.test" }));
+        assert!(batch.session.tabs[0].local_only);
+        assert!(batch.session.tabs[1..].iter().all(|e| !e.local_only));
+        a.answer(|a| a.answer_import(batch, page == 1));
+        assert_eq!((a.id(), a.tabs.len(), a.tab().buf.opening), (first, 1, 0));
+    }
+    assert!(idle(&a) && a.modals.is_empty());
+
+    // Even after consent, a window with work in progress keeps focus and
+    // leaves every new tab dormant. No test needs a real network share.
+    a.push(Cmd::Insert("draft".into(), EditKind::Typing));
+    a.load_session_file(path);
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    for _ in 0..2 {
+        let Ask::Import(batch, _) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert_eq!(a.tabs.len(), 1);
+        a.answer_import(batch, true);
+    }
+    assert!(idle(&a) && a.id() == first && a.tabs.len() == 11);
+    assert!(a.tabs.iter().filter(|t| t.id != first).all(|t| t.buf.parked.is_some() && t.buf.opening == 0));
+}
+
+#[test]
+fn failed_transfers_leave_the_live_journal_and_edits_alone() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let saved = Session { tabs: vec![d.entry(0)], ..Default::default() };
+    d.seed(&saved);
+    let mut a = app();
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| !a.journal.starting() && a.tab().buf.state == State::Ready);
+    let store = a.journal.store.clone().unwrap();
+    let settings = a.settings();
+    let tab = a.id();
+    a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+    let revision = a.tab().buf.doc.revision();
+    let broken = d.0.join("broken.fes");
+    fs::write(&broken, b"bad header").unwrap();
+    a.load_session_file(broken);
+    run_posted(&mut a, idle);
+    let name = d.0.join("draft.fes");
+    a.save_session_file(name.clone());
+    assert!(idle(&a) && !name.exists());
+    assert_eq!(a.modals.len(), 2);
+    assert!(a.modals.iter().all(|m| matches!(m.ask, Ask::Error(_))));
+    assert_eq!((a.id(), a.tabs.len(), a.tab().buf.doc.revision()), (tab, 1, revision));
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(a.settings(), settings);
+    assert!(Arc::ptr_eq(&store, a.journal.store.as_ref().unwrap()));
+    assert_eq!(a.journal.last, Some(saved));
+    watch::unwatch(tab);
+}
+
+#[test]
+fn large_batches_and_thread_failures_leave_the_original_tab_intact() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("many.fes");
+    let mut s = Session::default();
+    for n in 0..=fastedit_core::tabs::ASK_ABOVE {
+        s.tabs.push(Entry { path: Some(spelling(&d.0.join(format!("unused-{n}"))).unwrap()), ..Default::default() });
+    }
+    fs::write(&path, s.encode().unwrap()).unwrap();
+    let mut a = app();
+    let first = a.id();
+    a.load_session_file(path.clone());
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    let Ask::Import(batch, question) = a.modals.pop_front().unwrap().ask else { panic!() };
+    assert!(question.contains("是否開啟這批檔案"));
+    a.answer_import(batch, false);
+    assert_eq!((a.id(), a.tabs.len()), (first, 1));
+    background::FAIL.set(true);
+    a.load_session_file(path);
+    a.merge_tabs(&s);
+    a.save_session_file(d.0.join("never-created.fes"));
+    background::FAIL.set(false);
+    assert!(idle(&a) && a.modals.len() == 2);
+    assert!(!d.0.join("never-created.fes").exists());
+}
+
+#[test]
+fn imported_tabs_must_leave_room_for_a_checkpoint() {
+    let full = Entry {
+        stamp: Some(FileState { identity: Some((1, [1; 16])), ..Default::default() }),
+        digest: Some([2; 32]),
+        backup: Some([3; 16]),
+        ..Default::default()
+    };
+    assert_eq!(Session::default().encode().unwrap().len(), HEADER_AND_CRC);
+    let session = Session { tabs: vec![full], ..Default::default() };
+    assert_eq!(session.encode().unwrap().len(), HEADER_AND_CRC + MAX_ENTRY_OVERHEAD);
+    let mut a = app();
+    let many = Session { tabs: vec![Entry::default(); MAX_TABS], ..Default::default() };
+    assert!(a.check_room(&many).is_ok());
+    a.push(Cmd::Insert("draft".into(), EditKind::Typing));
+    assert!(a.check_room(&many).is_err());
+    let large =
+        Session { tabs: vec![Entry { path: Some("x".repeat(2100)), ..Default::default() }; MAX_TABS - 1], ..Default::default() };
+    assert!(a.check_room(&large).is_err());
+}

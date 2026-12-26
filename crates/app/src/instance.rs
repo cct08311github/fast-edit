@@ -16,6 +16,8 @@ pub(crate) mod local;
 #[cfg(windows)]
 mod movement;
 #[cfg(windows)]
+pub(crate) use movement::same_saved;
+#[cfg(windows)]
 mod open;
 
 #[cfg(windows)]
@@ -23,7 +25,7 @@ pub(crate) use launch::{launch, Start};
 #[cfg(windows)]
 pub(crate) use listener::Listener;
 #[cfg(windows)]
-pub(crate) use open::{Batch, Destination};
+pub(crate) use open::{session_questions, Batch, Destination};
 
 #[cfg(windows)]
 const ACTIONS: &[&str] = &["open", "show", "status", "moved"];

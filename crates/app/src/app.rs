@@ -44,11 +44,11 @@ pub enum Ask {
     Conversion(Box<crate::conversion::Warning>),
     Dirty(After),
     SaveChanged(PathBuf),
-    SaveInPlace { path: PathBuf, force: bool, why: String },
     SaveAs,
     /// So many files at once are worth a second thought.
     ManyFiles(Vec<PathBuf>),
     Requested(crate::instance::Batch, String),
+    Import(Box<crate::session::Import>, String),
 }
 impl Ask {
     /// Nothing to answer, only to read.
@@ -57,7 +57,7 @@ impl Ask {
     }
     /// Part of deciding what happens to a tab's unsaved changes.
     pub fn about_changes(&self) -> bool {
-        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::SaveInPlace { .. } | Ask::SaveAs)
+        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::SaveAs)
     }
 }
 fn list(failed: &[(String, String)]) -> String {
@@ -114,6 +114,8 @@ pub struct App {
     pub closed: Shelf<Gone>,
     pub recent_files: RecentFiles,
     pub journal: crate::session::Journal,
+    pub window_request: Option<crate::separate::Request>,
+    pub saves: Option<crate::file_actions::Saves>,
     /// The recent list as its menu last showed it.
     pub recent_shown: Vec<PathBuf>,
     /// Tabs being closed, or the program being left.
@@ -162,6 +164,8 @@ impl App {
             journal: Default::default(),
             recent_shown: vec![],
             round: None,
+            window_request: None,
+            saves: None,
             selecting: None,
             blink: true,
             focused: true,
@@ -346,7 +350,7 @@ impl App {
     }
     /// Whether leaving now would lose something or cut a save short.
     pub fn unsaved(&self) -> bool {
-        self.tabs.iter().any(|t| t.buf.doc.dirty() || t.buf.saving || t.view.pending_edits())
+        self.journal.manual_writing() || self.tabs.iter().any(|t| t.buf.doc.dirty() || t.buf.saving || t.view.pending_edits())
     }
 
     // ---- Window --------------------------------------------------------------------

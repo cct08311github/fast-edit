@@ -16,6 +16,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 mod compare;
+pub(crate) use compare::same as same_saved;
 #[cfg(test)]
 mod tests;
 

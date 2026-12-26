@@ -29,7 +29,7 @@ fn shortcuts_run_their_commands() {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     // The numbers are the ones the menu has always sent.
     let table = [
-        (VK_N, C, 1), (VK_O, C, 2), (VK_F5, 0, 3), (VK_R, C, 3), (VK_S, C, 4), (VK_S, C | S, 4), (VK_S, C | A, 5), (VK_S, C | A | S, 5),
+        (VK_N, C, 1), (VK_O, C, 2), (VK_F5, 0, 3), (VK_R, C, 3), (VK_S, C, 4), (VK_S, C | S, 150), (VK_F6, A, 153), (VK_S, C | A, 5), (VK_S, C | A | S, 5),
         (VK_Z, C, 10), (VK_BACK, A, 10), (VK_Z, C | S, 11), (VK_Y, C, 11), (VK_X, C, 12), (VK_DELETE, S, 12), (VK_C, C, 13), (VK_INSERT, C, 13),
         (VK_V, C, 14), (VK_INSERT, S, 14), (VK_A, C, 15), (VK_F, C, 20), (VK_F3, 0, 21), (VK_F3, C, 21), (VK_F3, S, 22),
         (VK_G, C, 23), (VK_OEM_PLUS, C, 30), (VK_OEM_PLUS, C | S, 30), (VK_ADD, C, 30), (VK_OEM_MINUS, C, 31),
@@ -44,7 +44,7 @@ fn shortcuts_run_their_commands() {
     for (vk, held) in [
         (VK_N, C | A), (VK_O, C | A), (VK_Z, C | A), (VK_C, C | A), (VK_V, C | A), (VK_A, C | A), (VK_OEM_PLUS, C | A),
         (VK_DELETE, C), (VK_R, C | S), (VK_BACK, 0), (VK_BACK, C), (VK_S, 0), (VK_S, S), (VK_S, A), (VK_F4, A), (VK_INSERT, 0), (VK_PROCESSKEY, C), (VK_RETURN, 0),
-        (VK_W, 0), (VK_W, C | A), (VK_T, C), (VK_T, C | S | A), (VK_TAB, 0), (VK_TAB, S), (VK_1, C), (VK_NUMPAD1, 0), (VK_NEXT, 0), (VK_PRIOR, S),
+        (VK_F6, 0), (VK_F6, A | C), (VK_F6, A | S), (VK_W, 0), (VK_W, C | A), (VK_T, C), (VK_T, C | S | A), (VK_TAB, 0), (VK_TAB, S), (VK_1, C), (VK_NUMPAD1, 0), (VK_NEXT, 0), (VK_PRIOR, S),
     ] {
         assert_eq!(id(vk, held), None, "key {:#04X} modifiers {held}", vk.0);
     }
@@ -118,8 +118,8 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
     let write = format!("轉換成 ANSI（{actual}）");
     let line = "";
     let mut want: Vec<(&str, Vec<&str>)> = vec![
-        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", "關閉釘選以外的頁籤", line, "復原關閉的頁籤\tCtrl+Shift+T", "最近開啟", line, "在本機備份未儲存的修改", line, "結束\tAlt+F4"]),
-        ("編輯(&E)", vec!["復原\tCtrl+Z", "重做\tCtrl+Y", line, "剪下\tCtrl+X", "複製\tCtrl+C", "貼上\tCtrl+V", line, "全選\tCtrl+A"]),
+        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", "全部儲存\tCtrl+Shift+S", "另存複本…", "重新命名…", line, "在新視窗開啟\tAlt+F6", "移到新視窗", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", "關閉釘選以外的頁籤", line, "復原關閉的頁籤\tCtrl+Shift+T", "最近開啟", line, "載入工作階段…", "儲存工作階段…", line, "在本機備份未儲存的修改", line, "結束\tAlt+F4"]),
+        ("編輯(&E)", vec!["復原\tCtrl+Z", "重做\tCtrl+Y", line, "剪下\tCtrl+X", "複製\tCtrl+C", "貼上\tCtrl+V", line, "全選\tCtrl+A", line, "目前文件唯讀", "全部文件唯讀", "取消全部文件唯讀", "Windows 唯讀屬性…"]),
         ("搜尋(&S)", vec!["尋找…\tCtrl+F", "下一筆\tF3", "上一筆\tShift+F3", line, "跳到行號…\tCtrl+G"]),
         ("檢視(&V)", vec!["放大\tCtrl+滾輪", "縮小"]),
         ("編碼(&N)", vec![

@@ -51,6 +51,35 @@ fn asking_for_the_same_path_twice_gives_one_tab() {
 }
 
 #[test]
+fn a_batch_matches_individual_requests_for_loaded_pending_and_new_names() {
+    for batch in [false, true] {
+        let mut a = app();
+        let first = a.id();
+        a.open_file("one.txt".into());
+        arrive(&mut a, first, file("one.txt", 1), "one.txt", Load::Asked { made: false });
+        a.tab_mut().buf.saving_to = Some(path("save.txt"));
+        a.open_file("pending.txt".into());
+        let pending = a.id();
+        let names = ["new.txt", "PENDING.TXT", "ONE.txt", "New.txt", "SAVE.TXT"];
+        if batch {
+            a.open_now(names.map(PathBuf::from).into());
+        } else {
+            for name in names {
+                a.open_file(name.into());
+            }
+        }
+        assert_eq!(a.tabs.len(), 3);
+        assert_eq!(a.id(), first);
+        assert_eq!(a.tabs[1].id, pending);
+        assert_eq!(a.tabs[1].buf.wanted, Some(path("pending.txt")));
+        assert_eq!(a.tabs[2].buf.wanted, Some(path("new.txt")));
+        assert!(a.tabs.iter().all(|t| t.buf.opening == 1));
+        a.cycle(false);
+        assert_eq!(a.id(), a.tabs[2].id);
+    }
+}
+
+#[test]
 fn the_same_file_under_another_name_goes_to_its_tab() {
     let mut a = app();
     a.open_file("a.txt".into());

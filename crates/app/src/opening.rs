@@ -10,9 +10,10 @@ use crate::tab::{State, Tab, Version};
 use crate::text::plain;
 use crate::view::UI;
 use crate::watch;
-use fastedit_core::filelist::same_path;
+use fastedit_core::filelist::path_key;
 use fastedit_core::tabs::ASK_ABOVE;
 use fastedit_core::{Document, Enc, Snapshot, Source, SMALL_FILE};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -72,15 +73,34 @@ impl App {
     }
 
     pub fn open_now(&mut self, paths: Vec<PathBuf>) {
-        for p in paths {
-            self.open_file(p);
+        // Only valid for this synchronous batch. Normalize each name once,
+        // including pending saves. The first tab in display order wins.
+        let mut batch = (paths.len() > 1).then(|| {
+            let mut held = HashMap::new();
+            for (key, tab) in self.held_names() {
+                held.entry(key).or_insert(tab);
+            }
+            held
+        });
+        for path in paths {
+            self.request_file(path, Destination::default(), batch.as_mut());
         }
+    }
+
+    fn held_names(&self) -> impl Iterator<Item = (String, u64)> + '_ {
+        self.tabs.iter().flat_map(|t| {
+            [&t.buf.path, &t.buf.wanted, &t.buf.saving_to].into_iter().flatten()
+                .map(move |p| (path_key(&p.to_string_lossy()), t.id))
+        })
     }
 
     /// The tab that has, awaits or is writing this path. Only the text is compared.
     pub fn holder(&self, name: &str) -> Option<u64> {
-        let has = |t: &&Tab| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to].into_iter().flatten().any(|p| same_path(&p.to_string_lossy(), name));
-        self.tabs.iter().find(has).map(|t| t.id)
+        self.holder_by_key(&path_key(name))
+    }
+
+    fn holder_by_key(&self, key: &str) -> Option<u64> {
+        self.held_names().find_map(|(other, id)| (key == other).then_some(id))
     }
 
     /// Goes to the tab that has the file, or opens it in a new one. An empty, unnamed tab
@@ -90,9 +110,18 @@ impl App {
     }
 
     pub(crate) fn open_requested(&mut self, path: PathBuf, destination: Destination) {
+        self.request_file(path, destination, None);
+    }
+
+    fn request_file(&mut self, path: PathBuf, destination: Destination, batch: Option<&mut HashMap<String, u64>>) {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
-        if let Some(tab) = self.holder(&path.to_string_lossy()) {
+        let key = path_key(&path.to_string_lossy());
+        let found = match &batch {
+            Some(held) => held.get(&key).copied(),
+            None => self.holder_by_key(&key),
+        };
+        if let Some(tab) = found {
             // Selecting a dormant tab can initiate a read. Do not use a
             // less restricted session entry to service a local-only request.
             if let Some(i) = self.at(tab).filter(|&i| destination.local_only && self.needs_local_check(i)) {
@@ -111,6 +140,11 @@ impl App {
         self.activate(tab);
         self.tab_mut().buf.destination = destination;
         self.load(tab, path, false, Load::Asked { made });
+        // Resource exhaustion can synchronously remove the new tab. Never
+        // let such a request hide a later retry in the same batch.
+        if let Some(held) = batch.filter(|_| self.id() == tab && self.tab().buf.wanted.is_some()) {
+            held.insert(key, tab);
+        }
     }
 
     fn needs_local_check(&self, i: usize) -> bool {

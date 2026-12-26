@@ -51,6 +51,17 @@ fn a_file_that_cannot_start_opening_leaves_no_tab() {
 }
 
 #[test]
+fn a_failed_open_does_not_reserve_the_spelling_in_the_batch() {
+    for mut a in [app(), typed()] {
+        let first = a.id();
+        starved(|| a.open_now(vec!["once.txt".into(), "ONCE.TXT".into()]));
+        assert_eq!((a.tabs.len(), a.id()), (1, first));
+        let message = error(&mut a);
+        assert!(message.contains("once.txt") && message.contains("ONCE.TXT"));
+    }
+}
+
+#[test]
 fn a_copy_that_cannot_start_leaves_the_file_as_it_was() {
     let mut a = app();
     a.tabs[0].buf.state = State::ReadOnly;

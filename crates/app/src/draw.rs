@@ -109,7 +109,6 @@ impl App {
                 format!("{}　Enter 下一筆，Shift+Enter 上一筆，Alt+C {case}", p.view.find_note)
             }
         });
-        let ui = p.gfx.ui.clone();
         let (gutter, dpi) = (p.view.gutter, p.dpi);
         let ink = rgb(COLOR.ink);
         let (strip, tabs, active) = (&self.strip, &self.tabs, self.active);
@@ -119,7 +118,7 @@ impl App {
             c.rect(0.0, y0, gutter, body, rgb(COLOR.gutter));
             for l in &out {
                 if let Some(n) = l.number {
-                    c.text(&n.to_string(), &ui, PAD, l.y, gutter - PAD, lh, rgb(COLOR.faint));
+                    c.text(&n.to_string(), PAD, l.y, gutter - PAD, lh, rgb(COLOR.faint));
                 }
             }
             mark("背景與行號");
@@ -137,7 +136,7 @@ impl App {
                     }
                 }
                 if let Some(y) = waiting {
-                    c.text(wait_text, &ui, gutter + PAD, y, w, lh, rgb(COLOR.faint));
+                    c.text(wait_text, gutter + PAD, y, w, lh, rgb(COLOR.faint));
                 }
                 if let (Some((x, y)), true) = (caret, show_caret) {
                     c.rect(x.max(gutter), y, 1.5, lh, ink);
@@ -146,11 +145,11 @@ impl App {
             mark("正文");
             if let Some(t) = &find {
                 c.rect(0.0, top, w, FIND_H, rgb(COLOR.bar));
-                c.text(t, &ui, 330.0, top, w - 330.0, FIND_H, ink);
+                c.text(t, 330.0, top, w - 330.0, FIND_H, ink);
             }
             c.rect(0.0, h - STATUS_H, w, STATUS_H, rgb(COLOR.bar));
-            c.text(&left, &ui, PAD, h - STATUS_H, w - 380.0, STATUS_H, ink);
-            c.text(&right, &ui, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
+            c.text(&left, PAD, h - STATUS_H, w - 380.0, STATUS_H, ink);
+            c.text(&right, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
             mark("狀態列");
             strip.draw(c, tabs, active, focused);
             strip.draw_tip(c);

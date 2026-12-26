@@ -884,6 +884,7 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), St
     let (line, start) = crate::key_timing::middle(block, len).ok_or("測試記錄檔長度不符")?;
     let before = call(|a| {
         take_stall(a);
+        crate::window::trace::take_labels();
         a.stats.paints
     });
     let t = Instant::now();
@@ -893,8 +894,10 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), St
     // Include the switch to the editable copy. Never accept a frame from
     // before the jump, or reset an unreported stall before the first key.
     let ms = timed(move |a| a.push(Cmd::GotoLine(line)), located)?;
-    let ((pause, detail), paints) = call(move |a| (take_stall(a), a.stats.paints - before));
+    let ((pause, detail), paints, [made, reused, direct]) =
+        call(move |a| (take_stall(a), a.stats.paints - before, crate::window::trace::take_labels()));
     r.line(&format!("參考  建立本機副本至跳到中段的繪製次數：{paints}"));
+    r.line(&format!("參考  同期介面文字排版：新建 {made} 次，重用 {reused} 次，直接繪製 {direct} 次"));
     r.check("建立本機副本至跳到中段的畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
     r.line(&format!("參考  跳到檔案中段至畫面完成：{ms:.1} 毫秒"));

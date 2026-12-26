@@ -1148,7 +1148,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
 /// Notes where the time of one message goes, so that a measured stall can be explained.
 #[cfg(feature = "bench")]
 pub mod trace {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
     use windows::Win32::Foundation::FILETIME;
@@ -1156,6 +1156,18 @@ pub mod trace {
     use crate::process_usage::{own_usage, Usage};
     thread_local! {
         static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
+        static LABELS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+    }
+    /// None is the direct DrawText fallback, outside the layout cache.
+    pub fn label(reused: Option<bool>) {
+        LABELS.with(|t| {
+            let mut counts = t.get();
+            counts[reused.map_or(2, usize::from)] += 1;
+            t.set(counts);
+        });
+    }
+    pub fn take_labels() -> [u64; 3] {
+        LABELS.with(Cell::take)
     }
     pub fn mark(name: &'static str) {
         STEPS.with(|s| s.borrow_mut().push((name, Instant::now())));

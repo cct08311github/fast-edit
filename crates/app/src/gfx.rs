@@ -1,7 +1,7 @@
 //! Direct2D and DirectWrite.
 use crate::card::Card;
 use fastedit_core::pieces::{self, Piece};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
@@ -25,7 +25,8 @@ pub struct Gfx {
     base: D2D1_RENDER_TARGET_TYPE,
     pub card: Card,
     pub on_card: bool,
-    pub ui: IDWriteTextFormat,
+    ui: IDWriteTextFormat,
+    labels: Vec<Label>,
     pub line_height: f32,
     pub char_width: f32,
     pub font_size: f32,
@@ -53,7 +54,7 @@ impl Gfx {
             #[cfg(feature = "bench")]
             let (base, card) = crate::boot::drawing(base, card);
             let shaper = Rc::new(shaper);
-            Ok(Gfx { d2d, shaper, hwnd, target: None, base, card, on_card: false, ui, line_height, char_width, font_size })
+            Ok(Gfx { d2d, shaper, hwnd, target: None, base, card, on_card: false, ui, labels: vec![], line_height, char_width, font_size })
         }
     }
 
@@ -62,6 +63,7 @@ impl Gfx {
         let (shaper, ui) = fonts(self.shaper.dw.clone(), font_size)?;
         (self.line_height, self.char_width, self.font_size) = (shaper.line_height, shaper.char_width, font_size);
         (self.shaper, self.ui) = (Rc::new(shaper), ui);
+        self.labels.clear();
         Ok(())
     }
 
@@ -174,7 +176,14 @@ impl Gfx {
                 t.SetDpi(dpi, dpi);
                 t.BeginDraw();
                 crate::window::trace::mark(if self.on_card { "顯示卡起繪" } else { "軟體起繪" });
-                draw(&Canvas { rt: t.cast().unwrap(), brush });
+                let canvas = Canvas {
+                    rt: t.cast().unwrap(), brush, dw: &self.shaper.dw, ui: &self.ui,
+                    labels: RefCell::new(&mut self.labels), used: Cell::new(0),
+                };
+                draw(&canvas);
+                let used = canvas.used.get();
+                drop(canvas);
+                self.labels.truncate(used);
                 if t.EndDraw(None, None).is_ok() {
                     return true;
                 }
@@ -443,9 +452,23 @@ impl Line {
     }
 }
 
+// DirectWrite layouts are independent of the Direct2D target. Keep only
+// short, single-line UI labels from the last frame, once per window.
+const LABELS: usize = 256;
+const LABEL_BYTES: usize = 512;
+struct Label {
+    text: String,
+    size: (f32, f32),
+    layout: IDWriteTextLayout,
+}
+
 pub struct Canvas<'a> {
     rt: ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
+    dw: &'a IDWriteFactory,
+    ui: &'a IDWriteTextFormat,
+    labels: RefCell<&'a mut Vec<Label>>,
+    used: Cell<usize>,
 }
 impl Canvas<'_> {
     pub fn clear(&self, c: D2D1_COLOR_F) {
@@ -485,13 +508,46 @@ impl Canvas<'_> {
             self.layout(x + at, y, piece, c);
         }
     }
-    pub fn text(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, c: D2D1_COLOR_F) {
-        let t: Vec<u16> = s.encode_utf16().collect();
+    /// The slot is only a hint. Check the exact text and rectangle even
+    /// when a find bar, a wrapped line or a status message comes and goes.
+    fn label(&self, s: &str, size: (f32, f32)) -> Option<IDWriteTextLayout> {
+        let slot = self.used.get();
+        if slot >= LABELS || s.len() > LABEL_BYTES { return None }
+        let mut labels = self.labels.borrow_mut();
+        let same = labels.get(slot).is_some_and(|l| l.text == s && l.size == size);
+        if !same {
+            let t: Vec<u16> = s.encode_utf16().collect();
+            // SAFETY: DirectWrite copies this slice, using its exact length.
+            let layout = unsafe { self.dw.CreateTextLayout(&t, self.ui, size.0, size.1) }.ok()?;
+            let next = Label { text: s.to_owned(), size, layout };
+            match labels.get_mut(slot) {
+                Some(old) => *old = next,
+                None => labels.push(next),
+            }
+        }
+        #[cfg(feature = "bench")]
+        crate::window::trace::label(Some(same));
+        self.used.set(slot + 1);
+        Some(labels[slot].layout.clone())
+    }
+
+    pub fn text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, c: D2D1_COLOR_F) {
+        if s.is_empty() || w <= 0.0 || h <= 0.0 { return }
+        let layout = self.label(s, (w, h));
+        // SAFETY: all resources are live for this frame. Preserve DrawText's
+        // natural measurements and clipping, also on a software redraw.
         unsafe {
             self.brush.SetColor(&c);
+            if let Some(layout) = layout {
+                self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, &layout, self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                return;
+            }
+            #[cfg(feature = "bench")]
+            crate::window::trace::label(None);
+            let t: Vec<u16> = s.encode_utf16().collect();
             self.rt.DrawText(
                 &t,
-                f,
+                self.ui,
                 &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
                 self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -564,6 +620,53 @@ mod tests {
     }
 
     #[test]
+    fn label_reuse_requires_equal_text_size_and_format_and_is_bounded() {
+        let hwnd = test_window(480, 120);
+        let mut g = gfx();
+        g.hwnd = hwnd;
+        let draw = |g: &mut Gfx, text: &str, w: f32, h: f32| {
+            assert!(g.frame((480, 120), 96.0, |c| {
+                c.clear(rgb(0xFFFFFF));
+                c.text("24", 0.0, 0.0, 40.0, 18.0, rgb(0));
+                c.text(text, 0.0, 48.0, w, h, rgb(0));
+            }));
+        };
+        draw(&mut g, "正在建立本機副本 3%", 240.0, 22.0);
+        let line = g.labels[0].layout.clone();
+        let initial = g.labels[1].layout.clone();
+        for _ in 0..100 {
+            draw(&mut g, "正在建立本機副本 3%", 240.0, 22.0);
+            assert_eq!(g.labels.len(), 2);
+            assert_eq!(g.labels[0].layout, line);
+            assert_eq!(g.labels[1].layout, initial);
+        }
+        draw(&mut g, "正在建立本機副本 4%", 240.0, 22.0);
+        assert_eq!(g.labels[0].layout, line);
+        assert_ne!(g.labels[1].layout, initial);
+        let next = g.labels[1].layout.clone();
+        draw(&mut g, "正在建立本機副本 4%", 230.0, 22.0);
+        assert_ne!(g.labels[1].layout, next);
+        let narrow = g.labels[1].layout.clone();
+        draw(&mut g, "正在建立本機副本 4%", 230.0, 24.0);
+        assert_ne!(g.labels[1].layout, narrow);
+        draw(&mut g, &"a".repeat(LABEL_BYTES + 1), 230.0, 24.0);
+        assert_eq!(g.labels.len(), 1);
+        g.set_font_size(18.0).unwrap();
+        assert!(g.labels.is_empty());
+        draw(&mut g, "", 0.0, 0.0);
+        assert_ne!(g.labels[0].layout, line);
+        assert!(g.frame((480, 120), 144.0, |c| {
+            for n in 0..LABELS + 8 {
+                c.text(&n.to_string(), 0.0, 0.0, 40.0, 18.0, rgb(0));
+            }
+        }));
+        assert_eq!(g.labels.len(), LABELS);
+        assert!(g.frame((480, 120), 96.0, |c| c.clear(rgb(0xFFFFFF))));
+        assert!(g.labels.is_empty());
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
     fn another_font_size_keeps_the_target() {
         let hwnd = test_window(200, 100);
         let mut g = gfx();
@@ -591,6 +694,7 @@ mod tests {
         let drawn = std::cell::Cell::new(0);
         assert!(g.frame((200, 100), 96.0, |c| {
             drawn.set(drawn.get() + 1);
+            c.text("副本", 0.0, 0.0, 100.0, 22.0, rgb(0));
             // A clip left open makes EndDraw fail, as a lost device does.
             if drawn.get() == 1 {
                 let r = D2D_RECT_F { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 };
@@ -598,6 +702,8 @@ mod tests {
             }
         }));
         assert_eq!(drawn.get(), 2);
+        assert_eq!(g.labels.len(), 1);
+        assert_eq!(g.labels[0].text, "副本");
         assert!(!g.on_card && g.target.is_some());
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }

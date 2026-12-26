@@ -501,7 +501,11 @@ impl App {
         buf.saving = true;
         buf.omit_save = false;
         buf.message = "正在存檔…".into();
-        let expect = if same && !force { buf.stamp } else { replace };
+        let expect = if same && !force {
+            buf.stamp.map(|stamp| files::FileVersion { stamp, digest: buf.digest })
+        } else {
+            replace.map(Into::into)
+        };
         let (opened, own) = (buf.stamp, buf.path.clone());
         let protected_name = buf.read_only || buf.locked;
         let confirm_alias = !same && (!force && buf.confirm_original || protected_name);
@@ -602,7 +606,7 @@ impl App {
         self.ask(tab, Ask::Error(why));
     }
     /// `id` and `token` tell which content was written.
-    pub(crate) fn save_ended(&mut self, i: usize, r: Result<Stamp, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
+    pub(crate) fn save_ended(&mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
         (buf.saving, buf.saving_to) = (false, None);
         buf.message.clear();
@@ -628,7 +632,7 @@ impl App {
                 buf.message = "已另存複本，原檔與修改狀態不變".into();
                 self.advance();
             }
-            Ok(stamp) => {
+            Ok(files::FileVersion { stamp, digest }) => {
                 buf.doc.saved(id);
                 buf.local_only &= buf.path.as_ref() == Some(&path);
                 buf.path = Some(path.clone());
@@ -636,7 +640,7 @@ impl App {
                     self.recent_files.add(&path);
                 }
                 buf.stamp = Some(stamp);
-                buf.digest = None;
+                buf.digest = digest;
                 buf.confirm_original = false;
                 buf.backup_warning = None;
                 buf.external = None;

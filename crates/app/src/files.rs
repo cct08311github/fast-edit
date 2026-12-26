@@ -175,6 +175,15 @@ pub(crate) fn regular(f: File) -> io::Result<File> {
     Ok(f)
 }
 
+fn open_document(path: &Path, local_only: bool) -> io::Result<File> {
+    if !local_only {
+        return open_regular(path);
+    }
+    let file = crate::instance::local::shared(path, true)?;
+    outside_private(&file)?;
+    Ok(file)
+}
+
 /// Reads just enough to show the first screen.
 #[cfg(test)]
 pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Opened> {
@@ -184,10 +193,7 @@ pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Ope
 pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only: bool) -> io::Result<Opened> {
     let full = disk_path(path)?;
     let path = full.as_path();
-    let file = if local_only { crate::instance::local::shared(path, true)? } else { open_regular(path)? };
-    if local_only {
-        outside_private(&file)?;
-    }
+    let file = open_document(path, local_only)?;
     let stamp = Stamp::of(&file)?;
     let readonly = file.metadata()?.permissions().readonly();
     let source = if local_only {
@@ -497,15 +503,69 @@ pub fn open_elsewhere(path: &Path, open: &[(Stamp, PathBuf)], loading: Vec<PathB
     }
 }
 
-fn write_all(s: &Snapshot, f: &mut File) -> io::Result<()> {
+/// Both fields describe the exact revision published, even if typing
+/// has already started on another revision by the time the UI hears back.
+#[derive(Clone, Copy, Debug)]
+pub struct FileVersion {
+    pub stamp: Stamp,
+    pub digest: Option<[u8; 32]>,
+}
+
+impl From<Stamp> for FileVersion {
+    fn from(stamp: Stamp) -> Self {
+        Self { stamp, digest: None }
+    }
+}
+
+impl FileVersion {
+    /// Recheck in bounded chunks without loading another copy of a restored
+    /// document. Check the handle before and after reading its bytes.
+    fn matches(&self, file: &File, cancel: Option<&AtomicBool>) -> io::Result<bool> {
+        if Stamp::of(file)? != self.stamp {
+            return Ok(false);
+        }
+        let Some(expected) = self.digest else { return Ok(true) };
+        if self.stamp.len > SMALL_FILE {
+            return Ok(false);
+        }
+        let mut hash = crate::memory::Fingerprint::new()?;
+        let mut buf = vec![0; self.stamp.len.min(1 << 20) as usize];
+        let mut at = 0;
+        while at < self.stamp.len {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = buf.len().min((self.stamp.len - at) as usize);
+            fastedit_core::source::read_full_at(file, at, &mut buf[..n])?;
+            hash.update(&buf[..n])?;
+            at += n as u64;
+        }
+        Ok(hash.finish()? == expected && Stamp::of(file)? == self.stamp)
+    }
+
+    pub(crate) fn matches_original(&self, path: &Path, local_only: bool, cancel: &AtomicBool) -> io::Result<bool> {
+        self.matches(&open_document(&disk_path(path)?, local_only)?, Some(cancel))
+    }
+}
+
+fn write_all(s: &Snapshot, f: &mut File) -> io::Result<Option<[u8; 32]>> {
+    use crate::memory::Fingerprint;
+
     let (mut at, mut buf) = (0, Vec::new());
+    // Draft restore can compare whole-file fingerprints only for resident
+    // files. With no trustworthy digest it requires explicit confirmation.
+    let mut hash = if (1..=SMALL_FILE).contains(&s.len()) { Fingerprint::new().ok() } else { None };
     while at < s.len() {
         let end = (at + (4 << 20)).min(s.len());
         s.read_into(at, end, &mut buf)?;
         f.write_all(&buf)?;
+        if hash.as_mut().is_some_and(|h| h.update(&buf).is_err()) {
+            hash = None;
+        }
         at = end;
     }
-    f.sync_all()
+    f.sync_all()?;
+    Ok(hash.and_then(|h| h.finish().ok()))
 }
 
 #[cfg(any(test, feature = "bench"))]
@@ -625,19 +685,19 @@ pub(crate) fn outside_private(f: &File) -> io::Result<()> {
 
 /// A new name never grants permission to replace an existing file, even
 /// one created after the selection dialog closed.
-pub fn save_new(s: &Snapshot, path: &Path, keep_encrypted: bool) -> Result<Stamp, SaveError> {
+pub fn save_new(s: &Snapshot, path: &Path, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
     save_to(s, disk_path(path)?, None, true, keep_encrypted, None)
 }
 
-pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, keep_encrypted: bool) -> Result<Stamp, SaveError> {
+pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
     save_to(s, pin.path().to_owned(), None, true, keep_encrypted, Some(&mut pin))
 }
 
-pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, keep_encrypted: bool) -> Result<Stamp, SaveError> {
+pub fn save(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
     save_to(s, disk_path(path)?, expect, false, keep_encrypted, None)
 }
 
-pub fn save_local(s: &Snapshot, path: &Path, expect: Option<Stamp>, keep_encrypted: bool) -> Result<Stamp, SaveError> {
+pub fn save_local(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
     let mut pin = crate::instance::local::pin_parent(path)?;
     save_to(s, pin.path().to_owned(), expect, false, keep_encrypted, Some(&mut pin))
 }
@@ -647,11 +707,11 @@ pub fn save_local(s: &Snapshot, path: &Path, expect: Option<Stamp>, keep_encrypt
 fn save_to(
     s: &Snapshot,
     mut path: PathBuf,
-    expect: Option<Stamp>,
+    expect: Option<FileVersion>,
     new_only: bool,
     keep_encrypted: bool,
     local: Option<&mut crate::instance::local::Parent>,
-) -> Result<Stamp, SaveError> {
+) -> Result<FileVersion, SaveError> {
     // Never follow links on behalf of a local-only open. Do not inspect
     // the leaf at all when publication will require a new name.
     if !new_only && local.is_none() {
@@ -670,7 +730,7 @@ fn save_to(
     };
     let old = if new_only { None } else { current(local.as_deref())? };
     let opened = old.as_ref().map(Stamp::of).transpose()?;
-    if expect.is_some() && expect != opened {
+    if expect.is_some_and(|v| Some(v.stamp) != opened) {
         return Err(SaveError::Changed);
     }
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
@@ -679,20 +739,35 @@ fn save_to(
     let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid() }.map_err(io::Error::from)?.to_u128();
     let tmp = path.with_file_name(format!("~{nonce:032x}.fastedit-tmp"));
     let rights = old.as_ref().map(access::Descriptor::of).transpose()?;
-    let unchanged = |local, pending: &File| -> Result<(), SaveError> {
+    let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File| -> Result<(), SaveError> {
+        // Deny writers during the byte comparison. Hold the handle until
+        // the final identity, authorization and metadata checks are over.
+        let mut checked = None;
+        if let Some(version) = expect.filter(|v| v.digest.is_some()) {
+            let f = if let Some(pin) = local {
+                pin.existing()?
+            } else {
+                let mut options = OpenOptions::new();
+                options.read(true).share_mode(FILE_SHARE_READ.0).security_qos_flags(SECURITY_IDENTIFICATION.0);
+                regular(options.open(path)?)?
+            };
+            if !version.matches(&f, None)? {
+                return Err(SaveError::Changed);
+            }
+            checked = Some(f);
+        }
+        if let Some(g) = &grants {
+            // A change in authorization may not change the write time.
+            g.verify(path, &tmp)?;
+        }
         if information(pending)?.nNumberOfLinks != 1 {
             return Err(SaveError::Io("無法確認暫存檔只有一個名稱".into()));
         }
         let Some(original) = &rights else {
             return Ok(()); // The kernel enforces create-only publication.
         };
-        if let Some(g) = &grants {
-            // An authorization change may not change the write time.
-            // Perform slow path-based checks before the final handle check.
-            g.verify(path, &tmp)?;
-        }
-        original.require(pending)?;
         let now = current(local)?.ok_or(SaveError::Changed)?;
+        original.require(pending)?;
         original.require(&now)?;
         let info = information(&now)?;
         if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0 != 0
@@ -700,6 +775,7 @@ fn save_to(
         {
             return Err(SaveError::Changed);
         }
+        drop(checked);
         Ok(())
     };
     if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
@@ -728,7 +804,7 @@ fn save_to(
     if let Some(rights) = &rights {
         rights.copy_to(f).map_err(SaveError::NoTemp)?;
     }
-    write_all(s, f)?;
+    let digest = write_all(s, f)?;
     if let (Some(m), Some(original)) = (&meta, &old) {
         copy_streams(original, path, &tmp)?;
         let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
@@ -756,12 +832,13 @@ fn save_to(
         let file = OpenOptions::new().access_mode((READ_CONTROL | WRITE_DAC).0).open(path)?;
         access::Descriptor::private()?.copy_to(&file)?;
     }
-    if let Some(pin) = local {
+    let stamp = if let Some(pin) = local {
         pin.prepare_rename()?;
         pending.publish(path, opened.is_some(), |file| unchanged(Some(pin), file))
     } else {
         pending.publish(path, opened.is_some(), |file| unchanged(None, file))
-    }
+    }?;
+    Ok(FileVersion { stamp, digest })
 }
 
 #[cfg(test)]
@@ -890,7 +967,7 @@ pub(crate) mod tests {
         // The latter cases use force and still must keep the original.
         for query in 2..=5 {
             efs::tests::change_at(query);
-            let result = save(&snap(b"should not replace".to_vec()), &p, (query < 4).then_some(was), true);
+            let result = save(&snap(b"should not replace".to_vec()), &p, (query < 4).then_some(was.into()), true);
             let why = match result {
                 Err(SaveError::Io(e)) => e,
                 Err(SaveError::NoTemp(e)) => panic!("EFS query {query}, cannot prepare: {e}"),
@@ -906,15 +983,16 @@ pub(crate) mod tests {
         // Without `keep_encrypted` the target's own attribute decides.
         for (content, checked, keep) in [("one", true, false), ("two", false, false), ("beside", true, true), ("in place", false, true)] {
             let now = Stamp::of_path(&p).unwrap();
-            let written = save(&snap(content.into()), &p, checked.then_some(now), keep).unwrap_or_else(|e| {
+            let written = save(&snap(content.into()), &p, checked.then_some(now.into()), keep).unwrap_or_else(|e| {
                 if let SaveError::Io(why) = e {
                     panic!("EFS replacement failed: {why}");
                 }
                 panic!("EFS replacement failed");
             });
             assert!(grants == efs::Grants::read(&p).unwrap());
-            assert_eq!(written, Stamp::of_path(&p).unwrap());
-            assert_ne!(now.id, written.id);
+            assert_eq!(written.stamp, Stamp::of_path(&p).unwrap());
+            assert_eq!(written.digest, Some(crate::memory::sha256(content.as_bytes()).unwrap()));
+            assert_ne!(now.id, written.stamp.id);
             assert_eq!(std::fs::read(&p).unwrap(), content.as_bytes());
             assert!(encrypted(&p), "{content}");
         }
@@ -1243,7 +1321,7 @@ pub(crate) mod tests {
         let old = Stamp::of_path(&path).unwrap();
         let before = access_list(&path).unwrap();
         CHANGE_ACCESS.set(true);
-        let result = save(&snap(b"edit".to_vec()), &path, Some(old), false);
+        let result = save(&snap(b"edit".to_vec()), &path, Some(old.into()), false);
         assert!(!CHANGE_ACCESS.get());
         assert!(matches!(result, Err(SaveError::Io(e)) if e.contains("存取權限")));
         assert_eq!(std::fs::read(&path).unwrap(), b"initial");
@@ -1271,7 +1349,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         let look = || std::fs::metadata(&p).map(|m| (m.creation_time(), m.file_attributes())).unwrap();
         let (before, acl) = (look(), access_list(&p).unwrap());
-        save(&snap(b"new".to_vec()), &p, Some(Stamp::of_path(&p).unwrap()), false).ok().unwrap();
+        save(&snap(b"new".to_vec()), &p, Some(Stamp::of_path(&p).unwrap().into()), false).ok().unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"new");
         assert_eq!(access_list(&p).unwrap(), acl);
         if real {
@@ -1306,17 +1384,17 @@ pub(crate) mod tests {
         let alias = d.join("alias.txt");
         std::fs::hard_link(&p, &alias).unwrap();
         let new = snap(b"new".to_vec());
-        assert!(matches!(save(&new, &p, Some(was), false), Err(SaveError::NoTemp(_))));
+        assert!(matches!(save(&new, &p, Some(was.into()), false), Err(SaveError::NoTemp(_))));
         assert!(save_new(&new, &p, false).is_err());
         for file in [&p, &alias] {
             assert_eq!(std::fs::read(file).unwrap(), b"a longer old content");
             assert_eq!(Stamp::of_path(file).unwrap(), was);
         }
         std::fs::remove_file(alias).unwrap();
-        let written = save(&new, &p, Some(was), false).ok().unwrap();
+        let written = save(&new, &p, Some(was.into()), false).ok().unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"new");
-        assert_eq!(Stamp::of_path(&p).unwrap(), written);
-        assert_ne!(written.id, was.id);
+        assert_eq!(Stamp::of_path(&p).unwrap(), written.stamp);
+        assert_ne!(written.stamp.id, was.id);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1344,7 +1422,7 @@ pub(crate) mod tests {
         let name = base.join("edit.txt");
         std::fs::write(&name, b"unchanged").unwrap();
         let before = Stamp::of_path(&name).unwrap();
-        let write = |p: &Path, value: &[u8], stamp| save_local(&snap(value.to_vec()), p, Some(stamp), false);
+        let write = |p: &Path, value: &[u8], stamp: Stamp| save_local(&snap(value.to_vec()), p, Some(stamp.into()), false).map(|w| w.stamp);
         let next = write(&name, b"one", before).ok().unwrap();
         assert_eq!(next, Stamp::of_path(&name).unwrap());
         let last = write(&name, b"two", next).ok().unwrap();
@@ -1358,18 +1436,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn saved_fingerprint_covers_every_buffer_and_the_short_last_write() {
+        let d = folder("fingerprint");
+        let path = d.join("data.bin");
+        let mut input = vec![b'z'; (4 << 20) + 3];
+        input[0] = 0;
+        input[(4 << 20) - 1] = 0xff;
+        input[(4 << 20)..].copy_from_slice(b"end");
+        let wanted = crate::memory::sha256(&input).unwrap();
+        let result = save_new(&snap(input.clone()), &path, false).ok().unwrap();
+        assert_eq!(result.digest, Some(wanted));
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn someone_elses_change_is_not_overwritten() {
         let d = folder("changed");
         let p = d.join("a.txt");
         std::fs::write(&p, "one").unwrap();
         let was = Stamp::of_path(&p).unwrap();
         std::fs::write(&p, "theirs").unwrap();
-        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false), Err(SaveError::Changed)));
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was.into()), false), Err(SaveError::Changed)));
         assert!(save_new(&snap(b"mine".to_vec()), &p, false).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
         // Deleted in the meantime counts as changed too.
         std::fs::remove_file(&p).unwrap();
-        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was), false), Err(SaveError::Changed)));
+        assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was.into()), false), Err(SaveError::Changed)));
         let _ = std::fs::remove_dir_all(&d);
     }
 

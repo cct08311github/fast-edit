@@ -123,7 +123,7 @@ fn leaving_waits_for_saves_and_stops_if_one_fails() {
 
     a.tabs[2].buf.saving = true;
     a.quit_asked();
-    a.save_ended(2, Ok(STAMP), "x.txt".into(), false, revision, token);
+    a.save_ended(2, Ok(STAMP.into()), "x.txt".into(), false, revision, token);
     assert!(a.quit && a.modals.is_empty());
 }
 
@@ -273,7 +273,7 @@ fn going_on_working_calls_off_a_quit_that_waits_for_a_save() {
     assert!(a.closing_after_save() && a.modals.is_empty());
     a.carry_on();
     assert!(!a.closing_after_save() && a.round.is_none());
-    a.save_ended(2, Ok(STAMP), "x.txt".into(), false, revision, token);
+    a.save_ended(2, Ok(STAMP.into()), "x.txt".into(), false, revision, token);
     assert!(!a.quit && !a.may_quit());
 }
 

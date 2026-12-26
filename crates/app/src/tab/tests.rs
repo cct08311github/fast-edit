@@ -153,7 +153,7 @@ fn a_reload_older_than_a_save_is_not_put_back_over_it() {
     a.open_ended(0, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here);
     assert_eq!(content(&a, first), b"first");
     a.tabs[0].buf.wanted = Some("late.txt".into());
-    a.save_ended(0, Ok(STAMP), "late.txt".into(), false, id, token);
+    a.save_ended(0, Ok(STAMP.into()), "late.txt".into(), false, id, token);
     assert!(a.tabs[0].buf.wanted.is_none());
     a.receive(first, of, move |a, i| a.open_ended(i, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here));
     assert_eq!(content(&a, first), b"first");
@@ -201,7 +201,7 @@ fn a_tab_is_not_left_while_it_is_being_saved() {
     assert!(a.unsaved());
     a.discard_then(first, After::Close);
     assert_eq!(content(&a, first), b"first");
-    a.save_ended(0, Ok(STAMP), "a.txt".into(), false, id, token);
+    a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token);
     assert!(a.at(first).is_none());
     untouched(&a, other);
 }
@@ -215,7 +215,7 @@ fn typing_during_a_save_is_still_unsaved() {
     a.tabs[0].buf.saving = true;
     a.tabs[0].buf.doc.edit(0, 0, b"more ", 0, EditKind::Single);
     a.tabs[0].buf.after = Some(After::Close);
-    a.save_ended(0, Ok(STAMP), "a.txt".into(), false, id, token);
+    a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token);
     let buf = &a.tabs[0].buf;
     assert!(buf.doc.dirty() && buf.path == Some("a.txt".into()) && !buf.saving);
     let m = asked(&mut a);

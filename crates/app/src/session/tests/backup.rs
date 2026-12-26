@@ -312,6 +312,58 @@ fn modified_removed_and_unchanged_originals_never_receive_an_automatic_write() {
 }
 
 #[test]
+fn a_draft_compares_the_saved_revision_even_after_more_typing_and_a_same_stamp_change() {
+    let _one = posted_alone();
+    for condition in ["same", "different bytes", "late change", "no digest"] {
+        let d = Area::new();
+        let path = d.0.join("saved.txt");
+        let mut a = start(&d);
+        insert(&mut a, "stored");
+        let saved = bytes(&a);
+        a.save(a.id(), Some(path.clone()), false, false);
+        assert!(a.tab().buf.saving);
+        insert(&mut a, "-draft");
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        let edited = bytes(&a);
+        assert_ne!(edited, saved);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(a.tab().buf.digest, Some(crate::memory::sha256(&saved).unwrap()));
+        if condition == "no digest" {
+            a.tab_mut().buf.digest = None;
+        }
+        durable(&mut a);
+        let stamp = a.tab().buf.stamp.unwrap();
+        watch::unwatch(a.id());
+        drop(a);
+        let other = || {
+            let time = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&path, vec![b'x'; saved.len()]).unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(time).unwrap();
+            assert_eq!(files::Stamp::of_path(&path).unwrap(), stamp);
+        };
+        if condition == "different bytes" {
+            other();
+        }
+        let mut a = start(&d);
+        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.message.contains("正在核對"));
+        assert_eq!(bytes(&a), edited);
+        assert_eq!(a.tab().buf.confirm_original, matches!(condition, "different bytes" | "no digest"));
+        if condition == "late change" {
+            other();
+        }
+        let disk = fs::read(&path).unwrap();
+        if condition != "same" {
+            a.save_all();
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p == &path));
+            assert!(!a.tab().buf.saving);
+        }
+        assert_eq!(fs::read(&path).unwrap(), disk);
+        watch::unwatch(a.id());
+    }
+}
+
+#[test]
 fn a_damaged_draft_is_never_replaced_with_an_empty_document() {
     let _one = posted_alone();
     let d = Area::new();

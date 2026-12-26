@@ -11,7 +11,8 @@ use fastedit_core::{Access, Document, Enc, Snapshot, Source, SMALL_FILE};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Security::Cryptography::{CryptHashCertificate2, BCRYPT_SHA256_ALGORITHM};
+use windows::core::Owned;
+use windows::Win32::Security::Cryptography::{BCryptCreateHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE};
 
 /// Budget for reloadable bytes, including the front tab. A larger front tab
 /// is allowed on its own. Private or edited content must stay available.
@@ -29,20 +30,40 @@ pub enum Parked {
     Verified([u8; 32]),
 }
 
-/// Windows' SHA-256 implementation. A digest failure keeps the original resident.
+/// Use the same Windows SHA-256 provider for resident data and for a
+/// sequence of immutable save buffers. No second file-sized allocation.
+pub(crate) struct Fingerprint(Owned<BCRYPT_HASH_HANDLE>);
+
+impl Fingerprint {
+    pub fn new() -> io::Result<Self> {
+        let mut hash = BCRYPT_HASH_HANDLE::default();
+        // SAFETY: CNG allocates the context and returns one owned handle.
+        // Owned releases it via BCryptDestroyHash, including on early errors.
+        unsafe {
+            BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut hash, None, None, 0).ok()?;
+            Ok(Self(Owned::new(hash)))
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) -> io::Result<()> {
+        u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: the input is live and the handle is exclusive for this call.
+        unsafe { BCryptHashData(*self.0, bytes, 0).ok()? };
+        Ok(())
+    }
+
+    pub fn finish(self) -> io::Result<[u8; 32]> {
+        let mut out = [0; 32];
+        // SAFETY: SHA-256 produces exactly 32 bytes. This consumes the context.
+        unsafe { BCryptFinishHash(*self.0, &mut out, 0).ok()? };
+        Ok(out)
+    }
+}
+
 pub fn sha256(bytes: &[u8]) -> io::Result<[u8; 32]> {
-    let mut hash = [0u8; 32];
-    let mut n = hash.len() as u32;
-    u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    // SAFETY: both slices live for the synchronous call, with n set to the
-    // capacity of the output, and no input length can be truncated.
-    unsafe {
-        CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, None, Some(bytes), Some(hash.as_mut_ptr()), &mut n)?;
-    }
-    if n != hash.len() as u32 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(hash)
+    let mut hash = Fingerprint::new()?;
+    hash.update(bytes)?;
+    hash.finish()
 }
 
 pub fn fingerprint(source: &Source) -> Option<[u8; 32]> {

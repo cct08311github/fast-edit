@@ -100,9 +100,10 @@ fn two_accounts_keep_access_after_save() {
     };
     let (old, grants) = verify(b"before");
     let snap = Snapshot::from_source(Source::from_bytes(b"after".to_vec(), Enc::Utf8), Enc::Utf8);
-    let saved = save(&snap, &path, Some(old), true).ok().expect("editor replacement failed");
+    let saved = save(&snap, &path, Some(old.into()), true).ok().expect("editor replacement failed");
     let (new, now) = verify(b"after");
-    assert!(saved == new && old.identity != new.identity);
+    assert!(saved.stamp == new && old.identity != new.identity);
+    assert_eq!(saved.digest, Some(crate::memory::sha256(b"after").unwrap()));
     assert!(grants == now);
 }
 

@@ -6,7 +6,6 @@ use crate::files::{
     self,
     store::backup::{Id, Recovered},
 };
-use crate::memory::fingerprint;
 use crate::tab::Version;
 use crate::watch;
 use fastedit_core::{Access, SMALL_FILE};
@@ -165,10 +164,16 @@ fn original(
         if old.len > SMALL_FILE {
             return Some(UNKNOWN);
         }
-        let Ok(file) = files::open_scoped(path, Arc::new(|| {}), local_only) else { return Some(UNKNOWN) };
-        if file.stamp != old || file.source.load_all(cancel).is_err() || fingerprint(&file.source) != Some(hash) {
-            return Some(CHANGED);
+        let version = files::FileVersion { stamp: old, digest: Some(hash) };
+        match version.matches_original(path, local_only, cancel) {
+            Ok(true) => {}
+            Ok(false) => return Some(CHANGED),
+            Err(_) => return Some(UNKNOWN),
         }
+    } else if old.len != 0 {
+        // A timestamp and length alone cannot prove that a non-empty
+        // original still contains the bytes on which this draft was based.
+        return Some(UNKNOWN);
     }
     None
 }

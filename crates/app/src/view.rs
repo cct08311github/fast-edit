@@ -134,9 +134,10 @@ impl View {
         self.units = 0;
     }
 
-    /// Input waiting for data is not part of the document revision yet.
+    /// Neither IME composition nor edits waiting for data have reached
+    /// the document revision that a save or backup can protect.
     pub fn pending_edits(&self) -> bool {
-        self.queue.iter().any(Cmd::changes_text)
+        self.comp.is_some() || self.queue.iter().any(Cmd::changes_text)
     }
 
     pub fn selection(&self) -> (u64, u64) {

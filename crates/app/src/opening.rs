@@ -237,7 +237,7 @@ impl App {
             let Tab { buf, view, .. } = &mut self.tabs[i];
             // Whatever was done since it was asked for wins over the file, without a
             // question: it can be asked for again.
-            if buf.doc.revision() != seen || view.comp.is_some() || view.pending_edits() {
+            if buf.doc.revision() != seen || view.pending_edits() {
                 buf.message = "重新載入期間有新的修改，沒有重新載入".into();
                 discard(o);
                 if buf.parked.is_some() {

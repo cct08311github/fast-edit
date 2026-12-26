@@ -499,8 +499,8 @@ impl App {
             self.tabs[i].buf.message = "文件已改變，未套用先前的存檔選擇".into();
             return;
         }
-        if self.tabs[i].view.pending_edits() || self.tabs[i].view.comp.is_some() {
-            self.tabs[i].buf.message = "仍有輸入在等待檔案資料，請等輸入完成後再存檔".into();
+        if self.tabs[i].view.pending_edits() {
+            self.tabs[i].buf.message = "仍有輸入尚未完成，請等輸入完成後再存檔".into();
             self.stay(tab);
             return;
         }
@@ -751,7 +751,7 @@ impl App {
             return false;
         }
         let t = &mut self.tabs[i];
-        if t.buf.saving || t.view.comp.is_some() || t.view.pending_edits() {
+        if t.buf.saving || t.view.pending_edits() {
             t.buf.message = "檔案操作或輸入尚未完成，沒有重新載入".into();
             return true;
         }

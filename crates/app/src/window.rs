@@ -239,9 +239,6 @@ fn modals(h: HWND) {
             _ => break,
         };
         let tab = m.tab;
-        if !matches!(m.ask, Ask::Error(_)) {
-            finish_composition(h);
-        }
         // A question takes the pointer: nothing stays in the air behind it.
         mouse::cancel_drag(h);
         // Brings the tab asked about to the screen, unless the question no longer stands.
@@ -583,6 +580,9 @@ fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     if let Some(c) = editing_key(vk, ctrl, shift) {
+        if with(|a| a.tab().view.comp.is_some()) == Some(true) {
+            return false;
+        }
         act(h, |a| a.push(c));
         return true;
     }
@@ -594,12 +594,24 @@ fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
 
 // ---- Input method ----------------------------------------------------------------------
 
-fn ime_string(c: HIMC, what: IME_COMPOSITION_STRING) -> Vec<u16> {
+fn ime_string(c: HIMC, what: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
+    // SAFETY: the input context is held by composition. Both sizes are
+    // in bytes. A changed or failed second read must not insert padding.
     unsafe {
-        let n = ImmGetCompositionStringW(c, what, None, 0).max(0) as usize;
-        let mut v = vec![0u16; n / 2];
-        ImmGetCompositionStringW(c, what, Some(v.as_mut_ptr() as _), (v.len() * 2) as u32);
-        v
+        let n = ImmGetCompositionStringW(c, what, None, 0);
+        if n < 0 || n % 2 != 0 {
+            return None;
+        }
+        let mut v = Vec::new();
+        if n != 0 {
+            let len = n as usize / 2;
+            v.try_reserve_exact(len).ok()?;
+            v.resize(len, 0);
+            if ImmGetCompositionStringW(c, what, Some(v.as_mut_ptr() as _), n as u32) != n {
+                return None;
+            }
+        }
+        Some(v)
     }
 }
 /// Puts the candidate window at the caret, below the line.
@@ -620,43 +632,79 @@ fn ime_place(h: HWND, (x, y, lh): (i32, i32, i32)) {
     }
 }
 fn composition(h: HWND, flags: u32) {
-    unsafe {
+    // Capture both strings before any modal can change focus. An IME can
+    // commit one word and begin the next in the very same message.
+    let (result, next) = unsafe {
         let c = ImmGetContext(h);
-        if c.is_invalid() {
-            return;
+        let result = (flags & GCS_RESULTSTR.0 != 0).then(|| {
+            if c.is_invalid() { return None; }
+            String::from_utf16(&ime_string(c, GCS_RESULTSTR)?).ok()
+        });
+        let next = if !c.is_invalid() && flags & GCS_COMPSTR.0 != 0 {
+            ime_string(c, GCS_COMPSTR).map(|t| {
+                let cur = ImmGetCompositionStringW(c, GCS_CURSORPOS, None, 0).max(0) as usize & 0xFFFF;
+                let cur = cur.min(t.len());
+                (t, cur)
+            })
+        } else {
+            None
+        };
+        if !c.is_invalid() {
+            let _ = ImmReleaseContext(h, c);
         }
-        if flags & GCS_RESULTSTR.0 != 0 {
-            let t = String::from_utf16_lossy(&ime_string(c, GCS_RESULTSTR));
-            act(h, |a| {
-                a.tab_mut().view.comp = None;
-                a.stats.key_at.get_or_insert_with(Instant::now);
-                if !t.is_empty() {
+        (result, next)
+    };
+    act(h, |a| {
+        if flags == 0 || result.is_some() {
+            a.tab_mut().view.comp = None;
+        }
+        if let Some(result) = result {
+            match result {
+                Some(t) if !t.is_empty() => {
+                    a.stats.key_at.get_or_insert_with(Instant::now);
                     a.push(Cmd::Insert(t, EditKind::Single));
                 }
-            });
+                Some(_) => {}
+                None => a.ask(a.id(), Ask::Error("無法完整讀取輸入法送出的文字，請重新輸入".into())),
+            }
         }
-        if flags & GCS_COMPSTR.0 != 0 {
-            let t = ime_string(c, GCS_COMPSTR);
-            let cur = ImmGetCompositionStringW(c, GCS_CURSORPOS, None, 0).max(0) as usize & 0xFFFF;
-            act(h, |a| {
-                let cur = cur.min(t.len());
-                a.tab_mut().view.comp = (!t.is_empty()).then_some((t, cur));
-            });
-        } else if flags == 0 {
-            act(h, |a| a.tab_mut().view.comp = None);
+        if let Some((t, cur)) = next {
+            a.tab_mut().view.comp = (!t.is_empty()).then_some((t, cur));
         }
-        let _ = ImmReleaseContext(h, c);
-    }
+    });
 }
-/// A click elsewhere, or a command, finishes what is being composed.
-pub fn finish_composition(h: HWND) {
-    if with(|a| a.tab().view.comp.is_some()) == Some(true) {
-        unsafe {
-            let c = ImmGetContext(h);
+/// A request to complete composition can fail or return before its
+/// result is delivered. Never move the insertion point in either case.
+#[must_use]
+pub fn finish_composition(h: HWND) -> bool {
+    let tab = match with(|a| (a.id(), a.tab().view.comp.is_some())) {
+        Some((_, false)) => return true,
+        None => return false,
+        Some((tab, true)) => tab,
+    };
+    // SAFETY: h is our window. Release its input context after the
+    // synchronous call, with no borrow of App across the IME callback.
+    unsafe {
+        let c = ImmGetContext(h);
+        if !c.is_invalid() {
             let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
             let _ = ImmReleaseContext(h, c);
         }
     }
+    let done = with(|a| {
+        if a.id() != tab {
+            return false;
+        }
+        if a.tab().view.comp.is_some() {
+            a.tab_mut().buf.message = "輸入法仍在組字，請完成選字或取消後再試".into();
+            return false;
+        }
+        true
+    }) == Some(true);
+    if !done {
+        invalidate(h);
+    }
+    done
 }
 
 // ---- Messages --------------------------------------------------------------------------
@@ -909,7 +957,9 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if mouse::down(h, l, m == WM_LBUTTONDBLCLK) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            finish_composition(h);
+            if !finish_composition(h) {
+                return Some(0);
+            }
             let (x, y) = point(l);
             unsafe {
                 let _ = SetFocus(Some(h));
@@ -986,7 +1036,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let l = LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as i32 as isize & 0xFFFF_FFFF));
             return Some(unsafe { DefWindowProcW(h, m, w, l) }.0);
         }
-        WM_IME_STARTCOMPOSITION => {}
+        WM_IME_STARTCOMPOSITION => act(h, |a| a.tab_mut().view.comp = Some((Vec::new(), 0))),
         WM_IME_COMPOSITION => composition(h, l.0 as u32),
         WM_IME_ENDCOMPOSITION => act(h, |a| a.tab_mut().view.comp = None),
         WM_DROPFILES => {
@@ -1000,12 +1050,14 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 })
                 .collect();
             unsafe { DragFinish(d) };
-            finish_composition(h);
-            act(h, |a| a.open_files(files));
+            if finish_composition(h) {
+                act(h, |a| a.open_files(files));
+            }
         }
         WM_CLOSE => {
-            finish_composition(h);
-            act(h, |a| a.quit_asked());
+            if finish_composition(h) {
+                act(h, |a| a.quit_asked());
+            }
         }
         WM_QUERYENDSESSION => {
             // Signing out must not throw away changes or stop in the middle of a save.

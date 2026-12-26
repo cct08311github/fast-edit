@@ -163,7 +163,10 @@ pub fn down(h: HWND, l: LPARAM, double: bool) -> bool {
         return false;
     };
     hide_tip(h);
-    finish_composition(h);
+    if !finish_composition(h) {
+        lost(h);
+        return true;
+    }
     if on == Hit::List {
         lost(h);
         list_tabs(h);
@@ -225,11 +228,11 @@ fn rest(h: HWND, p: (i32, i32)) {
 }
 pub fn middle_down(h: HWND, l: LPARAM) {
     let on = hit(point(l)).and_then(Hit::tab);
-    with(|a| a.strip.middle.down(on));
     if on.is_some() {
         hide_tip(h);
-        finish_composition(h);
     }
+    let pressed = on.filter(|_| finish_composition(h));
+    with(|a| a.strip.middle.down(pressed));
 }
 pub fn middle_up(h: HWND, l: LPARAM) {
     let on = hit(point(l)).and_then(Hit::tab);
@@ -260,7 +263,9 @@ pub fn wheel(h: HWND, keys: usize, turned: i16, l: LPARAM) -> bool {
         return true;
     }
     hide_tip(h);
-    finish_composition(h);
+    if !finish_composition(h) {
+        return true;
+    }
     if keys & (CONTROL | SHIFT) != 0 {
         cancel_drag(h);
     }
@@ -307,7 +312,9 @@ fn listed(id: usize, tabs: &[(u64, String, bool)]) -> Option<u64> {
 
 /// Offers every tab by name, below the row of tabs.
 pub fn list_tabs(h: HWND) {
-    finish_composition(h);
+    if !finish_composition(h) {
+        return;
+    }
     hide_tip(h);
     let Some((tabs, at, dpi)) = with(|a| {
         let x = if a.strip.single { (a.size.0 as f32 * 96.0 / a.dpi - crate::tabs::LIST).max(0.0) } else { 0.0 };
@@ -345,7 +352,9 @@ pub fn context_menu(h: HWND, l: LPARAM) -> bool {
     } else {
         let at = point(l);
         let Some(tab) = hit(inside(h, at)).and_then(Hit::tab) else { return false };
-        finish_composition(h);
+        if !finish_composition(h) {
+            return true;
+        }
         act(h, |a| a.activate(tab));
         (at, tab)
     };

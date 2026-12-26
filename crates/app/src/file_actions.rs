@@ -59,7 +59,7 @@ impl App {
         let mut todo = VecDeque::new();
         for t in &self.tabs {
             let b = &t.buf;
-            if b.doc.dirty() || t.view.pending_edits() || t.view.comp.is_some() {
+            if b.doc.dirty() || t.view.pending_edits() {
                 let draft = if let Some(Parked::Draft(id)) = b.parked { Some(id) } else { None };
                 todo.push_back(Item {
                     tab: t.id,
@@ -138,7 +138,6 @@ impl App {
                 || b.wanted.is_some()
                 || b.state != State::Ready
                 || b.after.is_some()
-                || t.view.comp.is_some()
                 || t.view.pending_edits()
                 || self.being_asked(t.id)
             {
@@ -176,7 +175,7 @@ impl App {
             if (!all && t.id != current) || t.buf.fixed.is_some() || t.buf.read_only == value {
                 continue;
             }
-            if t.view.comp.is_some() || t.view.pending_edits() || t.buf.saving || t.buf.changing.is_some() || t.buf.wanted.is_some()
+            if t.view.pending_edits() || t.buf.saving || t.buf.changing.is_some() || t.buf.wanted.is_some()
             {
                 blocked += 1;
                 continue;
@@ -210,7 +209,6 @@ impl App {
             && b.source.index().is_some()
             && matches!(b.state, State::Ready | State::ReadOnly)
             && !t.view.pending_edits()
-            && t.view.comp.is_none()
             && self.saves.is_none()
             && self.round.is_none()
             && !self.quit

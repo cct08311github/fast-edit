@@ -371,7 +371,9 @@ pub fn invoke(h: HWND, c: &Command) {
 /// From a menu: `on` is the tab that was on screen, or clicked, when it was opened.
 pub fn invoke_on(h: HWND, c: &Command, on: Option<u64>) {
     // Text being composed belongs where it was typed, before anything moves.
-    finish_composition(h);
+    if !finish_composition(h) {
+        return;
+    }
     // Not `act`: a waiting question must not come between choosing the tab and running.
     if with(|a| a.aim(on) && (c.enabled)(a)) == Some(true) {
         if on.is_some() {

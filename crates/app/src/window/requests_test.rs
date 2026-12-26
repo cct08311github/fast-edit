@@ -112,6 +112,27 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         }
 
         exercise_queue(h);
+
+        // This isolated test window has no IME result to deliver. A
+        // completion request alone must not be treated as committed text.
+        let old = ImmAssociateContext(h, HIMC::default());
+        assert_eq!(handle(h, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+        assert_eq!(with(|a| a.tab().view.pending_edits()), Some(true));
+        assert!(!key(h, VK_RIGHT));
+        assert_eq!(handle(h, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+        assert_eq!(with(|a| a.tab().view.comp.is_none()), Some(true));
+        let tab = with(|a| {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+            a.id()
+        }).unwrap();
+        assert!(!finish_composition(h));
+        commands::invoke(h, commands::by_name("file.close").unwrap());
+        assert_eq!(with(|a| (a.id(), a.tab().view.comp.clone())), Some((tab, Some((vec![0x3105], 1)))));
+        assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
+        assert_eq!(with(|a| a.quit || a.round.is_some()), Some(false));
+        with(|a| a.tab_mut().view.comp = None);
+        assert!(finish_composition(h));
+        let _ = ImmAssociateContext(h, old);
     }
     println!("{DONE}");
 }

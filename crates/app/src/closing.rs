@@ -85,10 +85,12 @@ impl App {
     pub fn advance(&mut self) {
         self.continue_saves();
         let Some(round) = &self.round else { return };
-        if let Some(t) = self.tabs.iter().find(|t| round.plan.covers(t.id) && t.view.pending_edits()) {
+        // Even a round closing other tabs can bring a draft forward or
+        // return to its starting tab after a background save.
+        if let Some(t) = self.tabs.iter().find(|t| t.view.comp.is_some() || (round.plan.covers(t.id) && t.view.pending_edits())) {
             let name = t.name();
             self.call_off();
-            self.tab_mut().buf.message = format!("「{name}」仍有輸入在等待檔案資料，沒有關閉。請等輸入完成後再試");
+            self.tab_mut().buf.message = format!("「{name}」仍有輸入尚未完成，沒有關閉。請等輸入完成後再試");
             return;
         }
         let quitting = round.plan.is_quit();

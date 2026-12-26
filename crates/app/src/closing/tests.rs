@@ -37,6 +37,41 @@ fn text(a: &App, tab: u64) -> Vec<u8> {
 const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted: false };
 
 #[test]
+fn composition_survives_a_close_and_blocks_logoff_until_the_result_arrives() {
+    let (mut a, ids) = five(&[]);
+    a.tab_mut().view.comp = Some((vec![0x3105], 1));
+    assert!(a.unsaved() && a.tab().view.pending_edits());
+    assert!(a.tab().view.queue.is_empty());
+    a.close_tab(ids[0]);
+    a.close_tab(ids[1]);
+    a.close(Which::All);
+    a.quit_asked();
+    assert_eq!(open_ids(&a), ids);
+    assert!(a.round.is_none() && !a.quit && !a.may_quit());
+    assert_eq!(a.tab().view.comp, Some((vec![0x3105], 1)));
+    a.tab_mut().view.comp = None;
+    a.push(crate::edit::Cmd::Insert("八".into(), EditKind::Single));
+    assert_eq!(text(&a, ids[0]), "八".as_bytes());
+    a.close_tab(ids[0]);
+    assert_eq!(put(&mut a), ids[0]);
+}
+
+#[test]
+fn composition_starting_after_the_close_round_still_prevents_window_destruction() {
+    let (mut a, ids) = five(&[]);
+    a.quit_asked();
+    assert!(a.quit);
+    a.tab_mut().view.comp = Some((vec![0x3105], 1));
+    assert!(!a.may_quit());
+    assert!(!a.quit && a.unsaved() && a.leaving.is_none());
+    a.ask(ids[1], Ask::SaveAs);
+    assert!(a.next_question(None).is_err());
+    assert_eq!(a.id(), ids[0]);
+    a.tab_mut().view.comp = None;
+    assert_eq!(a.next_question(None).ok().unwrap().tab, ids[1]);
+}
+
+#[test]
 fn closing_or_saving_cannot_skip_edits_waiting_for_a_scan() {
     use crate::edit::Cmd;
     use crate::tab::State;

@@ -179,7 +179,6 @@ impl App {
         self.journal.starting()
             || self.quit
             || self.round.is_some()
-            || self.tab().view.comp.is_some()
             || !self.modals.is_empty()
             || self.tab().view.pending_edits()
     }

@@ -81,7 +81,7 @@ impl App {
             if b.temporary_file() || b.fixed.is_some() {
                 continue;
             }
-            if b.doc.dirty() || t.view.comp.is_some() || t.view.pending_edits() {
+            if b.doc.dirty() || t.view.pending_edits() {
                 return Err(io::Error::other("工作階段不含檔案內容。請先完成輸入並儲存修改"));
             }
             if b.is_blank() {
@@ -231,7 +231,7 @@ impl App {
         let mut bytes = 0;
         for t in &self.tabs {
             let b = &t.buf;
-            if b.path.is_none() && b.wanted.is_some() && (b.doc.dirty() || t.view.comp.is_some() || t.view.pending_edits()) {
+            if b.path.is_none() && b.wanted.is_some() && (b.doc.dirty() || t.view.pending_edits()) {
                 count += 1;
             }
             bytes +=

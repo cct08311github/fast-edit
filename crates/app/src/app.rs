@@ -316,15 +316,16 @@ impl App {
     /// Takes the first question that may be put now, and remembers it until `answered`.
     /// Otherwise says how soon to look again, if any is waiting.
     pub fn next_question(&mut self, since_key: Option<Duration>) -> Result<Modal, Option<Duration>> {
+        // A prompt can move to another tab or take the IME's focus.
+        // Leave it queued until the result or cancellation arrives.
         let composing = self.tab().view.comp.is_some();
         let opening = self.tabs.iter().any(|t| t.buf.wanted.is_some());
         let mut soonest: Option<Duration> = None;
         for i in 0..self.modals.len() {
             let m = &self.modals[i];
             let gathering = (opening && m.tab == GATHERED).then(|| self.failed_since.elapsed());
-            let waiting = Waiting { background: m.background, since_key, composing, gathering };
-            // Nothing is worth waiting for on the way out.
-            let wait = if self.quit { Duration::ZERO } else { timing::hold(waiting) };
+            let waiting = Waiting { background: m.background || composing, since_key, composing, gathering };
+            let wait = if self.quit && !composing { Duration::ZERO } else { timing::hold(waiting) };
             if wait.is_zero() {
                 let Some(m) = self.modals.remove(i) else { break };
                 self.asking = m.ask.about_changes().then_some(m.tab);

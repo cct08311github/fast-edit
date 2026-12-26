@@ -112,7 +112,7 @@ impl App {
         let mut inv = Inventory::default();
         for tab in &self.tabs {
             let b = &tab.buf;
-            let dirty = b.doc.dirty() || tab.view.pending_edits() || tab.view.comp.is_some();
+            let dirty = b.doc.dirty() || tab.view.pending_edits();
             if let Some(path) = &b.path {
                 inv.add(path.to_str(), b.stamp.and_then(|s| s.identity), dirty);
             }

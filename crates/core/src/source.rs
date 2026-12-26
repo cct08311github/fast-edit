@@ -99,6 +99,8 @@ struct Pager {
     /// For the readers, so that dropping the source ends what is asked for it.
     me: Weak<Source>,
     on_page: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(feature = "bench")]
+    first_tail: OnceLock<[Instant; 3]>,
 }
 
 impl Pager {
@@ -244,6 +246,8 @@ impl Source {
                 group: watchplan::group(&path.to_string_lossy()),
                 me: me.clone(),
                 on_page,
+                #[cfg(feature = "bench")]
+                first_tail: OnceLock::new(),
             }),
             index: OnceLock::new(),
             characters: OnceLock::new(),
@@ -281,9 +285,17 @@ impl Source {
     /// Hands a page to the readers.
     fn request(&self, p: &Pager, page: u64) {
         let (me, on_page) = (p.me.clone(), p.on_page.clone());
+        #[cfg(feature = "bench")]
+        let queued = Instant::now();
         let asked = readers().submit(&p.group, 0, move || {
             let Some(src) = me.upgrade() else { return };
-            src.load_page(page);
+            #[cfg(feature = "bench")]
+            let started = Instant::now();
+            let _loaded = src.load_page(page).is_some();
+            #[cfg(feature = "bench")]
+            if _loaded && page + 1 == src.len.div_ceil(PAGE as u64) {
+                let _ = src.pager.as_ref().unwrap().first_tail.set([queued, started, Instant::now()]);
+            }
             drop(src);
             on_page();
         });
@@ -341,6 +353,11 @@ impl Source {
             .saturating_add(prefixes * size_of::<u64>() as u64)
             .saturating_add(anchors)
             .saturating_add(size_of::<Self>() as u64 + arc + names)
+    }
+    /// First successful asynchronous tail-page request: queued, started and available.
+    #[cfg(feature = "bench")]
+    pub fn first_tail(&self) -> Option<[Instant; 3]> {
+        self.pager.as_ref()?.first_tail.get().copied()
     }
     /// Whether a requested page is still on its way.
     #[cfg(feature = "bench")]
@@ -745,6 +762,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn only_the_first_completed_tail_read_is_timed() {
+        let t = Temp::new("tail-timing", PAGE + 3);
+        let (sent, recv) = std::sync::mpsc::channel();
+        let s = Source::from_file(&t.path, open_shared(&t.path).unwrap(), t.src.len(), Arc::new(move || sent.send(()).unwrap()));
+        let read = |at| {
+            assert!(s.chunk(at, Access::Cached).is_none());
+            recv.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(s.chunk(at, Access::Cached).is_some());
+            s.first_tail()
+        };
+        assert_eq!(read(0), None);
+        let times = read(s.len() - 1).unwrap();
+        assert!(times[0] <= times[1] && times[1] <= times[2]);
+        s.drop_pages();
+        assert_eq!(read(s.len() - 1), Some(times));
     }
 
     #[test]

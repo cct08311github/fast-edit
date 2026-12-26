@@ -1,4 +1,4 @@
-//! Opening, copying, watching and saving. Everything here runs off the UI thread.
+//! Opening, copying, watching and saving. All disk I/O runs off the UI thread.
 pub mod store;
 pub mod operations;
 mod access;
@@ -1623,6 +1623,49 @@ pub(crate) mod tests {
         assert_eq!(same_file(&p, Path::new(&format!("{}\\a.txt", drive.0))), Some(true));
         drop(drive);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn foreground_tail_does_not_wait_for_another_files_indexer() {
+        use crate::{app::App, opening::Load};
+        use std::sync::mpsc::channel;
+        use windows::Win32::Foundation::HWND;
+
+        let d = folder("busy-scanner");
+        let path = d.join("synthetic.log");
+        let mut f = File::create_new(&path).unwrap();
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(SMALL_FILE)).unwrap();
+        f.write_all(b"end").unwrap();
+        drop(f);
+
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let (page, loaded) = channel();
+        let o = open(&path, Arc::new(move || page.send(()).unwrap())).unwrap();
+        let (ready, started) = channel();
+        let (resume, paused) = channel();
+        let timeout = Duration::from_secs(10);
+        // Hold the one large-file scan slot on this volume until after
+        // the foreground reader has delivered the actual last bytes.
+        background::scan_job(&path, 0, true, move || {
+            ready.send(()).unwrap();
+            let _ = paused.recv();
+        }).unwrap();
+        started.recv_timeout(timeout).unwrap();
+        let seen = a.tab().buf.doc.revision();
+        a.open_ended(a.active, Ok(o), path.clone(), seen, (0, 0), Load::Here);
+        loaded.recv_timeout(timeout).unwrap();
+        let b = &a.tab().buf;
+        assert_eq!(b.progress.load(Ordering::Relaxed), 0);
+        assert_eq!(&*b.source.chunk(SMALL_FILE, Access::Cached).unwrap(), b"end");
+        b.cancel.store(true, Ordering::Relaxed);
+        crate::watch::unwatch(a.id());
+        drop(a);
+        let (done, drained) = channel();
+        background::scan_job(&path, 0, true, move || done.send(()).unwrap()).unwrap();
+        resume.send(()).unwrap();
+        drained.recv_timeout(timeout).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(d).unwrap();
     }
 
     #[test]

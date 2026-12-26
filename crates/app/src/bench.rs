@@ -399,6 +399,14 @@ fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
     let t = Instant::now();
     wait("建立行號", LIMIT, |a| a.tab().buf.state != State::Loading)?;
     r.line(&format!("參考  行號全部算完：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
+    if let Some(([queued, started, loaded], shown)) = call(|a| a.tab().buf.source.first_tail().zip(a.stats.shown)) {
+        r.line(&format!(
+            "參考  檔尾首筆分頁請求：排隊 {:.1}，讀取 {:.1}，讀完至跳尾畫面 {:.1} 毫秒（可能已預讀）",
+            (started - queued).as_secs_f64() * 1e3,
+            (loaded - started).as_secs_f64() * 1e3,
+            shown.saturating_duration_since(loaded).as_secs_f64() * 1e3
+        ));
+    }
     for n in 1..60u32 {
         let pos = (n * 37 % 61) as f64 / 61.0;
         timed(move |a| a.push(Cmd::ScrollTo(pos)), |a| a.tab().view.pending() == 0)?;

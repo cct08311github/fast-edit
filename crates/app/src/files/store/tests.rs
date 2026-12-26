@@ -108,6 +108,109 @@ fn switching_off_backup_retires_old_drafts_without_losing_file_tabs() {
 }
 
 #[test]
+fn disabling_backup_never_restores_the_disk_file_as_its_unsaved_conversion() {
+    use crate::app::App;
+    use crate::conversion::Action;
+    use crate::window::{posted_alone, run_posted};
+    use fastedit_core::{convert::Target, Access, Enc};
+    use windows::Win32::Foundation::HWND;
+
+    let _one = posted_alone();
+    let b = Sandbox::new();
+    let path = b.0.join("original.txt");
+    let bytes = "\u{feff}原始文字\r\nabc".as_bytes();
+    fs::write(&path, bytes).unwrap();
+    let start = || {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        a.begin_session(Some(b.0.clone()));
+        run_posted(&mut a, |a| a.can_change_backup() && a.tab().buf.wanted.is_none());
+        a
+    };
+    let mut a = start();
+    a.open_file(path.clone());
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.can_change_format());
+    a.change_format(Action::Rewrite(Target::Encoding { enc: Enc::Utf16Le, bom: true }));
+    run_posted(&mut a, |a| a.tab().buf.changing.is_none());
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Utf16Le);
+    a.checkpoint(true);
+    run_posted(&mut a, |a| a.can_change_backup());
+    assert!(a.tab().buf.protected());
+    a.set_backup(false);
+    run_posted(&mut a, |a| a.can_change_backup());
+    assert!(a.tab().buf.doc.dirty() && !a.tab().buf.protected());
+    crate::watch::unwatch(a.id());
+    drop(a);
+
+    let mut store = b.store();
+    assert!(!store.load().settings.backup);
+    let generations = store.generations().unwrap();
+    assert_eq!(generations.len(), 2);
+    for record in generations {
+        assert_eq!(record.tabs.len(), 1);
+        assert_eq!(record.tabs[0].backup, None);
+        assert_eq!(record.tabs[0].enc, Some(Enc::Utf8));
+    }
+    drop(store);
+    fs::write(b.dir().join(SLOTS[1]), b"damaged").unwrap();
+    let a = start();
+    let snap = a.tab().buf.doc.snapshot();
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+    assert_eq!((snap.enc, a.tab().buf.start), (Enc::Utf8, 3));
+    assert_eq!(snap.read(0, snap.len(), Access::Cached).unwrap(), bytes);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    crate::watch::unwatch(a.id());
+}
+
+#[test]
+fn an_unmatched_draft_cannot_supply_the_encoding_for_the_file_on_disk() {
+    use fastedit_core::{session::FileState, Enc};
+
+    let b = Sandbox::new();
+    let mut store = b.store();
+    let mut old = session(1);
+    old.tabs[0].enc = Some(Enc::Utf16Be);
+    old.tabs[0].backup = Some([1; 16]);
+    old.tabs[0].stamp = Some(FileState { modified: 1, ..Default::default() });
+    old.tabs[0].digest = Some([6; 32]);
+    old.tabs.push(Entry { enc: Some(Enc::Big5), ..session(2).tabs.remove(0) });
+    old.tabs.push(Entry {
+        enc: Some(Enc::Utf16Le),
+        stamp: Some(FileState { len: 2, ..Default::default() }),
+        backup: Some([2; 16]),
+        ..session(3).tabs.remove(0)
+    });
+    store.write_session(&old).unwrap();
+    let mut current = session(1);
+    current.tabs[0].stamp = Some(FileState { modified: 2, ..Default::default() });
+    current.tabs[0].enc = Some(Enc::Windows1252);
+    current.tabs[0].digest = old.tabs[0].digest;
+    current.tabs.push(Entry { enc: Some(Enc::Windows1252), backup: None, ..old.tabs[2].clone() });
+    store.write_session(&current).unwrap();
+    store.forget_old_drafts().unwrap();
+    old.tabs[0].backup = None;
+    old.tabs[0].enc = None;
+    old.tabs[2].backup = None;
+    old.tabs[2].enc = None;
+    assert_eq!(store.generations().unwrap(), [old, current]);
+}
+
+#[test]
+fn an_unreadable_current_generation_leaves_the_older_draft_intact() {
+    let b = Sandbox::new();
+    let mut store = b.store();
+    let mut old = session(1);
+    old.tabs[0].backup = Some([3; 16]);
+    old.tabs[0].enc = Some(fastedit_core::Enc::Utf16Le);
+    store.write_session(&old).unwrap();
+    let current = session(1);
+    store.write_session(&current).unwrap();
+    let busy = OpenOptions::new().read(true).share_mode(0).open(b.dir().join(SLOTS[1])).unwrap();
+    assert!(store.forget_old_drafts().is_err());
+    drop(busy);
+    assert_eq!(store.generations().unwrap(), [old, current]);
+}
+
+#[test]
 fn rotation_rechecks_both_versions_and_falls_back_by_generation() {
     let b = Sandbox::new();
     let mut store = b.store();

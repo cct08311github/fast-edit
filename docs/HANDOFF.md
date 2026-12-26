@@ -49,6 +49,7 @@
   - `25e5e20` 的 engine、supply-chain 通過，Windows 應用程式 297 項含單人 EFS、權限異動均通過。雙使用者測試在建立臨時設定檔階段失敗，build 失敗，未量測。改由首次登入建立，限定清除該次建立的身分與設定檔。僅記錄執行階段、程式行號及數字錯誤資訊。本機無 PowerShell，待 Windows 重跑。
   - 議題 10 的測試先在舊處理重現單獨的 UTF-16 代理單位。現在只整對替代已定義的 tag 字元，保留異體字選擇器；編輯區、輸入法組字周圍、標題用同一套處理。排版只回傳半個字或空範圍時，右移與 Delete 仍前進到下一個位元組邊界。
   - 本機文字測試 4、核心 174、元件 34、應用程式 26、工具 9、授權與 Windows 一般／bench／efs-ci 型別檢查通過，Clippy 有既有警告。新增 Windows DirectWrite 測試，含四種編碼、長行切分、鄰近不合法位元組、移動、刪除、復原與重做，待 Windows 執行。`22a14a1` 的雙人測試待核。
+  - 複查第 7、9 項的交互影響。停用備份時，上一代工作階段不再沿用未存檔的轉碼。只在路徑、檔案版本與內容指紋都相符合時才採用已儲存的編碼，否則讓開檔流程重新偵測。先鎖住並核對最新一代才更新舊清單。新增三項 Windows 測試，含轉碼後損壞最新清單及清單占用。Mac 核心 174、元件 34、應用程式 26、工具 9、授權與三種 Windows 型別檢查通過。Clippy 有既有警告。`102fa3d` 的 engine、supply-chain 已通過，Windows 待核。
 - 四個提早做好的核心功能在 `wip/core-diff`、`wip/core-table`、`wip/core-syntax`、`wip/core-folding`，都還沒併入，也沒在 Windows 跑過。只有 `wip/core-diff` 審過，有 3 項必修。`wip/ui-crate` 只供查歷史，不要接著改。
 - 畫面元件 fast-ui 已複製到 fast-common 的分支 `claude/fast-ui`（草稿 PR 4），給其他 Rust 工具使用。
 - 審查：Fable 審過計畫與第 0 步的安全；Gemini 完全沒審過。

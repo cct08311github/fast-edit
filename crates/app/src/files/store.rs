@@ -187,7 +187,7 @@ impl Store {
     /// Once the new generation is safe, honour a clear request in the
     /// fallback too. Do not change its tabs, drafts or generation number.
     pub fn forget_old_recent(&self) -> io::Result<()> {
-        self.edit_fallback(|s| {
+        self.edit_fallback(|s, _| {
             let changed = !s.recent.is_empty();
             s.recent.clear();
             changed
@@ -197,15 +197,30 @@ impl Store {
     /// Disabling backup requires a confirmed session without draft
     /// references first. Keep the previous generation usable for files.
     pub fn forget_old_drafts(&self) -> io::Result<()> {
-        self.edit_fallback(|s| {
+        self.edit_fallback(|s, current| {
             if s.tabs.iter().all(|t| t.backup.is_none()) {
                 return false;
             }
+            // The draft may have been converted without saving. Only the
+            // same saved version can supply an explicit encoding. Otherwise
+            // let the normal reader detect it from the original bytes.
+            let saved: std::collections::HashMap<_, _> = current
+                .tabs
+                .iter()
+                .filter(|t| t.backup.is_none() && t.stamp.is_some() && t.digest.is_some())
+                .filter_map(|t| Some((t.path.as_deref()?, t)))
+                .collect();
             let active = s.tabs[s.active].path.clone();
             s.tabs.retain(|t| t.path.is_some());
             s.active = s.tabs.iter().position(|t| t.path == active).unwrap_or(0);
             for t in &mut s.tabs {
                 if t.backup.take().is_some() {
+                    t.enc = t
+                        .path
+                        .as_deref()
+                        .and_then(|name| saved.get(name))
+                        .filter(|file| file.stamp == t.stamp && file.digest == t.digest)
+                        .and_then(|file| file.enc);
                     let len = t.stamp.map_or(0, |f| f.len);
                     t.top = t.top.min(len);
                     t.caret = t.caret.min(len);
@@ -216,24 +231,36 @@ impl Store {
         })
     }
 
-    fn edit_fallback(&self, change: impl Fn(&mut Session) -> bool) -> io::Result<()> {
+    fn edit_fallback(&self, change: impl FnOnce(&mut Session, &Session) -> bool) -> io::Result<()> {
+        // Keep the confirmed generation open until the older slot is safe.
+        let changed = || io::Error::other("工作階段已變動，請重新載入");
+        let mut current = None;
+        let mut previous = None;
         for name in SLOTS {
             let Some(slot) = self.slot(name, true)? else { continue };
-            let (generation, mut session) = slot.decoded?;
-            if Some(generation) >= self.generation || !change(&mut session) {
-                continue;
+            let (generation, session) = slot.decoded?;
+            if Some(generation) == self.generation && current.is_none() {
+                current = Some((slot.file, session));
+            } else if Some(generation) < self.generation && previous.is_none() {
+                previous = Some((name, slot.file, generation, session));
+            } else {
+                return Err(changed());
             }
-            let bytes = session.encode_generation(generation)?;
-            self.publish(
-                name,
-                |f| f.write_all(&bytes),
-                move || {
-                    drop(slot.file);
-                    Ok(true)
-                },
-            )?;
         }
-        Ok(())
+        let (_held, latest) = current.ok_or_else(changed)?;
+        let Some((name, file, generation, mut session)) = previous else { return Ok(()) };
+        if !change(&mut session, &latest) {
+            return Ok(());
+        }
+        let bytes = session.encode_generation(generation)?;
+        self.publish(
+            name,
+            |f| f.write_all(&bytes),
+            move || {
+                drop(file);
+                Ok(true)
+            },
+        )
     }
 
     pub fn write_settings(&mut self, s: &Settings) -> io::Result<()> {

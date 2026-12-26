@@ -81,6 +81,7 @@ fn main() {
     system_libraries_only();
     window::install_panic_report();
     if let Some(startup) = instance::launch() {
+        diagnostics::install_native();
         window::run(startup);
         diagnostics::finish();
     }

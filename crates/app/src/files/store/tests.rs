@@ -40,6 +40,65 @@ fn session(n: u32) -> Session {
 }
 
 #[test]
+fn native_fault_is_logged_by_a_worker_then_chains_to_the_prior_filter() {
+    use windows::Win32::System::{
+        Diagnostics::Debug::{RaiseException, SetErrorMode, SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_POINTERS, SEM_NOGPFAULTERRORBOX},
+        Threading::ExitProcess,
+    };
+    const ARGS: [&str; 3] = [
+        "--exact", "files::store::tests::native_fault_is_logged_by_a_worker_then_chains_to_the_prior_filter", "--test-threads=1",
+    ];
+    const CHILD: &str = "FASTEDIT_TEST_EXCEPTION";
+    const EXIT: u32 = 71;
+    // SAFETY: only installed in the test child, which has no user data or
+    // editor window. Resume after our first continuable exception only.
+    // Terminate on the second one without invoking a crash dialog.
+    unsafe extern "system" fn previous(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the exception record is live for the duration of the callback.
+        let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode.0 as u32 };
+        if code == 0xE0424A51 { return EXCEPTION_CONTINUE_EXECUTION }
+        unsafe { ExitProcess(if code == 0xE0424A52 { EXIT } else { 72 }) }
+    }
+
+    if let Some(name) = std::env::var_os(CHILD).filter(|_| std::env::args_os().skip(1).eq(ARGS)) {
+        let name = name.to_str().unwrap();
+        assert!(name.strip_prefix("store-").is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')));
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+        TEST_LOG_BASE.set(project.join("target").join(name)).unwrap();
+        // SAFETY: throw two application-defined exceptions in the isolated
+        // test process. No invalid memory access or document is involved.
+        unsafe {
+            SetErrorMode(SEM_NOGPFAULTERRORBOX);
+            SetUnhandledExceptionFilter(Some(previous));
+        }
+        crate::diagnostics::install_native();
+        assert!(!crate::diagnostics::missed());
+        unsafe {
+            RaiseException(0xE0424A51, 0, Some(&[0x23456789]));
+            RaiseException(0xE0424A52, 1, Some(&[0x23456789]));
+        }
+        panic!("exception unexpectedly returned");
+    }
+
+    let b = Sandbox::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(ARGS).env(CHILD, b.0.file_name().unwrap()).status().unwrap();
+    assert_eq!(status.code(), Some(EXIT as i32));
+    let logs = b.0.join("FastEdit").join("Logs");
+    let mut text = String::new();
+    for item in fs::read_dir(&logs).unwrap() {
+        let file = item.unwrap();
+        assert!(file.file_name().to_string_lossy().starts_with("crash-"));
+        text.push_str(&fs::read_to_string(file.path()).unwrap());
+    }
+    assert_eq!(text.matches("event=E091 stage=Exception").count(), 2);
+    assert_eq!(text.matches("code=0xE0424A51").count(), 1);
+    assert_eq!(text.matches("code=0xE0424A52").count(), 1);
+    assert!(!text.contains("23456789") && !text.contains("591751049"));
+    assert!(!text.contains('/') && !text.contains('\\'));
+}
+
+#[test]
 fn errors_and_panics_leave_separate_private_traces() {
     // The hook is process-wide. Only change it in an isolated test process
     // with an explicitly chosen synthetic local folder.

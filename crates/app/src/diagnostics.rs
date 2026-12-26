@@ -6,7 +6,7 @@ use std::panic::Location;
 #[cfg(windows)]
 mod platform;
 #[cfg(windows)]
-pub use platform::{failure, finish, missed, panic_report};
+pub use platform::{failure, finish, install_native, missed, panic_report};
 
 /// Stable event codes are available even when an OS error is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,7 @@ pub enum Stage {
     Input = 11,
     Command = 12,
     Panic = 90,
+    Exception = 91,
 }
 
 /// A static source location is reduced to a known unit and a line number
@@ -60,16 +61,19 @@ struct Stack {
     len: usize,
 }
 
+fn rva(base: usize, size: u32, pc: usize) -> Option<u32> {
+    if base == 0 || base.checked_add(size as usize).is_none() { return None }
+    pc.checked_sub(base).filter(|&n| n < size as usize).map(|n| n as u32)
+}
+
 impl Stack {
     fn in_image(base: usize, size: u32, addresses: impl IntoIterator<Item = usize>) -> Self {
         let mut stack = Self::default();
-        if base != 0 && base.checked_add(size as usize).is_some() {
-            for pc in addresses {
-                let Some(offset) = pc.checked_sub(base).filter(|&n| n < size as usize) else { continue };
-                stack.rvas[stack.len] = offset as u32;
-                stack.len += 1;
-                if stack.len == FRAMES { break }
-            }
+        for pc in addresses {
+            let Some(offset) = rva(base, size, pc) else { continue };
+            stack.rvas[stack.len] = offset;
+            stack.len += 1;
+            if stack.len == FRAMES { break }
         }
         stack
     }
@@ -93,7 +97,7 @@ impl Record {
 
     pub(crate) fn name(&self) -> String {
         let [y, m, d, ..] = self.utc;
-        let kind = if self.stage == Stage::Panic { "crash" } else { "error" };
+        let kind = if matches!(self.stage, Stage::Panic | Stage::Exception) { "crash" } else { "error" };
         format!("{kind}-{y:04}{m:02}{d:02}.log")
     }
 
@@ -155,7 +159,7 @@ mod tests {
     fn stable_codes_cover_failures_without_os_messages() {
         use Stage::*;
         for (stage, id) in [(Start, 1), (Open, 2), (Read, 3), (Save, 4), (Copy, 5), (FileAction, 6), (Convert, 7),
-            (Session, 8), (Backup, 9), (Restore, 10), (Input, 11), (Command, 12), (Panic, 90)] {
+            (Session, 8), (Backup, 9), (Restore, 10), (Input, 11), (Command, 12), (Panic, 90), (Exception, 91)] {
             let record = Record::new([0; 7], stage, None, None, Stack::default());
             assert_eq!(stage as u16, id);
             assert!(record.line().contains(&format!("event=E{id:03} stage={stage:?} at=other.rs:0\n")));

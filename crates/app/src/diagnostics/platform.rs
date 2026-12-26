@@ -1,4 +1,5 @@
 //! Capture on the failing thread, write normal errors off the UI thread.
+mod native;
 use super::{Record, Stack, Stage, FRAMES};
 use crate::files::store;
 use std::panic::Location;
@@ -46,6 +47,12 @@ enum Task {
 
 static WRITER: OnceLock<SyncSender<Task>> = OnceLock::new();
 static MISSED: AtomicBool = AtomicBool::new(false);
+
+pub fn install_native() {
+    if native::install().is_err() {
+        MISSED.store(true, Ordering::Relaxed);
+    }
+}
 
 pub fn missed() -> bool {
     MISSED.load(Ordering::Relaxed)

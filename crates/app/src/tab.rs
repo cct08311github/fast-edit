@@ -15,6 +15,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// The precise destination and content behind a Save As confirmation.
+/// Neither a changed file nor a later edit inherits permission to overwrite.
+pub(crate) struct Replacement {
+    pub path: PathBuf,
+    target: Stamp,
+    original: Option<PathBuf>,
+    version: Version,
+}
+
 #[derive(Clone)]
 pub enum After {
     /// Go on with the round of closing tabs.
@@ -84,6 +93,7 @@ pub struct Buffer {
     /// The file was marked read-only when opened.
     pub locked: bool,
     pub read_only: bool,
+    pub changing_attribute: bool,
     pub message: String,
     pub saving: bool,
     /// Where that save is writing to.
@@ -193,6 +203,7 @@ impl Tab {
             external: None,
             locked: false,
             read_only: false,
+            changing_attribute: false,
             message: String::new(),
             saving: false,
             saving_to: None,
@@ -266,6 +277,7 @@ impl Tab {
         b.external = None;
         b.locked = false;
         b.read_only = false;
+        b.changing_attribute = false;
         b.fixed = None;
         b.copy_asked = false;
         b.message.clear();
@@ -403,6 +415,19 @@ impl App {
 
     /// Saving a copy writes a new name and never marks any revision as saved.
     pub fn save(&mut self, tab: u64, to: Option<PathBuf>, force: bool, copy: bool) {
+        self.start_save(tab, to, force, copy, None);
+    }
+
+    pub(crate) fn replace_named_file(&mut self, tab: u64, request: Replacement) {
+        let Some(i) = self.at(tab) else { return };
+        let t = &self.tabs[i];
+        if !t.is(request.version) || t.buf.path != request.original || t.buf.saving || t.buf.state != State::Ready {
+            return self.give_up_saving(tab, "確認時文件或位置已變更，未取代檔案。".into());
+        }
+        self.start_save(tab, Some(request.path), true, false, Some(request.target));
+    }
+
+    fn start_save(&mut self, tab: u64, to: Option<PathBuf>, force: bool, copy: bool, replace: Option<Stamp>) {
         let Some(i) = self.at(tab) else { return };
         if !self.save_answer_is_current(tab) {
             self.tabs[i].buf.message = "文件已改變，未套用先前的存檔選擇".into();
@@ -476,7 +501,7 @@ impl App {
         buf.saving = true;
         buf.omit_save = false;
         buf.message = "正在存檔…".into();
-        let expect = if same && !force { buf.stamp } else { None };
+        let expect = if same && !force { buf.stamp } else { replace };
         let (opened, own) = (buf.stamp, buf.path.clone());
         let protected_name = buf.read_only || buf.locked;
         let confirm_alias = !same && (!force && buf.confirm_original || protected_name);
@@ -503,16 +528,45 @@ impl App {
                 deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(why), path, copy, id, token));
                 return;
             }
+            // Get the destination version after any long copy. The native
+            // dialog selected a name only. An absent file stays create-only.
+            let fresh = !same && replace.is_none();
+            if fresh && !copy {
+                match Stamp::peek(&path) {
+                    Ok(target) => {
+                        let request = Replacement { path, target, original: own, version: Version::Revision(token, id) };
+                        deliver(tab, Version::Any, move |a, i| {
+                            let t = &mut a.tabs[i];
+                            (t.buf.saving, t.buf.saving_to) = (false, None);
+                            t.buf.message.clear();
+                            if !t.is(request.version) || t.buf.path != request.original {
+                                return a.give_up_saving(tab, "另存期間文件已變更，未取代檔案。".into());
+                            }
+                            a.ask(tab, Ask::Replace(Box::new(request)));
+                        });
+                        return;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(e.into()), path, false, id, token));
+                        return;
+                    }
+                }
+            }
             // Encryption follows the content, under whatever name it is saved. If the original
             // cannot be reached (a dropped share), saving elsewhere must still work, so what
             // was seen when it was opened has to do.
             let keep_encrypted = protected || files::must_encrypt(opened, own.as_deref(), local_only).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
-            let r = if copy {
+            let r = if copy || fresh {
                 files::save_new(&snap, &path, keep_encrypted)
             } else if same && local_only {
                 files::save_local(&snap, &path, expect, keep_encrypted)
             } else {
                 files::save(&snap, &path, expect, keep_encrypted)
+            };
+            let r = match r {
+                Err(SaveError::Changed) if replace.is_some() => Err(SaveError::Io("確認後目標已變更，請重新選擇另存位置".into())),
+                other => other,
             };
             // Whatever the tab holds by now, its save is over.
             deliver(tab, Version::Any, move |a, i| a.save_ended(i, r, path, copy, id, token));
@@ -619,11 +673,22 @@ impl App {
             }
         }
     }
+    fn reload_blocked(&mut self, i: usize, after: &After) -> bool {
+        if !matches!(after, After::Open(_)) {
+            return false;
+        }
+        let t = &mut self.tabs[i];
+        if t.buf.saving || t.view.comp.is_some() || t.view.pending_edits() {
+            t.buf.message = "檔案操作或輸入尚未完成，沒有重新載入".into();
+            return true;
+        }
+        false
+    }
+
     /// Runs `after`, asking first if there are unsaved changes.
     pub fn leave(&mut self, tab: u64, after: After) {
         let Some(i) = self.at(tab) else { return };
-        if self.tabs[i].view.pending_edits() || self.tabs[i].view.comp.is_some() {
-            self.tabs[i].buf.message = "仍有輸入在等待檔案資料，沒有重新載入".into();
+        if self.reload_blocked(i, &after) {
             return;
         }
         if self.tabs[i].buf.dormant_draft() {
@@ -642,6 +707,9 @@ impl App {
     /// The answer to that question: save first, or drop the changes.
     pub fn save_then(&mut self, tab: u64, after: After) {
         let Some(i) = self.at(tab) else { return };
+        if self.reload_blocked(i, &after) {
+            return;
+        }
         self.tabs[i].buf.after = Some(after);
         self.save(tab, None, false, false);
     }
@@ -653,6 +721,9 @@ impl App {
                 round.plan.drop_changes(tab, content);
             }
             return self.advance();
+        }
+        if self.reload_blocked(i, &after) {
+            return;
         }
         let buf = &mut self.tabs[i].buf;
         buf.after = Some(after);

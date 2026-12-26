@@ -214,6 +214,7 @@ impl App {
             && self.saves.is_none()
             && self.round.is_none()
             && !self.quit
+            && !self.being_asked(t.id)
     }
 
     /// A new name changes only the directory entry. A missing name toggles
@@ -232,6 +233,7 @@ impl App {
         let (Some(from), Some(stamp)) = (b.path.clone(), b.stamp) else { return };
         let (token, locked) = (b.token, b.locked);
         b.saving = true;
+        b.changing_attribute = new.is_none();
         b.saving_to = new.clone();
         b.omit_save = false;
         b.message = if new.is_some() { "正在重新命名…" } else { "正在變更 Windows 唯讀屬性…" }.into();
@@ -244,6 +246,7 @@ impl App {
         });
         if let Err(e) = started {
             self.tab_mut().buf.saving = false;
+            self.tab_mut().buf.changing_attribute = false;
             self.tab_mut().buf.saving_to = None;
             self.ask(tab, Ask::Error(format!("無法啟動檔案操作，未變更檔案。\n\n{e}")));
         }
@@ -254,6 +257,7 @@ impl App {
         let tab = t.id;
         let b = &mut t.buf;
         b.saving = false;
+        b.changing_attribute = false;
         b.saving_to = None;
         b.message.clear();
         let stamp = match result {

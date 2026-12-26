@@ -64,6 +64,12 @@ pub enum Cmd {
     Copy { cut: bool },
 }
 
+impl Cmd {
+    pub(crate) fn changes_text(&self) -> bool {
+        matches!(self, Cmd::Insert(..) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo)
+    }
+}
+
 /// The keys that are part of editing rather than commands: moving the caret, selecting
 /// with shift, and scrolling.
 pub fn editing_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Cmd> {
@@ -90,6 +96,10 @@ pub fn editing_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Cmd> {
 
 impl Pane<'_> {
     pub fn push(&mut self, c: Cmd) {
+        if self.buf.changing_attribute && c.changes_text() {
+            self.buf.message = "正在切換 Windows 唯讀屬性，暫時不能編輯".into();
+            return;
+        }
         // Only the latest drag position matters; wheel steps add up.
         match (self.view.queue.back_mut(), &c) {
             (Some(Cmd::ScrollTo(old)), Cmd::ScrollTo(new)) => return *old = *new,
@@ -303,7 +313,7 @@ impl Pane<'_> {
                                 // Only cut what is still there.
                                 Some(t) => {
                                     let same = (p.buf.doc.revision(), p.buf.token) == (id, token)
-                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready && !p.buf.read_only && !p.buf.locked;
+                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready && !p.buf.read_only && !p.buf.locked && !p.buf.changing_attribute;
                                     p.copied(t, a, b, cut && same);
                                 }
                                 None => p.buf.message = "讀取失敗，沒有複製".into(),

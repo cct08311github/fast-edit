@@ -44,6 +44,7 @@ pub enum Ask {
     Conversion(Box<crate::conversion::Warning>),
     Dirty(After),
     SaveChanged(PathBuf),
+    Replace(Box<crate::tab::Replacement>),
     SaveAs,
     /// So many files at once are worth a second thought.
     ManyFiles(Vec<PathBuf>),
@@ -57,7 +58,7 @@ impl Ask {
     }
     /// Part of deciding what happens to a tab's unsaved changes.
     pub fn about_changes(&self) -> bool {
-        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::SaveAs)
+        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::SaveAs)
     }
 }
 fn list(failed: &[(String, String)]) -> String {

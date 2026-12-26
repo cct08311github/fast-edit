@@ -190,7 +190,7 @@ pub const COMMANDS: &[Command] = commands! { [
         act(h, |a| a.open_files(files));
     }),
     when(
-        |a| a.tab().buf.path.is_some() || a.tab().buf.dormant_draft(),
+        |a| !a.tab().buf.saving && (a.tab().buf.path.is_some() || a.tab().buf.dormant_draft()),
         command(3, "file.reload", Group::File, "重新載入", |h| {
             act(h, |a| {
                 if a.tab().buf.dormant_draft() {

@@ -136,7 +136,7 @@ impl View {
 
     /// Input waiting for data is not part of the document revision yet.
     pub fn pending_edits(&self) -> bool {
-        self.queue.iter().any(|c| matches!(c, Cmd::Insert(..) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo))
+        self.queue.iter().any(Cmd::changes_text)
     }
 
     pub fn selection(&self) -> (u64, u64) {

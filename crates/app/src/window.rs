@@ -242,6 +242,12 @@ fn modals(h: HWND) {
                     answer(|a| a.stay(tab));
                 }
             }
+            Ask::Replace(approval) => {
+                let name = plain(&approval.path.to_string_lossy());
+                let prompt = format!("{name}\n\n這個檔案已存在。要用目前的內容取代它嗎？");
+                let yes = message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                answer(|a| if yes { a.replace_named_file(tab, *approval) } else { a.stay(tab) });
+            }
             Ask::Import(batch, text) => {
                 let yes = message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
                 answer(|a| a.answer_import(batch, yes));
@@ -324,7 +330,7 @@ pub fn pick_file(h: HWND) -> Option<PathBuf> {
 /// Where to save the document called `name`.
 fn save_name(h: HWND, name: &str) -> Option<PathBuf> {
     let title = format!("另存新檔：{name}");
-    file_dialog(h, true, OFN_OVERWRITEPROMPT | OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(&title)).map(|b| path_of(&b))
+    file_dialog(h, true, OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(&title)).map(|b| path_of(&b))
 }
 /// A system dialog pumps messages. A name selected for one document
 /// must not apply to a different revision or path by the time it returns.

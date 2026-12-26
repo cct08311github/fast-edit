@@ -465,7 +465,14 @@ fn same_length_conversions_keep_the_previous_draft_but_never_reuse_its_bytes() {
     assert_eq!(entry.backup, Some(second.saved.id));
     assert_eq!(entry.previous_backup, Some(first.saved.id));
     // A repeated checkpoint does not sever the link or rotate either generation.
+    let slots = || files::store::SLOTS.map(|name| {
+        fs::read(d.0.join("FastEdit").join(files::store::FOLDER).join(name)).unwrap()
+    });
+    let before = slots();
     durable(&mut a);
+    assert_eq!(slots(), before);
+    let store = a.journal.store.as_ref().unwrap();
+    store.lock().unwrap().check_backup(first.saved, Enc::Utf16Le, false).unwrap();
     assert_eq!(a.journal.last.as_ref().unwrap().tabs[0].previous_backup, Some(first.saved.id));
     a.push(Cmd::Undo);
     assert_eq!(bytes(&a), le);

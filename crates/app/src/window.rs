@@ -631,15 +631,30 @@ fn ime_place(h: HWND, (x, y, lh): (i32, i32, i32)) {
         let _ = ImmReleaseContext(h, c);
     }
 }
+/// A synchronous completion can call back with several messages. END
+/// alone (or after a failed read) is not proof that text was inserted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Completion {
+    Idle,
+    Waiting,
+    Inserted,
+    Failed,
+}
+
+thread_local! {
+    static COMPLETION: Cell<Completion> = const { Cell::new(Completion::Idle) };
+}
+
 fn composition(h: HWND, flags: u32) {
     // Capture both strings before any modal can change focus. An IME can
     // commit one word and begin the next in the very same message.
     let (result, next) = unsafe {
         let c = ImmGetContext(h);
-        let result = (flags & GCS_RESULTSTR.0 != 0).then(|| {
-            if c.is_invalid() { return None; }
-            String::from_utf16(&ime_string(c, GCS_RESULTSTR)?).ok()
-        });
+        let result = if !c.is_invalid() && flags & GCS_RESULTSTR.0 != 0 {
+            ime_string(c, GCS_RESULTSTR).and_then(|s| String::from_utf16(&s).ok())
+        } else {
+            None
+        };
         let next = if !c.is_invalid() && flags & GCS_COMPSTR.0 != 0 {
             ime_string(c, GCS_COMPSTR).map(|t| {
                 let cur = ImmGetCompositionStringW(c, GCS_CURSORPOS, None, 0).max(0) as usize & 0xFFFF;
@@ -654,43 +669,72 @@ fn composition(h: HWND, flags: u32) {
         }
         (result, next)
     };
-    act(h, |a| {
-        if flags == 0 || result.is_some() {
-            a.tab_mut().view.comp = None;
-        }
-        if let Some(result) = result {
-            match result {
-                Some(t) if !t.is_empty() => {
-                    a.stats.key_at.get_or_insert_with(Instant::now);
-                    a.push(Cmd::Insert(t, EditKind::Single));
-                }
-                Some(_) => {}
-                None => a.ask(a.id(), Ask::Error("無法完整讀取輸入法送出的文字，請重新輸入".into())),
-            }
-        }
-        if let Some((t, cur)) = next {
-            a.tab_mut().view.comp = (!t.is_empty()).then_some((t, cur));
-        }
-    });
+    act(h, |a| apply_composition(a, flags, result, next));
 }
+
+fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Option<(Vec<u16>, usize)>) {
+    let missing_result = flags & GCS_RESULTSTR.0 != 0 && result.is_none();
+    let missing_next = flags & GCS_COMPSTR.0 != 0 && next.is_none();
+    let mut inserted = false;
+    if flags == 0 || result.is_some() {
+        a.tab_mut().view.comp = None;
+    }
+    if let Some(text) = result.filter(|s| !s.is_empty()) {
+        let revision = a.tab().buf.doc.revision();
+        a.stats.key_at.get_or_insert_with(Instant::now);
+        a.push(Cmd::Insert(text, EditKind::Single));
+        inserted = a.tab().buf.doc.revision() != revision;
+    }
+    if let Some((text, cur)) = next {
+        a.tab_mut().view.comp = (!text.is_empty()).then_some((text, cur));
+    } else if missing_next {
+        a.tab_mut().view.comp.get_or_insert_with(Default::default);
+    }
+    if missing_result {
+        a.carry_on();
+        a.call_off();
+        a.ask(a.id(), Ask::Error("無法完整讀取輸入法送出的文字，請重新輸入".into()));
+    }
+    if matches!(COMPLETION.get(), Completion::Waiting | Completion::Inserted) {
+        if missing_result || missing_next {
+            COMPLETION.set(Completion::Failed);
+        } else if inserted {
+            COMPLETION.set(Completion::Inserted);
+        }
+    }
+}
+
 /// A request to complete composition can fail or return before its
 /// result is delivered. Never move the insertion point in either case.
 #[must_use]
 pub fn finish_composition(h: HWND) -> bool {
-    let tab = match with(|a| (a.id(), a.tab().view.comp.is_some())) {
-        Some((_, false)) => return true,
-        None => return false,
-        Some((tab, true)) => tab,
-    };
-    // SAFETY: h is our window. Release its input context after the
-    // synchronous call, with no borrow of App across the IME callback.
-    unsafe {
+    // SAFETY: release the window's input context after the synchronous
+    // call, with no borrow of App across the IME callback.
+    request_completion(h, || unsafe {
         let c = ImmGetContext(h);
         if !c.is_invalid() {
             let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
             let _ = ImmReleaseContext(h, c);
         }
+    })
+}
+
+fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
+    if COMPLETION.get() != Completion::Idle {
+        return false;
     }
+    let tab = match with(|a| (a.id(), a.tab().view.comp.is_some())) {
+        Some((_, false)) => return true,
+        None => return false,
+        Some((tab, true)) => tab,
+    };
+    // A dialog must not take focus from inside the IME callback. An
+    // invalidation schedules any queued questions after the call.
+    let busy = BUSY.replace(true);
+    COMPLETION.set(Completion::Waiting);
+    notify();
+    let outcome = COMPLETION.replace(Completion::Idle);
+    BUSY.set(busy);
     let done = with(|a| {
         if a.id() != tab {
             return false;
@@ -699,7 +743,7 @@ pub fn finish_composition(h: HWND) -> bool {
             a.tab_mut().buf.message = "輸入法仍在組字，請完成選字或取消後再試".into();
             return false;
         }
-        true
+        outcome == Completion::Inserted && !a.tab().view.pending_edits()
     }) == Some(true);
     if !done {
         invalidate(h);

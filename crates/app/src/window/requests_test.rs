@@ -132,9 +132,59 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert_eq!(with(|a| a.quit || a.round.is_some()), Some(false));
         with(|a| a.tab_mut().view.comp = None);
         assert!(finish_composition(h));
+        exercise_completion(h);
         let _ = ImmAssociateContext(h, old);
     }
     println!("{DONE}");
+}
+
+// Model synchronous callbacks from ImmNotifyIME without depending on
+// a particular installed keyboard. Run inside the isolated window process.
+fn exercise_completion(h: HWND) {
+    let start = || with(|a| a.tab_mut().view.comp = Some((vec![0x3105], 1))).unwrap();
+    let end = || assert_eq!(handle(h, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+    let bytes = || with(|a| {
+        let snap = a.tab().buf.doc.snapshot();
+        snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap()
+    }).unwrap();
+    let mut expected = bytes();
+    start();
+    assert!(!request_completion(h, end));
+    start();
+    assert!(!request_completion(h, || {
+        assert!(!finish_composition(h));
+        // No associated context. The editor must report the failed read,
+        // not run the original command after the error is acknowledged.
+        composition(h, GCS_RESULTSTR.0);
+        end();
+    }));
+    with(|a| {
+        assert_eq!(a.modals.len(), 1);
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    }).unwrap();
+    assert_eq!(bytes(), expected);
+
+    for (flags, next, completed) in [
+        (GCS_RESULTSTR.0 | GCS_COMPSTR.0, None, false),
+        (GCS_RESULTSTR.0 | GCS_COMPSTR.0, Some((vec![0x3105], 1)), false),
+        (GCS_RESULTSTR.0, None, true),
+    ] {
+        start();
+        let again = next.is_some();
+        let done = request_completion(h, || {
+            with(|a| apply_composition(a, flags, Some("八".into()), next)).unwrap();
+            if !again {
+                end();
+            }
+        });
+        assert_eq!(done, completed);
+        assert_eq!(with(|a| a.tab().view.comp.is_some()), Some(again));
+        expected.extend("八".as_bytes());
+        assert_eq!(bytes(), expected);
+        if again {
+            end();
+        }
+    }
 }
 
 // There is no periodic blink timer on this test window: the continuation

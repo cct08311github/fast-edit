@@ -1,0 +1,130 @@
+use super::*;
+use std::cell::Cell;
+
+thread_local! { static CHANGE: Cell<u8> = const { Cell::new(0) }; }
+
+/// Add a synthetic extra recipient to one otherwise real Windows query.
+/// This changes only the observation, never a certificate or a grant.
+pub(super) fn simulate_change(mut users: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let query = CHANGE.get();
+    if query != 0 {
+        CHANGE.set(query - 1);
+        if query == 1 {
+            users.push(vec![0x7f; 20]);
+        }
+    }
+    users
+}
+
+pub(in crate::files) fn change_at(n: u8) {
+    assert_eq!(CHANGE.replace(n), 0);
+}
+
+pub(in crate::files) fn was_observed() -> bool {
+    CHANGE.get() == 0
+}
+
+fn grants(users: &[u8], recovery: &[u8]) -> Grants {
+    let make = |ids: &[u8]| ids.iter().map(|&id| vec![id; 20]).collect();
+    Grants { users: make(users), recovery: make(recovery) }
+}
+
+#[test]
+fn two_users_must_keep_the_same_certificates_and_recovery_agents() {
+    let original = grants(&[1, 2], &[3, 4]);
+    assert!(original.same(&grants(&[1, 2], &[3, 4])).is_ok());
+    for other in [
+        grants(&[1], &[3, 4]),
+        grants(&[1, 1], &[3, 4]),
+        grants(&[1, 5], &[3, 4]),
+        grants(&[1, 2, 3], &[3, 4]),
+        grants(&[1, 2], &[3, 5]),
+        grants(&[1, 2], &[]),
+        grants(&[3, 4], &[1, 2]),
+    ] {
+        assert!(original.same(&other).is_err());
+    }
+    assert!(grants(&[], &[]).same(&grants(&[], &[])).is_err());
+}
+
+#[test]
+fn the_whole_hash_list_is_copied_independent_of_windows_order() {
+    let mut data = [[2u8; 20], [1u8; 20]];
+    let mut blobs = data.each_mut().map(|b| EFS_HASH_BLOB { pbData: b.as_mut_ptr(), cbData: b.len() as u32 });
+    let mut certs = blobs.each_mut().map(|b| ENCRYPTION_CERTIFICATE_HASH { pHash: b, ..Default::default() });
+    let mut entries = certs.each_mut().map(|e| e as *mut _);
+    let list = ENCRYPTION_CERTIFICATE_HASH_LIST { nCert_Hash: 2, pUsers: entries.as_mut_ptr() };
+    // SAFETY: the complete arrays, pointers and hash data live on this stack.
+    let got = unsafe { identities(&list) }.unwrap();
+    data.fill([0; 20]);
+    assert_eq!(got, grants(&[1, 2], &[]).users);
+}
+
+/// Run separately; the PowerShell harness checks real reads by both
+/// accounts before and after this test and owns the entire fixture.
+#[cfg(feature = "efs-ci")]
+#[test]
+fn two_accounts_keep_access_after_save() {
+    use crate::files::{save, Stamp};
+    use crate::instance::local;
+    use fastedit_core::{Enc, Snapshot, Source};
+    use std::env;
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    for (key, expected) in [
+        ("GITHUB_ACTIONS", "true"),
+        ("RUNNER_OS", "Windows"),
+        ("FASTEDIT_EFS_RUNNER", "github-hosted"),
+        ("FASTEDIT_EFS_ISOLATED", "1"),
+    ] {
+        assert!(env::var(key).is_ok_and(|v| v == expected));
+    }
+    let path = PathBuf::from(env::var_os("FASTEDIT_EFS_FIXTURE").expect("fixture not provided"));
+    let root = PathBuf::from(env::var_os("GITHUB_WORKSPACE").expect("workspace not provided"));
+    let parent = path.parent().unwrap();
+    assert!(path.is_absolute() && path.file_name().unwrap() == "sample.txt");
+    assert!(parent.parent().unwrap() == root.join("target"));
+    let suffix = parent.file_name().unwrap().to_str().unwrap().strip_prefix("efs-").unwrap();
+    assert!(suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()));
+    let verify = |expected: &[u8]| {
+        let pin = local::pin(&path).unwrap();
+        let stamp = Stamp::of(pin.file()).unwrap();
+        assert!(stamp.encrypted && stamp.len == expected.len() as u64);
+        let mut data = Vec::new();
+        pin.file().take(7).read_to_end(&mut data).unwrap();
+        assert!(data == expected);
+        let grants = Grants::read(&path).unwrap();
+        assert!(grants.users.len() == 2 && grants.users[0] != grants.users[1]);
+        (stamp, grants)
+    };
+    let (old, grants) = verify(b"before");
+    let snap = Snapshot::from_source(Source::from_bytes(b"after".to_vec(), Enc::Utf8), Enc::Utf8);
+    let saved = save(&snap, &path, Some(old), true).ok().expect("editor replacement failed");
+    let (new, now) = verify(b"after");
+    assert!(saved == new && old.identity != new.identity);
+    assert!(grants == now);
+}
+
+#[test]
+fn null_and_unbounded_lists_are_rejected_before_dereferencing() {
+    let mut data = [0; 257];
+    let mut bad = EFS_HASH_BLOB { pbData: data.as_mut_ptr(), cbData: data.len() as u32 };
+    let mut empty = EFS_HASH_BLOB::default();
+    let mut certs =
+        [std::ptr::null_mut(), &mut empty, &mut bad].map(|p| ENCRYPTION_CERTIFICATE_HASH { pHash: p, ..Default::default() });
+    let mut entries = vec![std::ptr::null_mut()];
+    entries.extend(certs.iter_mut().map(|c| c as *mut _));
+    let check = |n, p| {
+        let list = ENCRYPTION_CERTIFICATE_HASH_LIST { nCert_Hash: n, pUsers: p };
+        // SAFETY: each call below supplies null or a live array of the
+        // declared length, with null or stack-backed nested fields.
+        assert!(unsafe { identities(&list) }.is_err());
+    };
+    check(1, std::ptr::null_mut());
+    for entry in &mut entries {
+        check(1, entry);
+    }
+    let mut oversized = vec![std::ptr::null_mut(); 65_537];
+    check(oversized.len() as u32, oversized.as_mut_ptr());
+}

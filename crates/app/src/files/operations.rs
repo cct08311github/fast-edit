@@ -21,9 +21,7 @@ fn checked(path: &Path, expected: Stamp, access: FILE_ACCESS_RIGHTS) -> io::Resu
     if Stamp::of(file)? != expected {
         return Err(io::Error::other("原檔已變更，請重新載入檔案"));
     }
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the pin owns the live handle and the call fills one structure.
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    let info = super::information(file)?;
     if info.nNumberOfLinks != 1 {
         return Err(io::Error::other("無法確認這個檔案只有一個名稱，請檢查硬式連結"));
     }

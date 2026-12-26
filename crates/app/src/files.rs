@@ -1,6 +1,8 @@
 //! Opening, copying, watching and saving. Everything here runs off the UI thread.
 pub mod store;
 pub mod operations;
+mod access;
+mod efs;
 mod transform;
 pub use transform::{converted, local_copy};
 
@@ -20,10 +22,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
-use windows::Win32::Security::Authorization::*;
-use windows::Win32::Security::*;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
@@ -38,12 +39,18 @@ pub struct Stamp {
     /// EFS encryption; whatever is written from this file must be encrypted too.
     pub encrypted: bool,
 }
+fn information(f: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns its handle and the output structure is live.
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }?;
+    Ok(i)
+}
+
 impl Stamp {
     pub fn of(f: &File) -> io::Result<Stamp> {
         let m = f.metadata()?;
-        let mut i = BY_HANDLE_FILE_INFORMATION::default();
-        let id = match unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) } {
-            Ok(()) => (i.dwVolumeSerialNumber, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64),
+        let id = match information(f) {
+            Ok(i) => (i.dwVolumeSerialNumber, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64),
             Err(_) => (0, 0),
         };
         Ok(Stamp { len: m.len(), modified: m.last_write_time(), id, identity: long_id(f), encrypted: is_encrypted(&m) })
@@ -501,58 +508,28 @@ fn write_all(s: &Snapshot, f: &mut File) -> io::Result<()> {
     f.sync_all()
 }
 
-/// The access list of a file in text form, without the flags that only say how it was inherited.
+#[cfg(any(test, feature = "bench"))]
 pub fn access_list(p: &Path) -> io::Result<String> {
-    let w = wide(p);
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    unsafe {
-        let e = GetNamedSecurityInfoW(PCWSTR(w.as_ptr()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, None, None, &mut sd);
-        if e.is_err() {
-            return Err(io::Error::from_raw_os_error(e.0 as i32));
-        }
-        let mut t = PWSTR::null();
-        let r = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut t, None);
-        let _ = LocalFree(Some(HLOCAL(sd.0)));
-        r?;
-        let s = t.to_string().unwrap_or_default();
-        let _ = LocalFree(Some(HLOCAL(t.0 as _)));
-        let (flags, list) = s.split_at(s.find('(').unwrap_or(s.len()));
-        Ok(format!("{}{list}", if flags.contains('P') { "P" } else { "" }))
-    }
+    let file = OpenOptions::new().access_mode(READ_CONTROL.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(p)?;
+    access::Descriptor::of(&file)?.text()
 }
-fn copy_access(from: &Path, to: &Path) -> io::Result<()> {
-    let want = access_list(from)?;
-    if access_list(to)? == want {
-        return Ok(());
-    }
-    let (f, t) = (wide(from), wide(to));
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    let mut acl = std::ptr::null_mut();
-    let inherit = if want.starts_with('P') { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
-    unsafe {
-        let what = DACL_SECURITY_INFORMATION;
-        let e = GetNamedSecurityInfoW(PCWSTR(f.as_ptr()), SE_FILE_OBJECT, what, None, None, Some(&mut acl), None, &mut sd);
-        if e.is_err() {
-            return Err(io::Error::from_raw_os_error(e.0 as i32));
-        }
-        let e = SetNamedSecurityInfoW(PCWSTR(t.as_ptr()), SE_FILE_OBJECT, what | inherit, None, None, Some(acl), None);
-        let _ = LocalFree(Some(HLOCAL(sd.0)));
-        if e.is_err() {
-            return Err(io::Error::from_raw_os_error(e.0 as i32));
-        }
-    }
-    if access_list(to)? == want { Ok(()) } else { Err(io::Error::other("無法保留檔案的存取權限")) }
-}
+
 /// Copy the named streams, including the download zone. A partial
 /// enumeration or a short copy is not evidence that all streams survived.
-fn copy_streams(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_streams(original: &File, from: &Path, to: &Path) -> io::Result<()> {
     use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER};
     let w = wide(from);
     let mut d = WIN32_FIND_STREAM_DATA::default();
     // SAFETY: both the input name and the output structure live through each call.
     let h = match unsafe { FindFirstStreamW(PCWSTR(w.as_ptr()), FindStreamInfoStandard, &mut d as *mut _ as _, None) } {
         Ok(h) => h,
-        Err(e) if [ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER].iter().any(|c| e.code() == c.to_hresult()) => return Ok(()),
+        Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(()),
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+            let mut flags = 0;
+            // SAFETY: the handle is live and only the flags result is requested.
+            unsafe { GetVolumeInformationByHandleW(HANDLE(original.as_raw_handle()), None, None, None, Some(&mut flags), None) }?;
+            return if flags & FILE_NAMED_STREAMS == 0 { Ok(()) } else { Err(e.into()) };
+        }
         Err(e) => return Err(e.into()),
     };
     let copy = |d: &WIN32_FIND_STREAM_DATA| -> io::Result<()> {
@@ -607,16 +584,16 @@ impl Drop for PendingFile {
 impl PendingFile {
     fn new(path: &Path, encrypted: bool) -> io::Result<Self> {
         let mut o = OpenOptions::new();
-        o.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0).create_new(true).write(true).share_mode(0);
+        o.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | WRITE_DAC | DELETE).0).create_new(true).write(true).share_mode(0);
         let file = create(&mut o, path, encrypted)?;
         Ok(Self { file, published: false })
     }
 
-    fn publish(mut self, path: &Path, replace: bool, check: impl Fn() -> Result<(), SaveError>) -> Result<Stamp, SaveError> {
+    fn publish(mut self, path: &Path, replace: bool, check: impl Fn(&File) -> Result<(), SaveError>) -> Result<Stamp, SaveError> {
         self.file.sync_all()?;
         let stamp = Stamp::of(&self.file)?;
         for attempt in 0..10 {
-            check()?;
+            check(&self.file)?;
             match store::rename(&self.file, path, replace) {
                 Ok(()) => {
                     self.published = true;
@@ -696,32 +673,49 @@ fn save_to(
     if expect.is_some() && expect != opened {
         return Err(SaveError::Changed);
     }
-    let unchanged = |local| -> Result<(), SaveError> {
-        if opened.is_none() {
-            return Ok(()); // ReplaceIfExists is false for every new target.
-        }
-        let now = current(local)?.as_ref().map(Stamp::of).transpose()?;
-        if now == opened {
-            Ok(())
-        } else {
-            Err(SaveError::Changed)
-        }
-    };
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
+    let grants = meta.as_ref().filter(|m| is_encrypted(m)).map(|_| efs::Grants::read(path)).transpose()?;
+    // A UUID also covers the handoff from the path-based EFS creation API.
+    let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid() }.map_err(io::Error::from)?.to_u128();
+    let tmp = path.with_file_name(format!("~{nonce:032x}.fastedit-tmp"));
+    let rights = old.as_ref().map(access::Descriptor::of).transpose()?;
+    let unchanged = |local, pending: &File| -> Result<(), SaveError> {
+        if information(pending)?.nNumberOfLinks != 1 {
+            return Err(SaveError::Io("無法確認暫存檔只有一個名稱".into()));
+        }
+        let Some(original) = &rights else {
+            return Ok(()); // The kernel enforces create-only publication.
+        };
+        if let Some(g) = &grants {
+            // An authorization change may not change the write time.
+            // Perform slow path-based checks before the final handle check.
+            g.verify(path, &tmp)?;
+        }
+        original.require(pending)?;
+        let now = current(local)?.ok_or(SaveError::Changed)?;
+        original.require(&now)?;
+        let info = information(&now)?;
+        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0 != 0
+            || Some(Stamp::of(&now)?) != opened
+        {
+            return Err(SaveError::Changed);
+        }
+        Ok(())
+    };
     if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(SaveError::Io("這個檔案設為唯讀".into()));
     }
     if let Some(f) = &old {
-        let mut i = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle remains open for the duration of the query.
-        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.map_err(io::Error::from)?;
-        if i.nNumberOfLinks != 1 {
+        if information(f)?.nNumberOfLinks != 1 {
             return Err(SaveError::NoTemp(io::Error::other("無法確認這個檔案只有一個名稱（硬式連結）")));
         }
     }
-    let encrypted = keep_encrypted || meta.as_ref().is_some_and(is_encrypted);
-    let tmp = path.with_file_name(format!("~{}.fastedit-tmp", unique()));
-    let mut pending = match PendingFile::new(&tmp, encrypted) {
+    let encrypted = keep_encrypted || grants.is_some();
+    let prepared = match (&grants, opened) {
+        (Some(g), Some(stamp)) => g.duplicate(path, &tmp, stamp),
+        _ => PendingFile::new(&tmp, encrypted),
+    };
+    let mut pending = match prepared {
         Ok(f) => f,
         Err(e) if meta.is_some() && e.kind() == io::ErrorKind::PermissionDenied => return Err(SaveError::NoTemp(e)),
         Err(e) => return Err(e.into()),
@@ -731,12 +725,12 @@ fn save_to(
     }
     let f = &mut pending.file;
     outside_private(f)?;
-    if meta.is_some() {
-        copy_access(path, &tmp).map_err(SaveError::NoTemp)?;
+    if let Some(rights) = &rights {
+        rights.copy_to(f).map_err(SaveError::NoTemp)?;
     }
     write_all(s, f)?;
-    if let Some(m) = &meta {
-        copy_streams(path, &tmp)?;
+    if let (Some(m), Some(original)) = (&meta, &old) {
+        copy_streams(original, path, &tmp)?;
         let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
         let flags = m.file_attributes() & keep.0;
         let info = FILE_BASIC_INFO {
@@ -757,11 +751,16 @@ fn save_to(
         return Err(SaveError::Io("無法確認新檔的長度或加密狀態，原檔未變更".into()));
     }
     drop(old);
+    #[cfg(test)]
+    if tests::CHANGE_ACCESS.replace(false) {
+        let file = OpenOptions::new().access_mode((READ_CONTROL | WRITE_DAC).0).open(path)?;
+        access::Descriptor::private()?.copy_to(&file)?;
+    }
     if let Some(pin) = local {
         pin.prepare_rename()?;
-        pending.publish(path, opened.is_some(), || unchanged(Some(pin)))
+        pending.publish(path, opened.is_some(), |file| unchanged(Some(pin), file))
     } else {
-        pending.publish(path, opened.is_some(), || unchanged(None))
+        pending.publish(path, opened.is_some(), |file| unchanged(None, file))
     }
 }
 
@@ -772,6 +771,7 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     thread_local! {
+        pub(super) static CHANGE_ACCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static IGNORE_ENCRYPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     /// Held by tests that look at or add to the private folders.
@@ -885,10 +885,34 @@ pub(crate) mod tests {
         assert!(encrypted(&new[0]));
         drop(copy);
 
+        let grants = efs::Grants::read(&p).unwrap();
+        // Mismatches on either side, before data or just before replacement.
+        // The latter cases use force and still must keep the original.
+        for query in 2..=5 {
+            efs::tests::change_at(query);
+            let result = save(&snap(b"should not replace".to_vec()), &p, (query < 4).then_some(was), true);
+            let why = match result {
+                Err(SaveError::Io(e)) => e,
+                Err(SaveError::NoTemp(e)) => panic!("EFS query {query}, cannot prepare: {e}"),
+                _ => panic!("EFS query {query}, expected a grant mismatch"),
+            };
+            assert!(why.contains("EFS") && efs::tests::was_observed(), "EFS query {query}: {why}");
+            assert_eq!(Stamp::of_path(&p).unwrap(), was);
+            assert_eq!(std::fs::read(&p).unwrap(), b"old");
+            assert_eq!(files_in(&d), std::slice::from_ref(&p));
+            assert!(grants == efs::Grants::read(&p).unwrap());
+        }
+
         // Without `keep_encrypted` the target's own attribute decides.
         for (content, checked, keep) in [("one", true, false), ("two", false, false), ("beside", true, true), ("in place", false, true)] {
             let now = Stamp::of_path(&p).unwrap();
-            let written = save(&snap(content.into()), &p, checked.then_some(now), keep).ok().unwrap();
+            let written = save(&snap(content.into()), &p, checked.then_some(now), keep).unwrap_or_else(|e| {
+                if let SaveError::Io(why) = e {
+                    panic!("EFS replacement failed: {why}");
+                }
+                panic!("EFS replacement failed");
+            });
+            assert!(grants == efs::Grants::read(&p).unwrap());
             assert_eq!(written, Stamp::of_path(&p).unwrap());
             assert_ne!(now.id, written.id);
             assert_eq!(std::fs::read(&p).unwrap(), content.as_bytes());
@@ -1212,6 +1236,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_late_change_of_access_is_not_undone_by_a_save() {
+        let d = folder("grant-change");
+        let path = d.join("source.txt");
+        std::fs::write(&path, b"initial").unwrap();
+        let old = Stamp::of_path(&path).unwrap();
+        let before = access_list(&path).unwrap();
+        CHANGE_ACCESS.set(true);
+        let result = save(&snap(b"edit".to_vec()), &path, Some(old), false);
+        assert!(!CHANGE_ACCESS.get());
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.contains("存取權限")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"initial");
+        assert_eq!(Stamp::of_path(&path).unwrap(), old);
+        assert_ne!(access_list(&path).unwrap(), before);
+        assert_eq!(files_in(&d), [path]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn a_save_keeps_what_belongs_to_the_file() {
         let d = folder("keep");
         let p = d.join("a.txt");
@@ -1285,7 +1327,7 @@ pub(crate) mod tests {
         let temp = d.join("pending");
         let mut pending = PendingFile::new(&temp, false).unwrap();
         pending.file.write_all(b"mine").unwrap();
-        assert!(pending.publish(&name, false, || {
+        assert!(pending.publish(&name, false, |_| {
             std::fs::write(&name, b"theirs")?;
             Ok(())
         }).is_err());

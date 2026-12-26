@@ -1,0 +1,169 @@
+//! Restore from a private draft first. Contacting the original file may
+//! take arbitrarily long and is never a prerequisite for seeing the edits.
+use super::*;
+use crate::app::{deliver, repaint_later};
+use crate::files::{
+    self,
+    store::backup::{Id, Recovered},
+};
+use crate::memory::fingerprint;
+use crate::tab::Version;
+use crate::watch;
+use fastedit_core::{Access, SMALL_FILE};
+use std::sync::atomic::Ordering;
+
+struct Ready {
+    data: Recovered,
+    start: u64,
+    place: (u64, u64, u64),
+}
+
+impl App {
+    pub fn backup_enabled(&self) -> bool {
+        self.journal.store.is_some() && !self.journal.backup_off
+    }
+
+    pub fn can_change_backup(&self) -> bool {
+        self.journal.store.is_some() && !self.journal.writing && !self.journal.purge_backups && !self.quit && self.round.is_none()
+    }
+
+    pub fn set_backup(&mut self, enabled: bool) {
+        if !self.can_change_backup() || enabled == self.backup_enabled() {
+            return;
+        }
+        if !enabled {
+            // A placeholder may be the only reference to a person's changes.
+            if let Some(tab) = self.tabs.iter().find(|t| t.buf.dormant_draft()) {
+                let id = tab.id;
+                self.activate(id);
+                self.ask(id, Ask::Error("仍有尚未還原的修改。請先確認這些頁籤的內容，再關閉備份。已保留備份。".into()));
+                return;
+            }
+            self.journal.purge_backups = true;
+        }
+        self.journal.backup_off = !enabled;
+        self.checkpoint(true);
+    }
+
+    pub(crate) fn resume_draft(&mut self, id: Id) {
+        let Some(store) = self.journal.store.clone() else { return };
+        let t = self.tab_mut();
+        let b = &mut t.buf;
+        if b.restoring {
+            return;
+        }
+        b.restoring = true;
+        b.opening += 1;
+        b.message = "正在還原未儲存的修改…".into();
+        let version = Version::Opening(b.opening);
+        let (tab, enc, cancel) = (t.id, b.doc.snapshot().enc, b.cancel.clone());
+        let encrypted = b.stamp.is_some_and(|s| s.encrypted);
+        let place = (t.view.top, t.view.caret, t.view.anchor);
+        // Use a dedicated local queue key. A stored path may be offline
+        // or point at an arbitrary share, but the draft is always local.
+        let started = background::scan_job(Path::new("backups"), tab, false, move || {
+            let result = (|| {
+                let data = store.lock().map_err(|_| io::Error::other("備份讀取中斷"))?.read_backup(
+                    id,
+                    enc,
+                    encrypted,
+                    &cancel,
+                    repaint_later(),
+                )?;
+                let (start, _) = files::header(&data.snap, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?;
+                let place = restore::position(&data.snap, start, place).ok_or(io::ErrorKind::UnexpectedEof)?;
+                io::Result::Ok(Ready { data, start, place })
+            })();
+            if !cancel.load(Ordering::Relaxed) {
+                deliver(tab, version, move |a, i| a.got_draft(i, id, result));
+            }
+        });
+        if let Err(e) = started {
+            self.got_draft(self.active, id, Err(e));
+        }
+    }
+
+    fn got_draft(&mut self, i: usize, id: Id, result: io::Result<Ready>) {
+        let t = &mut self.tabs[i];
+        if !matches!(t.buf.parked, Some(Parked::Draft(old)) if old == id) {
+            return;
+        }
+        t.buf.restoring = false;
+        let Ready { data, start, place } = match result {
+            Ok(ready) => ready,
+            Err(e) => {
+                t.buf.message = format!("無法還原備份，沒有覆蓋檔案。按 F5 重試（{e}）");
+                let tab = t.id;
+                if self.round.as_ref().is_some_and(|r| !r.plan.is_quit() && r.plan.covers(tab)) {
+                    self.call_off();
+                }
+                return self.rescue_typing(i);
+            }
+        };
+        let Recovered { saved, snap, source } = data;
+        let mut doc = Document::new(snap);
+        doc.unsaved();
+        t.replace_bytes(doc, source);
+        let b = &mut t.buf;
+        b.parked = None;
+        b.state = State::Ready;
+        b.start = start;
+        b.receipt = Some(Receipt { revision: b.doc.revision(), saved });
+        (t.view.top, t.view.caret, t.view.anchor) = place;
+        t.view.shrunk(b.doc.snapshot().len());
+        b.message = "已還原未儲存的修改".into();
+        if let Some(path) = b.path.clone() {
+            b.confirm_original = true;
+            b.message = "已還原未儲存的修改，正在核對原檔…".into();
+            let (tab, token, stamp, digest, cancel) = (t.id, b.token, b.stamp, b.digest, b.cancel.clone());
+            let started = background::scan_job(&path.clone(), tab, false, move || {
+                let changed = original(&path, stamp, digest, &cancel);
+                deliver(tab, Version::Content(token), move |a, i| {
+                    let b = &mut a.tabs[i].buf;
+                    if b.stamp != stamp || b.path.as_ref() != Some(&path) {
+                        return;
+                    }
+                    b.confirm_original = changed.is_some();
+                    b.message = match changed {
+                        Some(why) => format!("已還原未儲存的修改。{why}，存檔前會再詢問"),
+                        None => "已還原未儲存的修改".into(),
+                    };
+                    if let Some(s) = stamp {
+                        watch::watch(tab, token, path, s);
+                    }
+                });
+            });
+            if started.is_err() {
+                self.tabs[i].buf.message = "已還原未儲存的修改。無法核對原檔，存檔前會再詢問".into();
+            }
+        }
+        self.trim_files();
+    }
+}
+
+fn original(
+    path: &Path,
+    stamp: Option<Stamp>,
+    digest: Option<[u8; 32]>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<&'static str> {
+    const UNKNOWN: &str = "無法核對原檔";
+    const CHANGED: &str = "原檔已變動";
+    let Some(old) = stamp else { return Some(UNKNOWN) };
+    match Stamp::peek(path) {
+        Ok(now) if now == old => {}
+        Ok(_) => return Some(CHANGED),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some("原檔已移除或無法連線"),
+        Err(_) => return Some("原檔無法讀取"),
+    }
+    if let Some(hash) = digest {
+        if old.len > SMALL_FILE {
+            return Some(UNKNOWN);
+        }
+        let Ok(file) = files::open(path, Arc::new(|| {})) else { return Some(UNKNOWN) };
+        if file.stamp != old || file.source.load_all(cancel).is_err() || fingerprint(&file.source) != Some(hash) {
+            return Some(CHANGED);
+        }
+    }
+    None
+}

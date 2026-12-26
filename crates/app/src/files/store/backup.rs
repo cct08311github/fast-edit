@@ -4,6 +4,8 @@
 use super::{check_file, delete, options, pin, regular, rename, Store};
 use crate::files::{index_threads, is_encrypted, Stamp};
 use fastedit_core::backup::{self, Checksum};
+use fastedit_core::filelist::path_key;
+use fastedit_core::session::{Entry, Session};
 use fastedit_core::{Enc, Snapshot, Source, SMALL_FILE};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -34,6 +36,9 @@ pub struct Saved {
     pub id: Id,
     pub base: Option<Base>,
     pub encrypted: bool,
+    // Bind a live receipt to the payload actually encoded or restored.
+    // A different, internally valid payload is not the same draft.
+    payload_crc: [u8; 4],
 }
 
 pub struct Recovered {
@@ -140,6 +145,13 @@ fn record(key: Key, base: Option<Base>, encrypted: bool, bytes: u64) -> [u8; HEA
     h
 }
 
+fn payload_crc(file: &mut File) -> io::Result<[u8; 4]> {
+    let mut crc = [0; 4];
+    file.seek(SeekFrom::End(-4))?;
+    file.read_exact(&mut crc)?;
+    Ok(crc)
+}
+
 fn inspect(file: &mut File, key: Key, encrypted: bool) -> io::Result<(Saved, u64)> {
     let meta = file.metadata()?;
     let bytes = meta.len().checked_sub(HEADER as u64).ok_or_else(invalid)?;
@@ -158,7 +170,7 @@ fn inspect(file: &mut File, key: Key, encrypted: bool) -> io::Result<(Saved, u64
     // Re-encoding checks the version, both identities, lengths, reserved
     // fields, flag values and CRC without accepting noncanonical records.
     let shape = match key {
-        Key::Draft(_) => bytes > 0 && bytes <= backup::MAX_BYTES && !base.is_some_and(|b| b.id == id),
+        Key::Draft(_) => (4..=backup::MAX_BYTES).contains(&bytes) && !base.is_some_and(|b| b.id == id),
         Key::Copy(_) => base.is_some_and(|b| b.id == id && b.len == bytes),
     };
     if !shape || base.is_some_and(|b| b.len > MAX_BASE) || h != record(key, base, h[52] == 1, bytes) {
@@ -166,7 +178,7 @@ fn inspect(file: &mut File, key: Key, encrypted: bool) -> io::Result<(Saved, u64
     }
     let actual = observed_efs(&meta);
     require_encryption(encrypted || h[52] == 1, actual)?;
-    Ok((Saved { id, base, encrypted: actual }, bytes))
+    Ok((Saved { id, base, encrypted: actual, payload_crc: [0; 4] }, bytes))
 }
 
 // A codec may write a very large piece in one call. Keep the maximum dirty
@@ -321,6 +333,25 @@ impl Backups {
         Ok((Base { stamp: Some(stamp), ..base }, file))
     }
 
+    fn checked_base(
+        &self,
+        saved: &mut Saved,
+        cancel: &AtomicBool,
+        on_page: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Option<Arc<Source>>> {
+        let Some(b) = saved.base else { return Ok(None) };
+        let (base, file) = self.open_base(b, saved.encrypted)?;
+        saved.base = Some(base);
+        saved.encrypted |= base.stamp.is_some_and(|s| s.encrypted);
+        // Use only the validated handle. A local copy must not use the
+        // shared-file reconnect path after a read error.
+        let src = Source::from_file(Path::new(""), file, base.len, on_page);
+        if scan(&src, cancel, |_| Ok(()))? != base.crc {
+            return Err(invalid());
+        }
+        Ok(Some(src))
+    }
+
     fn save_base(&self, src: &Source, encrypted: bool, reuse: Option<Base>) -> io::Result<(Base, File)> {
         let len = src.len();
         if len > MAX_BASE {
@@ -349,7 +380,9 @@ impl Backups {
     fn draft(&self, id: Id, encrypted: bool) -> io::Result<(Saved, File, u64)> {
         let key = Key::Draft(id);
         let mut f = self.open(&key.name(), false)?;
-        let (saved, bytes) = inspect(&mut f, key, encrypted)?;
+        let (mut saved, bytes) = inspect(&mut f, key, encrypted)?;
+        saved.payload_crc = payload_crc(&mut f)?;
+        f.seek(SeekFrom::Start(HEADER as u64))?;
         Ok((saved, f, bytes))
     }
 
@@ -419,7 +452,7 @@ impl Store {
             let bytes = file.stream_position()?.checked_sub(HEADER as u64).ok_or_else(invalid)?;
             file.rewind()?;
             file.write_all(&record(key, base, actual, bytes))?;
-            Ok(Saved { id, base, encrypted: actual })
+            Ok(Saved { id, base, encrypted: actual, payload_crc: payload_crc(file)? })
         })
     }
 
@@ -434,22 +467,12 @@ impl Store {
         check_cancel(cancel)?;
         let dir = Backups::at(self, false)?;
         let (mut saved, file, bytes) = dir.draft(id, encrypted)?;
-        let mut source = None;
-        if let Some(b) = saved.base {
-            let (base, file) = dir.open_base(b, saved.encrypted)?;
-            saved.base = Some(base);
-            saved.encrypted |= base.stamp.is_some_and(|s| s.encrypted);
-            // Use only the validated handle. A local copy must not use the
-            // shared-file reconnect path after a read error.
-            let src = Source::from_file(Path::new(""), file, base.len, on_page);
-            if scan(&src, cancel, |_| Ok(()))? != base.crc {
-                return Err(invalid());
-            }
+        let source = dir.checked_base(&mut saved, cancel, on_page)?;
+        if let Some(src) = &source {
             if !src.build_index(enc, index_threads(), cancel, &|_| {}) {
                 check_cancel(cancel)?;
                 return Err(invalid());
             }
-            source = Some(src);
         }
         check_cancel(cancel)?;
         let decoded = backup::read(BufReader::new(Payload { file, cancel }), bytes, source);
@@ -459,6 +482,45 @@ impl Store {
             return Err(invalid());
         }
         Ok(Recovered { saved, snap, source })
+    }
+
+    // Check the on-disk bytes and encoding without opening the original,
+    // materializing the document or counting lines in the base again.
+    fn verify_draft(&self, id: Id, enc: Enc, encrypted: bool) -> io::Result<Saved> {
+        let dir = Backups::at(self, false)?;
+        let (mut saved, file, bytes) = dir.draft(id, encrypted)?;
+        let len = backup::verify(BufReader::new(&file), bytes, saved.base.map(|b| b.len), enc)?;
+        if (len > SMALL_FILE) != saved.base.is_some() {
+            return Err(invalid());
+        }
+        dir.checked_base(&mut saved, &AtomicBool::new(false), Arc::new(|| {}))?;
+        Ok(saved)
+    }
+
+    pub fn check_backup(&self, saved: Saved, enc: Enc, encrypted: bool) -> io::Result<()> {
+        if self.verify_draft(saved.id, enc, encrypted || saved.encrypted)? != saved {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Only read dormant content if rotating out this slot would discard
+    /// the last reference to a different revision of the same document.
+    pub(super) fn needs_fallback(&self, old: &Session, current: &Session, next: &Session, unverified: &HashSet<Id>) -> bool {
+        if unverified.is_empty() {
+            return false;
+        }
+        let key = |e: &Entry| (e.path.as_deref().map(path_key), e.path.is_none().then_some(e.untitled));
+        let kept: HashSet<_> = current.tabs.iter().chain(&next.tabs).filter_map(|e| e.backup).collect();
+        let retired: HashSet<_> = old.tabs.iter().filter(|e| e.backup.is_some_and(|id| !kept.contains(&id))).map(key).collect();
+        next.tabs.iter().any(|e| {
+            let Some(id) = e.backup else { return false };
+            if !unverified.contains(&id) || !retired.contains(&key(e)) {
+                return false;
+            }
+            let Some(enc) = e.enc else { return true };
+            self.verify_draft(id, enc, e.stamp.is_some_and(|s| s.encrypted)).is_err()
+        })
     }
 
     pub fn clean_backups(&self) -> io::Result<()> {
@@ -475,8 +537,10 @@ impl Store {
         let mut keep = HashSet::new();
         for entry in sessions.iter().flat_map(|s| &s.tabs) {
             let Some(id) = entry.backup else { continue };
-            let (saved, _, _) = dir.draft(id, entry.stamp.is_some_and(|s| s.encrypted))?;
-            keep.insert(Key::Draft(id));
+            let key = Key::Draft(id);
+            let mut header = dir.open(&key.name(), false)?;
+            let (saved, _) = inspect(&mut header, key, entry.stamp.is_some_and(|s| s.encrypted))?;
+            keep.insert(key);
             if let Some(base) = saved.base {
                 dir.open_base(base, saved.encrypted)?;
                 keep.insert(Key::Copy(base.id));

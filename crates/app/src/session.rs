@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod checkpoint;
+mod draft;
 mod restore;
+pub(crate) use checkpoint::Receipt;
 #[cfg(test)]
 mod crash;
 #[cfg(test)]
@@ -51,6 +54,9 @@ pub struct Journal {
     checked: Option<Instant>,
     failed: bool,
     backup_off: bool,
+    purge_backups: bool,
+    pub(crate) tried_exit: bool,
+    schedule: checkpoint::Schedule,
 }
 
 fn spelling(path: &Path) -> io::Result<String> {
@@ -63,7 +69,7 @@ impl Tab {
         let Some(path) = self.file() else { return Ok(None) };
         let enc = match b.parked {
             Some(Parked::Session(enc)) => enc,
-            Some(Parked::Verified(_)) => Some(b.doc.snapshot().enc),
+            Some(Parked::Verified(_) | Parked::Draft(_)) => Some(b.doc.snapshot().enc),
             Some(Parked::First(_)) => None,
             None if b.path.is_none() || b.guessing => None,
             None => Some(b.doc.snapshot().enc),
@@ -100,7 +106,13 @@ impl Tab {
         t.buf.stamp = e.stamp.map(Into::into);
         t.buf.digest = e.digest;
         t.buf.state = State::Loading;
-        t.buf.parked = Some(Parked::Session(e.enc));
+        t.buf.parked = Some(if let Some(id) = e.backup {
+            // Never treat this placeholder as an empty saved document.
+            t.buf.doc.unsaved();
+            Parked::Draft(id)
+        } else {
+            Parked::Session(e.enc)
+        });
         t.buf.crlf = e.crlf;
         t.buf.untitled = e.untitled.max(1);
         (t.view.top, t.view.caret, t.view.anchor, t.view.x) = (e.top, e.caret, e.anchor, e.x);
@@ -123,7 +135,14 @@ impl App {
         self.journal.loading = Some(token);
         let started = background::spawn(move || {
             let r = base.map_or_else(Store::acquire, Store::at).map(|mut store| {
-                let contents = store.load();
+                let mut contents = store.load();
+                if contents.warning.is_empty() && !cfg!(feature = "bench") {
+                    // An open base can only be retired after the last
+                    // editor using it has closed. Retry on the next start.
+                    if let Err(e) = store.clean_backups() {
+                        contents.warning = format!("已保留舊備份，暫停清理（{e}）");
+                    }
+                }
                 (store, contents)
             });
             post(move |a| {
@@ -158,6 +177,7 @@ impl App {
         if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() {
             self.shown();
         }
+        self.advance();
     }
 
     fn install_session(&mut self, result: io::Result<(Store, Loaded)>) {
@@ -176,7 +196,7 @@ impl App {
         if !warning.is_empty() {
             self.kept = Some(warning);
         }
-        if session.tabs.iter().any(|t| t.backup.is_some()) {
+        if session.tabs.iter().any(|t| t.backup.is_some() && t.enc.is_none()) {
             // Do not overwrite a session containing drafts we could not read.
             self.kept = Some("工作階段含有無法還原的備份，已保留原檔並停止更新".into());
             return;
@@ -193,6 +213,15 @@ impl App {
 
     pub fn clear_recent(&mut self) {
         self.recent_files.files.clear();
+        // Results delivered after a clear belong to the older list.
+        for t in &mut self.tabs {
+            if t.buf.wanted.is_some() {
+                t.buf.omit_open = Some(t.buf.opening);
+            }
+            if t.buf.saving {
+                t.buf.omit_save = true;
+            }
+        }
         self.journal.purge_recent = true;
         self.journal.checked = None;
     }
@@ -245,14 +274,31 @@ impl App {
         let pristine = self.pristine();
         let current = self.id();
         let mut known: HashSet<_> = self.tabs.iter().filter_map(Tab::file).map(|p| path_key(&p.to_string_lossy())).collect();
+        let mut untitled: HashSet<_> = self
+            .tabs
+            .iter()
+            .filter(|t| !pristine && t.buf.path.is_none() && t.buf.fixed.is_none())
+            .map(|t| t.buf.untitled)
+            .collect();
+        let mut free = 1..=u32::MAX;
         let mut added = Vec::with_capacity(s.tabs.len());
         let mut front = None;
         for (i, e) in s.tabs.iter().enumerate() {
-            let Some(path) = e.path.as_ref() else { continue };
-            if !known.insert(path_key(path)) {
+            let duplicate = e.path.as_ref().is_some_and(|p| !known.insert(path_key(p)));
+            if duplicate && e.backup.is_none() {
                 continue;
             }
-            let tab = Tab::dormant(e);
+            let mut tab = Tab::dormant(e);
+            if duplicate {
+                // Preserve the older draft separately. A newly opened
+                // document has first claim on the name, never its edits.
+                tab.buf.path = None;
+                tab.buf.digest = None;
+            }
+            if tab.buf.path.is_none() && !untitled.insert(tab.buf.untitled) {
+                // A session is bounded to far fewer than u32::MAX tabs.
+                tab.buf.untitled = free.find(|n| untitled.insert(*n)).unwrap_or(1);
+            }
             if i == s.active {
                 front = Some(tab.id);
             }
@@ -285,96 +331,6 @@ impl App {
         }
     }
 
-    fn session(&self) -> io::Result<Session> {
-        let mut record = Session::default();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            if let Some(entry) = tab.session_entry()? {
-                if i == self.active {
-                    record.active = record.tabs.len();
-                }
-                record.tabs.push(entry);
-            }
-        }
-        if self.recent_files.on {
-            record.recent = self.recent_files.files.iter().map(|p| spelling(p)).collect::<io::Result<_>>()?;
-        }
-        Ok(record)
-    }
-
-    /// A normal close waits for its final generation. A changed tab, cancellation
-    /// or late load causes another comparison before the window can disappear.
-    pub fn checkpoint(&mut self, exiting: bool) -> bool {
-        if self.journal.loading.is_some() || self.journal.writing {
-            return false;
-        }
-        let Some(store) = self.journal.store.clone() else { return true };
-        if !exiting && self.quit {
-            return false;
-        }
-        if exiting && self.journal.allow_failed_exit {
-            return true;
-        }
-        let interval = if self.journal.failed { 15 } else { 2 };
-        if !exiting && self.journal.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(interval)) {
-            return false;
-        }
-        self.journal.checked = Some(Instant::now());
-        let session = match self.session() {
-            Ok(s) => s,
-            Err(e) => {
-                self.session_error(e);
-                return false;
-            }
-        };
-        let settings = self.settings();
-        let write_settings = self.journal.settings != Some(settings);
-        let purge = self.journal.purge_recent;
-        let write_session = purge || self.journal.last.as_ref() != Some(&session);
-        if !write_session && !write_settings {
-            self.journal.failed = false;
-            return true;
-        }
-        self.journal.writing = true;
-        self.journal.purge_recent = false;
-        let started = background::spawn(move || {
-            let mut recorded = !write_session;
-            let mut configured = !write_settings;
-            let result = (|| {
-                let mut s = store.lock().map_err(|_| io::Error::other("工作階段寫入中斷"))?;
-                let tabs = if write_session { s.write_session(&session) } else { Ok(()) };
-                let tabs = tabs.and_then(|_| if purge { s.forget_old_recent() } else { Ok(()) });
-                recorded = tabs.is_ok();
-                let prefs = if write_settings { s.write_settings(&settings) } else { Ok(()) };
-                configured = prefs.is_ok();
-                tabs.and(prefs)
-            })();
-            post(move |a| {
-                if !a.journal.store.as_ref().is_some_and(|active| Arc::ptr_eq(active, &store)) {
-                    return;
-                }
-                a.journal.writing = false;
-                if recorded {
-                    a.journal.last = Some(session);
-                } else {
-                    a.journal.purge_recent |= purge;
-                }
-                if configured {
-                    a.journal.settings = Some(settings);
-                }
-                match result {
-                    Ok(()) => a.journal.failed = false,
-                    Err(e) => a.session_error(e),
-                }
-            });
-        });
-        if let Err(e) = started {
-            self.journal.writing = false;
-            self.journal.purge_recent |= purge;
-            self.session_error(e);
-        }
-        false
-    }
-
     pub fn allow_failed_exit(&mut self) {
         self.journal.allow_failed_exit = self.quit && self.journal.failed;
     }
@@ -386,6 +342,11 @@ impl App {
         }
         self.journal.checked = Some(Instant::now());
         self.journal.failed = true;
+        for t in &mut self.tabs {
+            if t.buf.doc.dirty() && !t.buf.dormant_draft() {
+                t.buf.backup_warning = Some(why.clone());
+            }
+        }
         self.kept = Some(why);
     }
 

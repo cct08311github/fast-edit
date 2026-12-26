@@ -8,6 +8,8 @@ use fastedit_core::{Access, EditKind};
 use std::fs;
 use windows::Win32::Foundation::HWND;
 
+mod backup;
+
 struct Area(PathBuf);
 impl Area {
     fn new() -> Area {

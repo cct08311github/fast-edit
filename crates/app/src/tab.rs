@@ -42,6 +42,12 @@ pub struct Buffer {
     pub state: State,
     /// The encoding is provisional until the initial scan completes.
     pub guessing: bool,
+    pub restoring: bool,
+    pub receipt: Option<crate::session::Receipt>,
+    pub backup_warning: Option<String>,
+    pub confirm_original: bool,
+    pub omit_open: Option<u64>,
+    pub omit_save: bool,
     /// Empty document until we have verified the bytes in the background.
     pub parked: Option<crate::memory::Parked>,
     /// Only available for an original source completely read and checked.
@@ -135,6 +141,12 @@ impl Tab {
             stamp: None,
             state: State::Ready,
             guessing: false,
+            restoring: false,
+            receipt: None,
+            backup_warning: None,
+            confirm_original: false,
+            omit_open: None,
+            omit_save: false,
             parked: None,
             digest: None,
             token: 0,
@@ -196,6 +208,7 @@ impl Tab {
         b.cancel = Default::default();
         b.progress = Default::default();
         b.token += 1;
+        b.receipt = None;
         let old = (std::mem::replace(&mut b.doc, doc), std::mem::replace(&mut b.source, source));
         // Freeing a large document takes a while, which the screen must not notice.
         // Without a thread, it is freed here and now.
@@ -209,6 +222,9 @@ impl Tab {
         b.parked = None;
         b.digest = None;
         b.guessing = false;
+        b.restoring = false;
+        b.backup_warning = None;
+        b.confirm_original = false;
         b.start = 0;
         b.external = None;
         b.locked = false;
@@ -230,7 +246,7 @@ impl Tab {
         }
         // Saving does not rebase the piece tree onto the new file. Rebuilding it
         // from the original Source here would discard saved edits or a redo.
-        if buf.doc.revision() != 0 || buf.doc.has_history() {
+        if buf.doc.revision() != 0 || buf.doc.has_history() || !buf.doc.snapshot().is_whole_source(&buf.source) {
             buf.message = "這個頁籤已有編輯紀錄。請先重新載入檔案，再切換編碼".into();
             return;
         }
@@ -338,6 +354,10 @@ impl App {
             return;
         };
         let same = buf.path.as_ref() == Some(&path);
+        if same && buf.confirm_original && !force {
+            self.ask(tab, Ask::SaveChanged(path));
+            return;
+        }
         if same && !buf.doc.dirty() && !force {
             self.finish(tab);
             return;
@@ -354,9 +374,11 @@ impl App {
         let buf = &mut self.tabs[i].buf;
         buf.saving_to = Some(path.clone());
         buf.saving = true;
+        buf.omit_save = false;
         buf.message = "正在存檔…".into();
         let expect = if same && !force { buf.stamp } else { None };
         let (opened, own) = (buf.stamp, buf.path.clone());
+        let protected = buf.stamp.is_some_and(|s| s.encrypted);
         let (snap, id, token) = (buf.doc.snapshot().clone(), buf.doc.revision(), buf.token);
         let name = plain(&path.to_string_lossy());
         let started = background::spawn(move || {
@@ -374,7 +396,7 @@ impl App {
             // Encryption follows the content, under whatever name it is saved. If the original
             // cannot be reached (a dropped share), saving elsewhere must still work, so what
             // was seen when it was opened has to do.
-            let keep_encrypted = files::must_encrypt(opened, own.as_deref()).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
+            let keep_encrypted = protected || files::must_encrypt(opened, own.as_deref()).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
             let r = files::save(&snap, &path, expect, in_place, keep_encrypted);
             // Whatever the tab holds by now, its save is over.
             deliver(tab, Version::Any, move |a, i| a.save_ended(i, r, path, force, id, token));
@@ -435,11 +457,13 @@ impl App {
             Ok(stamp) => {
                 buf.doc.saved(id);
                 buf.path = Some(path.clone());
-                self.recent_files.add(&path);
-                buf.stamp = Some(stamp);
-                if id != 0 {
-                    buf.digest = None;
+                if !buf.omit_save {
+                    self.recent_files.add(&path);
                 }
+                buf.stamp = Some(stamp);
+                buf.digest = None;
+                buf.confirm_original = false;
+                buf.backup_warning = None;
                 buf.external = None;
                 buf.locked = false;
                 buf.message = "已存檔".into();
@@ -478,6 +502,11 @@ impl App {
         let Some(i) = self.at(tab) else { return };
         if self.tabs[i].view.pending_edits() {
             self.tabs[i].buf.message = "仍有輸入在等待檔案資料，沒有重新載入".into();
+            return;
+        }
+        if self.tabs[i].buf.dormant_draft() {
+            self.activate(tab);
+            self.resume_file();
             return;
         }
         let buf = &mut self.tabs[i].buf;

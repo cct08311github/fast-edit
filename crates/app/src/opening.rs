@@ -227,8 +227,12 @@ impl App {
         let buf = &self.tabs[i].buf;
         let taken = !buf.is_blank() || self.tabs[i].view.comp.is_some();
         // If the empty tab was typed into meanwhile, what was typed stays where it is.
+        let omitted = buf.omit_open == Some(buf.opening);
         let to = if taken { self.add_tab() } else { tab };
         let Some(n) = self.at(to) else { return };
+        if taken && omitted {
+            self.tabs[n].buf.omit_open = Some(self.tabs[n].buf.opening);
+        }
         self.opened(n, o, at);
         if let Some(note) = note {
             self.tabs[n].buf.message = note;
@@ -292,7 +296,9 @@ impl App {
         t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
         let Tab { buf, view, .. } = t;
         buf.path = Some(o.path.clone());
-        self.recent_files.add(&o.path);
+        if buf.omit_open != Some(buf.opening) {
+            self.recent_files.add(&o.path);
+        }
         buf.stamp = Some(o.stamp);
         buf.locked = o.readonly;
         buf.state = State::Loading;

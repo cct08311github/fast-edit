@@ -23,6 +23,8 @@ pub enum Parked {
     First([u8; 32]),
     /// Not opened in this process. Positions are untrusted until checked.
     Session(Option<Enc>),
+    /// Restored from a separately validated, private draft.
+    Draft([u8; 16]),
     /// Read in full before eviction. Content must match before it is shown.
     Verified([u8; 32]),
 }
@@ -159,6 +161,9 @@ impl App {
     /// Only the active tab asks to come back. Opening and verification run in
     /// the same background job. No unverified bytes reach the display.
     pub fn resume_file(&mut self) {
+        if let Some(Parked::Draft(id)) = self.tab().buf.parked {
+            return self.resume_draft(id);
+        }
         if let Some(Parked::Session(enc)) = self.tab().buf.parked {
             return self.resume_session_entry(enc);
         }
@@ -248,7 +253,7 @@ fn checked(path: &Path, stamp: Stamp, why: Parked, enc: Enc, cancel: &AtomicBool
             return Err(io::Error::other("檔案開頭已變更或無法核對"));
         }
         Parked::First(_) => {}
-        Parked::Session(_) => return Err(io::ErrorKind::InvalidInput.into()),
+        Parked::Session(_) | Parked::Draft(_) => return Err(io::ErrorKind::InvalidInput.into()),
     }
     let scan = files::scan(&o, cancel, &|_| {});
     if matches!(scan, Scan::Failed) {

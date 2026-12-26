@@ -117,7 +117,12 @@ impl Store {
         out
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub fn write_session(&mut self, s: &Session) -> io::Result<()> {
+        self.write_checked(s, &std::collections::HashSet::new())
+    }
+
+    pub fn write_checked(&mut self, s: &Session, unverified: &std::collections::HashSet<backup::Id>) -> io::Result<()> {
         // Re-check both generations and keep the best one open throughout
         // publication. Timestamps cannot establish which write came last.
         let mut slots = [self.slot(SLOTS[0], true)?, self.slot(SLOTS[1], true)?];
@@ -145,14 +150,24 @@ impl Store {
             SLOTS[target],
             |f| f.write_all(&bytes),
             || {
-                // Even if both were corrupt, keep both for recovery. Never
-                // replace a prior diagnostic or follow a swapped pathname.
-                for (name, slot) in SLOTS.into_iter().zip(&slots) {
-                    if let Some(Slot { file, decoded: Err(_) }) = slot {
-                        rename(file, &self.dir.join(format!("{name}.{}.bad", unique())), false)?;
+                // A sound session can still point to a damaged dormant
+                // draft. Preserve its predecessor before losing the last
+                // reference, using the same handles that chose the target.
+                let archive = match (&slots[1 - target], &slots[target]) {
+                    (Some(Slot { decoded: Ok((_, current)), .. }), Some(Slot { decoded: Ok((_, old)), .. })) => {
+                        self.needs_fallback(old, current, s, unverified)
+                    }
+                    _ => false,
+                };
+                // Never replace a prior diagnostic or follow a swapped path.
+                for (i, slot) in slots.iter().enumerate() {
+                    let Some(slot) = slot else { continue };
+                    if slot.decoded.is_err() || (i == target && archive) {
+                        let name = format!("{}.{}.bad", SLOTS[i], unique());
+                        rename(&slot.file, &self.dir.join(name), false)?;
                     }
                 }
-                Ok(slots[target].take().is_some_and(|s| s.decoded.is_ok()))
+                Ok(slots[target].take().is_some_and(|s| s.decoded.is_ok() && !archive))
             },
         )?;
         self.generation = Some(next);
@@ -242,7 +257,7 @@ impl Store {
             }
             let name = entry?.file_name();
             if Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bad")) {
-                return Err(io::Error::other("仍有損毀的工作階段檔，已暫停清理備份"));
+                return Err(io::Error::other("仍有待檢查的工作階段檔，已暫停清理備份"));
             }
         }
         let mut sessions = Vec::new();

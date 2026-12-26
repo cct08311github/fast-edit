@@ -194,6 +194,9 @@ impl Pane<'_> {
             State::ReadOnly => left.push("大型檔案，唯讀檢視".into()),
             _ => {}
         }
+        if let Some(why) = &self.buf.backup_warning {
+            left.push(why.clone());
+        }
         if self.buf.fixed.is_some() {
             left.push("唯讀".into());
         }

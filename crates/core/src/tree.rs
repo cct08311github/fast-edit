@@ -181,6 +181,17 @@ impl Snapshot {
         })
     }
 
+    /// Reinterpreting an original byte source is safe only when it is the
+    /// whole document. A restored delta can be clean with revision zero.
+    pub fn is_whole_source(&self, source: &Source) -> bool {
+        let mut parts = self.parts();
+        match parts.next() {
+            None => source.is_empty(),
+            Some(Part::File(s, 0, n)) => std::ptr::eq(s.as_ref(), source) && n == source.len() && parts.next().is_none(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn empty(enc: Enc) -> Self {
         Self { root: None, enc, added_bound: 0 }
     }

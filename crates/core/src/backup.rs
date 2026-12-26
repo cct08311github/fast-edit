@@ -205,6 +205,36 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
 /// Read exactly one payload through EOF. `bytes` includes its checksum.
 /// Supply a verified, indexed copy for deltas and no base for full backups.
 pub fn read(input: impl Read, bytes: u64, base: Option<Arc<Source>>) -> io::Result<(Snapshot, Arc<Source>)> {
+    let parsed = parse(input, bytes, Mode::Restore(base.as_ref()))?;
+    if let Some(src) = base {
+        Ok((parsed.snap, src))
+    } else {
+        let enc = parsed.snap.enc;
+        let src = Source::from_bytes(parsed.buf, enc);
+        Ok((Snapshot::from_source(src.clone(), enc), src))
+    }
+}
+
+/// Check a complete payload against its session and return the document length.
+/// No index, base reads or document-sized allocation. The caller still checks
+/// the contents of the base itself.
+pub fn verify(input: impl Read, bytes: u64, base_len: Option<u64>, enc: Enc) -> io::Result<u64> {
+    Ok(parse(input, bytes, Mode::Verify { base_len, enc })?.len)
+}
+
+enum Mode<'a> {
+    Restore(Option<&'a Arc<Source>>),
+    Verify { base_len: Option<u64>, enc: Enc },
+}
+
+struct Parsed {
+    len: u64,
+    // Verification leaves the tree empty and reuses one chunk of scratch space.
+    snap: Snapshot,
+    buf: Vec<u8>,
+}
+
+fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
     if !(FIXED..=MAX_BYTES).contains(&bytes) {
         return Err(invalid());
     }
@@ -216,40 +246,62 @@ pub fn read(input: impl Read, bytes: u64, base: Option<Arc<Source>>) -> io::Resu
     let enc = ENCODINGS.get(code as usize).copied().flatten().ok_or_else(invalid)?;
     let len = u64::from_le_bytes(input.get()?);
     let original = u64::from_le_bytes(input.get()?);
-    if len > MAX_OFFSET || original != base.as_deref().map_or(ABSENT, Source::len) {
+    let (base_len, source) = match mode {
+        Mode::Restore(base) => {
+            if base.is_some_and(|s| s.index().is_none()) {
+                return Err(invalid());
+            }
+            (base.map(|s| s.len()), base)
+        }
+        Mode::Verify { base_len, enc: expected } if enc == expected => (base_len, None),
+        Mode::Verify { .. } => return Err(invalid()),
+    };
+    if len > MAX_OFFSET || original != base_len.unwrap_or(ABSENT) {
         return Err(invalid());
     }
     let mut buf = Vec::new();
     let mut snap = Snapshot::empty(enc);
-    if let Some(src) = &base {
-        if original > MAX_OFFSET || src.index().is_none() || len > original + MAX_ADDED {
+    let mut remaining = len;
+    if base_len.is_some() {
+        if original > MAX_OFFSET || len > original + MAX_ADDED {
             return Err(invalid());
         }
         let mut ranges = Ranges::default();
-        while snap.len() < len {
+        while remaining > 0 {
             let off = u64::from_le_bytes(input.get()?);
             let n = u64::from_le_bytes(input.get()?);
-            ranges.check(off, n, len - snap.len(), original, enc)?;
+            ranges.check(off, n, remaining, original, enc)?;
             if off == ABSENT {
                 if n > input.io.limit() {
                     return Err(invalid());
                 }
+                if buf.capacity() == 0 {
+                    let capacity = input.io.limit().min(CHUNK as u64) as usize;
+                    buf.try_reserve_exact(capacity).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                }
                 buf.resize(n as usize, 0);
                 input.fill(&mut buf)?;
-                snap.append_part(Part::Added(&buf))?;
-            } else {
+                if source.is_some() {
+                    snap.append_part(Part::Added(&buf))?;
+                }
+            } else if let Some(src) = source {
                 snap.append_part(Part::File(src, off, n))?;
             }
+            remaining -= n;
         }
     } else {
         if len > SMALL_FILE || len != input.io.limit() {
             return Err(invalid());
         }
-        buf.try_reserve_exact(len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        while buf.len() < len as usize {
-            let at = buf.len();
-            buf.resize((at + CHUNK).min(len as usize), 0);
+        let keep = matches!(mode, Mode::Restore(_));
+        let capacity = if keep { len as usize } else { CHUNK.min(len as usize) };
+        buf.try_reserve_exact(capacity).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        while remaining > 0 {
+            let at = if keep { buf.len() } else { 0 };
+            let n = CHUNK.min(remaining as usize);
+            buf.resize(at + n, 0);
             input.fill(&mut buf[at..])?;
+            remaining -= n as u64;
         }
     }
     if input.io.limit() != 0 {
@@ -261,17 +313,29 @@ pub fn read(input: impl Read, bytes: u64, base: Option<Arc<Source>>) -> io::Resu
     if input.crc.finish() != u32::from_le_bytes(crc) || tail.take(1).read_to_end(&mut Vec::new())? != 0 {
         return Err(invalid());
     }
-    if let Some(src) = base {
-        Ok((snap, src))
-    } else {
-        let src = Source::from_bytes(buf, enc);
-        Ok((Snapshot::from_source(src.clone(), enc), src))
-    }
+    Ok(Parsed { len, snap, buf })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_keeps_only_one_scratch_chunk() {
+        let base = Source::from_bytes(vec![b'a'], Enc::Utf8);
+        let mut doc = crate::Document::new(Snapshot::from_source(base.clone(), Enc::Utf8));
+        doc.edit(0, 0, &vec![b'b'; CHUNK - 1], 0, crate::EditKind::Single);
+        doc.edit(CHUNK as u64, CHUNK as u64, &vec![b'c'; CHUNK * 3], 0, crate::EditKind::Single);
+        for original in [None, Some(base.as_ref())] {
+            let mut bytes = Vec::new();
+            write(&mut bytes, doc.snapshot(), original).unwrap();
+            let mode = Mode::Verify { base_len: original.map(Source::len), enc: Enc::Utf8 };
+            let parsed = parse(&bytes[..], bytes.len() as u64, mode).unwrap();
+            assert!(parsed.snap.is_empty());
+            assert!(parsed.buf.capacity() <= CHUNK);
+            assert_eq!(parsed.len, 4 * CHUNK as u64);
+        }
+    }
 
     #[test]
     fn exact_limits_are_allowed_but_never_exceeded() {

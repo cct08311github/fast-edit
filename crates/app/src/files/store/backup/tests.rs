@@ -1,6 +1,5 @@
 use super::*;
 use crate::files::{store::SLOTS, tests::IGNORE_ENCRYPTION, unique, wide};
-use fastedit_core::session::{Entry, Session};
 use fastedit_core::{Access, Document, EditKind};
 use std::fs::OpenOptions;
 use windows::core::PCWSTR;
@@ -218,6 +217,7 @@ fn no_downgrade_when_encryption_is_ignored_or_requested_late() {
     let plain = save(&s, b"ordinary", false).unwrap();
     assert!(!plain.encrypted);
     assert!(read(&s, plain.id, true).is_err());
+    assert!(s.check_backup(plain, Enc::Utf8, true).is_err());
     let src = Source::from_bytes(b"ordinary".to_vec(), Enc::Utf8);
     let (base, held) = dir.save_base(&src, false, None).unwrap();
     drop(held);
@@ -332,6 +332,7 @@ fn a_large_draft_shares_one_checked_copy_without_exposing_the_footer() {
 
     let got = read(&s, z.id, false).unwrap();
     assert_eq!(got.saved, z);
+    s.check_backup(z, Enc::Utf8, false).unwrap();
     assert_eq!(got.source.len(), len);
     assert_eq!(got.source.index().unwrap().total, 2);
     assert!(!got.source.in_memory());
@@ -349,6 +350,7 @@ fn a_large_draft_shares_one_checked_copy_without_exposing_the_footer() {
         f.write_all(&[byte]).unwrap();
     };
     change(1);
+    assert!(s.check_backup(z, Enc::Utf8, false).is_err());
     assert!(read(&s, z.id, false).is_err());
     change(0);
     let got = read(&s, z.id, false).unwrap();
@@ -364,4 +366,99 @@ fn a_large_draft_shares_one_checked_copy_without_exposing_the_footer() {
     drop(got);
     s.clean_backups().unwrap();
     assert!(!copy_path.exists());
+}
+
+#[test]
+fn a_receipt_cannot_be_satisfied_by_another_valid_payload() {
+    let b = Sandbox::new();
+    let s = b.store();
+    let saved = save(&s, b"first", false).unwrap();
+    let second = save(&s, b"other", false).unwrap();
+    s.check_backup(saved, Enc::Utf8, false).unwrap();
+    assert!(s.check_backup(saved, Enc::Big5, false).is_err());
+
+    let p = path(&s, Key::Draft(saved.id));
+    let when = fs::metadata(&p).unwrap().modified().unwrap();
+    let other = fs::read(path(&s, Key::Draft(second.id))).unwrap();
+    let mut f = OpenOptions::new().write(true).open(&p).unwrap();
+    f.seek(SeekFrom::Start(HEADER as u64)).unwrap();
+    f.write_all(&other[HEADER..]).unwrap();
+    f.set_modified(when).unwrap();
+    drop(f);
+    // A structurally valid replacement has its own receipt, while the
+    // original receipt fails even with the same ID, size and timestamp.
+    let replacement = read(&s, saved.id, false).unwrap();
+    assert_eq!(replacement.snap.read(0, 5, Access::Block).unwrap(), b"other");
+    assert!(s.check_backup(saved, Enc::Utf8, false).is_err());
+    s.check_backup(replacement.saved, Enc::Utf8, false).unwrap();
+}
+
+#[test]
+fn rotating_past_a_damaged_dormant_draft_preserves_the_previous_session() {
+    for named in [true, false] {
+        let b = Sandbox::new();
+        let mut s = b.store();
+        let old = save(&s, b"recoverable", false).unwrap();
+        let dormant = save(&s, b"damaged", false).unwrap();
+        let mut prior = session(old);
+        prior.tabs[0].path = named.then(|| r"C:\samples\Example.txt".into());
+        prior.tabs[0].untitled = 12;
+        prior.tabs[0].caret = 4;
+        s.write_session(&prior).unwrap();
+        let mut latest = session(dormant);
+        latest.tabs[0].path = named.then(|| "c:/samples/example.txt".into());
+        latest.tabs[0].untitled = 12;
+        s.write_session(&latest).unwrap();
+        let p = path(&s, Key::Draft(dormant.id));
+        let mut data = fs::read(&p).unwrap();
+        let last = data.len() - 5;
+        data[last] ^= 1; // Outer header and trailing CRC remain untouched.
+        fs::write(&p, &data).unwrap();
+        let unchecked = HashSet::from([dormant.id]);
+        s.write_checked(&latest, &unchecked).unwrap();
+        assert_eq!(s.generations().unwrap(), [prior.clone(), latest.clone()]);
+        let other = save(&s, b"new work", false).unwrap();
+        let mut next = latest;
+        next.tabs.push(Entry { backup: Some(other.id), enc: Some(Enc::Utf8), untitled: 13, ..Entry::default() });
+        s.write_checked(&next, &unchecked).unwrap();
+        assert!(s.clean_backups().is_err());
+        drop(s);
+
+        let mut s = b.store();
+        assert_eq!(s.load().session, next);
+        assert!(s.clean_backups().is_err());
+        let archived: Vec<_> = fs::read_dir(&s.dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "bad"))
+            .collect();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(Session::decode_generation(&fs::read(&archived[0]).unwrap()).unwrap(), (1, prior));
+        assert_eq!(fs::read(&p).unwrap(), data);
+        s.check_backup(old, Enc::Utf8, false).unwrap();
+        s.check_backup(other, Enc::Utf8, false).unwrap();
+        assert!(read(&s, dormant.id, false).is_err());
+    }
+}
+
+#[test]
+fn a_healthy_or_unrelated_dormant_draft_does_not_stop_cleanup() {
+    for same in [true, false] {
+        let b = Sandbox::new();
+        let mut s = b.store();
+        let old = save(&s, b"first", false).unwrap();
+        let current = save(&s, b"second", false).unwrap();
+        let mut latest = session(current);
+        latest.tabs[0].untitled = if same { 0 } else { 7 };
+        s.write_session(&session(old)).unwrap();
+        s.write_session(&latest).unwrap();
+        // Unrelated dormant content must never be read during publication.
+        let held = (!same).then(|| OpenOptions::new().read(true).share_mode(0).open(path(&s, Key::Draft(current.id))).unwrap());
+        latest.tabs[0].caret = 1;
+        s.write_checked(&latest, &HashSet::from([current.id])).unwrap();
+        drop(held);
+        s.clean_backups().unwrap();
+        assert!(!path(&s, Key::Draft(old.id)).exists());
+        s.check_backup(current, Enc::Utf8, false).unwrap();
+    }
 }

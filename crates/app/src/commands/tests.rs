@@ -102,7 +102,7 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
     let enc: Vec<String> = Enc::ALL.iter().map(|e| e.name().into()).collect();
     let line = "";
     let mut want: Vec<(&str, Vec<&str>)> = vec![
-        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", "關閉釘選以外的頁籤", line, "復原關閉的頁籤\tCtrl+Shift+T", "最近開啟", line, "結束\tAlt+F4"]),
+        ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", "關閉釘選以外的頁籤", line, "復原關閉的頁籤\tCtrl+Shift+T", "最近開啟", line, "在本機備份未儲存的修改", line, "結束\tAlt+F4"]),
         ("編輯(&E)", vec!["復原\tCtrl+Z", "重做\tCtrl+Y", line, "剪下\tCtrl+X", "複製\tCtrl+C", "貼上\tCtrl+V", line, "全選\tCtrl+A"]),
         ("搜尋(&S)", vec!["尋找…\tCtrl+F", "下一筆\tF3", "上一筆\tShift+F3", line, "跳到行號…\tCtrl+G"]),
         ("檢視(&V)", vec!["放大\tCtrl+滾輪", "縮小"]),

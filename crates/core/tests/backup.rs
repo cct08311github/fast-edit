@@ -38,6 +38,8 @@ fn decode(data: &[u8], base: Option<&Arc<Source>>) -> io::Result<(Snapshot, Arc<
 
 fn round_trip(s: &Snapshot, base: Option<&Arc<Source>>) {
     let payload = encode(s, base.map(Arc::as_ref));
+    let base_len = base.map(|src| src.len());
+    assert_eq!(backup::verify(&payload[..], payload.len() as u64, base_len, s.enc).unwrap(), s.len());
     let (restored, src) = decode(&payload, base).unwrap();
     if let Some(base) = base {
         assert!(Arc::ptr_eq(&src, base));
@@ -124,8 +126,12 @@ fn large_file_uses_only_ranges_and_edits() {
     assert!(payload.len() < 256);
     assert_eq!(base.cached_bytes(), 0);
     assert!(decode(&payload, Some(&unindexed)).is_err());
+    assert_eq!(backup::verify(&payload[..], payload.len() as u64, Some(len), Enc::Utf8).unwrap(), len);
+    assert_eq!(base.cached_bytes(), 0);
     let (s, source) = decode(&payload, Some(&base)).unwrap();
     assert!(Arc::ptr_eq(&base, &source));
+    assert!(!s.is_whole_source(&source));
+    assert!(Snapshot::from_source(source.clone(), Enc::Utf8).is_whole_source(&source));
     assert!(!source.in_memory());
     assert!(source.cached_bytes() <= 2 * PAGE);
     assert_eq!(s.len(), len);
@@ -147,16 +153,20 @@ fn damaged_truncated_or_extended_backups_never_return_partial_content() {
     for original in [None, Some(&base)] {
         let payload = encode(doc.snapshot(), original.map(Arc::as_ref));
         let len = payload.len() as u64;
+        let base_len = original.map(|src| src.len());
         for i in 0..payload.len() {
             let mut bad = payload.clone();
             bad[i] ^= 1;
             assert!(decode(&bad, original).is_err());
+            assert!(backup::verify(&bad[..], len, base_len, Enc::Utf8).is_err());
+            assert!(backup::verify(&payload[..i], len, base_len, Enc::Utf8).is_err());
             assert!(decode(&payload[..i], original).is_err());
             assert!(backup::read(&payload[..i], len, original.cloned()).is_err());
             assert!(backup::write(&mut bad[..i], doc.snapshot(), original.map(Arc::as_ref)).is_err());
         }
         let extended = [&payload[..], b"x"].concat();
         assert!(decode(&extended, original).is_err());
+        assert!(backup::verify(&extended[..], len, base_len, Enc::Utf8).is_err());
         assert!(backup::read(&extended[..], len, original.cloned()).is_err());
         for size in [0, len - 1, len + 1, backup::MAX_BYTES + 1, u64::MAX] {
             assert!(backup::read(&payload[..], size, original.cloned()).is_err());
@@ -204,7 +214,9 @@ fn valid_checksum_does_not_excuse_invalid_ranges_or_metadata() {
         [(0, 3), (3, 5)],
         [(0, 8), (0, 2)],
     ] {
-        assert!(decode(&fixture(&bytes, &ranges, &[]), Some(&base)).is_err());
+        let bad = fixture(&bytes, &ranges, &[]);
+        assert!(decode(&bad, Some(&base)).is_err());
+        assert!(backup::verify(&bad[..], bad.len() as u64, Some(base.len()), Enc::Utf16Le).is_err());
     }
     for literal in [&b"short"[..], b"extra byte"] {
         assert!(decode(&fixture(&bytes, &[(u64::MAX, 8)], literal), Some(&base)).is_err());
@@ -249,6 +261,9 @@ fn short_io_is_retried_and_flush_errors_propagate() {
         backup::write(&mut out, doc.snapshot(), original.map(Arc::as_ref)).unwrap();
         let data = out.0;
         assert_eq!(data, encode(doc.snapshot(), original.map(Arc::as_ref)));
+        let base_len = original.map(|src| src.len());
+        let len = backup::verify(Reader(&data), data.len() as u64, base_len, Enc::Utf8).unwrap();
+        assert_eq!(len, doc.snapshot().len());
         let (restored, _) = backup::read(Reader(&data), data.len() as u64, original.cloned()).unwrap();
         assert_eq!(restored.len(), doc.snapshot().len());
         let err = backup::write(Short(Vec::new(), true), doc.snapshot(), original.map(Arc::as_ref)).unwrap_err();
@@ -286,5 +301,22 @@ fn repeated_edits_restore_the_selected_revision() {
                 assert_eq!(snap.line_start(line, Access::Block), enc.after_nth_newline(&data, line).map(|v| v as u64));
             }
         }
+    }
+}
+
+#[test]
+fn verification_checks_the_session_encoding_and_expected_base() {
+    let src = Source::from_bytes(b"base".to_vec(), Enc::Big5);
+    let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Big5));
+    doc.edit(1, 1, b"added", 0, EditKind::Single);
+    for base in [None, Some(&*src)] {
+        let bytes = encode(doc.snapshot(), base);
+        let verify = |len, enc| backup::verify(&bytes[..], bytes.len() as u64, len, enc);
+        let expected = base.map(Source::len);
+        assert_eq!(verify(expected, Enc::Big5).unwrap(), 9);
+        assert!(verify(expected, Enc::Utf8).is_err());
+        assert!(verify(Some(3), Enc::Big5).is_err());
+        assert!(verify(Some(u64::MAX), Enc::Big5).is_err());
+        assert!(verify(if base.is_some() { None } else { Some(4) }, Enc::Big5).is_err());
     }
 }

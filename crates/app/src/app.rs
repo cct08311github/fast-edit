@@ -263,7 +263,7 @@ impl App {
     }
     pub fn push(&mut self, c: Cmd) {
         self.here().push(c);
-        if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() {
+        if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() && !self.tab().buf.restoring {
             self.rescue_typing(self.active);
         }
         self.trim_undo();

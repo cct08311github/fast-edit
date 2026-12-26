@@ -154,10 +154,12 @@ pub const COMMANDS: &[Command] = &[
         act(h, |a| a.open_files(files));
     }),
     when(
-        |a| a.tab().buf.path.is_some(),
+        |a| a.tab().buf.path.is_some() || a.tab().buf.dormant_draft(),
         command(3, "file.reload", Group::File, "重新載入", |h| {
             act(h, |a| {
-                if let Some(p) = a.tab().buf.path.clone() {
+                if a.tab().buf.dormant_draft() {
+                    a.resume_file();
+                } else if let Some(p) = a.tab().buf.path.clone() {
                     a.leave(a.id(), After::Open(p))
                 }
             })
@@ -189,6 +191,17 @@ pub const COMMANDS: &[Command] = &[
     recent(1009, "recent.9", |h| act(h, |a| a.open_recent(8))),
     recent(1010, "recent.10", |h| act(h, |a| a.open_recent(9))),
     // Alt+F4 is Windows' own way of closing a window.
+    first(when(App::can_change_backup, checked(App::backup_enabled, command(123, "file.backup", Group::File, "在本機備份未儲存的修改", |h| {
+        let Some(enabled) = with(|a| a.backup_enabled()) else { return };
+        let note = if enabled {
+            "要停用備份並清除本機未儲存的備份嗎？\n\n編輯中的內容會保留在視窗裡，結束程式時會詢問是否儲存。刪除不保證無法從磁碟救回。"
+        } else {
+            "要開啟備份嗎？\n\n未儲存的修改會留在這台電腦。備份成功後，結束程式不再逐一詢問，下次開啟時自動還原。"
+        };
+        if message(h, note, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+            act(h, |a| a.set_backup(!enabled));
+        }
+    })))),
     first(keyed("Alt+F4", command(6, "app.exit", Group::File, "結束", |h| act(h, |a| a.quit_asked())))),
     command(10, "edit.undo", Group::Edit, "復原", |h| act(h, |a| a.push(Cmd::Undo))),
     command(11, "edit.redo", Group::Edit, "重做", |h| act(h, |a| a.push(Cmd::Redo))),

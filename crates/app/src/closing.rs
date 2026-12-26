@@ -76,6 +76,7 @@ impl App {
     pub fn quit_asked(&mut self) {
         if !self.round.as_ref().is_some_and(|r| r.plan.is_quit()) {
             self.journal.allow_failed_exit = false;
+            self.journal.tried_exit = false;
             self.round = Some(Round { plan: Closing::quit(), home: self.id() });
         }
         self.advance();
@@ -90,10 +91,26 @@ impl App {
             self.tab_mut().buf.message = format!("「{name}」仍有輸入在等待檔案資料，沒有關閉。請等輸入完成後再試");
             return;
         }
-        match round.plan.step(self.tabs.iter().map(|t| (t.id, t.facts()))) {
+        let quitting = round.plan.is_quit();
+        if quitting && self.awaiting_backup() {
+            return;
+        }
+        let Some(round) = &self.round else { return };
+        match round.plan.step(self.tabs.iter().map(|t| (t.id, self.close_facts(t, quitting)))) {
             // Not again while it is asked, or while the answer "save" is still being
             // carried out: "save as", overwriting, and so on.
             Step::Ask(tab) => {
+                if self.at(tab).is_some_and(|i| self.tabs[i].buf.dormant_draft()) {
+                    // Show the actual content before a save/discard question.
+                    self.activate(tab);
+                    if !self.tab().buf.restoring {
+                        self.resume_file();
+                    }
+                    if !self.tab().buf.restoring {
+                        self.call_off();
+                    }
+                    return;
+                }
                 if !self.being_asked(tab) {
                     self.ask(tab, Ask::Dirty(After::Close));
                 }
@@ -112,6 +129,14 @@ impl App {
         }
     }
 
+    fn close_facts(&self, t: &Tab, quitting: bool) -> Facts {
+        let mut facts = t.facts();
+        if quitting && (t.buf.dormant_draft() || (self.backup_enabled() && t.buf.protected())) {
+            facts.dirty = false;
+        }
+        facts
+    }
+
     /// Asked right before the window is destroyed: questions still queued have been put
     /// since the round ended, and their answers may have started a save or left changes.
     /// If anything could be lost, leaving is called off.
@@ -119,7 +144,7 @@ impl App {
         if !self.quit {
             return false;
         }
-        let tabs = self.tabs.iter().map(|t| (t.id, t.facts()));
+        let tabs = self.tabs.iter().map(|t| (t.id, self.close_facts(t, true)));
         let settled = self.leaving.as_ref().is_none_or(|p| p.step(tabs) == Step::Done);
         if settled && !self.tabs.iter().any(|t| t.view.pending_edits()) && self.modals.iter().all(|m| m.ask.is_notice()) {
             return self.checkpoint(true);
@@ -131,7 +156,7 @@ impl App {
 
     /// Whether leaving waits for nothing but a save to end.
     pub fn closing_after_save(&self) -> bool {
-        let tabs = self.tabs.iter().map(|t| (t.id, t.facts()));
+        let tabs = self.tabs.iter().map(|t| (t.id, self.close_facts(t, true)));
         self.round.as_ref().is_some_and(|r| r.plan.is_quit() && matches!(r.plan.step(tabs), Step::Wait(_)))
     }
 
@@ -149,8 +174,11 @@ impl App {
     /// Windows wants to end the session and was told to wait. The person, if they stay,
     /// finds the questions when they come back.
     pub fn session_ending(&mut self) {
-        // A save alone needs no answer, and must not close the window by itself.
-        if self.tabs.iter().any(|t| t.buf.doc.dirty()) {
+        // Windows can cancel logoff before this callback is dispatched.
+        // A background backup never confers permission to close the window.
+        if self.backup_enabled() {
+            self.checkpoint(true);
+        } else if self.tabs.iter().any(|t| t.buf.doc.dirty()) {
             self.in_background(|a| a.quit_asked());
         }
     }
@@ -170,7 +198,8 @@ impl App {
             // About no tab at all.
             Ask::ManyFiles(_) => return true,
             Ask::Dirty(After::Close) => {
-                let facts = self.at(tab).map(|i| self.tabs[i].facts());
+                let quit = self.round.as_ref().is_some_and(|r| r.plan.is_quit());
+                let facts = self.at(tab).map(|i| self.close_facts(&self.tabs[i], quit));
                 if !self.round.as_ref().zip(facts).is_some_and(|(r, f)| r.plan.asks(tab, f)) {
                     return false;
                 }

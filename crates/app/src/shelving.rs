@@ -19,6 +19,8 @@ pub struct Gone {
     path: Option<PathBuf>,
     /// The version of the file that was opened or last saved.
     stamp: Option<Stamp>,
+    digest: Option<[u8; 32]>,
+    confirm_original: bool,
     enc: Enc,
     crlf: bool,
     start: u64,
@@ -87,6 +89,8 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
             mark: t.mark,
             path,
             stamp: t.buf.stamp,
+            digest: t.buf.digest,
+            confirm_original: t.buf.confirm_original,
             enc: snap.enc,
             crlf: t.buf.crlf,
             start: t.buf.start,
@@ -165,6 +169,10 @@ impl App {
         let len = t.buf.doc.snapshot().len();
         (t.view.top, t.view.caret, t.view.anchor) = (g.top.min(len), g.caret.min(len), g.anchor.min(len));
         t.buf.path = g.path.filter(|_| !taken);
+        if t.buf.path.is_some() {
+            t.buf.digest = g.digest;
+            t.buf.confirm_original = g.confirm_original;
+        }
         (t.buf.stamp, t.buf.state) = (g.stamp, State::Ready);
         (t.buf.crlf, t.buf.start, t.buf.locked) = (g.crlf, g.start, g.locked);
         t.buf.message = if taken { "原檔可能已在另一個頁籤開啟；還原的內容改為未命名，請用另存新檔" } else { "已還原未存檔的內容" }.into();
@@ -206,7 +214,7 @@ impl App {
         }
         let t = &self.tabs[i];
         let Back { top, caret, anchor, stamp, enc, lost, generation } = back;
-        let gone = Gone { index: i, mark: t.mark, path: Some(path.to_path_buf()), stamp, enc, crlf: true, start: 0, locked: false, untitled: t.buf.untitled, caret, anchor, top };
+        let gone = Gone { index: i, mark: t.mark, path: Some(path.to_path_buf()), stamp, digest: None, confirm_original: false, enc, crlf: true, start: 0, locked: false, untitled: t.buf.untitled, caret, anchor, top };
         self.closed.retry(gone, lost, generation);
     }
 

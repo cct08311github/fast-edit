@@ -14,29 +14,29 @@ FastEdit 本身採用 MIT 授權，見 LICENSE。
 - multiversion_no_op 1.0.0：授權標示 Apache-2.0 OR MIT，採用 MIT（程序巨集）　全文 [4][7]
 - regex 1.13.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [8]
 - regex-automata 0.4.19：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [8]
-- regex-syntax 0.8.12：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [8]
-- scopeguard 1.2.0：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [9]
-- simdutf8 0.1.5：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [10]
-- windows 0.62.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
-- windows-collections 0.3.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
-- windows-core 0.62.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
-- windows-future 0.3.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
-- windows-implement 0.60.2：授權標示 MIT OR Apache-2.0，採用 MIT（程序巨集）　全文 [11]
-- windows-interface 0.59.3：授權標示 MIT OR Apache-2.0，採用 MIT（程序巨集）　全文 [11]
-- windows-link 0.2.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
-- windows-numerics 0.3.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
-- windows-result 0.4.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
-- windows-strings 0.5.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
-- windows-threading 0.2.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
+- regex-syntax 0.8.12：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [8][9]
+- scopeguard 1.2.0：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [10]
+- simdutf8 0.1.5：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [11]
+- windows 0.62.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
+- windows-collections 0.3.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
+- windows-core 0.62.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
+- windows-future 0.3.2：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
+- windows-implement 0.60.2：授權標示 MIT OR Apache-2.0，採用 MIT（程序巨集）　全文 [12]
+- windows-interface 0.59.3：授權標示 MIT OR Apache-2.0，採用 MIT（程序巨集）　全文 [12]
+- windows-link 0.2.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
+- windows-numerics 0.3.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
+- windows-result 0.4.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
+- windows-strings 0.5.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
+- windows-threading 0.2.1：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [12]
 
 ## Rust 標準函式庫
 
-- Rust 標準函式庫：授權標示 Apache-2.0 OR MIT，採用 Apache-2.0；Copyright The Rust Project Developers (see https://thanks.rust-lang.org)　全文 [12]
-- Rust 標準函式庫 library/backtrace：授權標示 Apache-2.0 OR MIT，採用 Apache-2.0；Copyright 2014 Alex Crichton; The Rust Project Developers (see https://thanks.rust-lang.org)　全文 [12]
-- Rust 標準函式庫 library/core/src/unicode/unicode_data.rs：授權標示 Unicode-3.0，採用 Unicode-3.0；Copyright 1991-2024 Unicode, Inc　全文 [13]
-- Rust 標準函式庫 library/std/src/sync/mpmc：授權標示 Apache-2.0 OR MIT，採用 Apache-2.0；Copyright 2019 The Crossbeam Project Developers; The Rust Project Developers (see https://thanks.rust-lang.org)　全文 [12]
+- Rust 標準函式庫：授權標示 Apache-2.0 OR MIT，採用 Apache-2.0；Copyright The Rust Project Developers (see https://thanks.rust-lang.org)　全文 [13]
+- Rust 標準函式庫 library/backtrace：授權標示 Apache-2.0 OR MIT，採用 Apache-2.0；Copyright 2014 Alex Crichton; The Rust Project Developers (see https://thanks.rust-lang.org)　全文 [13]
+- Rust 標準函式庫 library/core/src/unicode/unicode_data.rs：授權標示 Unicode-3.0，採用 Unicode-3.0；Copyright 1991-2024 Unicode, Inc　全文 [14]
+- Rust 標準函式庫 library/std/src/sync/mpmc：授權標示 Apache-2.0 OR MIT，採用 Apache-2.0；Copyright 2019 The Crossbeam Project Developers; The Rust Project Developers (see https://thanks.rust-lang.org)　全文 [13]
 - cfg-if 1.0.4（標準函式庫）：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [2]
-- hashbrown 0.17.1（標準函式庫）：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [14]
+- hashbrown 0.17.1（標準函式庫）：授權標示 MIT OR Apache-2.0，採用 MIT　全文 [15]
 - rustc-demangle 0.1.27（標準函式庫）：授權標示 MIT/Apache-2.0，採用 MIT　全文 [2]
 
 ## 授權全文
@@ -261,7 +261,69 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[9] scopeguard 1.2.0
+[9] regex-syntax 0.8.12
+==============================================================================
+
+UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE
+
+Unicode Data Files include all data files under the directories
+http://www.unicode.org/Public/, http://www.unicode.org/reports/,
+http://www.unicode.org/cldr/data/, http://source.icu-project.org/repos/icu/, and
+http://www.unicode.org/utility/trac/browser/.
+
+Unicode Data Files do not include PDF online code charts under the
+directory http://www.unicode.org/Public/.
+
+Software includes any source code published in the Unicode Standard
+or under the directories
+http://www.unicode.org/Public/, http://www.unicode.org/reports/,
+http://www.unicode.org/cldr/data/, http://source.icu-project.org/repos/icu/, and
+http://www.unicode.org/utility/trac/browser/.
+
+NOTICE TO USER: Carefully read the following legal agreement.
+BY DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING UNICODE INC.'S
+DATA FILES ("DATA FILES"), AND/OR SOFTWARE ("SOFTWARE"),
+YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT.
+IF YOU DO NOT AGREE, DO NOT DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE
+THE DATA FILES OR SOFTWARE.
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2018 Unicode, Inc. All rights reserved.
+Distributed under the Terms of Use in http://www.unicode.org/copyright.html.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Unicode data files and any associated documentation
+(the "Data Files") or Unicode software and any associated documentation
+(the "Software") to deal in the Data Files or Software
+without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, and/or sell copies of
+the Data Files or Software, and to permit persons to whom the Data Files
+or Software are furnished to do so, provided that either
+(a) this copyright and permission notice appear with all copies
+of the Data Files or Software, or
+(b) this copyright and permission notice appear in associated
+Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT OF THIRD PARTY RIGHTS.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS
+NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL
+DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
+DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THE DATA FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder
+shall not be used in advertising or otherwise to promote the sale,
+use or other dealings in these Data Files or Software without prior
+written authorization of the copyright holder.
+
+==============================================================================
+[10] scopeguard 1.2.0
 ==============================================================================
 
 Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
@@ -291,7 +353,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-[10] simdutf8 0.1.5
+[11] simdutf8 0.1.5
 ==============================================================================
 
 MIT License
@@ -315,7 +377,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[11] windows 0.62.2、windows-collections 0.3.2、windows-core 0.62.2、windows-future 0.3.2、windows-implement 0.60.2、windows-interface 0.59.3、windows-link 0.2.1、windows-numerics 0.3.1、windows-result 0.4.1、windows-strings 0.5.1、windows-threading 0.2.1
+[12] windows 0.62.2、windows-collections 0.3.2、windows-core 0.62.2、windows-future 0.3.2、windows-implement 0.60.2、windows-interface 0.59.3、windows-link 0.2.1、windows-numerics 0.3.1、windows-result 0.4.1、windows-strings 0.5.1、windows-threading 0.2.1
 ==============================================================================
 
     MIT License
@@ -341,7 +403,7 @@ SOFTWARE.
     SOFTWARE
 
 ==============================================================================
-[12] Rust 標準函式庫、Rust 標準函式庫 library/backtrace、Rust 標準函式庫 library/std/src/sync/mpmc
+[13] Rust 標準函式庫、Rust 標準函式庫 library/backtrace、Rust 標準函式庫 library/std/src/sync/mpmc
 ==============================================================================
 
 Apache License
@@ -419,7 +481,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-[13] Rust 標準函式庫 library/core/src/unicode/unicode_data.rs
+[14] Rust 標準函式庫 library/core/src/unicode/unicode_data.rs
 ==============================================================================
 
 UNICODE LICENSE V3
@@ -463,7 +525,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ==============================================================================
-[14] hashbrown 0.17.1（標準函式庫）
+[15] hashbrown 0.17.1（標準函式庫）
 ==============================================================================
 
 Copyright (c) 2016 Amanieu d'Antras

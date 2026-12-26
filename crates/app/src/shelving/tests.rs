@@ -137,6 +137,37 @@ fn a_file_that_changed_since_is_not_written_over() {
 }
 
 #[test]
+fn a_draft_does_not_claim_another_tabs_file_under_a_different_name() {
+    let mut a = app();
+    let stamp = crate::files::Stamp { len: 1, modified: 1, id: (3, 5), encrypted: true };
+    a.tab_mut().buf.path = Some(r"X:\letter.txt".into());
+    a.tab_mut().buf.stamp = Some(stamp);
+    typed(&mut a, "draft");
+    discard(&mut a);
+    a.tab_mut().buf.path = Some(r"\\server\share\letter.txt".into());
+    a.tab_mut().buf.stamp = Some(stamp);
+    a.reopen();
+    assert_eq!(text(&a), b"draft");
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
+    assert_eq!(a.tab().buf.stamp, Some(stamp));
+}
+
+#[test]
+fn an_unreachable_file_still_allows_the_previous_draft_to_return() {
+    let mut a = app();
+    typed(&mut a, "older");
+    discard(&mut a);
+    a.tab_mut().buf.path = Some(r"X:\unavailable.txt".into());
+    a.close_tab(a.id());
+    crate::background::FAIL.set(true);
+    a.reopen();
+    crate::background::FAIL.set(false);
+    a.reopen();
+    assert_eq!(text(&a), b"older");
+    assert!(!a.closed.is_empty());
+}
+
+#[test]
 fn a_clean_file_is_asked_for_again_and_an_open_one_is_only_shown() {
     let mut a = app();
     a.tab_mut().buf.path = Some(r"X:\dir\a.txt".into());
@@ -231,7 +262,7 @@ fn a_file_that_cannot_be_read_again_stays_to_be_tried() {
     // Certainly gone: kept, it would stand in the way of everything closed earlier.
     let (g, _) = a.closed.pop().unwrap();
     assert_eq!(g.mark.color, 2);
-    let back = g.back(false);
+    let back = g.back(false, a.closed.generation());
     a.open_file(r"X:\dir\a.txt".into());
     let i = a.at(a.id()).unwrap();
     a.open_ended(i, Err(std::io::ErrorKind::NotFound.into()), r"X:\dir\a.txt".into(), 0, (0, 0), Load::Back(back));
@@ -254,7 +285,7 @@ fn a_file_brought_back_gets_its_caret_and_scroll_again() {
     let tab = a.id();
     a.close_tab(tab);
     let (g, content) = a.closed.pop().unwrap();
-    let back = g.back(false);
+    let back = g.back(false, a.closed.generation());
     a.closed.push(g, content);
     a.reopen();
     let id = a.id();
@@ -273,6 +304,12 @@ fn clearing_the_lists_forgets_the_content_too() {
     filled(&mut a, 3);
     discard(&mut a);
     a.recent_files.add(std::path::Path::new(r"X:\one.txt"));
+    a.recent_shown = a.recent_files.files.clone();
+    a.tab_mut().buf.path = Some(r"X:\pending.txt".into());
+    a.close_tab(a.id());
+    let (g, _) = a.closed.pop().unwrap();
+    let back = g.back(false, a.closed.generation());
     a.forget();
-    assert!(a.closed.is_empty() && a.recent_files.files.is_empty());
+    a.not_brought_back(0, g.path.as_ref().unwrap(), back, &std::io::ErrorKind::TimedOut.into());
+    assert!(a.closed.is_empty() && a.recent_files.files.is_empty() && a.recent_shown.is_empty());
 }

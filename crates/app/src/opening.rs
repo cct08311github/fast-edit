@@ -159,7 +159,7 @@ impl App {
             let Tab { buf, view, .. } = &mut self.tabs[i];
             // Whatever was done since it was asked for wins over the file, without a
             // question: it can be asked for again.
-            if buf.doc.revision() != seen || view.comp.is_some() {
+            if buf.doc.revision() != seen || view.comp.is_some() || view.pending_edits() {
                 buf.message = "重新載入期間有新的修改，沒有重新載入".into();
                 background::release(o);
             } else if buf.saving {
@@ -217,7 +217,7 @@ impl App {
         }
         let note = unsure.and_then(|t| self.at(t)).map(|n| format!("無法確認是否與「{}」是同一個檔案，已另開頁籤", self.tabs[n].name()));
         let buf = &self.tabs[i].buf;
-        let taken = buf.doc.dirty() || buf.path.is_some() || buf.saving || self.tabs[i].view.comp.is_some();
+        let taken = !buf.is_blank() || self.tabs[i].view.comp.is_some();
         // If the empty tab was typed into meanwhile, what was typed stays where it is.
         let to = if taken { self.add_tab() } else { tab };
         let Some(n) = self.at(to) else { return };

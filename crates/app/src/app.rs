@@ -322,7 +322,7 @@ impl App {
     }
     /// Whether leaving now would lose something or cut a save short.
     pub fn unsaved(&self) -> bool {
-        self.tabs.iter().any(|t| t.buf.doc.dirty() || t.buf.saving)
+        self.tabs.iter().any(|t| t.buf.doc.dirty() || t.buf.saving || t.view.pending_edits())
     }
 
     // ---- Window --------------------------------------------------------------------

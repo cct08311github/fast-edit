@@ -55,11 +55,12 @@ pub fn fits(sizes: impl IntoIterator<Item = u64>) -> Vec<bool> {
 pub struct Shelf<T> {
     /// Oldest first.
     items: Vec<(T, Content)>,
+    generation: u64,
 }
 
 impl<T> Default for Shelf<T> {
     fn default() -> Self {
-        Shelf { items: vec![] }
+        Shelf { items: vec![], generation: 0 }
     }
 }
 
@@ -69,6 +70,17 @@ impl<T> Shelf<T> {
     }
     pub fn clear(&mut self) {
         self.items.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Retry a disconnected file after the other entries, never ahead of a draft
+    /// or after the person has cleared the list. Retries carry no document bytes.
+    pub fn retry(&mut self, tab: T, lost: bool, generation: u64) {
+        if self.generation == generation && self.items.len() < CLOSED {
+            self.items.insert(0, (tab, if lost { Content::Lost } else { Content::Disk }));
+        }
     }
     /// The oldest content goes first when there is too much of it. The tab is remembered
     /// all the same, so that bringing it back can say what became of it.

@@ -66,18 +66,32 @@ def choose(expression, allowed):
             parts.append(one())
         return None if None in parts else list(dict.fromkeys(x for p in parts for x in p))
 
+    def malformed():
+        raise Problem(f"invalid licence expression: {expression!r}")
+
+    def identifier():
+        if not tokens or tokens[0] in ("(", ")", "/", "OR", "AND", "WITH"):
+            malformed()
+        return tokens.pop(0)
+
     def one():
-        t = tokens.pop(0)
-        if t == "(":
-            inner = either()
+        if tokens and tokens[0] == "(":
             tokens.pop(0)
+            inner = either()
+            if not tokens or tokens.pop(0) != ")":
+                malformed()
             return inner
+        t = identifier()
         if tokens and tokens[0] == "WITH":
-            del tokens[:2]
+            tokens.pop(0)
+            identifier()
             return None
         return [t] if t in allowed else None
 
-    return either()
+    result = either()
+    if tokens:
+        malformed()
+    return result
 
 
 def notices(name, expression, files, allowed):
@@ -139,6 +153,8 @@ def linked_packages(meta):
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     start = [i for i in meta["workspace_members"] if packages[i]["name"] == PROGRAM]
+    if len(start) != 1:
+        raise Problem(f"expected one workspace package named {PROGRAM}")
     seen, todo = set(), list(start)
     while todo:
         i = todo.pop()
@@ -149,6 +165,17 @@ def linked_packages(meta):
             continue
         todo += [d["pkg"] for d in nodes[i]["deps"] if any(k["kind"] is None for k in d["dep_kinds"])]
     return [packages[i] for i in seen - set(meta["workspace_members"])]
+
+
+def data_notices(package, folder):
+    """Extra terms attached to data shipped inside a dependency."""
+    if package != "regex-syntax":
+        return []
+    relative = "src/unicode_tables/LICENSE-UNICODE"
+    path = folder / relative
+    if not path.is_file() or not (text := clean(path.read_text(encoding="utf-8"))):
+        raise Problem(f"{package}: missing or empty {relative}")
+    return [text]
 
 
 def crates(allowed):
@@ -163,6 +190,7 @@ def crates(allowed):
         }
         name = f"{p['name']} {p['version']}"
         adopted, texts = notices(name, p["license"], files, allowed)
+        texts.extend(data_notices(p["name"], folder))
         macro = "（程序巨集）" if any("proc-macro" in t["kind"] for t in p["targets"]) else ""
         entries.append((name, f"授權標示 {p['license']}，採用 {' 與 '.join(adopted)}{macro}", texts))
     return entries

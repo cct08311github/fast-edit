@@ -163,8 +163,8 @@ pub const COMMANDS: &[Command] = &[
             })
         }),
     ),
-    first(command(4, "file.save", Group::File, "儲存", |h| act(h, |a| a.save(a.id(), None, false, false)))),
-    command(5, "file.save_as", Group::File, "另存新檔…", |h| act(h, |a| a.ask(a.id(), Ask::SaveAs))),
+    first(when(|a| a.tab().buf.can_save(), command(4, "file.save", Group::File, "儲存", |h| act(h, |a| a.save(a.id(), None, false, false))))),
+    when(|a| a.tab().buf.can_save(), command(5, "file.save_as", Group::File, "另存新檔…", |h| act(h, |a| a.ask(a.id(), Ask::SaveAs)))),
     first(command(60, "file.close", Group::File, "關閉", |h| close(h, Which::One))),
     command(61, "file.close_all", Group::File, "全部關閉", |h| close(h, Which::All)),
     command(62, "file.close_others", Group::File, "關閉其他頁籤", |h| close(h, Which::Others)),
@@ -175,7 +175,10 @@ pub const COMMANDS: &[Command] = &[
     first(when(|a| !a.closed.is_empty(), command(7, "file.reopen", Group::File, "復原關閉的頁籤", |h| act(h, |a| a.reopen())))),
     when(|a| !a.recent_files.files.is_empty(), command(120, "recent.open_all", Group::Recent, "全部開啟", |h| act(h, |a| a.open_all_recent()))),
     when(|a| !a.recent_files.files.is_empty() || !a.closed.is_empty(), command(121, "recent.clear", Group::Recent, "清除最近開啟與復原紀錄（含未存檔內容）", |h| act(h, |a| a.forget()))),
-    checked(|a| !a.recent_files.on, command(122, "recent.toggle", Group::Recent, "停用最近開啟清單", |h| act(h, |a| a.recent_files.set_on(!a.recent_files.on)))),
+    checked(|a| !a.recent_files.on, command(122, "recent.toggle", Group::Recent, "停用最近開啟清單", |h| act(h, |a| {
+        a.recent_shown.clear();
+        a.recent_files.set_on(!a.recent_files.on);
+    }))),
     recent(1001, "recent.1", |h| act(h, |a| a.open_recent(0))),
     recent(1002, "recent.2", |h| act(h, |a| a.open_recent(1))),
     recent(1003, "recent.3", |h| act(h, |a| a.open_recent(2))),
@@ -292,6 +295,8 @@ pub fn about_to_show(menu: HMENU) {
     }
     for c in COMMANDS {
         let on = with(|a| (c.checked)(a)) == Some(true);
+        // The main menu lives across tab switches. Recheck availability as well.
+        let _ = unsafe { EnableMenuItem(menu, c.id as u32, MF_BYCOMMAND | greyed(c)) };
         // Does nothing for a command that is not in this menu.
         let _ = unsafe { CheckMenuItem(menu, c.id as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0) };
     }

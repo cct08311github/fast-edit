@@ -37,6 +37,47 @@ fn text(a: &App, tab: u64) -> Vec<u8> {
 const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), encrypted: false };
 
 #[test]
+fn closing_or_saving_cannot_skip_edits_waiting_for_a_scan() {
+    use crate::edit::Cmd;
+    use crate::tab::State;
+    let (mut a, ids) = five(&[]);
+    a.tabs[0].buf.state = State::Loading;
+    for _ in 0..65 {
+        a.push(Cmd::Insert("x".into(), EditKind::Typing));
+    }
+    assert!(a.unsaved());
+    a.save(ids[0], Some("pending.txt".into()), false, false);
+    assert!(!a.tabs[0].buf.saving);
+    a.activate(ids[1]);
+    a.close(Which::All);
+    assert_eq!(open_ids(&a), ids);
+    a.quit_asked();
+    assert!(!a.may_quit());
+    a.tabs[0].buf.state = State::Ready;
+    a.activate(ids[0]);
+    a.pump();
+    assert_eq!(text(&a, ids[0]), vec![b'x'; 65]);
+    a.close_tab(ids[0]);
+    assert_eq!(put(&mut a), ids[0]);
+}
+
+#[test]
+fn asking_to_make_a_copy_keeps_the_original_keystroke() {
+    use crate::edit::Cmd;
+    use crate::tab::State;
+    let (mut a, _) = five(&[]);
+    a.tabs[0].buf.state = State::ReadOnly;
+    a.push(Cmd::Insert("abc".into(), EditKind::Single));
+    a.pump();
+    assert_eq!(a.modals.len(), 1);
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Copy));
+    assert!(a.unsaved());
+    a.tabs[0].buf.state = State::Ready;
+    a.pump();
+    assert_eq!(text(&a, a.id()), b"abc");
+}
+
+#[test]
 fn leaving_asks_about_every_unsaved_tab_and_shows_it() {
     let (mut a, ids) = five(&[1, 3]);
     a.quit_asked();

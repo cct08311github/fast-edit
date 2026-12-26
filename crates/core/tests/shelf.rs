@@ -22,6 +22,24 @@ fn closed_tabs_come_back_last_first() {
 }
 
 #[test]
+fn failed_reopens_do_not_block_drafts_or_undo_a_clear() {
+    let mut s = Shelf::default();
+    let generation = s.generation();
+    s.push(1, kept(4));
+    s.retry(2, true, generation);
+    assert_eq!(s.pop(), Some((1, kept(4))));
+    assert_eq!(s.pop(), Some((2, Content::Lost)));
+    s.clear();
+    s.retry(3, false, generation);
+    assert!(s.is_empty());
+    for n in 0..CLOSED {
+        s.push(n, Content::Disk);
+    }
+    s.retry(CLOSED, false, s.generation());
+    assert_eq!(drain(s).len(), CLOSED);
+}
+
+#[test]
 fn only_so_many_documents_keep_their_content() {
     let mut s = Shelf::default();
     s.push(0, Content::Disk);

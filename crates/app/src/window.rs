@@ -197,9 +197,17 @@ fn modals(h: HWND) {
                 message(h, &t, MB_ICONERROR);
             }
             Ask::Copy => {
-                let t = format!("{}\n\n這個檔案超過 256 MB，目前是唯讀檢視。\n\n要編輯的話，會先在這台電腦建立一份副本，原檔在您存檔前不會變動。要建立副本嗎？", name.unwrap_or_default());
-                if message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                    answer(|a| a.make_copy(tab));
+                let t = format!("{}\n\n目前是唯讀檢視。要在這台電腦建立副本，並套用等待中的編輯嗎？原檔在存檔前不會變動。\n\n選「否」會放棄等待中的輸入。", name.unwrap_or_default());
+                match message(h, &t, MB_YESNO | MB_ICONQUESTION) {
+                    IDYES => answer(|a| a.make_copy(tab)),
+                    choice => answer(|a| {
+                        if let Some(i) = a.at(tab) {
+                            a.tabs[i].buf.copy_asked = false;
+                            if choice == IDNO {
+                                a.tabs[i].view.queue.clear();
+                            }
+                        }
+                    }),
                 }
             }
             Ask::Dirty(after) => match message(h, &dirty_question(name, note.filter(|_| matches!(after, After::Close))), MB_YESNOCANCEL | MB_ICONWARNING) {

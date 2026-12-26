@@ -83,6 +83,12 @@ impl App {
     /// Asks the next question of the round, or ends it.
     pub fn advance(&mut self) {
         let Some(round) = &self.round else { return };
+        if let Some(t) = self.tabs.iter().find(|t| round.plan.covers(t.id) && t.view.pending_edits()) {
+            let name = t.name();
+            self.call_off();
+            self.tab_mut().buf.message = format!("「{name}」仍有輸入在等待檔案資料，沒有關閉。請等輸入完成後再試");
+            return;
+        }
         match round.plan.step(self.tabs.iter().map(|t| (t.id, t.facts()))) {
             // Not again while it is asked, or while the answer "save" is still being
             // carried out: "save as", overwriting, and so on.
@@ -114,7 +120,7 @@ impl App {
         }
         let tabs = self.tabs.iter().map(|t| (t.id, t.facts()));
         let settled = self.leaving.as_ref().is_none_or(|p| p.step(tabs) == Step::Done);
-        if settled && self.modals.iter().all(|m| m.ask.is_notice()) {
+        if settled && !self.tabs.iter().any(|t| t.view.pending_edits()) && self.modals.iter().all(|m| m.ask.is_notice()) {
             return true;
         }
         (self.quit, self.leaving) = (false, None);
@@ -157,6 +163,7 @@ impl App {
         match ask {
             // Worth reading even when its tab is gone, and no reason to move.
             Ask::Error(_) => return true,
+            Ask::Copy if !self.at(tab).is_some_and(|i| self.tabs[i].buf.copy_asked) => return false,
             // About no tab at all.
             Ask::ManyFiles(_) => return true,
             Ask::Dirty(After::Close) => {

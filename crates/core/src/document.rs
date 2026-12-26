@@ -41,6 +41,10 @@ impl Document {
     pub fn revision(&self) -> u64 {
         self.id
     }
+    /// Even an empty, clean document may still hold text reachable with Redo.
+    pub fn has_history(&self) -> bool {
+        !self.undo.is_empty() || !self.redo.is_empty()
+    }
     pub fn dirty(&self) -> bool {
         self.id != self.saved_id
     }

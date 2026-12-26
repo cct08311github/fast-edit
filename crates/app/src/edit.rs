@@ -75,8 +75,9 @@ impl Pane<'_> {
             (Some(Cmd::Scroll(old)), Cmd::Scroll(new)) => return *old += new,
             _ => {}
         }
-        if self.view.queue.len() >= 64 && !matches!(self.buf.state, State::Ready) {
-            // The part of the file these wait for may never come back.
+        if self.view.queue.len() >= 64 && !self.view.pending_edits() && self.buf.state != State::Ready {
+            // Coalesce stale navigation only. Never drop queued typing or the
+            // positioning commands that determine where it will be inserted.
             self.view.queue.clear();
         }
         self.view.queue.push_back(c);
@@ -112,9 +113,11 @@ impl Pane<'_> {
             State::Ready => Some(true),
             State::Loading | State::Copying => None,
             State::ReadOnly => {
-                self.view.queue.clear();
-                self.modals.push_back(Modal { tab: self.tab, ask: Ask::Copy, background: false });
-                Some(false)
+                if !self.buf.copy_asked {
+                    self.buf.copy_asked = true;
+                    self.modals.push_back(Modal { tab: self.tab, ask: Ask::Copy, background: false });
+                }
+                None
             }
         }
     }

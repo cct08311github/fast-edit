@@ -33,6 +33,10 @@ pub fn same_path(a: &str, b: &str) -> bool {
 /// identity, share and path the same; then neither answer is given. The one exception
 /// is a server named once in short and once in full.
 pub fn one_file(by_id: Option<bool>, a: &str, b: &str) -> Option<bool> {
+    // A path may have been replaced between the two opens.
+    if by_id == Some(false) {
+        return Some(false);
+    }
     let (a, b) = (Place::of(a), Place::of(b));
     if a == b {
         return Some(true);
@@ -75,7 +79,10 @@ impl<'a> Place<'a> {
         // A mapped drive may be spelled with the redirector and the drive's logon
         // session ahead of the server, each starting with a semicolon.
         let mut host = next();
-        while host.starts_with(';') || host.ends_with("redirector") {
+        if device == "mup" && host == "lanmanredirector" {
+            host = next();
+        }
+        while host.starts_with(';') {
             host = next();
         }
         let share = next();

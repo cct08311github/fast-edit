@@ -39,11 +39,12 @@ pub struct Back {
     enc: Enc,
     /// Unsaved changes were given up and could not be kept.
     lost: bool,
+    generation: u64,
 }
 
 impl Gone {
-    fn back(&self, lost: bool) -> Back {
-        Back { top: self.top, caret: self.caret, anchor: self.anchor, stamp: self.stamp, enc: self.enc, lost }
+    fn back(&self, lost: bool, generation: u64) -> Back {
+        Back { top: self.top, caret: self.caret, anchor: self.anchor, stamp: self.stamp, enc: self.enc, lost, generation }
     }
     /// What it was called.
     fn name(&self) -> String {
@@ -105,12 +106,16 @@ impl App {
         let Some((g, content)) = self.closed.pop() else { return };
         if content == Content::Lost && g.path.is_none() {
             // Said, rather than passed over for one closed earlier.
-            let why = format!("「{}」沒有檔名，關閉時的內容超過保留上限，沒有保留，無法復原。", g.name());
+            let why = format!("「{}」沒有檔名，關閉時的內容超過保留上限或無法讀出，沒有保留，無法復原。", g.name());
             return self.ask(self.id(), Ask::Error(why));
         }
         let holder = g.path.as_ref().and_then(|p| self.holder(&p.to_string_lossy()));
         if let (Some(tab), false) = (holder, matches!(content, Content::Kept(_))) {
-            return self.activate(tab);
+            self.activate(tab);
+            if content == Content::Lost {
+                self.tab_mut().buf.message = "沒有保留關閉時的未存檔修改，顯示的是先前已開啟的頁籤".into();
+            }
+            return;
         }
         // An untouched empty tab, alone, gives way.
         let only = &self.tabs[0];
@@ -134,9 +139,15 @@ impl App {
         let Some(n) = self.at(id) else { return };
         self.tabs[n].buf.untitled = number;
         match content {
-            Content::Kept(bytes) => self.restore(n, g, bytes, holder.is_some()),
+            Content::Kept(bytes) => {
+                // A second spelling (e.g. a drive and a share) can also be taken.
+                // Keep the draft, without assuming that a shared identity is unique.
+                let alias = g.stamp.is_some_and(|s| s.id.1 != 0 && self.tabs.iter().any(|t|
+                    t.id != id && t.buf.path.is_some() && t.buf.stamp.is_some_and(|other| other.id == s.id)));
+                self.restore(n, g, bytes, holder.is_some() || alias);
+            }
             content => {
-                let back = g.back(content == Content::Lost);
+                let back = g.back(content == Content::Lost, self.closed.generation());
                 let Some(path) = g.path else { return };
                 self.load(id, path, false, Load::Back(back));
             }
@@ -156,7 +167,7 @@ impl App {
         t.buf.path = g.path.filter(|_| !taken);
         (t.buf.stamp, t.buf.state) = (g.stamp, State::Ready);
         (t.buf.crlf, t.buf.start, t.buf.locked) = (g.crlf, g.start, g.locked);
-        t.buf.message = if taken { "原檔已在另一個頁籤開啟；還原的內容改為未命名，請用另存新檔" } else { "已還原未存檔的內容" }.into();
+        t.buf.message = if taken { "原檔可能已在另一個頁籤開啟；還原的內容改為未命名，請用另存新檔" } else { "已還原未存檔的內容" }.into();
         if let (Some(path), Some(stamp)) = (t.buf.path.clone(), t.buf.stamp) {
             if !watch::watch(t.id, t.buf.token, path, stamp) {
                 t.buf.message = "已還原未存檔的內容；系統資源不足，暫時無法監看原檔".into();
@@ -177,6 +188,9 @@ impl App {
         if len(&self.tabs[i]) > KEPT_DOC as u64 {
             return Some("這份內容超過 16 MB，選「否」之後無法用「復原關閉的頁籤」找回。");
         }
+        if !self.tabs[i].buf.source.in_memory() {
+            return Some("部分內容可能不在記憶體中，選「否」之後可能無法復原。請先存檔以保留修改。");
+        }
         // Those before it that close in the same round are kept in preference to it.
         let with = self.tabs[..=i].iter().filter(|t| t.id == tab || (gives_up(t) && round.is_some_and(|r| r.covers(t.id))));
         let room = fits(with.map(len)).pop() == Some(true);
@@ -191,13 +205,14 @@ impl App {
             return;
         }
         let t = &self.tabs[i];
-        let Back { top, caret, anchor, stamp, enc, lost } = back;
+        let Back { top, caret, anchor, stamp, enc, lost, generation } = back;
         let gone = Gone { index: i, mark: t.mark, path: Some(path.to_path_buf()), stamp, enc, crlf: true, start: 0, locked: false, untitled: t.buf.untitled, caret, anchor, top };
-        self.closed.push(gone, if lost { Content::Lost } else { Content::Disk });
+        self.closed.retry(gone, lost, generation);
     }
 
     /// Empties the recent list and forgets the closed tabs, with any content kept.
     pub fn forget(&mut self) {
+        self.recent_shown.clear();
         self.recent_files.files.clear();
         self.closed.clear();
     }

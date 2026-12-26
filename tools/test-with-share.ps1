@@ -1,25 +1,65 @@
 # Runs the program's tests with a share of this machine and a drive letter mapped to it,
 # so that one file reached both ways can be tried for real. Only the current account may
-# use the share, and both are removed whatever the tests do.
+# use the share. Never disconnect a drive or remove a share belonging to another run.
 $ErrorActionPreference = 'Stop'
-$share = 'fastedit-test'
-$folder = (New-Item -ItemType Directory -Force target/test-share).FullName
 $letter = 'Z', 'Y', 'X', 'W', 'V' | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
 if (-not $letter) { throw 'no free drive letter' }
+$drive = "${letter}:"
+$share = "fastedit-test-$([Guid]::NewGuid().ToString('N'))"
+$remote = "\\localhost\$share"
+$shared = $false
+$mapped = $false
+$cleanupFailed = $false
 $code = 1
+New-Item -ItemType Directory -Path target -Force | Out-Null
+$folder = (New-Item -ItemType Directory -Path "target/$share").FullName
 try {
-    New-SmbShare -Name $share -Path $folder -FullAccess ([Security.Principal.WindowsIdentity]::GetCurrent().Name) | Out-Null
-    net use "${letter}:" "\\localhost\$share" /persistent:no | Out-Null
+    New-SmbShare -Name $share -Path $folder -Temporary -FullAccess ([Security.Principal.WindowsIdentity]::GetCurrent().Name) | Out-Null
+    $shared = $true
+    net use $drive $remote /persistent:no | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "net use failed: $LASTEXITCODE" }
-    $env:FASTEDIT_TEST_SHARE = "\\localhost\$share"
-    $env:FASTEDIT_TEST_DRIVE = "${letter}:\"
+    $mapped = $true
+    $env:FASTEDIT_TEST_SHARE = $remote
+    $env:FASTEDIT_TEST_DRIVE = "$drive\"
     cargo test --locked --release -p fastedit -- --test-threads=1
     $code = $LASTEXITCODE
 }
 finally {
-    # A failure to remove must not hide how the tests went.
-    $ErrorActionPreference = 'Continue'
-    net use "${letter}:" /delete /y | Out-Null
-    Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue
+    # Try each cleanup independently and keep any original setup error or test exit code.
+    if ($mapped) {
+        try {
+            $mapping = Get-SmbMapping -LocalPath $drive
+            if (@($mapping).Count -ne 1 -or $mapping.RemotePath -ne $remote) {
+                throw 'the drive no longer points to the test share'
+            }
+            Remove-SmbMapping -InputObject $mapping -Force
+        } catch {
+            $cleanupFailed = $true
+            Write-Error "Drive cleanup failed: $_" -ErrorAction Continue
+        }
+    }
+    if ($shared) {
+        try {
+            $current = Get-SmbShare -Name $share
+            if (@($current).Count -ne 1 -or $current.Path -ne $folder) {
+                throw 'the share no longer points to the test folder'
+            }
+            Remove-SmbShare -InputObject $current -Force
+            $shared = $false
+        } catch {
+            $cleanupFailed = $true
+            Write-Error "Share cleanup failed, keeping the test folder: $_" -ErrorAction Continue
+        }
+    }
+    if (-not $shared) {
+        try {
+            # Never remove unexpected files left in the folder.
+            [IO.Directory]::Delete($folder, $false)
+        } catch {
+            $cleanupFailed = $true
+            Write-Error "Folder cleanup failed: $_" -ErrorAction Continue
+        }
+    }
 }
+if ($cleanupFailed -and $code -eq 0) { exit 1 }
 exit $code

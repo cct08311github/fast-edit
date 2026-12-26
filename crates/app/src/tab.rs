@@ -49,6 +49,8 @@ pub struct Buffer {
     pub wanted: Option<PathBuf>,
     /// The latest request is to read this document's file again.
     pub reloading: bool,
+    /// Keeps repeated paints from asking twice about the same queued input.
+    pub copy_asked: bool,
     /// The number an unnamed document is called by.
     pub untitled: u32,
     /// The name of a built-in text: shown read-only, with no file, never to be saved.
@@ -87,7 +89,14 @@ pub enum Version {
 impl Buffer {
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
     pub fn is_blank(&self) -> bool {
-        self.path.is_none() && self.wanted.is_none() && !self.doc.dirty() && !self.saving && self.doc.snapshot().len() == 0 && self.state == State::Ready
+        self.path.is_none() && self.fixed.is_none() && self.wanted.is_none() && !self.doc.dirty()
+            && !self.doc.has_history() && !self.saving && self.doc.snapshot().is_empty() && self.state == State::Ready
+    }
+
+    /// Reject a blank placeholder for both Save and Save As. Text typed while
+    /// opening the file belongs to a separate draft and can still be saved.
+    pub fn can_save(&self) -> bool {
+        !self.saving && self.fixed.is_none() && (self.wanted.is_none() || self.path.is_some() || self.doc.dirty())
     }
     /// Stops what runs for it, and hands over what takes time to free.
     pub fn close(self) -> (Document, Arc<Source>) {
@@ -124,6 +133,7 @@ impl Tab {
             opening: 0,
             wanted: None,
             reloading: false,
+            copy_asked: false,
             untitled: 1,
             fixed: None,
             cancel: Default::default(),
@@ -186,6 +196,7 @@ impl Tab {
         b.external = None;
         b.locked = false;
         b.fixed = None;
+        b.copy_asked = false;
         b.message.clear();
         self.view.reset();
     }
@@ -195,6 +206,12 @@ impl Tab {
         let Tab { buf, view, .. } = self;
         if buf.doc.dirty() {
             buf.message = "請先存檔，再切換編碼".into();
+            return;
+        }
+        // Saving does not rebase the piece tree onto the new file. Rebuilding it
+        // from the original Source here would discard saved edits or a redo.
+        if buf.doc.revision() != 0 || buf.doc.has_history() {
+            buf.message = "這個頁籤已有編輯紀錄。請先重新載入檔案，再切換編碼".into();
             return;
         }
         if enc.unit() != buf.doc.snapshot().enc.unit() {
@@ -227,6 +244,7 @@ impl App {
         if buf.state != State::ReadOnly {
             return;
         }
+        buf.copy_asked = false;
         buf.state = State::Copying;
         buf.progress = Default::default();
         let of = Version::Content(buf.token);
@@ -276,6 +294,11 @@ impl App {
 
     pub fn save(&mut self, tab: u64, to: Option<PathBuf>, force: bool, in_place: bool) {
         let Some(i) = self.at(tab) else { return };
+        if self.tabs[i].view.pending_edits() {
+            self.tabs[i].buf.message = "仍有輸入在等待檔案資料，請等輸入完成後再存檔".into();
+            self.stay(tab);
+            return;
+        }
         let buf = &mut self.tabs[i].buf;
         if buf.saving {
             return;
@@ -285,7 +308,7 @@ impl App {
             return;
         }
         // Nothing to write while the file is still on its way.
-        if to.is_none() && buf.wanted.is_some() && buf.path.is_none() && !buf.doc.dirty() {
+        if !buf.can_save() {
             return;
         }
         let Some(path) = to.clone().or(buf.path.clone()) else {
@@ -428,6 +451,10 @@ impl App {
     /// Runs `after`, asking first if there are unsaved changes.
     pub fn leave(&mut self, tab: u64, after: After) {
         let Some(i) = self.at(tab) else { return };
+        if self.tabs[i].view.pending_edits() {
+            self.tabs[i].buf.message = "仍有輸入在等待檔案資料，沒有重新載入".into();
+            return;
+        }
         let buf = &mut self.tabs[i].buf;
         buf.after = Some(after.clone());
         if buf.doc.dirty() {

@@ -43,6 +43,32 @@ fn asked(a: &mut App) -> Modal {
 const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), encrypted: false };
 
 #[test]
+fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let path: PathBuf = r"X:\pending.txt".into();
+    a.tab_mut().buf.wanted = Some(path.clone());
+    crate::background::FAIL.set(true);
+    for to in [None, Some(path)] {
+        a.save(a.id(), to, false, false);
+        assert!(!a.tab().buf.saving && a.modals.is_empty());
+    }
+    crate::background::FAIL.set(false);
+    a.tab_mut().buf.doc.edit(0, 0, b"draft", 0, EditKind::Single);
+    a.save(a.id(), None, false, false);
+    assert!(matches!(asked(&mut a).ask, Ask::SaveAs));
+}
+
+#[test]
+fn changing_encoding_never_brings_back_the_source_from_before_a_save() {
+    let (mut a, first, _) = two();
+    let t = &mut a.tabs[0];
+    t.buf.doc.saved(t.buf.doc.revision());
+    t.set_encoding(Enc::Big5);
+    assert!(t.buf.doc.has_history() && !t.buf.doc.dirty());
+    assert_eq!(content(&a, first), b"first");
+}
+
+#[test]
 fn numbers_are_not_used_twice() {
     let (a, first, other) = two();
     let new = Tab::new().id;

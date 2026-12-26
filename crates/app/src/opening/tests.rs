@@ -197,6 +197,22 @@ fn several_failures_to_open_share_one_box() {
 }
 
 #[test]
+fn opening_notices_keeps_an_undone_draft_and_its_redo() {
+    let mut a = app();
+    let draft = a.id();
+    a.tab_mut().buf.doc.edit(0, 0, b"draft", 0, EditKind::Single);
+    assert_eq!(a.tab_mut().buf.doc.undo(5), Some(0));
+    a.show_builtin("notices", "text");
+    assert_ne!(a.id(), draft);
+    for name in ["file.save", "file.save_as"] {
+        assert!(!(crate::commands::by_name(name).unwrap().enabled)(&a));
+    }
+    a.activate(draft);
+    assert_eq!(a.tab_mut().buf.doc.redo(0), Some(5));
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 5, crate::view::UI).unwrap(), b"draft");
+}
+
+#[test]
 fn a_built_in_text_is_read_only_and_never_asks_to_be_saved() {
     use crate::edit::Cmd;
     let mut a = app();

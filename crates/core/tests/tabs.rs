@@ -260,6 +260,17 @@ fn a_server_named_in_short_and_in_full_is_one_and_no_other_alias_is() {
 }
 
 #[test]
+fn server_names_are_not_redirector_prefixes_and_different_ids_win() {
+    use fastedit_core::filelist::one_file;
+    let a = r"\Device\Mup\AlphaRedirector\share\file";
+    let b = r"\Device\Mup\BetaRedirector\share\file";
+    assert_eq!(one_file(None, a, b), None);
+    assert_eq!(one_file(Some(true), a, b), None);
+    assert_eq!(one_file(Some(false), a, b), Some(false));
+    assert_eq!(one_file(Some(false), a, a), Some(false));
+}
+
+#[test]
 fn a_mapped_drive_spelled_with_its_redirector_is_the_share() {
     use fastedit_core::filelist::one_file;
     let plain = r"\Device\Mup\server\share\a\f.txt";

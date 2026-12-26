@@ -44,6 +44,7 @@ public static class Win {
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
@@ -92,24 +93,42 @@ foreach ($i in 1..5) { Run (82 + $i); Run (100 + $i) }
 # A tab held in the second row and taken along it, to show where it would go. The button
 # goes down only over the program's own window, comes up whatever happens, and the
 # pointer is put back where it was so that nothing measured later sees it.
+function Move-TabPointer([int]$x, [int]$y, [int]$wait = 0) {
+    if (-not [Win]::SetCursorPos($x, $y)) { throw 'the pointer cannot be moved' }
+    if ($wait) { Start-Sleep -Milliseconds $wait }
+    $actual = New-Object Win+Point
+    if (-not [Win]::GetCursorPos([ref]$actual) -or $actual.X -ne $x -or $actual.Y -ne $y) {
+        throw 'the pointer is not at the requested position'
+    }
+    if ($p.HasExited -or $main -eq [IntPtr]::Zero -or [Win]::GetForegroundWindow() -ne $main -or
+        [Win]::WindowFromPoint($actual) -ne $main) {
+        throw 'the pointer is not over the active FastEdit window'
+    }
+}
+function Stop-TabDrag {
+    try {
+        # Escape gives the drag up, so letting go moves nothing.
+        [Win]::PostMessage($main, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
+        Start-Sleep -Milliseconds 200
+    } finally {
+        [Win]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+    }
+}
 $was = New-Object Win+Point
-[Win]::GetCursorPos([ref]$was) | Out-Null
+$saved = $false
 $held = $false
 try {
+    $saved = [Win]::GetCursorPos([ref]$was)
+    if (-not $saved) { throw 'the original pointer position is unknown' }
     [Win]::SetForegroundWindow($main) | Out-Null
     $at = New-Object Win+Point
     if (-not [Win]::ClientToScreen($main, [ref]$at)) { throw 'the window has no place on the screen' }
-    [Win]::SetCursorPos($at.X + 40, $at.Y + 42) | Out-Null
-    Start-Sleep -Milliseconds 200
-    $under = New-Object Win+Point
-    $under.X = $at.X + 40
-    $under.Y = $at.Y + 42
-    if ([Win]::WindowFromPoint($under) -ne $main) { throw 'another window is where the button would go down' }
+    Move-TabPointer ($at.X + 40) ($at.Y + 42) 200
     [Win]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
     $held = $true
     foreach ($x in 100, 250, 400) {
         Start-Sleep -Milliseconds 100
-        if (-not [Win]::SetCursorPos($at.X + $x, $at.Y + 42)) { throw 'the pointer cannot be moved' }
+        Move-TabPointer ($at.X + $x) ($at.Y + 42)
     }
     Start-Sleep 1
 }
@@ -118,14 +137,17 @@ catch {
     "::warning::tabs picture shows no drag: $($_.Exception.Message)"
 }
 finally {
-    Shot 'tabs'
-    if ($held) {
-        # Escape gives the drag up, so letting go moves nothing.
-        [Win]::PostMessage($main, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
-        Start-Sleep -Milliseconds 200
-        [Win]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+    try {
+        Shot 'tabs'
+    } finally {
+        try {
+            if ($held) { Stop-TabDrag }
+        } finally {
+            if ($saved -and -not [Win]::SetCursorPos($was.X, $was.Y)) {
+                '::warning::could not restore the original pointer position'
+            }
+        }
     }
-    [Win]::SetCursorPos($was.X, $was.Y) | Out-Null
 }
 if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
 $closed = $p.HasExited
@@ -235,12 +257,16 @@ foreach ($run in 1, 2) {
 }
 $missing = @($expected | Where-Object { ($_ -replace '\.dll$') -in $names -and $_ -notin $seen } | Sort-Object -Unique)
 if ($missing) { throw "planted dialog: loaded from a clean folder but not beside the planted files: $($missing -join ', ')" }
+# bench.rs creates a new report named after its process. Never accept an old one.
+$previous = @(Get-ChildItem -LiteralPath $dir -File -Force -Filter 'FastEdit-量測結果-*.txt' | ForEach-Object FullName)
 $p = Start-Process $bench "--bench `"$dir`" 1" -PassThru
 $done = $p.WaitForExit(900000)
 Shot 'after-bench'
 if (-not $done) { $p.Kill() }
 Get-ChildItem "$env:LOCALAPPDATA/FastEdit" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { "left behind: $($_.FullName)" }
-$t = Get-Content -Raw -Encoding UTF8 (Get-Item "$dir/FastEdit-*.txt").FullName
+$report = Join-Path $dir "FastEdit-量測結果-$($p.Id).txt"
+if ($report -in $previous) { throw 'bench: the report already existed before this run' }
+$t = Get-Content -LiteralPath $report -Raw -Encoding UTF8
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $t
 $t | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
@@ -251,3 +277,9 @@ foreach ($part in ($t -split "(?m)^== ")) {
     "::notice title=bench $i::" + ($part.Trim() -replace '%', '%25' -replace "`r?`n", '%0A')
 }
 if (-not $done) { exit 1 }
+if ($p.ExitCode -ne 0) { throw "bench: process failed with exit code $($p.ExitCode)" }
+# Publish the report first, including any missed targets. The count is the final line.
+if ($t -cnotmatch '(?m)^未達標或未完成的項目：0\r?\n\z' -or
+    [regex]::Matches($t, '(?m)^未達標或未完成的項目：').Count -ne 1) {
+    throw 'bench: targets were missed or the final count is missing or invalid'
+}

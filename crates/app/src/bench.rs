@@ -882,7 +882,10 @@ fn search(q: &str) -> Result<f64, String> {
 
 fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), String> {
     let (line, start) = crate::key_timing::middle(block, len).ok_or("測試記錄檔長度不符")?;
-    stall();
+    let before = call(|a| {
+        take_stall(a);
+        a.stats.paints
+    });
     let t = Instant::now();
     call(|a| a.make_copy(a.id()));
     wait("本機副本", LIMIT, |a| matches!(a.tab().buf.state, State::Ready))?;
@@ -890,7 +893,8 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), St
     // Include the switch to the editable copy. Never accept a frame from
     // before the jump, or reset an unreported stall before the first key.
     let ms = timed(move |a| a.push(Cmd::GotoLine(line)), located)?;
-    let (pause, detail) = stall();
+    let ((pause, detail), paints) = call(move |a| (take_stall(a), a.stats.paints - before));
+    r.line(&format!("參考  建立本機副本至跳到中段的繪製次數：{paints}"));
     r.check("建立本機副本至跳到中段的畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
     r.line(&format!("參考  跳到檔案中段至畫面完成：{ms:.1} 毫秒"));

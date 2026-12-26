@@ -1226,6 +1226,10 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if ms > a.stats.stall {
                     a.stats.stall = ms;
                     a.stats.stall_at = trace::report(m, t, was);
+                    if let Some(tab) = a.tabs.get(a.active).filter(|tab| tab.buf.state == crate::tab::State::Copying) {
+                        let bytes = tab.buf.progress.load(Ordering::Relaxed);
+                        a.stats.stall_at.push_str(&format!("，副本已寫入 {bytes}/{} 位元組", tab.buf.source.len()));
+                    }
                 }
             });
         }

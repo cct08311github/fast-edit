@@ -116,6 +116,7 @@ impl App {
                     c.text(&n.to_string(), &ui, PAD, l.y, gutter - PAD, lh, rgb(COLOR.faint));
                 }
             }
+            mark("背景與行號");
             c.clip(gutter, y0, w - gutter, body, || {
                 for l in &out {
                     let r = &l.row;
@@ -136,6 +137,7 @@ impl App {
                     c.rect(x.max(gutter), y, 1.5, lh, ink);
                 }
             });
+            mark("正文");
             if let Some(t) = &find {
                 c.rect(0.0, top, w, FIND_H, rgb(COLOR.bar));
                 c.text(t, &ui, 330.0, top, w - 330.0, FIND_H, ink);
@@ -143,8 +145,10 @@ impl App {
             c.rect(0.0, h - STATUS_H, w, STATUS_H, rgb(COLOR.bar));
             c.text(&left, &ui, PAD, h - STATUS_H, w - 380.0, STATUS_H, ink);
             c.text(&right, &ui, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
+            mark("狀態列");
             strip.draw(c, tabs, active, focused);
             strip.draw_tip(c);
+            mark("頁籤");
         });
         #[cfg(feature = "bench")]
         let now = Instant::now();

@@ -173,8 +173,8 @@ impl Gfx {
                 let (t, brush) = self.target.as_ref().unwrap();
                 t.SetDpi(dpi, dpi);
                 t.BeginDraw();
+                crate::window::trace::mark(if self.on_card { "顯示卡起繪" } else { "軟體起繪" });
                 draw(&Canvas { rt: t.cast().unwrap(), brush });
-                crate::window::trace::mark(if self.on_card { "顯示卡繪製" } else { "軟體繪製" });
                 if t.EndDraw(None, None).is_ok() {
                     return true;
                 }

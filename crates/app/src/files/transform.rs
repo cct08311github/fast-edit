@@ -129,15 +129,11 @@ pub fn local_copy(
 ) -> io::Result<Arc<Source>> {
     check(cancel)?;
     let mut out = Output::disk(&local_app_data()?, src.len(), encrypted)?;
-    let mut buf = vec![0; src.len().min(4 << 20) as usize];
-    while out.written < src.len() {
-        check(cancel)?;
-        let n = (src.len() - out.written).min(buf.len() as u64) as usize;
-        src.read_at(out.written, &mut buf[..n])?;
-        check(cancel)?;
-        out.write_all(&buf[..n])?;
+    src.scan_blocks(cancel, |part| {
+        out.write_all(part)?;
         progress(out.written);
-    }
+        Ok(())
+    })?;
     out.finish(enc, cancel, on_page)
 }
 

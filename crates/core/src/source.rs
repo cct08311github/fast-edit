@@ -20,9 +20,12 @@ pub const PAGE: usize = 256 * 1024;
 /// Files up to this size are loaded completely, so nobody can change them under us.
 pub const SMALL_FILE: u64 = 256 * 1024 * 1024;
 const CACHE_PAGES: usize = 96;
-const PER_JOB: usize = 16;
+// Limit each worker to one MiB of scratch space and one MiB per read
+// before another opportunity to yield to a visible page or cancellation.
+const PER_JOB: usize = 4;
+const BATCH: usize = PER_JOB * PAGE;
 const RETRY: Duration = Duration::from_secs(1);
-/// The longest one indexing job waits for the screen's pages.
+/// Longest wait per worker while the screen's queue stays busy.
 const YIELD_LIMIT: Duration = Duration::from_secs(1);
 
 /// Threads reading pages for the screen: at most this many for one drive or share, and
@@ -470,6 +473,29 @@ impl Source {
         Err(e)
     }
 
+    /// Stream this fixed prefix for a background copy or its verification.
+    /// Use one bounded buffer, outside the page cache, and give pending screen
+    /// reads priority. No page lock is held while the consumer writes or syncs.
+    pub fn scan_blocks(&self, cancel: &AtomicBool, mut consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let check = || {
+            if cancel.load(Ordering::Relaxed) { Err(io::Error::from(io::ErrorKind::Interrupted)) } else { Ok(()) }
+        };
+        check()?;
+        let mut buf = vec![0; self.len.min(BATCH as u64) as usize];
+        let mut at = 0;
+        let mut waiting = None;
+        while at < self.len {
+            self.yield_to_screen(cancel, &mut waiting);
+            check()?;
+            let n = (self.len - at).min(buf.len() as u64) as usize;
+            self.read_at(at, &mut buf[..n])?;
+            check()?;
+            consume(&buf[..n])?;
+            at += n as u64;
+        }
+        check()
+    }
+
     /// Reads everything into memory. Call from a background thread.
     pub fn load_all(&self, cancel: &AtomicBool) -> io::Result<()> {
         self.load_all_checked(cancel, |_| Ok(()))
@@ -488,11 +514,11 @@ impl Source {
         let mut v = Vec::new();
         v.try_reserve_exact(self.len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
         v.resize(self.len as usize, 0);
-        for (i, part) in v.chunks_mut(4 * PAGE).enumerate() {
+        for (i, part) in v.chunks_mut(BATCH).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            self.read_at((i * 4 * PAGE) as u64, part)?;
+            self.read_at((i * BATCH) as u64, part)?;
         }
         verify(&v)?;
         if cancel.load(Ordering::Relaxed) {
@@ -523,13 +549,18 @@ impl Source {
     }
 
     // Background scans must not queue their reads ahead of a page the screen is waiting for.
-    fn yield_to_screen(&self, cancel: &AtomicBool) {
+    // Carry the original deadline across batches. A single stuck page must
+    // not add a second to every MiB of a backup, copy or index.
+    fn yield_to_screen(&self, cancel: &AtomicBool, waiting: &mut Option<Instant>) {
         let Some(p) = &self.pager else { return };
-        let start = Instant::now();
-        while !self.in_memory() && !cancel.load(Ordering::Relaxed) && start.elapsed() < YIELD_LIMIT {
+        while !self.in_memory() && !cancel.load(Ordering::Relaxed) {
             // A statement of its own, so the lock is gone before sleeping.
             let idle = p.cache.lock().unwrap().pending.is_empty();
             if idle {
+                *waiting = None;
+                return;
+            }
+            if waiting.get_or_insert_with(Instant::now).elapsed() >= YIELD_LIMIT {
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -554,15 +585,16 @@ impl Source {
             let work = || {
                 // Already resident bytes are immutable. Scan them in place instead of copying a job per thread.
                 let mem = self.mem.get();
-                let mut buf = if mem.is_none() { vec![0; (PER_JOB * PAGE).min(self.len as usize)] } else { Vec::new() };
+                let mut waiting = None;
+                let mut buf = if mem.is_none() { vec![0; self.len.min(BATCH as u64) as usize] } else { Vec::new() };
                 loop {
                     let first = next.fetch_add(PER_JOB, Ordering::Relaxed);
                     if first >= pages {
                         return;
                     }
                     let off = (first * PAGE) as u64;
-                    let n = (self.len - off).min((PER_JOB * PAGE) as u64) as usize;
-                    self.yield_to_screen(cancel);
+                    let n = (self.len - off).min(BATCH as u64) as usize;
+                    self.yield_to_screen(cancel, &mut waiting);
                     if cancel.load(Ordering::Relaxed) {
                         ok.store(false, Ordering::Relaxed);
                         return;
@@ -815,6 +847,61 @@ mod tests {
     }
 
     #[test]
+    fn background_scan_preserves_every_byte_and_stops_on_error_or_cancel() {
+        let t = Temp::new("sequential", (4 << 20) + 17);
+        let bytes = std::fs::read(&t.path).unwrap();
+        let resident = Source::from_bytes(bytes.clone(), Enc::Utf8);
+        for src in [&t.src, &resident] {
+            let stop = AtomicBool::new(false);
+            let mut copied = Vec::new();
+            src.scan_blocks(&stop, |part| {
+                assert!(!part.is_empty() && part.len() <= 1 << 20);
+                copied.extend_from_slice(part);
+                Ok(())
+            }).unwrap();
+            assert_eq!(copied, bytes);
+            let mut calls = 0;
+            let error = src.scan_blocks(&stop, |_| {
+                calls += 1;
+                if calls == 2 { return Err(io::ErrorKind::WriteZero.into()) }
+                Ok(())
+            }).unwrap_err();
+            assert_eq!(calls, 2);
+            assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+            let cancelled = src.scan_blocks(&stop, |_| {
+                assert!(!stop.swap(true, Ordering::Relaxed));
+                Ok(())
+            });
+            assert_eq!(cancelled.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(src.scan_blocks(&stop, |_| panic!()).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        }
+        assert_eq!(t.src.cached_bytes(), 0);
+        let go = AtomicBool::new(false);
+        Source::from_bytes(Vec::new(), Enc::Utf8).scan_blocks(&go, |_| panic!()).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&t.path).unwrap().set_len(4 << 20).unwrap();
+        let mut read = 0;
+        let short = t.src.scan_blocks(&go, |part| {
+            read += part.len();
+            Ok(())
+        });
+        assert_eq!(short.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read, 4 << 20);
+    }
+
+    #[test]
+    fn disk_index_yields_between_small_reads_without_losing_old_job_boundaries() {
+        let t = Temp::new("index-batches", (4 << 20) + 13);
+        let end = AtomicU64::new(0);
+        assert!(t.src.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|n| {
+            let start = end.swap(n, Ordering::Relaxed);
+            assert!(n > start && n - start <= 1 << 20);
+        }));
+        assert_eq!(end.load(Ordering::Relaxed), t.src.len());
+        assert_eq!(t.total(), t.lines);
+        assert_eq!(t.src.cached_bytes(), 0);
+    }
+
+    #[test]
     fn one_batch_indexing_runs_on_the_calling_worker() {
         let t = Temp::new("single-job", PER_JOB * PAGE - 17);
         let caller = std::thread::current().id();
@@ -926,6 +1013,20 @@ mod tests {
             assert!(start.elapsed() >= Duration::from_millis(100));
         });
         assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn a_continuously_pending_page_has_one_wait_budget() {
+        let t = Temp::new("shared-wait", 2 * PAGE);
+        let go = AtomicBool::new(false);
+        let expired = Instant::now() - YIELD_LIMIT;
+        let mut waiting = Some(expired);
+        t.pending().pending.insert(0);
+        t.src.yield_to_screen(&go, &mut waiting);
+        assert_eq!(waiting, Some(expired));
+        t.pending().pending.remove(&0);
+        t.src.yield_to_screen(&go, &mut waiting);
+        assert_eq!(waiting, None);
     }
 
     #[test]
@@ -1041,9 +1142,9 @@ mod tests {
     fn crlf_across_sample_page_and_parallel_job_edges() {
         for enc in Enc::ALL {
             let u = enc.unit();
-            let job = PAGE * PER_JOB;
-            let mut bytes = vec![0; job + u];
-            for split in [64 * 1024, PAGE, job] {
+            let cuts = [64 * 1024, PAGE, BATCH, 4 << 20];
+            let mut bytes = vec![0; (4 << 20) + u];
+            for split in cuts {
                 bytes[split - u..split + u].copy_from_slice(&enc.encode("\r\n").unwrap());
             }
             let t = Temp::new("line-kinds", 0);
@@ -1052,8 +1153,8 @@ mod tests {
             assert!(src.build_index(enc, 3, &AtomicBool::new(false), &|_| {}));
             assert_eq!(src.cached_bytes(), 0);
             let ix = src.index().unwrap();
-            assert_eq!((ix.total, ix.mixed, ix.cr_only, ix.first_crlf), (3, false, false, Some(true)));
-            for (i, split) in [64 * 1024, PAGE, job].into_iter().enumerate() {
+            assert_eq!((ix.total, ix.mixed, ix.cr_only, ix.first_crlf), (4, false, false, Some(true)));
+            for (i, split) in cuts.into_iter().enumerate() {
                 assert_eq!(src.newlines_before(split as u64, enc, Access::Block), Some(i as u64));
                 assert_eq!(src.after_newline(i as u64 + 1, enc, Access::Block), Some((split + u) as u64));
             }
@@ -1085,11 +1186,13 @@ mod tests {
 
     #[test]
     fn utf8_checks_do_not_skip_cr_only_jobs() {
-        let mut bytes = vec![b'x'; PAGE * PER_JOB];
-        bytes.extend_from_slice(b"x\rx\xff\r");
-        let src = Source::from_bytes(bytes, Enc::Utf8);
-        assert_eq!(src.not_utf8(), Some((PAGE * PER_JOB + 3) as u64));
-        assert!(src.index().unwrap().cr_only);
+        for job in [BATCH, 4 << 20] {
+            let mut bytes = vec![b'x'; job];
+            bytes.extend_from_slice(b"x\rx\xff\r");
+            let src = Source::from_bytes(bytes, Enc::Utf8);
+            assert_eq!(src.not_utf8(), Some((job + 3) as u64));
+            assert!(src.index().unwrap().cr_only);
+        }
     }
 
     #[test]
@@ -1141,7 +1244,7 @@ mod tests {
 
     #[test]
     fn paged_character_anchors_span_jobs_without_loading_cache_or_changing_the_line_index() {
-        let job = PAGE * PER_JOB;
+        let job = 4 << 20;
         let no = AtomicBool::new(false);
         for (enc, code) in [
             (Enc::Big5, &[0xa4, 0xa4][..]),
@@ -1161,7 +1264,7 @@ mod tests {
             assert_eq!(src.character_anchor(enc, job as u64), None);
             assert!(src.build_index(enc, 3, &no, &|_| {}));
             assert!(std::ptr::eq(original, src.index().unwrap()));
-            for cut in [PAGE, job, job + PAGE] {
+            for cut in [PAGE, BATCH, job, job + PAGE] {
                 let anchor = src.character_anchor(enc, cut as u64).unwrap();
                 assert_eq!(anchor as usize, cut + 1 - code.len());
                 assert_eq!(enc.step_to(&bytes, anchor as usize, cut), cut + 1);

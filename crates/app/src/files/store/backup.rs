@@ -49,7 +49,6 @@ pub struct Recovered {
 
 const FOLDER: &str = "backups";
 const SYNC: usize = 64 << 20;
-const BLOCK: usize = 4 << 20;
 // Bound the page counts allocated by build_index, even for sparse files.
 const MAX_BASE: u64 = 1 << 40;
 const HEADER: usize = 68;
@@ -226,17 +225,12 @@ impl Read for Payload<'_> {
 }
 
 fn scan(source: &Source, cancel: &AtomicBool, mut consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<u32> {
-    let mut buf = vec![0; BLOCK.min(source.len() as usize)];
     let mut sum = Checksum::default();
-    let mut at = 0;
-    while at < source.len() {
-        check_cancel(cancel)?;
-        let n = (source.len() - at).min(buf.len() as u64) as usize;
-        source.read_at(at, &mut buf[..n])?;
-        consume(&buf[..n])?;
-        sum.update(&buf[..n]);
-        at += n as u64;
-    }
+    source.scan_blocks(cancel, |part| {
+        consume(part)?;
+        sum.update(part);
+        Ok(())
+    })?;
     Ok(sum.finish())
 }
 

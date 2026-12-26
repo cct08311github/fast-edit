@@ -67,7 +67,7 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> 
     let folder = sub.to_owned();
     wait("開啟全部頁籤", LIMIT, move |a| {
         let ours = a.tabs.iter().filter(|t| t.buf.path.as_ref().is_some_and(|p| p.starts_with(&folder)) && t.buf.state != State::Loading);
-        ours.count() == COUNT && a.stats.complete && a.stats.shown.is_some()
+        ours.count() == COUNT && a.frame_complete && a.stats.shown.is_some()
     })?;
     r.line(&format!("參考  一次開啟 {COUNT} 個小檔：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
     opening_report(r, before);

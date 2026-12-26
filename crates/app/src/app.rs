@@ -83,24 +83,6 @@ pub fn deliver(tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + '
     post(move |a| a.receive(tab, of, f));
 }
 
-#[derive(Default)]
-pub struct Stats {
-    /// Set by a measurement: when a complete frame first satisfies `want`, `shown` is its time.
-    pub want: Option<fn(&App) -> bool>,
-    pub shown: Option<Instant>,
-    pub complete: bool,
-    pub key_at: Option<Instant>,
-    pub latencies: Vec<f32>,
-    pub stall: f32,
-    #[cfg(feature = "bench")]
-    pub stall_at: String,
-    pub external_at: Option<Instant>,
-    #[cfg(feature = "bench")]
-    pub paints: u64,
-    #[cfg(feature = "bench")]
-    pub job_timers: u64,
-}
-
 pub struct App {
     pub hwnd: HWND,
     pub gfx: Gfx,
@@ -143,7 +125,9 @@ pub struct App {
     pub quit: bool,
     /// The round that decided to quit, to be checked again right before doing so.
     pub leaving: Option<Closing>,
-    pub stats: Stats,
+    pub frame_complete: bool,
+    #[cfg(feature = "bench")]
+    pub stats: crate::bench::Stats,
     born: Instant,
 }
 
@@ -183,7 +167,9 @@ impl App {
             failed_since: Instant::now(),
             quit: false,
             leaving: None,
-            stats: Stats::default(),
+            frame_complete: false,
+            #[cfg(feature = "bench")]
+            stats: Default::default(),
             born: Instant::now(),
         })
     }
@@ -368,7 +354,7 @@ impl App {
     pub fn card_tick(&mut self, quiet: Duration, dragging: bool) -> (bool, bool) {
         // Not while the first file is still being opened, unless that takes long.
         let tab = &self.tabs[self.active];
-        let shown = self.stats.complete && (tab.buf.opening == 0 || tab.buf.path.is_some());
+        let shown = self.frame_complete && (tab.buf.opening == 0 || tab.buf.path.is_some());
         if !self.quit && (shown || self.born.elapsed() > Duration::from_secs(5)) {
             self.gfx.prepare_card(self.size, self.dpi, Instant::now());
         }

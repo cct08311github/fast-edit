@@ -187,7 +187,7 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch, before: (u64, u64)) -> R
     }
     let batch = tabs.clone();
     wait("100 個檔案載入與索引", LIMIT, move |a| {
-        a.stats.complete
+        a.frame_complete
             && a.stats.shown.is_some()
             && batch.iter().all(|(id, _)| {
                 a.at(*id).is_none_or(|i| {

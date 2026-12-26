@@ -154,7 +154,10 @@ fn run(group: String) {
             let buf = &mut a.tabs[i].buf;
             if buf.stamp == Some(was) && buf.path.as_ref() == Some(&path) && buf.external != note {
                 buf.external = note;
-                a.stats.external_at = note.map(|_| Instant::now());
+                #[cfg(feature = "bench")]
+                {
+                    a.stats.external_at = note.map(|_| Instant::now());
+                }
             }
         });
     }

@@ -43,6 +43,7 @@ thread_local! {
     /// The height of the tabs when the find box was last placed.
     static FIND_BELOW: Cell<i32> = const { Cell::new(0) };
     static HIGH: Cell<u16> = const { Cell::new(0) };
+    #[cfg(feature = "bench")]
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     /// The latest keyboard, mouse or wheel message.
     static INPUT: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -687,7 +688,6 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
         let t = a.tab();
         let (tab, token, revision) = (t.id, t.buf.token, t.buf.doc.revision());
         let alone = t.view.queue.is_empty();
-        a.stats.key_at.get_or_insert_with(Instant::now);
         a.push(Cmd::Insert(text, EditKind::Single));
         let t = a.tab();
         alone && t.id == tab && t.buf.token == token && t.buf.doc.revision() != revision
@@ -955,9 +955,6 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_SYSCHAR if w.0 == 8 => {}
         WM_CHAR => {
             let c = w.0 as u16;
-            with(|a| {
-                a.stats.key_at.get_or_insert_with(Instant::now);
-            });
             // Ctrl+Tab has switched tabs; it must not type one too.
             let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
             if c == 9 && down(VK_CONTROL) && down(VK_TAB) {
@@ -973,9 +970,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                         act(h, |a| a.push(Cmd::Insert(s, EditKind::Typing)));
                     }
                 }
-                _ => {
-                    with(|a| a.stats.key_at = None);
-                }
+                _ => {}
             }
         }
         WM_MOUSEWHEEL if mouse::wheel(h, w.0 & 0xFFFF, (w.0 >> 16) as i16, l) => {}
@@ -1212,8 +1207,8 @@ pub mod trace {
 }
 
 extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let outer = DEPTH.replace(DEPTH.get() + 1) == 0;
-    let t = Instant::now();
+    #[cfg(feature = "bench")]
+    let (outer, t) = (DEPTH.replace(DEPTH.get() + 1) == 0, Instant::now());
     note_input(m);
     if is_work(m, w) {
         carry_on();
@@ -1221,19 +1216,19 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     #[cfg(feature = "bench")]
     let was = if outer { trace::start() } else { Default::default() };
     let r = handle(h, m, w, l).map_or_else(|| unsafe { DefWindowProcW(h, m, w, l) }, LRESULT);
-    DEPTH.set(DEPTH.get() - 1);
-    // Menus and window dragging run their own loop inside one message; they are not stalls.
-    if outer && !matches!(m, WM_SYSCOMMAND | WM_NCLBUTTONDOWN | WM_COMMAND | WM_CONTEXTMENU) {
-        let ms = t.elapsed().as_secs_f32() * 1e3;
-        with(|a| {
-            if ms > a.stats.stall {
-                a.stats.stall = ms;
-                #[cfg(feature = "bench")]
-                {
+    #[cfg(feature = "bench")]
+    {
+        DEPTH.set(DEPTH.get() - 1);
+        // Menus and window dragging run their own loop inside one message.
+        if outer && !matches!(m, WM_SYSCOMMAND | WM_NCLBUTTONDOWN | WM_COMMAND | WM_CONTEXTMENU) {
+            let ms = t.elapsed().as_secs_f32() * 1e3;
+            with(|a| {
+                if ms > a.stats.stall {
+                    a.stats.stall = ms;
                     a.stats.stall_at = trace::report(m, t, was);
                 }
-            }
-        });
+            });
+        }
     }
     r
 }

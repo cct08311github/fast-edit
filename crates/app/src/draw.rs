@@ -7,6 +7,7 @@ use crate::view::{Pane, Row, FIND_H, PAD, STATUS_H, UI};
 use fastedit_core::theme::LIGHT as COLOR;
 use crate::window::trace::mark;
 use std::sync::atomic::Ordering;
+#[cfg(feature = "bench")]
 use std::time::Instant;
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 
@@ -145,10 +146,11 @@ impl App {
             strip.draw(c, tabs, active, focused);
             strip.draw_tip(c);
         });
+        #[cfg(feature = "bench")]
         let now = Instant::now();
         mark("顯示");
-        self.stats.complete = complete && ok;
-        if self.stats.complete {
+        self.frame_complete = complete && ok;
+        if self.frame_complete {
             #[cfg(feature = "bench")]
             if crate::boot::frame(self.tab().buf.path.is_some(), self.tab().view.pending()) {
                 self.quit = true;
@@ -157,13 +159,8 @@ impl App {
             if self.tab().buf.opening == 0 || self.tab().buf.path.is_some() {
                 crate::window::tidy_once();
             }
-            if self.stats.want.is_some_and(|f| f(self)) {
-                self.stats.want = None;
-                self.stats.shown = Some(now);
-            }
-            if let Some(t) = self.stats.key_at.take() {
-                self.stats.latencies.push((now - t).as_secs_f32() * 1e3);
-            }
+            #[cfg(feature = "bench")]
+            crate::bench::frame(self, now);
             // Fetch the neighbouring pages now, so scrolling or typing into them
             // does not wait for a busy disk.
             let tab = self.tab();

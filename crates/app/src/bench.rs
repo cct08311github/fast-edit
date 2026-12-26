@@ -3,6 +3,7 @@ use crate::app::App;
 use crate::boot;
 use crate::edit::{Cmd, Move};
 use crate::files::{self, wide};
+use crate::key_timing::{KeyFrames, KEYS};
 use crate::modules;
 use crate::process_usage::{own_usage, usage};
 use crate::tab::State;
@@ -189,6 +190,30 @@ fn start(p: Plan) {
             }
         });
     });
+}
+
+#[derive(Default)]
+pub struct Stats {
+    /// Time of the first complete frame satisfying the requested condition.
+    pub want: Option<fn(&App) -> bool>,
+    pub shown: Option<Instant>,
+    typing: Option<KeyFrames>,
+    pub stall: f32,
+    pub stall_at: String,
+    pub external_at: Option<Instant>,
+    pub paints: u64,
+    pub job_timers: u64,
+}
+
+pub fn frame(a: &mut App, now: Instant) {
+    if a.stats.want.is_some_and(|f| f(a)) {
+        a.stats.want = None;
+        a.stats.shown = Some(now);
+    }
+    if let Some(sample) = &mut a.stats.typing {
+        let t = &a.tabs[a.active];
+        sample.shown((t.id, t.buf.token), t.buf.doc.revision(), now);
+    }
 }
 
 struct Report {
@@ -574,7 +599,7 @@ fn take_stall(a: &mut App) -> (f64, String) {
 }
 
 fn switch_run(r: &mut Report) -> Result<(), String> {
-    wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.stats.complete)?;
+    wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.frame_complete)?;
     let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
     let software = own_usage()?;
     stall();
@@ -842,41 +867,77 @@ fn search(q: &str) -> Result<f64, String> {
 }
 
 fn typing(r: &mut Report) -> Result<(), String> {
+    stall();
     let t = Instant::now();
     call(|a| a.make_copy(a.id()));
     wait("本機副本", LIMIT, |a| matches!(a.tab().buf.state, State::Ready))?;
     r.line(&format!("參考  建立可編輯的本機副本：{:.1} 秒", t.elapsed().as_secs_f64()));
-    let hwnd = call(|a| {
-        let n = a.tab().buf.doc.snapshot().newlines().unwrap_or(0) / 2;
-        a.push(Cmd::GotoLine(n));
-        a.stats.latencies.clear();
-        a.hwnd.0 as isize
-    });
-    wait("跳到中間", LIMIT, |a| a.tab().view.pending() == 0 && a.stats.complete)?;
-    type_keys(r, hwnd, "檔案中段")
+    // Include the switch to the editable copy. Never accept a frame from
+    // before the jump, or reset an unreported stall before the first key.
+    let ms = timed(
+        |a| a.push(Cmd::GotoLine(a.tab().buf.doc.snapshot().newlines().unwrap_or(0) / 2)),
+        |a| a.tab().view.pending() == 0,
+    )?;
+    let (pause, detail) = stall();
+    r.check("建立本機副本至跳到中段的畫面最長停頓", pause, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{detail}"));
+    r.line(&format!("參考  跳到檔案中段至畫面完成：{ms:.1} 毫秒"));
+    type_keys(r, call(|a| a.hwnd.0 as isize), "檔案中段")
 }
 
-/// A thousand keys into the tab on screen, and what each took to appear.
+/// A thousand edits to a fresh, generated document. Verify the bytes as
+/// well as the revision count before using the timing samples.
 fn type_keys(r: &mut Report, hwnd: isize, place: &str) -> Result<(), String> {
-    call(|a| {
-        a.stats.latencies.clear();
-        a.stats.stall = 0.0;
+    let ((start, end), len, eol) = call(|a| {
+        let t = a.tab();
+        let doc = &t.buf.doc;
+        let sample = KeyFrames::new((t.id, t.buf.token), doc.revision());
+        let eol = if doc.snapshot().cr_only() { "\r" } else if t.buf.crlf { "\r\n" } else { "\n" };
+        let before = (t.view.selection(), doc.snapshot().len(), eol);
+        a.stats.typing = Some(sample);
+        before
     });
-    for i in 0..1000u32 {
-        let c = if i % 50 == 49 { 13 } else { ['a', '中', ' ', 'z'][i as usize % 4] as usize };
-        let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_CHAR, WPARAM(c), LPARAM(0)) };
+    let mut expected = String::new();
+    let mut sent = Vec::with_capacity(KEYS);
+    for i in 0..KEYS {
+        let c = if i % 50 == 49 { '\r' } else { ['a', '中', ' ', 'z'][i % 4] };
+        if c == '\r' {
+            expected.push_str(eol);
+        } else {
+            expected.push(c);
+        }
+        sent.push(Instant::now());
+        // SAFETY: the benchmark's own window, with a single UTF-16 unit and no pointer.
+        let result = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_CHAR, WPARAM(c as usize), LPARAM(0)) };
+        if let Err(e) = result {
+            call(|a| a.stats.typing = None);
+            return Err(format!("無法送出測試按鍵（{e}）"));
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(200));
-    let (mut v, typed, stall) = call(|a| (std::mem::take(&mut a.stats.latencies), a.tab().buf.doc.dirty(), a.stats.stall));
-    v.sort_by(f32::total_cmp);
-    if !typed || v.len() < 100 {
-        return Err("輸入測試沒有完成".into());
+    let (sample, typed, snap, (pause, detail)) = call(|a| {
+        let sample = a.stats.typing.take();
+        let doc = &a.tab().buf.doc;
+        (sample, doc.dirty(), doc.snapshot().clone(), take_stall(a))
+    });
+    let Some((mut keys, mut frames)) = sample.and_then(|s| s.elapsed(&sent)) else {
+        return Err("未能核對每次按鍵和顯示畫面".into());
+    };
+    let bytes = snap.enc.encode(&expected).map_err(|_| "測試文字無法編碼")?;
+    let mut actual = Vec::new();
+    snap.read_into(start, start + bytes.len() as u64, &mut actual).map_err(|e| e.to_string())?;
+    if !typed || frames.len() < 100 || snap.len() != len - (end - start) + bytes.len() as u64 || actual != bytes {
+        return Err("輸入測試未完成或內容不符".into());
     }
-    r.check(&format!("{place}輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", v.len()), v[v.len() * 99 / 100] as f64, "毫秒", 16.0);
-    r.line(&format!("參考  反應時間中位數 {:.1}，最長 {:.1} 毫秒", v[v.len() / 2], v[v.len() - 1]));
-    r.check("輸入期間畫面最長停頓", stall as f64, "毫秒", 50.0);
-    r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
+    keys.sort_by(f64::total_cmp);
+    frames.sort_by(f64::total_cmp);
+    r.check(&format!("{place}輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", frames.len()), frames[frames.len() * 99 / 100], "毫秒", 16.0);
+    r.check(&format!("{place}逐鍵反應時間（送出至畫面完成，1,000 鍵，99%）"), keys[keys.len() * 99 / 100], "毫秒", 16.0);
+    r.check(&format!("{place}逐鍵最長停頓（送出至畫面完成）"), keys[keys.len() - 1], "毫秒", 50.0);
+    r.line(&format!("參考  逐鍵反應時間中位數 {:.1} 毫秒", keys[keys.len() / 2]));
+    r.check("輸入期間畫面最長停頓", pause, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{detail}"));
     Ok(())
 }
 

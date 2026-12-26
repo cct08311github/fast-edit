@@ -29,6 +29,8 @@ mod gfx;
 mod modules;
 #[cfg(any(windows, test))]
 mod instance;
+#[cfg(any(test, all(windows, feature = "bench")))]
+mod key_timing;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

@@ -1,6 +1,7 @@
 use super::*;
 use crate::instance::Listener;
 use fast_protocol::{Action, Code, Receiver};
+use std::sync::Arc;
 
 const CLASS: PCWSTR = w!("FastEditShowRequestTest");
 
@@ -9,6 +10,7 @@ const CLASS: PCWSTR = w!("FastEditShowRequestTest");
 extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_APP | WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS => wndproc(h, m, w, l),
+        WM_TIMER if w.0 == JOB_TIMER => wndproc(h, m, w, l),
         // SAFETY: forward the original parameters of this window's message.
         _ => unsafe { DefWindowProcW(h, m, w, l) },
     }
@@ -63,13 +65,17 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert!(IsIconic(h).as_bool());
         let minimized = with(|a| a.size).unwrap();
 
-        MAIN.store(h.0 as isize, Ordering::Relaxed);
+        let early = Arc::new(AtomicBool::new(false));
+        let received = early.clone();
+        post(move |_| received.store(true, Ordering::Relaxed));
+        attach(h);
         assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
         assert!(IsIconic(h).as_bool());
         let mut message = MSG::default();
         assert!(PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
         assert_eq!((message.hwnd, message.message), (h, WM_APP));
         DispatchMessageW(&message);
+        assert!(early.load(Ordering::Relaxed));
 
         assert!(IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
         let mut client = RECT::default();
@@ -82,5 +88,52 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         if GetFocus() == h {
             assert_eq!(with(|a| a.focused), Some(true));
         }
+
+        exercise_queue(h);
     }
+}
+
+// There is no periodic blink timer on this test window: the continuation
+// itself must make progress even when Windows enters us with App borrowed.
+fn exercise_queue(h: HWND) {
+    let seen = Arc::new(Mutex::new(vec![]));
+    let n = 2 * JOB_BATCH + 1;
+    for i in 0..n {
+        let results = seen.clone();
+        post(move |_| {
+            results.lock().unwrap().push(i);
+            if i == 0 {
+                post(move |_| results.lock().unwrap().push(n));
+                std::thread::sleep(JOB_TIME);
+            }
+        });
+    }
+    // SAFETY: h is this thread's test window. Dispatch only our messages.
+    unsafe {
+        let mut message = MSG::default();
+        assert!(PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+        with(|_| DispatchMessageW(&message)).unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(!PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+        let start = Instant::now();
+        let mut done = 0;
+        while done < n + 1 {
+            assert!(start.elapsed() < Duration::from_secs(10), "unfinished jobs: {done}");
+            if !PeekMessageW(&mut message, Some(h), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            DispatchMessageW(&message);
+            if message.wParam.0 != JOB_TIMER {
+                continue;
+            }
+            let total = seen.lock().unwrap().len();
+            if done == 0 {
+                assert_eq!(total, 1);
+            }
+            assert!(total - done <= JOB_BATCH);
+            done = total;
+        }
+    }
+    assert_eq!(*seen.lock().unwrap(), (0..=n).collect::<Vec<_>>());
 }

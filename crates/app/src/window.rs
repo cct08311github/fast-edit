@@ -59,6 +59,9 @@ thread_local! {
 const CARD_TIMER: usize = 2;
 /// Runs while a question waits to be put.
 const ASK_TIMER: usize = 4;
+const JOB_TIMER: usize = 6;
+const JOB_BATCH: usize = 16;
+const JOB_TIME: Duration = Duration::from_millis(3);
 
 fn note_input(m: u32) {
     if matches!(m, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST | WM_VSCROLL | WM_IME_COMPOSITION) {
@@ -107,10 +110,33 @@ fn card(h: HWND) {
     }
 }
 
-/// Runs `f` on the UI thread, then repaints.
+fn wake() {
+    let h = HWND(MAIN.load(Ordering::Relaxed) as _);
+    if !h.is_invalid() {
+        // SAFETY: asynchronous wake-up only, no pointers in the message.
+        let _ = unsafe { PostMessageW(Some(h), WM_APP, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Calls can arrive before the owner has a window. A nonempty queue
+/// needs its initial wake even if nobody posts anything after startup.
+fn attach(h: HWND) {
+    MAIN.store(h.0 as isize, Ordering::Relaxed);
+    if !JOBS.lock().unwrap().is_empty() {
+        wake();
+    }
+}
+
+/// Runs `f` on the UI thread, then repaints. Wake once per burst.
 pub fn post(f: impl FnOnce(&mut App) + Send + 'static) {
-    JOBS.lock().unwrap().push_back(Box::new(f));
-    let _ = unsafe { PostMessageW(Some(HWND(MAIN.load(Ordering::Relaxed) as _)), WM_APP, WPARAM(0), LPARAM(0)) };
+    let first = {
+        let mut queue = JOBS.lock().unwrap();
+        queue.push_back(Box::new(f));
+        queue.len() == 1
+    };
+    if first {
+        wake();
+    }
 }
 /// For a test that waits for what other threads post: held from before it starts them,
 /// so that no other such test takes its results away.
@@ -137,12 +163,40 @@ pub fn run_posted(a: &mut App, done: impl Fn(&App) -> bool) {
 pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
-/// A job must never be lost: while the app is busy, it waits for the next message.
-fn jobs() {
-    while with(|_| ()).is_some() {
-        let job = JOBS.lock().unwrap().pop_front();
-        let Some(job) = job else { break };
-        with(job);
+/// Only take work once App is available. Drop the lock before callbacks:
+/// some post additional work or cause nested window messages.
+fn job_slice() -> bool {
+    with(|a| {
+        let start = Instant::now();
+        for _ in 0..JOB_BATCH {
+            let (job, last) = {
+                let mut pending = JOBS.lock().unwrap();
+                let Some(job) = pending.pop_front() else { return false };
+                (job, pending.is_empty())
+            };
+            job(a);
+            // A producer seeing the empty queue posts its own wake.
+            if last {
+                return false;
+            }
+            if start.elapsed() >= JOB_TIME {
+                break;
+            }
+        }
+        true
+    })
+    .unwrap_or_else(|| !JOBS.lock().unwrap().is_empty())
+}
+
+fn jobs(h: HWND) {
+    let more = job_slice();
+    trace::mark("背景回傳");
+    if requests() || more {
+        // WM_TIMER lets input and painting through before another batch.
+        // SAFETY: the timer belongs to this window, with no callback.
+        if unsafe { SetTimer(Some(h), JOB_TIMER, 1, None) } == 0 {
+            wake();
+        }
     }
 }
 pub fn invalidate(h: HWND) {
@@ -640,9 +694,9 @@ pub(crate) fn dialog_open() -> bool {
     BUSY.get()
 }
 
-fn requests() {
+fn requests() -> bool {
     if BUSY.get() {
-        return;
+        return false;
     }
     // Restoring sends WM_SIZE and WM_SETFOCUS synchronously. Release
     // the App borrow first so these messages can update the editor.
@@ -656,17 +710,18 @@ fn requests() {
             let _ = SetForegroundWindow(h);
         }
     }
-    if with(|a| a.open_requests(KEY.get().map(|t| t.elapsed()))) == Some(true) {
-        post(|_| {});
-    }
+    with(|a| a.open_requests(KEY.get().map(|t| t.elapsed()))) == Some(true)
 }
 
 fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
     let shift = || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     match m {
-        WM_APP => {
-            jobs();
-            requests();
+        WM_APP | WM_TIMER if m == WM_APP || w.0 == JOB_TIMER => {
+            if m == WM_TIMER {
+                // SAFETY: only cancel our own continuation timer.
+                let _ = unsafe { KillTimer(Some(h), JOB_TIMER) };
+            }
+            jobs(h);
             // What these were waiting for has only just been read.
             with(|a| a.in_background(|a| a.pump()));
             invalidate(h);
@@ -706,8 +761,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_TIMER => {
             background::kick();
-            jobs();
-            requests();
+            jobs(h);
             with(|a| {
                 a.blink = !a.blink || !a.focused;
                 a.in_background(|a| {
@@ -1078,7 +1132,6 @@ fn start(mut startup: crate::instance::Start) -> windows::core::Result<()> {
         let (d, menu) = (CW_USEDEFAULT, commands::menus()?);
         // Takes dropped files without DragAcceptFiles, which would load shell32 now.
         let h = CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("FastEdit"), style, d, d, d, d, None, Some(menu), Some(inst), None)?;
-        MAIN.store(h.0 as isize, Ordering::Relaxed);
         #[cfg(feature = "bench")]
         crate::boot::mark(crate::boot::At::Window);
         let edit = CreateWindowExW(WS_EX_CLIENTEDGE, w!("EDIT"), None, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(h), None, Some(inst), None)?;
@@ -1132,10 +1185,7 @@ fn start(mut startup: crate::instance::Start) -> windows::core::Result<()> {
                 }
             }
         });
-        // An incoming call can reach the owner before it has an HWND.
-        if startup.primary() {
-            post(|_| {});
-        }
+        attach(h);
         let _ = background::spawn(|| {
             std::thread::sleep(Duration::from_secs(5));
             tidy_once();

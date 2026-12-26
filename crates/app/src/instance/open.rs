@@ -123,18 +123,20 @@ impl Buffer {
 }
 
 impl App {
-    /// One small slice per message. Do not end an IME composition or
-    /// apply a late request to a tab in the middle of a close round.
-    pub(crate) fn open_requests(&mut self, since_key: Option<Duration>) -> bool {
-        if self.requests.is_empty()
-            || since_key.is_some_and(|d| d < fastedit_core::timing::QUIET)
-            || self.journal.starting()
+    /// Do not end an IME composition or apply a late request to a tab
+    /// in the middle of a close round.
+    pub(crate) fn requests_busy(&self) -> bool {
+        self.journal.starting()
             || self.quit
             || self.round.is_some()
             || self.tab().view.comp.is_some()
             || !self.modals.is_empty()
             || self.tab().view.pending_edits()
-        {
+    }
+
+    /// One small slice per message.
+    pub(crate) fn open_requests(&mut self, since_key: Option<Duration>) -> bool {
+        if self.requests.is_empty() || since_key.is_some_and(|d| d < fastedit_core::timing::QUIET) || self.requests_busy() {
             return false;
         }
         let mut more = false;

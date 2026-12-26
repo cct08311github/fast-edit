@@ -131,6 +131,25 @@ fn pending_local_open_and_reopen_preserve_scope_through_a_checkpoint() {
 }
 
 #[test]
+fn a_local_request_selects_a_checked_dormant_tab_without_opening_a_second_copy() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let entry = d.entry(1);
+    let file = PathBuf::from(entry.path.as_ref().unwrap());
+    let mut a = app();
+    a.push(Cmd::Insert("keep".into(), EditKind::Typing));
+    a.merge_tabs(&Session { tabs: vec![entry], ..Default::default() });
+    let other = a.tabs[1].id;
+    a.open_requested(file.clone(), crate::instance::Destination { local_only: true, ..Default::default() });
+    run_posted(&mut a, |a| a.id() == other && a.tab().buf.state == State::Ready);
+    assert_eq!(a.tabs.len(), 2);
+    assert!(a.tab().buf.local_only);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&file));
+    assert_eq!(a.tabs[0].buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"keep");
+    watch::unwatch(other);
+}
+
+#[test]
 fn a_local_request_does_not_follow_a_redirect_through_an_older_session_tab() {
     let _one = posted_alone();
     let d = Area::new();
@@ -146,9 +165,11 @@ fn a_local_request_does_not_follow_a_redirect_through_an_older_session_tab() {
     let entry = Entry { path: Some(spelling(&path).unwrap()), ..Default::default() };
     a.merge_tabs(&Session { tabs: vec![entry], ..Default::default() });
     a.open_requested(path, crate::instance::Destination { local_only: true, ..Default::default() });
+    run_posted(&mut a, |a| !a.modals.is_empty());
     assert_eq!(a.id(), first);
     assert_eq!(a.tabs.len(), 2);
     assert!(a.tabs[1].buf.parked.is_some() && a.tabs[1].buf.wanted.is_none());
+    assert!(!a.tabs[1].buf.local_only);
     fs::remove_dir(link).unwrap();
 }
 

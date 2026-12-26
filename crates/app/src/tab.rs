@@ -3,7 +3,7 @@
 //! version it was started for.
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
-use crate::files::{self, Elsewhere, SaveError, Stamp};
+use crate::files::{self, Elsewhere, Probe, SaveError, Stamp};
 use crate::text::plain;
 use crate::view::View;
 use crate::watch;
@@ -564,8 +564,14 @@ impl App {
             return;
         }
         let others = self.tabs.iter().filter(|t| t.id != tab);
-        let held: Vec<(Stamp, PathBuf)> = others.clone().filter_map(|t| Some((t.buf.stamp?, t.buf.path.clone()?))).collect();
-        let loading: Vec<PathBuf> = others.filter_map(|t| t.buf.wanted.clone()).collect();
+        let held: Vec<_> = others.clone().filter_map(|t| {
+            let b = &t.buf;
+            Some((b.stamp?, Probe::new(b.path.as_ref()?, b.local_only || b.parked.is_some())))
+        }).collect();
+        let loading = others.filter_map(|t| {
+            let p = t.buf.wanted.as_ref()?;
+            Some(Probe::new(p, t.buf.local_only_for(p) || t.buf.parked.is_some()))
+        }).collect();
         let buf = &mut self.tabs[i].buf;
         buf.saving_to = Some(path.clone());
         buf.saving = true;
@@ -585,7 +591,7 @@ impl App {
         let name = plain(&path.to_string_lossy());
         let started = background::spawn(move || {
             // Save As through a second name cannot bypass the check.
-            if confirm_alias && own.as_ref().is_some_and(|old| files::same_source(&path, old, local_only) != Some(false)) {
+            if confirm_alias && own.as_ref().is_some_and(|old| Probe::new(&path, false).same_file(&Probe::new(old, local_only)) != Some(false)) {
                 deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(if protected_name {
                     SaveError::Io("這是唯讀文件的另一個名稱，沒有寫入".into())
                 } else { SaveError::Changed }), path, copy, id, token));

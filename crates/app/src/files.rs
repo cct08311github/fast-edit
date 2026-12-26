@@ -64,14 +64,10 @@ impl Stamp {
     }
     /// As `of_path`, for watching and telling files apart, which read nothing.
     pub fn peek(p: &Path) -> io::Result<Stamp> {
-        Stamp::of(&open_to_ask(p)?)
+        Self::probe(p, false)
     }
     pub(crate) fn probe(p: &Path, local_only: bool) -> io::Result<Stamp> {
-        if local_only {
-            Stamp::of(&crate::instance::local::shared(p, false)?)
-        } else {
-            Self::peek(p)
-        }
+        Stamp::of(&open_to_ask(p, local_only)?)
     }
 }
 
@@ -188,7 +184,10 @@ fn open_regular(p: &Path) -> io::Result<File> {
 }
 /// Opens to ask about a file only. Asking for its attributes breaks no other program's
 /// oplock and cannot run into anyone's sharing mode.
-fn open_to_ask(p: &Path) -> io::Result<File> {
+fn open_to_ask(p: &Path, local_only: bool) -> io::Result<File> {
+    if local_only {
+        return crate::instance::local::shared(p, false);
+    }
     let mut o = OpenOptions::new();
     // SECURITY_IDENTIFICATION, as for `open_shared`.
     o.access_mode(FILE_READ_ATTRIBUTES.0).share_mode(1 | 2 | 4).security_qos_flags(1 << 16);
@@ -450,36 +449,43 @@ fn identical(a: &File, b: &File) -> Option<bool> {
         _ => by_id.filter(|&same| !same),
     }
 }
-/// Whether two paths lead to one file now; `None` if that cannot be told. A file that is
-/// not there is not the same as any.
-fn same_file(a: &Path, b: &Path) -> Option<bool> {
-    same_source(a, b, false)
+/// A background identity check must keep the same path restrictions
+/// as the reads it serves, even for a tab that has not loaded yet.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Probe {
+    path: PathBuf,
+    local_only: bool,
 }
 
-pub fn same_source(a: &Path, b: &Path, local_only: bool) -> Option<bool> {
-    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable);
-    let source = if local_only { crate::instance::local::shared(b, false) } else { open_to_ask(b) };
-    match (open_to_ask(a), source) {
-        (Ok(a), Ok(b)) => identical(&a, &b),
-        (a, b) => [a.err(), b.err()].iter().flatten().any(gone).then_some(false),
+impl Probe {
+    pub fn new(path: &Path, local_only: bool) -> Self {
+        Self { path: path.to_owned(), local_only }
+    }
+
+    /// A known missing file cannot be an alias. Failure to verify a
+    /// location or read its attributes is not evidence of a different file.
+    pub fn same_file(&self, other: &Self) -> Option<bool> {
+        let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable);
+        match (open_to_ask(&self.path, self.local_only), open_to_ask(&other.path, other.local_only)) {
+            (Ok(a), Ok(b)) => identical(&a, &b),
+            (a, b) => [a.err(), b.err()].iter().flatten().any(gone).then_some(false),
+        }
     }
 }
 /// `same_file` of `path` and each of `others`, in order, as far as it can be told within
 /// `IDENTIFY`. Ends early at the first that is the same.
-#[cfg(not(test))] // Tests answer for the disk themselves.
-pub fn which_are(path: &Path, others: Vec<PathBuf>) -> Vec<Option<bool>> {
+pub fn which_are(path: Probe, others: Vec<Probe>) -> Vec<Option<bool>> {
     ask_each(path, others).into_iter().map(Option::flatten).collect()
 }
 /// `which_are`, telling apart what was never answered (`None`) from what was answered
 /// with "cannot be told" (`Some(None)`).
-fn ask_each(path: &Path, others: Vec<PathBuf>) -> Vec<Option<Option<bool>>> {
+fn ask_each(path: Probe, others: Vec<Probe>) -> Vec<Option<Option<bool>>> {
     let mut found = vec![None; others.len()];
     // On a thread of their own: one of them may be on a share that does not answer.
     let (tx, rx) = std::sync::mpsc::channel();
-    let path = path.to_owned();
     let asked = background::spawn(move || {
         for (i, other) in others.iter().enumerate() {
-            if tx.send((i, same_file(&path, other))).is_err() {
+            if tx.send((i, path.same_file(other))).is_err() {
                 break;
             }
         }
@@ -512,15 +518,15 @@ pub enum Elsewhere {
 /// `same_file`. If that gets no answer in time, a matching loaded file counts as `Unsure`
 /// and nothing is written: the person can choose another name. A file still being opened
 /// with no answer does not count, or one dead share would stop every "save as".
-pub fn open_elsewhere(path: &Path, open: &[(Stamp, PathBuf)], loading: Vec<PathBuf>) -> Elsewhere {
+pub fn open_elsewhere(path: &Path, open: &[(Stamp, Probe)], loading: Vec<Probe>) -> Elsewhere {
     let target = Stamp::peek(path).ok().map(|s| s.id).filter(|id| id.1 != 0);
-    let mut others: Vec<PathBuf> = open.iter().filter(|(s, _)| Some(s.id) == target).map(|(_, p)| p.clone()).collect();
+    let mut others: Vec<Probe> = open.iter().filter(|(s, _)| Some(s.id) == target).map(|(_, p)| p.clone()).collect();
     let hinted = others.len();
     others.extend(loading);
     if others.is_empty() {
         return Elsewhere::No;
     }
-    let found = ask_each(path, others);
+    let found = ask_each(Probe::new(path, false), others);
     if found.contains(&Some(Some(true))) {
         Elsewhere::Yes
     } else if found[..hinted].contains(&None) {
@@ -1289,27 +1295,56 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&b);
     }
 
+    fn same_file(a: &Path, b: &Path) -> Option<bool> {
+        Probe::new(a, false).same_file(&Probe::new(b, false))
+    }
+
+    #[test]
+    fn identity_checks_respect_both_paths_even_while_opening_or_saving_as() {
+        let area = crate::session::tests::Area::new();
+        let dir = area.0.join("original");
+        let link = area.0.join("redirect");
+        std::fs::create_dir(&dir).unwrap();
+        let real = dir.join("sample.txt");
+        std::fs::write(&real, b"sample").unwrap();
+        junction(&link, &dir);
+        let alias = link.join("sample.txt");
+        let stamp = Stamp::of_path(&real).unwrap();
+        let fixed = Probe::new(&real, true);
+        let local = Probe::new(&alias, true);
+        let ordinary = Probe::new(&alias, false);
+        assert_eq!(which_are(fixed.clone(), vec![local.clone(), ordinary.clone()]), [None, Some(true)]);
+        assert_eq!(which_are(local.clone(), vec![fixed.clone()]), [None]);
+        assert_eq!(which_are(ordinary.clone(), vec![fixed]), [Some(true)]);
+        assert_eq!(open_elsewhere(&real, &[(stamp, local.clone())], vec![]), Elsewhere::Unsure);
+        assert_eq!(open_elsewhere(&real, &[], vec![local]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&real, &[], vec![ordinary]), Elsewhere::Yes);
+        assert_eq!(std::fs::read(&real).unwrap(), b"sample");
+        std::fs::remove_dir(link).unwrap();
+    }
+
     #[test]
     fn another_name_for_an_open_file_is_recognised_before_writing() {
+        let probe = |p: &Path| Probe::new(p, false);
         let d = folder("elsewhere");
         let (a, link, other, new) = (d.join("a.txt"), d.join("link.txt"), d.join("other.txt"), d.join("new.txt"));
         let _ = std::fs::remove_file(&link);
         std::fs::write(&a, "a").unwrap();
         std::fs::write(&other, "b").unwrap();
         std::fs::hard_link(&a, &link).unwrap();
-        let held = [(Stamp::of_path(&a).unwrap(), a.clone())];
+        let held = [(Stamp::of_path(&a).unwrap(), probe(&a))];
         assert_eq!(open_elsewhere(&link, &held, vec![]), Elsewhere::Yes);
-        assert_eq!(open_elsewhere(&link, &[], vec![d.join("missing"), a.clone()]), Elsewhere::Yes);
-        assert_eq!(open_elsewhere(&other, &held, vec![a.clone()]), Elsewhere::No);
-        assert_eq!(open_elsewhere(&new, &held, vec![a.clone()]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&link, &[], vec![probe(&d.join("missing")), probe(&a)]), Elsewhere::Yes);
+        assert_eq!(open_elsewhere(&other, &held, vec![probe(&a)]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&new, &held, vec![probe(&a)]), Elsewhere::No);
         // No identity, no hint.
-        let unknown = [(Stamp { id: (0, 0), ..held[0].0 }, a.clone())];
+        let unknown = [(Stamp { id: (0, 0), ..held[0].0 }, probe(&a))];
         assert_eq!(open_elsewhere(&link, &unknown, vec![]), Elsewhere::No);
         // The identity matches but the files differ, as when FAT gives a new file the
         // identity of a deleted one, or two file systems happen to agree.
         let collided = Stamp::of_path(&other).unwrap();
-        assert_eq!(open_elsewhere(&other, &[(collided, a.clone())], vec![]), Elsewhere::No);
-        assert_eq!(open_elsewhere(&other, &[(collided, d.join("deleted"))], vec![]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&other, &[(collided, probe(&a))], vec![]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&other, &[(collided, probe(&d.join("deleted")))], vec![]), Elsewhere::No);
         assert_eq!(same_file(&a, &link), Some(true));
         assert_eq!(same_file(&a, &other), Some(false));
         assert_eq!(same_file(&a, &d.join("deleted")), Some(false));
@@ -1636,7 +1671,7 @@ pub(crate) mod tests {
         assert!(!fixed_drive(&mapped));
         assert!(!fixed_drive(&direct));
         let was = Stamp::of_path(&mapped).unwrap();
-        assert_eq!(open_elsewhere(&direct, &[(was, mapped.clone())], vec![]), Elsewhere::Yes);
+        assert_eq!(open_elsewhere(&direct, &[(was, Probe::new(&mapped, false))], vec![]), Elsewhere::Yes);
         let _ = std::fs::remove_file(&mapped);
     }
 }

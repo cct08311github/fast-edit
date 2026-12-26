@@ -3,7 +3,7 @@
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
 use crate::edit::Cmd;
-use crate::files::{self, Opened, Scan};
+use crate::files::{self, Opened, Probe, Scan};
 use crate::instance::Destination;
 use crate::shelving::Back;
 use crate::tab::{State, Tab, Version};
@@ -44,9 +44,9 @@ struct Arrival {
     at: (u64, u64),
     how: Load,
     /// Tabs already compared with it, by the path each had then, and what came of it.
-    checked: Vec<(u64, PathBuf, Option<bool>)>,
+    checked: Vec<(u64, Probe, Option<bool>)>,
     /// Those being compared now.
-    asked: Vec<(u64, PathBuf)>,
+    asked: Vec<(u64, Probe)>,
 }
 
 #[cfg(test)]
@@ -95,12 +95,8 @@ impl App {
         if let Some(tab) = self.holder(&path.to_string_lossy()) {
             // Selecting a dormant tab can initiate a read. Do not use a
             // less restricted session entry to service a local-only request.
-            if destination.local_only && self.at(tab).is_some_and(|i| {
-                let b = &self.tabs[i].buf;
-                b.parked.is_some() && !b.local_only
-            }) {
-                self.open_failed(plain(&path.to_string_lossy()), "請直接切換到原頁籤，確認檔案位置後再讀取".into());
-                return;
+            if let Some(i) = self.at(tab).filter(|&i| destination.local_only && self.needs_local_check(i)) {
+                return self.check_before_selecting(i, destination);
             }
             self.activate(tab);
             if let Some(i) = self.at(tab) {
@@ -115,6 +111,43 @@ impl App {
         self.activate(tab);
         self.tab_mut().buf.destination = destination;
         self.load(tab, path, false, Load::Asked { made });
+    }
+
+    fn needs_local_check(&self, i: usize) -> bool {
+        let b = &self.tabs[i].buf;
+        b.parked.is_some() && !b.local_only && b.wanted.is_none() && !b.restoring
+    }
+
+    /// Check the original spelling before switching to a dormant document.
+    /// A rejected request leaves the user's own path and permissions alone.
+    fn check_before_selecting(&mut self, i: usize, destination: Destination) {
+        let front = (self.id(), self.tab().facts());
+        let t = &mut self.tabs[i];
+        let Some(path) = t.buf.path.clone() else { return };
+        let (tab, of) = (t.id, Version::Content(t.buf.token));
+        t.buf.location_ticket += 1;
+        let ticket = t.buf.location_ticket;
+        let started = background::open_job(&path.clone(), tab, move || {
+            let checked = files::Stamp::probe(&path, true);
+            deliver(tab, of, move |a, i| {
+                let b = &a.tabs[i].buf;
+                if b.location_ticket != ticket || b.path.as_ref() != Some(&path) || !a.needs_local_check(i) {
+                    return;
+                }
+                if checked.is_err() {
+                    return a.open_failed(plain(&path.to_string_lossy()), "無法確認本機位置，請直接切換到原頁籤".into());
+                }
+                if (a.id(), a.tab().facts()) == front && !a.requests_busy() {
+                    // The actual open repeats the check on every component.
+                    a.tabs[i].buf.local_only = true;
+                    a.activate(tab);
+                    a.request_position(i, destination.at);
+                }
+            });
+        });
+        if let Err(e) = started {
+            self.open_failed(self.tabs[i].name(), e.to_string());
+        }
     }
 
     /// Shows a text that comes with the program in a read-only tab, the one that already
@@ -229,7 +262,13 @@ impl App {
         // that 64 bits of one are unique. Some file systems give none.
         let id = a.o.stamp.id;
         let like = |t: &&Tab| t.id != tab && id.1 != 0 && t.buf.stamp.is_some_and(|s| s.id == id);
-        let hinted = self.tabs.iter().filter(like).filter_map(|t| Some((t.id, t.buf.path.clone()?)));
+        let hinted = self.tabs.iter().filter(like).filter_map(|t| {
+            let path = t.buf.path.as_ref()?;
+            // Neither an unrequested dormant tab nor a local open should
+            // initiate a network connection while checking another name.
+            let local = a.o.local_only || t.buf.local_only || t.buf.parked.is_some();
+            Some((t.id, Probe::new(path, local)))
+        });
         let mut unasked = vec![];
         let (mut found, mut unsure) = (None, None);
         for (other, path) in hinted {
@@ -251,6 +290,13 @@ impl App {
         let destination = std::mem::take(&mut self.tabs[i].buf.destination);
         if let Some(other) = found {
             self.tabs[i].buf.message.clear();
+            // A confirmed alias was compared under the local-only rule
+            // as well. Keep that rule during the actual activation.
+            if o.local_only {
+                if let Some(n) = self.at(other).filter(|&n| self.needs_local_check(n)) {
+                    self.tabs[n].buf.local_only = true;
+                }
+            }
             // Its handles may take a while to close.
             discard(o);
             if unused && !(shown && composing) {
@@ -290,12 +336,12 @@ impl App {
     }
 
     /// Asks the disk, on another thread, whether the arrived file is one of `suspects`.
-    fn identify(&mut self, i: usize, mut a: Arrival, suspects: Vec<(u64, PathBuf)>) {
+    fn identify(&mut self, i: usize, mut a: Arrival, suspects: Vec<(u64, Probe)>) {
         let tab = self.tabs[i].id;
         let of = Version::Opening(self.tabs[i].buf.opening);
         // Still on its way, as far as anyone else is concerned.
         self.tabs[i].buf.wanted = Some(a.path.clone());
-        let paths: Vec<PathBuf> = suspects.iter().map(|s| s.1.clone()).collect();
+        let paths: Vec<Probe> = suspects.iter().map(|s| s.1.clone()).collect();
         a.asked = suspects;
         // Tests have no window to bring the answer back through.
         #[cfg(test)]
@@ -307,12 +353,12 @@ impl App {
         }
         #[cfg(not(test))]
         {
-            let (path, count) = (a.o.path.clone(), paths.len());
+            let (path, count) = (Probe::new(&a.o.path, a.o.local_only), paths.len());
             // Shared, so that it is still here if no thread can be had.
             let held = Arc::new(Mutex::new(Some(a)));
             let there = held.clone();
             let started = background::spawn(move || {
-                let found = files::which_are(&path, paths);
+                let found = files::which_are(path, paths);
                 deliver(tab, of, move |app, i| {
                     if let Some(a) = there.lock().unwrap().take() {
                         app.identified(i, a, found);

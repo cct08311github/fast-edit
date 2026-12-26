@@ -27,6 +27,18 @@ impl Parent {
         Path::new(&self.path)
     }
 
+    /// After a file in this directory is held against removal, let the
+    /// kernel open the destination directory for adding a name. Take the
+    /// second handle before dropping the first. Neither shares deletion,
+    /// and a nonempty directory cannot be turned into a junction.
+    pub(crate) fn prepare_rename(&mut self) -> io::Result<()> {
+        let end = self.path.rfind('\\').ok_or(io::ErrorKind::InvalidInput)?;
+        let name = &self.path[..end + usize::from(self.parents.len() == 1)];
+        let dir = checked(name, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, true)?;
+        *self.parents.last_mut().ok_or(io::ErrorKind::InvalidInput)? = dir;
+        Ok(())
+    }
+
     /// Recheck this leaf under the very same directories, including just
     /// before a save. A redirect placed here later must never be followed.
     pub(crate) fn existing(&self) -> io::Result<File> {
@@ -50,7 +62,11 @@ impl Pinned {
 }
 
 pub(crate) fn for_change(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<Pinned> {
-    acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | access, FILE_SHARE_READ)
+    let mut pin = acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | access, FILE_SHARE_READ)?;
+    if access.contains(DELETE) {
+        pin.parent.prepare_rename()?;
+    }
+    Ok(pin)
 }
 
 pub(crate) fn pin(path: &Path) -> io::Result<Pinned> {

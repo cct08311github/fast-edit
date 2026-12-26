@@ -649,35 +649,34 @@ pub(crate) fn outside_private(f: &File) -> io::Result<()> {
 /// A new name never grants permission to replace an existing file, even
 /// one created after the selection dialog closed.
 pub fn save_new(s: &Snapshot, path: &Path, keep_encrypted: bool) -> Result<Stamp, SaveError> {
-    save_to(s, &disk_path(path)?, None, true, keep_encrypted, None)
+    save_to(s, disk_path(path)?, None, true, keep_encrypted, None)
 }
 
-pub fn save_new_local(s: &Snapshot, pin: &crate::instance::local::Parent, keep_encrypted: bool) -> Result<Stamp, SaveError> {
-    save_to(s, pin.path(), None, true, keep_encrypted, Some(pin))
+pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, keep_encrypted: bool) -> Result<Stamp, SaveError> {
+    save_to(s, pin.path().to_owned(), None, true, keep_encrypted, Some(&mut pin))
 }
 
 pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, keep_encrypted: bool) -> Result<Stamp, SaveError> {
-    save_to(s, &disk_path(path)?, expect, false, keep_encrypted, None)
+    save_to(s, disk_path(path)?, expect, false, keep_encrypted, None)
 }
 
 pub fn save_local(s: &Snapshot, path: &Path, expect: Option<Stamp>, keep_encrypted: bool) -> Result<Stamp, SaveError> {
-    let pin = crate::instance::local::pin_parent(path)?;
-    save_to(s, pin.path(), expect, false, keep_encrypted, Some(&pin))
+    let mut pin = crate::instance::local::pin_parent(path)?;
+    save_to(s, pin.path().to_owned(), expect, false, keep_encrypted, Some(&mut pin))
 }
 
 /// Complete and verify the whole temporary file beside the target. Only
 /// the last operation changes the name. Never open the original for writes.
 fn save_to(
     s: &Snapshot,
-    path: &Path,
+    mut path: PathBuf,
     expect: Option<Stamp>,
     new_only: bool,
     keep_encrypted: bool,
-    local: Option<&crate::instance::local::Parent>,
+    local: Option<&mut crate::instance::local::Parent>,
 ) -> Result<Stamp, SaveError> {
     // Never follow links on behalf of a local-only open. Do not inspect
     // the leaf at all when publication will require a new name.
-    let mut path = path.to_path_buf();
     if !new_only && local.is_none() {
         match std::fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_symlink() => path = std::fs::canonicalize(&path)?,
@@ -687,21 +686,21 @@ fn save_to(
         }
     }
     let path = path.as_path();
-    let current = || match local.map_or_else(|| open_regular(path), |pin| pin.existing()) {
+    let current = |pin: Option<&crate::instance::local::Parent>| match pin.map_or_else(|| open_regular(path), |pin| pin.existing()) {
         Ok(f) => Ok(Some(f)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(SaveError::from(e)),
     };
-    let old = if new_only { None } else { current()? };
+    let old = if new_only { None } else { current(local.as_deref())? };
     let opened = old.as_ref().map(Stamp::of).transpose()?;
     if expect.is_some() && expect != opened {
         return Err(SaveError::Changed);
     }
-    let unchanged = || -> Result<(), SaveError> {
+    let unchanged = |local| -> Result<(), SaveError> {
         if opened.is_none() {
             return Ok(()); // ReplaceIfExists is false for every new target.
         }
-        let now = current()?.as_ref().map(Stamp::of).transpose()?;
+        let now = current(local)?.as_ref().map(Stamp::of).transpose()?;
         if now == opened {
             Ok(())
         } else {
@@ -758,7 +757,12 @@ fn save_to(
         return Err(SaveError::Io("無法確認新檔的長度或加密狀態，原檔未變更".into()));
     }
     drop(old);
-    pending.publish(path, opened.is_some(), unchanged)
+    if let Some(pin) = local {
+        pin.prepare_rename()?;
+        pending.publish(path, opened.is_some(), || unchanged(Some(pin)))
+    } else {
+        pending.publish(path, opened.is_some(), || unchanged(None))
+    }
 }
 
 #[cfg(test)]

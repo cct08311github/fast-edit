@@ -65,7 +65,7 @@ fn write(path: &Path, mut session: Session) -> io::Result<()> {
     // Keep every parent pinned through publication. Do not resolve the
     // drive letter again or follow a junction when creating the sibling.
     let pin = instance::local::pin_parent(path).map_err(location_error)?;
-    match files::save_new_local(&snap, &pin, encrypted) {
+    match files::save_new_local(&snap, pin, encrypted) {
         Ok(_) => Ok(()),
         Err(SaveError::Io(why)) => Err(io::Error::other(why)),
         Err(SaveError::NoTemp(e)) => Err(e),

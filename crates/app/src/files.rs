@@ -116,6 +116,8 @@ pub fn must_encrypt(opened: Option<Stamp>, path: Option<&Path>, local_only: bool
 }
 
 pub struct Opened {
+    /// Only large files on a verified fixed volume qualify for read-ahead.
+    pub prefetch_tail: bool,
     pub path: PathBuf,
     pub local_only: bool,
     pub stamp: Stamp,
@@ -127,6 +129,26 @@ pub struct Opened {
     pub guess: bool,
     /// Marked read-only on disk.
     pub readonly: bool,
+}
+
+impl Opened {
+    /// A log viewer may jump to the end before indexing even one batch.
+    /// Queue one normal page on the existing reader, ahead of the scan.
+    pub fn warm_tail(&self, foreground: bool) {
+        if foreground && self.prefetch_tail && self.source.len() > SMALL_FILE {
+            let _ = self.source.chunk(self.source.len() - 1, Access::Cached);
+        }
+    }
+}
+
+fn fixed_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(root) = path.ancestors().last() else { return false };
+    let drive = matches!(root.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: wide provides a terminated drive root for this call only.
+    drive && unsafe { GetDriveTypeW(PCWSTR(wide(root).as_ptr())) } == DRIVE_FIXED
 }
 
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -200,6 +222,9 @@ pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only
     let file = open_document(path, local_only)?;
     let stamp = Stamp::of(&file)?;
     let readonly = file.metadata()?.permissions().readonly();
+    let prefetch_tail = stamp.len > SMALL_FILE
+        && fixed_drive(path)
+        && real_path(&file).is_ok_and(|p| crate::instance::local::same_volume(path, &p));
     let source = if local_only {
         Source::from_pinned(path, file, stamp.len, on_page)
     } else {
@@ -214,7 +239,7 @@ pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only
     let head = &head[..head.len().min(64 * 1024)];
     let found = detect(head);
     let head_hash = if !head.is_empty() && stamp.len <= SMALL_FILE { crate::memory::sha256(head).ok() } else { None };
-    Ok(Opened { path: path.to_owned(), local_only, stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
+    Ok(Opened { prefetch_tail, path: path.to_owned(), local_only, stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
 }
 
 /// Text origin and first observed line ending, from the same source as the view.
@@ -1559,6 +1584,42 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn only_a_foreground_large_file_reads_a_single_tail_page() {
+        let d = folder("tail");
+        let path = d.join("synthetic.log");
+        let (send, recv) = std::sync::mpsc::channel();
+        let notify = Arc::new(move || send.send(()).unwrap());
+        let f = File::create_new(&path).unwrap();
+        f.set_len(4096).unwrap();
+        drop(f);
+        let small = open(&path, notify.clone()).unwrap();
+        assert!(!small.prefetch_tail);
+        small.warm_tail(true);
+        assert!(recv.try_recv().is_err());
+        drop(small);
+
+        // Extend a zero-filled fixture without writing a large buffer.
+        let tail = 123;
+        OpenOptions::new().write(true).open(&path).unwrap().set_len(SMALL_FILE + tail).unwrap();
+        let large = open(&path, notify).unwrap();
+        assert!(large.prefetch_tail);
+        let initial = large.source.cached_bytes();
+        assert_eq!(initial, fastedit_core::source::PAGE);
+        large.warm_tail(false);
+        assert_eq!(large.source.cached_bytes(), initial);
+        assert!(recv.try_recv().is_err());
+        large.warm_tail(true);
+        recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(large.source.cached_bytes(), initial + tail as usize);
+        assert_eq!(&*large.source.chunk(SMALL_FILE, Access::Cached).unwrap(), &[0; 123]);
+        large.warm_tail(true);
+        assert!(recv.try_recv().is_err());
+        drop(large);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(d).unwrap();
+    }
+
     /// A mapped drive and the share's own name lead to one file. The share and the drive
     /// are made by tools/test-with-share.ps1, which names them in the environment.
     #[test]
@@ -1572,6 +1633,8 @@ pub(crate) mod tests {
         let (mapped, direct) = (Path::new(&drive).join(&name), Path::new(&share).join(&name));
         std::fs::write(&mapped, "x").unwrap();
         assert_eq!(same_file(&mapped, &direct), Some(true));
+        assert!(!fixed_drive(&mapped));
+        assert!(!fixed_drive(&direct));
         let was = Stamp::of_path(&mapped).unwrap();
         assert_eq!(open_elsewhere(&direct, &[(was, mapped.clone())], vec![]), Elsewhere::Yes);
         let _ = std::fs::remove_file(&mapped);

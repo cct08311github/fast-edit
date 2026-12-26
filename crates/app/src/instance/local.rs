@@ -10,6 +10,13 @@ use windows::Win32::Storage::FileSystem::*;
 // Bound both the simultaneous directory handles and the work of opening prefixes.
 const MAX_DEPTH: usize = 128;
 
+/// A drive letter alone does not rule out a junction into another volume.
+pub(crate) fn same_volume(path: &Path, resolved: &Path) -> bool {
+    path.to_str()
+        .and_then(|name| Drives::default().local_device(name))
+        .is_some_and(|root| resolved.starts_with(root))
+}
+
 /// The UI keeps the whole chain until it accepts or discards the new name.
 pub(crate) struct Pinned {
     file: File,

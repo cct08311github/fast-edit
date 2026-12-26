@@ -359,11 +359,13 @@ impl App {
         }
         let (cancel, progress) = (buf.cancel.clone(), buf.progress.clone());
         let (path, large) = (o.path.clone(), o.stamp.len > SMALL_FILE);
+        let foreground = i == self.active;
         let queued = background::scan_job(&path, tab, large, move || {
             // The tab may have been closed while this waited its turn.
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
+            o.warm_tail(foreground);
             let r = files::scan(&o, &cancel, &|n| {
                 progress.fetch_max(n, Ordering::Relaxed);
             });

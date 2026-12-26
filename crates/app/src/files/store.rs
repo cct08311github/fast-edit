@@ -11,8 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Component, Path, PathBuf, Prefix};
-use windows::core::PCWSTR;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE};
 use windows::Win32::Storage::FileSystem::*;
 
@@ -390,11 +389,7 @@ fn options() -> OpenOptions {
 }
 
 fn local_drive(path: &Path) -> io::Result<()> {
-    let root = path.ancestors().last().ok_or(io::ErrorKind::InvalidInput)?;
-    let drive = matches!(root.components().next(), Some(Component::Prefix(p))
-        if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
-    const DRIVE_FIXED: u32 = 3;
-    if !drive || unsafe { GetDriveTypeW(PCWSTR(wide(root).as_ptr())) } != DRIVE_FIXED {
+    if !super::fixed_drive(path) {
         return Err(io::Error::other("工作階段檔只能存放在本機固定磁碟"));
     }
     Ok(())

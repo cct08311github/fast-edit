@@ -109,7 +109,8 @@ impl View {
 
     /// Goes back to the start of another document.
     pub fn reset(&mut self) {
-        self.invalidate_find();
+        // Tab::replace_bytes already cancelled searches on the old source.
+        self.read_warning = Default::default();
         // Layouts are keyed by bytes alone, and the encoding may differ now.
         self.forget_texts();
         (self.top, self.x, self.caret, self.anchor) = (0, 0.0, 0, 0);

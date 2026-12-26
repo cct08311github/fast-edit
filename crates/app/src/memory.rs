@@ -115,7 +115,6 @@ impl Tab {
         self.replace_bytes(Document::new(Snapshot::from_source(source.clone(), enc)), source);
         self.buf.parked = Some(why);
         self.buf.state = State::Loading;
-        self.view.invalidate_find();
         self.view.drop_layouts();
         self.view.rows.clear();
         watch::unwatch(self.id);

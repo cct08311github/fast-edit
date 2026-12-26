@@ -269,6 +269,7 @@ impl Tab {
 
     /// Replaces the bytes while retaining the tab's position and pending input.
     pub(crate) fn replace_bytes(&mut self, doc: Document, source: Arc<Source>) {
+        self.view.invalidate_find();
         let b = &mut self.buf;
         b.cancel.store(true, Ordering::Relaxed);
         b.cancel = Default::default();
@@ -324,6 +325,9 @@ impl Tab {
             buf.message = "此檔案不能在 UTF-16 與其他編碼之間切換".into();
             return;
         }
+        // Detection can change the byte offsets of a match without changing
+        // either the source token or the document revision (still zero).
+        view.invalidate_find();
         buf.doc = Document::new(Snapshot::from_source(buf.source.clone(), enc));
         // Detection can finish with typing still queued. An old selection
         // appended to that queue would move the caret back after insertion.
@@ -375,6 +379,8 @@ impl App {
         let Tab { id: tab, buf, view, .. } = &mut self.tabs[i];
         match r {
             Ok(copy) => {
+                // The copy has its own bytes, also starting at revision zero.
+                view.invalidate_find();
                 let doc = Document::new(Snapshot::from_source(copy.clone(), buf.doc.snapshot().enc));
                 // The last handle of the original may be among these, on a share.
                 let old = (std::mem::replace(&mut buf.doc, doc), std::mem::replace(&mut buf.source, copy));

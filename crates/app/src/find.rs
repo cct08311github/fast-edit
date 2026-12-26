@@ -85,6 +85,13 @@ impl App {
 
     fn found(&mut self, i: usize, hit: std::io::Result<Option<u64>>, n: u64) {
         let mut p = self.pane(i);
+        // A match must apply immediately. Queuing a selection behind an
+        // edit would let it outlive both its revision and its cancel flag.
+        if matches!(hit, Ok(Some(_))) && (!p.view.queue.is_empty() || p.view.comp.is_some()) {
+            p.view.invalidate_find();
+            p.view.find_note = "仍有待處理的操作，請稍後再搜尋".into();
+            return;
+        }
         p.view.find_note = match hit {
             Ok(Some(at)) => {
                 p.push(Cmd::Select(at, at + n));
@@ -125,6 +132,31 @@ fn a_read_error_is_not_a_miss_and_a_failed_count_keeps_the_match() {
     a.counted(0, Ok(None), 0.0);
     assert_eq!(a.tabs[0].view.find_note, "共 2 筆（0.50 秒）");
     assert_eq!(a.tabs[0].view.selection(), (4, 6));
+}
+
+#[test]
+fn a_match_cannot_select_over_pending_typing_or_composition() {
+    use windows::Win32::Foundation::HWND;
+    use fastedit_core::EditKind;
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tab_mut().buf.doc.edit(0, 0, b"abc", 0, EditKind::Single);
+    a.tab_mut().buf.state = crate::tab::State::Copying;
+    a.push(Cmd::Insert("x".into(), EditKind::Single));
+    let cancel = a.tab().view.find_cancel.clone();
+    assert!(!cancel.load(Ordering::Relaxed));
+    a.found(0, Ok(Some(1)), 2);
+    assert!(cancel.load(Ordering::Relaxed));
+    assert_eq!(a.tab().view.queue.len(), 1);
+    a.tab_mut().buf.state = crate::tab::State::Ready;
+    a.pump();
+    assert_eq!(a.tab().view.selection(), (1, 1));
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, crate::view::UI).unwrap(), b"xabc");
+    a.tab_mut().view.find_cancel = Default::default();
+    a.tab_mut().view.comp = Some((vec![0x4E2D], 1));
+    a.found(0, Ok(Some(2)), 2);
+    assert_eq!(a.tab().view.selection(), (1, 1));
+    assert_eq!(a.tab().view.comp, Some((vec![0x4E2D], 1)));
+    assert!(a.tab().view.find_cancel.load(Ordering::Relaxed));
 }
 
 #[test]

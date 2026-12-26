@@ -70,6 +70,43 @@ fn changing_encoding_never_brings_back_the_source_from_before_a_save() {
 }
 
 #[test]
+fn changed_encoding_and_new_copy_retire_searches_even_at_the_same_revision() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let bytes = Enc::Big5.encode("中文").unwrap();
+    let source = Source::from_bytes(bytes.clone(), Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    let id = a.id();
+    let of = Version::Revision(a.tab().buf.token, 0);
+    for copying in [false, true] {
+        let t = a.tab_mut();
+        t.view.find_cancel = Default::default();
+        t.view.find_note = "計算筆數…".into();
+        let cancel = t.view.find_cancel.clone();
+        if copying {
+            t.buf.state = State::Copying;
+            a.push(Cmd::Insert("字".into(), EditKind::Single));
+            a.copy_ended(0, Ok(Source::from_bytes(bytes.clone(), Enc::Big5)), true);
+        } else {
+            t.buf.guessing = true;
+            t.buf.state = State::Loading;
+            a.scanned(0, files::Scan::Done { enc: Enc::Big5, stray: false }, None);
+        }
+        assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+        assert!(a.tab().is(of));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(a.tab().view.find_note.is_empty());
+        assert_eq!(a.tab().view.selection(), (0, 0));
+        assert_eq!(content(&a, id), bytes);
+    }
+    assert_eq!(a.tab().view.queue.len(), 1);
+    a.pump();
+    assert_eq!(content(&a, id), Enc::Big5.encode("字中文").unwrap());
+    assert_eq!(a.tab().view.selection(), (2, 2));
+    a.push(Cmd::Undo);
+    assert_eq!(content(&a, id), bytes);
+}
+
+#[test]
 fn numbers_are_not_used_twice() {
     let (a, first, other) = two();
     let new = Tab::new().id;

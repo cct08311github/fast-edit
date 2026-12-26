@@ -311,7 +311,7 @@ impl App {
         });
         if let Err(e) = started {
             t.buf.changing = None;
-            self.ask(tab, Ask::Error(format!("無法啟動編碼工作，文件未變更。\n\n{e}")));
+            self.ask(tab, Ask::error(crate::diagnostics::Stage::Convert, e.raw_os_error(), format!("無法啟動編碼工作，文件未變更。\n\n{e}")));
         }
     }
 
@@ -359,9 +359,9 @@ impl App {
         }
         b.message.clear();
         match result {
-            Err(e) => self.ask(tab, Ask::Error(format!("{name}\n\n無法完成編碼或換行變更，文件未變更。\n\n{e}"))),
+            Err(e) => self.ask(tab, Ask::error(crate::diagnostics::Stage::Convert, e.raw_os_error(), format!("{name}\n\n無法完成編碼或換行變更，文件未變更。\n\n{e}"))),
             Ok(Output::Rejected(report)) => {
-                self.ask(tab, Ask::Error(format!("{name}\n\n已停止轉換，原始內容不變。\n\n{}", issues(&report))))
+                self.ask(tab, Ask::error(crate::diagnostics::Stage::Convert, None, format!("{name}\n\n已停止轉換，原始內容不變。\n\n{}", issues(&report))))
             }
             Ok(Output::Warn(report)) => self.ask(tab, Ask::Conversion(Box::new(Warning { request, report }))),
             Ok(Output::Unchanged) => b.message = "文件已使用此格式".into(),
@@ -398,7 +398,7 @@ impl App {
                 let held = s.base().cloned();
                 if let Err(e) = b.doc.converted(&input, s, request.before, format, v.caret) {
                     background::release(held);
-                    return self.ask(tab, Ask::Error(format!("{name}\n\n{e}")));
+                    return self.ask(tab, Ask::error(crate::diagnostics::Stage::Convert, None, format!("{name}\n\n{e}")));
                 }
                 b.follow_format(v);
                 [v.top, v.caret, v.anchor] = pos;

@@ -206,7 +206,7 @@ impl App {
             let destination = item.destination;
             match item.confirmed(&mut drives) {
                 Ok(path) => self.open_requested(path, destination),
-                Err(path) => self.open_failed(plain(&path.to_string_lossy()), "磁碟對應已變更，請重新開啟".into()),
+                Err(path) => self.open_failed(plain(&path.to_string_lossy()), "磁碟對應已變更，請重新開啟".into(), None),
             }
             if start.elapsed() >= Duration::from_millis(3) {
                 break;

@@ -221,7 +221,7 @@ fn several_failures_to_open_share_one_box() {
     assert!(t.contains("有 12 個") && t.contains("gone00.txt") && t.contains("gone09.txt"));
     assert!(!t.contains("gone10.txt") && t.contains("另有 2 個"));
     // What fails after that box has been shown starts a new list.
-    a.open_failed("late.txt".into(), "no".into());
+    a.open_failed("late.txt".into(), "no".into(), None);
     assert!(matches!(&a.modals[0].ask, Ask::Error(t) if t.contains("late.txt") && !t.contains("gone00")));
 }
 

@@ -207,6 +207,7 @@ impl App {
                 self.kept = Some(if e.kind() == io::ErrorKind::WouldBlock {
                     "這是獨立視窗，不讀寫工作階段或備份".into()
                 } else {
+                    crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
                     format!("無法讀取工作階段，本視窗不寫入設定或備份（{e}）")
                 });
                 return;
@@ -214,6 +215,7 @@ impl App {
         };
         let Loaded { session, settings, warning } = loaded;
         if !warning.is_empty() {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Session, None);
             self.kept = Some(warning);
         }
         if session.tabs.iter().any(|t| t.backup.is_some() && t.enc.is_none()) {
@@ -370,6 +372,7 @@ impl App {
     }
 
     fn session_error(&mut self, e: io::Error) {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
         let why = format!("無法更新工作階段或設定。請檢查可用空間與寫入權限（{e}）");
         if self.quit {
             self.ask(self.id(), Ask::SessionError(why.clone()));

@@ -169,7 +169,7 @@ impl App {
                     return;
                 }
                 if checked.is_err() {
-                    return a.open_failed(plain(&path.to_string_lossy()), "無法確認本機位置，請直接切換到原頁籤".into());
+                    return a.open_failed(plain(&path.to_string_lossy()), "無法確認本機位置，請直接切換到原頁籤".into(), None);
                 }
                 if (a.id(), a.tab().facts()) == front && !a.requests_busy() {
                     // The actual open repeats the check on every component.
@@ -180,7 +180,7 @@ impl App {
             });
         });
         if let Err(e) = started {
-            self.open_failed(self.tabs[i].name(), e.to_string());
+            self.open_failed(self.tabs[i].name(), e.to_string(), e.raw_os_error());
         }
     }
 
@@ -263,7 +263,7 @@ impl App {
                     let back = if shown { self.recent.previous(tab).unwrap_or(tab) } else { self.id() };
                     self.remove_tabs(&[tab], back);
                 }
-                self.open_failed(plain(&path.to_string_lossy()), e.to_string());
+                self.open_failed(plain(&path.to_string_lossy()), e.to_string(), e.raw_os_error());
                 return;
             }
         };
@@ -503,6 +503,7 @@ impl App {
     }
 
     fn scan_failed(&mut self, i: usize, message: String) {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Read, None);
         let buf = &mut self.tabs[i].buf;
         buf.state = State::Incomplete;
         buf.message = message;

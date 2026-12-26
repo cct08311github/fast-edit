@@ -164,12 +164,12 @@ fn a_reload_older_than_a_save_is_not_put_back_over_it() {
 fn a_save_of_a_document_since_replaced_still_reports_its_failure() {
     let (mut a, first, _) = two();
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
-    a.save_ended(0, Err(SaveError::Io("full".into())), "a.txt".into(), false, id, token + 1);
+    a.save_ended(0, Err(SaveError::Io(std::io::Error::other("full"))), "a.txt".into(), false, id, token + 1);
     let m = asked(&mut a);
     assert!(m.tab == first && matches!(m.ask, Ask::Error(t) if t.contains("full")));
     // Nor does giving up the changes hide one.
     a.tabs[0].buf.abandon = true;
-    a.save_ended(0, Err(SaveError::Io("gone".into())), "a.txt".into(), false, id, token);
+    a.save_ended(0, Err(SaveError::Io(std::io::Error::other("gone"))), "a.txt".into(), false, id, token);
     assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(t) if t.contains("gone"))));
 }
 
@@ -234,7 +234,7 @@ fn a_failed_save_asks_in_that_tab() {
     crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
     let m = asked(&mut a);
     assert!(m.tab == first && matches!(m.ask, Ask::SaveChanged(_)));
-    a.save_ended(0, Err(SaveError::Io("full".into())), "a.txt".into(), false, id, token);
+    a.save_ended(0, Err(SaveError::Io(std::io::Error::other("full"))), "a.txt".into(), false, id, token);
     assert_eq!(asked(&mut a).tab, first);
     assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
     untouched(&a, other);

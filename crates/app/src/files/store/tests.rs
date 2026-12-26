@@ -40,6 +40,125 @@ fn session(n: u32) -> Session {
 }
 
 #[test]
+fn errors_and_panics_leave_separate_private_traces() {
+    // The hook is process-wide. Only change it in an isolated test process
+    // with an explicitly chosen synthetic local folder.
+    use crate::diagnostics::{self, Stage};
+    const ARGS: [&str; 4] = [
+        "--exact", "files::store::tests::errors_and_panics_leave_separate_private_traces", "--test-threads=1", "--nocapture",
+    ];
+    const PASSED: &str = "isolated diagnostics verified";
+    if !std::env::args_os().skip(1).eq(ARGS) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(ARGS).stderr(std::process::Stdio::inherit()).output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(PASSED));
+        return;
+    }
+    let b = Sandbox::new();
+    TEST_LOG_BASE.set(b.0.clone()).unwrap();
+    crate::background::FAIL.set(true);
+    diagnostics::failure(Stage::Read, None);
+    crate::background::FAIL.set(false);
+    assert!(diagnostics::missed());
+    let err = File::open(b.0.join("synthetic-path.txt")).unwrap_err();
+    let _ = crate::app::Ask::error(Stage::Open, err.raw_os_error(), "synthetic-path.txt synthetic-text".into());
+    let mut app = crate::app::App::new(windows::Win32::Foundation::HWND::default(), 96.0).unwrap();
+    let buf = &mut app.tabs[0].buf;
+    buf.doc.edit(0, 0, b"synthetic-content", 0, fastedit_core::EditKind::Single);
+    let (id, token) = (buf.doc.revision(), buf.token);
+    let full = io::Error::from_raw_os_error(112);
+    app.save_ended(0, Err(full.into()), "synthetic-path.txt".into(), false, id, token);
+    assert!(app.tabs[0].buf.doc.dirty());
+    assert!(matches!(&app.modals.front().unwrap().ask, crate::app::Ask::Error(text) if text.contains("synthetic-path.txt")));
+    diagnostics::failure(Stage::Backup, None);
+    diagnostics::finish();
+    let original = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        let _ = diagnostics::panic_report(info.location());
+    }));
+    for _ in 0..2 {
+        assert!(std::panic::catch_unwind(|| panic!("synthetic-payload")).is_err());
+    }
+    std::panic::set_hook(original);
+    let root = b.0.join("FastEdit");
+    let legacy = fs::read_to_string(root.join("crash.txt")).unwrap();
+    let mut records = String::new();
+    for file in fs::read_dir(root.join("Logs")).unwrap() {
+        let path = file.unwrap().path();
+        let content = fs::read_to_string(&path).unwrap();
+        for line in content.lines().skip(1) {
+            assert!(line.contains("Z FastEdit ") && line.contains(" exe+rva="));
+            assert_eq!(line.contains("stage=Panic"), path.file_name().unwrap().to_string_lossy().trim_start_matches("more-").starts_with("crash-"));
+        }
+        records.push_str(&content);
+    }
+    for text in [&legacy, &records] {
+        assert!(!text.contains("synthetic") && !text.contains(&b.0.to_string_lossy()[..]));
+        assert!(!text.contains('/') && !text.contains('\\'));
+    }
+    assert_eq!(records.matches("stage=Panic").count(), 2);
+    assert_eq!(records.matches("stage=Open").count(), 1);
+    assert_eq!(records.matches("stage=Backup").count(), 1);
+    assert!(records.contains("code=0x00000002"));
+    assert_eq!(records.matches("stage=Save").count(), 1);
+    assert!(records.lines().any(|l| l.contains("stage=Save") && l.contains("code=0x00000070")));
+    println!("{PASSED}");
+}
+
+#[test]
+fn diagnostics_append_by_day_without_replacing_collisions_links_or_partial_records() {
+    let b = Sandbox::new();
+    let log = b.0.join("FastEdit").join("Logs");
+    let crash = crate::diagnostics::example(true);
+    let error = crate::diagnostics::example(false);
+    diagnostic_at(&b.0, &crash).unwrap();
+    diagnostic_at(&b.0, &crash).unwrap();
+    let note = log.join(crash.name());
+    let lines = fs::read_to_string(&note).unwrap();
+    assert_eq!(lines.lines().count(), 3);
+    assert!(lines.ends_with(&crash.line().repeat(2)));
+    let original = b.0.join("untouched.txt");
+    fs::write(&original, "untouched").unwrap();
+    fs::hard_link(&original, log.join(error.name())).unwrap();
+    diagnostic_at(&b.0, &error).unwrap();
+    let more = log.join(format!("more-{}", error.name()));
+    assert!(fs::read_to_string(&more).unwrap().ends_with(&error.line()));
+    fs::write(&more, "other data").unwrap();
+    assert!(diagnostic_at(&b.0, &error).is_err());
+    assert_eq!(fs::read(&more).unwrap(), b"other data");
+    assert_eq!(fs::read(&original).unwrap(), b"untouched");
+    OpenOptions::new().append(true).open(&note).unwrap().write_all(b"unfinished").unwrap();
+    diagnostic_at(&b.0, &crash).unwrap();
+    assert_eq!(fs::read_to_string(&note).unwrap(), lines + "unfinished");
+    let overflow = log.join(format!("more-{}", crash.name()));
+    let mut full = OpenOptions::new().write(true).open(&overflow).unwrap();
+    full.set_len(LOG_LIMIT - 1).unwrap();
+    std::io::Seek::seek(&mut full, std::io::SeekFrom::End(0)).unwrap();
+    full.write_all(b"\n").unwrap();
+    drop(full);
+    assert!(diagnostic_at(&b.0, &crash).is_err());
+    assert_eq!(fs::metadata(overflow).unwrap().len(), LOG_LIMIT);
+}
+
+#[test]
+fn diagnostics_refuse_redirected_roots_and_subdirectories() {
+    for parent in [true, false] {
+        let b = Sandbox::new();
+        let outside = b.0.join("outside");
+        let root = b.0.join("FastEdit");
+        fs::create_dir(&outside).unwrap();
+        if parent {
+            junction(&root, &outside);
+        } else {
+            fs::create_dir(&root).unwrap();
+            junction(&root.join("Logs"), &outside);
+        }
+        assert!(diagnostic_at(&b.0, &crate::diagnostics::example(false)).is_err());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn crash_report_never_replaces_an_existing_file_or_follows_links() {
     let b = Sandbox::new();
     let root = b.0.join("FastEdit");

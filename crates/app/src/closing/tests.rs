@@ -151,7 +151,7 @@ fn leaving_waits_for_saves_and_stops_if_one_fails() {
     a.tabs[2].buf.saving = true;
     a.quit_asked();
     assert!(!a.quit && a.modals.is_empty());
-    a.save_ended(2, Err(SaveError::Io("full".into())), "x.txt".into(), false, revision, token);
+    a.save_ended(2, Err(SaveError::Io(std::io::Error::other("full"))), "x.txt".into(), false, revision, token);
     assert!(!a.quit && a.round.is_none());
     assert!(matches!(a.modals.pop_front(), Some(Modal { ask: Ask::Error(_), .. })));
     assert_eq!(text(&a, ids[2]), b"text 2");

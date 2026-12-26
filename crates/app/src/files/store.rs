@@ -374,10 +374,75 @@ fn options() -> OpenOptions {
     o
 }
 
+const LOG_LIMIT: u64 = 64 << 10;
+
+#[cfg(test)]
+pub(crate) static TEST_LOG_BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn log_base() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    return TEST_LOG_BASE.get().cloned().ok_or(io::ErrorKind::NotFound.into());
+    #[cfg(not(test))]
+    local_app_data()
+}
+
+/// Two append-only segments per UTC day and category. A busy, damaged or
+/// foreign file is left alone. Never rotate by deleting another file.
+pub(crate) fn diagnostic(record: &crate::diagnostics::Record) -> io::Result<()> {
+    diagnostic_at(&log_base()?, record)
+}
+
+fn diagnostic_at(base: &Path, record: &crate::diagnostics::Record) -> io::Result<()> {
+    let folder = PrivateFolder::open(&local_base(base)?, "Logs", true)?;
+    let name = record.name();
+    let line = record.line();
+    let segment = |name: &str| -> io::Result<File> {
+        let path = folder.path.join(name);
+        // FILE_APPEND_DATA only. No truncation, even if another window races
+        // us or a name has been replaced since the previous report.
+        let mut o = options();
+        o.read(true).append(true).share_mode(FILE_SHARE_NONE.0);
+        let (mut f, fresh) = match o.create_new(true).open(&path) {
+            Ok(f) => (f, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (o.create_new(false).open(&path)?, false),
+            Err(e) => return Err(e),
+        };
+        check_file(&f, &folder.expected.join(name))?;
+        let meta = f.metadata()?;
+        let tag = format!("FastEdit log v1 {name} {:016X}\n", meta.creation_time());
+        if meta.len() > LOG_LIMIT.saturating_sub(line.len() as u64) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        if fresh {
+            f.write_all(tag.as_bytes())?;
+        } else {
+            let mut head = vec![0; tag.len()];
+            f.read_exact(&mut head)?;
+            if head != tag.as_bytes() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // Do not splice an event onto an interrupted last line.
+            use std::io::{Seek, SeekFrom};
+            f.seek(SeekFrom::End(-1))?;
+            let mut tail = [0];
+            f.read_exact(&mut tail)?;
+            if tail[0] != b'\n' {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(f)
+    };
+    // Try a second segment only before writing the actual event. A sync
+    // failure leaves the fate of the first write unknown.
+    let mut f = segment(&name).or_else(|_| segment(&format!("more-{name}")))?;
+    f.write_all(line.as_bytes())?;
+    f.sync_data()
+}
+
 /// Only record the program's location, never the document or panic payload.
 /// Preserve the first report until it is removed. A name is not proof of ownership.
 pub fn record_crash(at: &str) -> io::Result<()> {
-    crash_at(&local_app_data()?, at)
+    crash_at(&log_base()?, at)
 }
 
 fn crash_at(base: &Path, at: &str) -> io::Result<()> {

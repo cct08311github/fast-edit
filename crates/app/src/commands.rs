@@ -165,7 +165,7 @@ fn system(h: HWND, write: bool) {
     match enc {
         Some(enc) if write => convert(h, enc, false),
         Some(enc) => reread(h, enc),
-        None => act(h, |a| a.ask(a.id(), Ask::Error(format!("不支援這台電腦的 ANSI 字碼頁 {cp}，文件未變更。")))),
+        None => act(h, |a| a.ask(a.id(), Ask::error(crate::diagnostics::Stage::Convert, None, format!("不支援這台電腦的 ANSI 字碼頁 {cp}，文件未變更。")))),
     }
 }
 

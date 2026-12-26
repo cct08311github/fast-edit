@@ -52,6 +52,13 @@ pub enum Ask {
     Import(Box<crate::session::Import>, String),
 }
 impl Ask {
+    /// Keep the detailed message for the user only. Diagnostics receive
+    /// the operation, source location and optional numeric error.
+    #[track_caller]
+    pub fn error(stage: crate::diagnostics::Stage, code: Option<i32>, message: String) -> Self {
+        crate::diagnostics::failure(stage, code);
+        Self::Error(message)
+    }
     /// Nothing to answer, only to read.
     pub fn is_notice(&self) -> bool {
         matches!(self, Ask::Error(_))
@@ -286,7 +293,9 @@ impl App {
         self.modals.push_back(Modal { tab, ask, background: false });
     }
     /// Adds to the one list of files that could not be opened, until it has been shown.
-    pub fn open_failed(&mut self, file: String, why: String) {
+    #[track_caller]
+    pub fn open_failed(&mut self, file: String, why: String, code: Option<i32>) {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Open, code);
         let waiting = self.modals.iter().position(|m| m.tab == GATHERED);
         if waiting.is_none() {
             self.failed.clear();

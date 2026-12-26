@@ -159,6 +159,7 @@ impl Batch {
                     report.receipts.push((w.tab, w.token, Receipt { revision: w.revision, source: w.source.id(), saved }));
                 }
                 Err(e) => {
+                    crate::diagnostics::failure(crate::diagnostics::Stage::Backup, e.raw_os_error());
                     report.failed.push((w.tab, w.token, format!("未能備份最新修改，請先存檔（{e}）")));
                     if let Some(mut old) = w.fallback {
                         if let Some(id) = old.backup {

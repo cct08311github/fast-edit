@@ -413,7 +413,7 @@ fn file_question<T>(h: HWND, prompt: impl FnOnce(&str, bool) -> Option<T>, run: 
         if t.id == id && t.is(version) && t.buf.path == path && t.buf.stamp == stamp && t.buf.locked == locked {
             run(a, answer);
         } else {
-            a.ask(a.id(), Ask::Error("頁籤、內容或檔案位置已改變，沒有執行操作。".into()));
+            a.ask(a.id(), Ask::error(crate::diagnostics::Stage::Command, None, "頁籤、內容或檔案位置已改變，沒有執行操作。".into()));
         }
     });
 }
@@ -700,7 +700,7 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
     if missing_result {
         a.carry_on();
         a.call_off();
-        a.ask(a.id(), Ask::Error("無法完整讀取輸入法送出的文字，請重新輸入".into()));
+        a.ask(a.id(), Ask::error(crate::diagnostics::Stage::Input, None, "無法完整讀取輸入法送出的文字，請重新輸入".into()));
     }
     if matches!(COMPLETION.get(), Completion::Waiting | Completion::Inserted) {
         if missing_result || missing_next || inserted == Some(false) || flags == 0 {
@@ -1252,20 +1252,21 @@ pub fn tidy_once() {
     });
 }
 
-pub fn run(startup: crate::instance::Start) {
+pub fn install_panic_report() {
     std::panic::set_hook(Box::new(|i| {
-        // Only where in the program it happened: never any content.
-        let at = i.location().map(|l| {
-            let source = l.file().rsplit(['/', '\\']).next().unwrap_or_default();
-            format!("{source}:{}", l.line())
-        }).unwrap_or_default();
-        let _ = crate::files::store::record_crash(&at);
-        let t = wide(format!("程式發生錯誤，必須關閉。請重新開啟 FastEdit 檢查還原的內容。未備份的修改可能遺失。\n\n錯誤位置：{at}"));
+        let (at, logged) = crate::diagnostics::panic_report(i.location());
+        let note = if logged { r"診斷日誌位於 %LOCALAPPDATA%\FastEdit\Logs" } else { "未能寫入診斷日誌" };
+        let t = wide(format!("程式發生錯誤，必須關閉。請重新開啟 FastEdit 檢查還原的內容。未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}"));
+        // SAFETY: the strings are terminated and live until the dialog closes.
         unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
     }));
+}
+
+pub fn run(startup: crate::instance::Start) {
     #[cfg(feature = "bench")]
     crate::boot::mark(crate::boot::At::Ready);
     if let Err(e) = start(startup) {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Start, Some(e.code().0));
         message(HWND::default(), &format!("無法啟動\n\n{e}"), MB_ICONERROR);
     }
 }

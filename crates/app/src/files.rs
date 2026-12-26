@@ -425,11 +425,11 @@ pub enum SaveError {
     NoAnswer,
     /// A safe replacement is impossible. Keep both the original and the edits.
     NoTemp(io::Error),
-    Io(String),
+    Io(io::Error),
 }
 impl From<io::Error> for SaveError {
     fn from(e: io::Error) -> Self {
-        SaveError::Io(e.to_string())
+        SaveError::Io(e)
     }
 }
 
@@ -751,7 +751,7 @@ impl PendingFile {
                     return Ok(stamp);
                 }
                 Err(e) if !replace && matches!(e.kind(), io::ErrorKind::AlreadyExists) => {
-                    return Err(SaveError::Io("目標已存在，請換一個名稱".into()));
+                    return Err(SaveError::Io(std::io::Error::other("目標已存在，請換一個名稱")));
                 }
                 Err(e) if replace && attempt < 9 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
                     std::thread::sleep(Duration::from_millis(50));
@@ -872,7 +872,7 @@ fn save_to(
             g.verify(path, &tmp)?;
         }
         if information(pending)?.nNumberOfLinks != 1 {
-            return Err(SaveError::Io("無法確認暫存檔只有一個名稱".into()));
+            return Err(SaveError::Io(std::io::Error::other("無法確認暫存檔只有一個名稱")));
         }
         let Some(original) = &rights else {
             return Ok(()); // The kernel enforces create-only publication.
@@ -890,7 +890,7 @@ fn save_to(
         Ok(())
     };
     if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
-        return Err(SaveError::Io("這個檔案設為唯讀".into()));
+        return Err(SaveError::Io(std::io::Error::other("這個檔案設為唯讀")));
     }
     if let Some(f) = &old {
         if information(f)?.nNumberOfLinks != 1 {
@@ -908,7 +908,7 @@ fn save_to(
         Err(e) => return Err(e.into()),
     };
     if keep_encrypted && meta.as_ref().is_some_and(|m| !is_encrypted(m)) {
-        return Err(SaveError::Io("目標檔案沒有加密，請另存至新檔案以保留加密保護".into()));
+        return Err(SaveError::Io(std::io::Error::other("目標檔案沒有加密，請另存至新檔案以保留加密保護")));
     }
     let f = &mut pending.file;
     outside_private(f)?;
@@ -935,7 +935,7 @@ fn save_to(
     let time = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
     unsafe { SetFileTime(HANDLE(f.as_raw_handle()), None, None, Some(&time)) }.map_err(io::Error::from)?;
     if f.metadata()?.len() != s.len() || (encrypted && !is_encrypted(&f.metadata()?)) {
-        return Err(SaveError::Io("無法確認新檔的長度或加密狀態，原檔未變更".into()));
+        return Err(SaveError::Io(std::io::Error::other("無法確認新檔的長度或加密狀態，原檔未變更")));
     }
     drop(old);
     #[cfg(test)]
@@ -1019,7 +1019,7 @@ pub(crate) mod tests {
         let why = "無法建立加密的檔案";
         assert!(copy.err().is_some_and(|e| e.to_string().contains(why)));
         for r in [beside, recovery, elsewhere] {
-            assert!(matches!(r, Err(SaveError::Io(e)) if e.contains(why)));
+            assert!(matches!(r, Err(SaveError::Io(e)) if e.to_string().contains(why)));
         }
         assert_eq!(std::fs::read(&p).unwrap(), b"old");
         assert_eq!(files_in(&d), [p]);
@@ -1081,7 +1081,7 @@ pub(crate) mod tests {
             efs::tests::change_at(query);
             let result = save(&snap(b"should not replace".to_vec()), &p, (query < 4).then_some(was.into()), true);
             let why = match result {
-                Err(SaveError::Io(e)) => e,
+                Err(SaveError::Io(e)) => e.to_string(),
                 Err(SaveError::NoTemp(e)) => panic!("EFS query {query}, cannot prepare: {e}"),
                 _ => panic!("EFS query {query}, expected a grant mismatch"),
             };
@@ -1126,7 +1126,7 @@ pub(crate) mod tests {
         std::fs::write(&bare, "bare").unwrap();
         let before = private("saves", &bare_name);
         let refused = save(&snap(b"secret".to_vec()), &bare, None, true);
-        assert!(matches!(refused, Err(SaveError::Io(e)) if e.contains("目標檔案沒有加密")));
+        assert!(matches!(refused, Err(SaveError::Io(e)) if e.to_string().contains("目標檔案沒有加密")));
         assert_eq!(private("saves", &bare_name), before);
         assert_eq!(std::fs::read(&bare).unwrap(), b"bare");
         let safe = d.join("protected-copy.txt");
@@ -1489,7 +1489,7 @@ pub(crate) mod tests {
         CHANGE_ACCESS.set(true);
         let result = save(&snap(b"edit".to_vec()), &path, Some(old.into()), false);
         assert!(!CHANGE_ACCESS.get());
-        assert!(matches!(result, Err(SaveError::Io(e)) if e.contains("存取權限")));
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.to_string().contains("存取權限")));
         assert_eq!(std::fs::read(&path).unwrap(), b"initial");
         assert_eq!(Stamp::of_path(&path).unwrap(), old);
         assert_ne!(access_list(&path).unwrap(), before);

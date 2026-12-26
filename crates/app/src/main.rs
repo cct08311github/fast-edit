@@ -15,6 +15,8 @@ mod closing;
 mod commands;
 #[cfg(windows)]
 mod conversion;
+#[cfg(any(windows, test))]
+mod diagnostics;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
@@ -77,8 +79,10 @@ fn main() {
         modules::enter();
     }
     system_libraries_only();
+    window::install_panic_report();
     if let Some(startup) = instance::launch() {
         window::run(startup);
+        diagnostics::finish();
     }
 }
 

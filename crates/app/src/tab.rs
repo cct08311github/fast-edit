@@ -397,7 +397,7 @@ impl App {
                 buf.state = State::ReadOnly;
                 buf.changing = None;
                 let name = self.tabs[i].full_name();
-                self.ask(tab, Ask::Error(format!("無法建立本機副本：{name}\n\n{e}")));
+                self.ask(tab, Ask::error(crate::diagnostics::Stage::Copy, e.raw_os_error(), format!("無法建立本機副本：{name}\n\n{e}")));
             }
         }
         self.after_copy(i, same);
@@ -599,7 +599,7 @@ impl App {
             // Save As through a second name cannot bypass the check.
             if confirm_alias && own.as_ref().is_some_and(|old| Probe::new(&path, false).same_file(&Probe::new(old, local_only)) != Some(false)) {
                 deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(if protected_name {
-                    SaveError::Io("這是唯讀文件的另一個名稱，沒有寫入".into())
+                    SaveError::Io(std::io::Error::other("這是唯讀文件的另一個名稱，沒有寫入"))
                 } else { SaveError::Changed }), path, copy, id, token));
                 return;
             }
@@ -644,7 +644,7 @@ impl App {
                 files::save_new(&snap, &path, keep_encrypted)
             };
             let r = match r {
-                Err(SaveError::Changed) if approved => Err(SaveError::Io("確認後目標已變更，請重新儲存或另存新檔".into())),
+                Err(SaveError::Changed) if approved => Err(SaveError::Io(std::io::Error::other("確認後目標已變更，請重新儲存或另存新檔"))),
                 other => other,
             };
             // Whatever the tab holds by now, its save is over.
@@ -654,7 +654,7 @@ impl App {
             let buf = &mut self.tabs[i].buf;
             (buf.saving, buf.saving_to) = (false, None);
             buf.message.clear();
-            self.give_up_saving(tab, format!("無法開始存檔：{name}\n您的內容仍在編輯器中。\n\n{e}"));
+            self.stop_save(tab, e.raw_os_error(), format!("無法開始存檔：{name}\n您的內容仍在編輯器中。\n\n{e}"));
         }
     }
 
@@ -671,25 +671,35 @@ impl App {
         );
     }
     /// A save that did not happen: whatever waited for it is called off, as by Cancel.
+    #[track_caller]
     fn give_up_saving(&mut self, tab: u64, why: String) {
+        self.stop_save(tab, None, why);
+    }
+
+    #[track_caller]
+    fn stop_save(&mut self, tab: u64, code: Option<i32>, why: String) {
         if let Some(i) = self.at(tab) {
             self.tabs[i].buf.after = None;
         }
         if self.round.as_ref().is_some_and(|r| r.plan.covers(tab)) {
             self.call_off();
         }
-        self.ask(tab, Ask::Error(why));
+        self.ask(tab, Ask::error(crate::diagnostics::Stage::Save, code, why));
     }
     /// `id` and `token` tell which content was written.
     pub(crate) fn save_ended(&mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
+        let code = match &r {
+            Err(SaveError::Io(e) | SaveError::NoTemp(e)) => e.raw_os_error(),
+            _ => None,
+        };
         (buf.saving, buf.saving_to) = (false, None);
         buf.message.clear();
         if buf.abandon {
             // The changes are given up, but not the news that a save went wrong.
             if let Err(e) = r {
                 let why = save_failed(&path, e);
-                self.ask(tab, Ask::Error(why));
+                self.ask(tab, Ask::error(crate::diagnostics::Stage::Save, code, why));
             }
             self.finish(tab);
             return self.advance();
@@ -698,7 +708,7 @@ impl App {
             // Another document has taken this one's place; there is nothing to mark.
             if let Err(e) = r {
                 let why = save_failed(&path, e);
-                self.give_up_saving(tab, format!("{why}\n\n這個頁籤的內容在存檔期間已經換過，請確認檔案的內容。"));
+                self.stop_save(tab, code, format!("{why}\n\n這個頁籤的內容在存檔期間已經換過，請確認檔案的內容。"));
             }
             return self.advance();
         }
@@ -736,7 +746,7 @@ impl App {
             }
             Err(SaveError::Changed) if copy => self.give_up_saving(tab, "複本目標已變更，沒有寫入。".into()),
             Err(SaveError::Changed) => self.changed_target(i, path, Version::Revision(token, id)),
-            Err(SaveError::NoTemp(e)) => self.give_up_saving(tab, format!("無法安全存檔，原檔與編輯內容均已保留。請另存新檔。\n\n{e}")),
+            Err(SaveError::NoTemp(e)) => self.stop_save(tab, code, format!("無法安全存檔，原檔與編輯內容均已保留。請另存新檔。\n\n{e}")),
             Err(SaveError::OpenElsewhere) => self.refuse_save(tab, &path),
             Err(SaveError::MaybeElsewhere) => {
                 let name = plain(&path.to_string_lossy());
@@ -748,7 +758,7 @@ impl App {
             }
             Err(SaveError::Io(e)) => {
                 let name = plain(&path.to_string_lossy());
-                self.give_up_saving(tab, format!("存檔失敗：{name}\n您的內容仍在編輯器中。\n\n{e}"));
+                self.stop_save(tab, code, format!("存檔失敗：{name}\n您的內容仍在編輯器中。\n\n{e}"));
             }
         }
     }
@@ -840,7 +850,7 @@ fn save_failed(path: &Path, e: SaveError) -> String {
         SaveError::Changed => "這個檔案已被其他程式修改或移除".into(),
         SaveError::NoTemp(e) => format!("無法用安全的方式存檔：{e}"),
         SaveError::OpenElsewhere | SaveError::MaybeElsewhere | SaveError::NoAnswer => "它可能已在另一個頁籤開啟".into(),
-        SaveError::Io(e) => e,
+        SaveError::Io(e) => e.to_string(),
     };
     format!("存檔失敗：{}\n\n{why}", plain(&path.to_string_lossy()))
 }

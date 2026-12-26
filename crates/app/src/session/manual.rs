@@ -67,8 +67,7 @@ fn write(path: &Path, mut session: Session) -> io::Result<()> {
     let pin = instance::local::pin_parent(path).map_err(location_error)?;
     match files::save_new_local(&snap, pin, encrypted) {
         Ok(_) => Ok(()),
-        Err(SaveError::Io(why)) => Err(io::Error::other(why)),
-        Err(SaveError::NoTemp(e)) => Err(e),
+        Err(SaveError::Io(e) | SaveError::NoTemp(e)) => Err(e),
         Err(_) => Err(io::Error::other("請選擇尚未使用的新檔名")),
     }
 }
@@ -112,7 +111,7 @@ impl App {
 
     fn begin_manual(&mut self, transfer: Transfer) -> bool {
         if self.journal.starting() || self.journal.manual != Transfer::Idle || self.quit || self.round.is_some() {
-            self.ask(self.id(), Ask::Error("目前無法處理工作階段，請稍後再試".into()));
+            self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Session, None, "目前無法處理工作階段，請稍後再試".into()));
             return false;
         }
         self.journal.manual = transfer;
@@ -127,7 +126,7 @@ impl App {
             "載入"
         };
         self.journal.manual = Transfer::Idle;
-        self.ask(self.id(), Ask::Error(format!("無法{action}工作階段（{error}）")));
+        self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Session, error.raw_os_error(), format!("無法{action}工作階段（{error}）")));
     }
 
     pub fn save_session_file(&mut self, path: PathBuf) {

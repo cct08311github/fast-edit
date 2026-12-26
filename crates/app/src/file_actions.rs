@@ -163,7 +163,7 @@ impl App {
             let more = if extra == 0 { String::new() } else { format!("\n另有 {extra} 份") };
             self.ask(
                 self.id(),
-                Ask::Error(format!("{message}\n\n{}{more}\n\n請檢查未存入或已變更的頁籤。", batch.names.join("\n"))),
+                Ask::error(crate::diagnostics::Stage::Save, None, format!("{message}\n\n{}{more}\n\n請檢查未存入或已變更的頁籤。", batch.names.join("\n"))),
             );
         }
     }
@@ -224,7 +224,7 @@ impl App {
         }
         let tab = self.id();
         if new.as_ref().is_some_and(|p| self.held_elsewhere(tab, p)) {
-            self.ask(tab, Ask::Error("目標已在其他頁籤開啟或正在儲存，未改名".into()));
+            self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, None, "目標已在其他頁籤開啟或正在儲存，未改名".into()));
             return;
         }
         let b = &mut self.tab_mut().buf;
@@ -246,7 +246,7 @@ impl App {
             self.tab_mut().buf.saving = false;
             self.tab_mut().buf.changing_attribute = false;
             self.tab_mut().buf.saving_to = None;
-            self.ask(tab, Ask::Error(format!("無法啟動檔案操作，未變更檔案。\n\n{e}")));
+            self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, e.raw_os_error(), format!("無法啟動檔案操作，未變更檔案。\n\n{e}")));
         }
     }
 
@@ -265,13 +265,13 @@ impl App {
                 } else {
                     "無法確認 Windows 唯讀屬性已變更。請檢查本機檔案的屬性和權限。"
                 };
-                self.ask(tab, Ask::Error(format!("{why}\n\n{e}")));
+                self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, e.raw_os_error(), format!("{why}\n\n{e}")));
                 return;
             }
             Ok(stamp) => stamp,
         };
         if b.token != token || b.path.as_ref() != Some(&from) {
-            self.ask(tab, Ask::Error("磁碟操作已完成，但頁籤在操作期間已更換，請確認目前的檔案。".into()));
+            self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, None, "磁碟操作已完成，但頁籤在操作期間已更換，請確認目前的檔案。".into()));
             return;
         }
         let path = if let Some(to) = new {

@@ -213,6 +213,9 @@ impl Pane<'_> {
         } else if let Some(k) = kept {
             left.push(k.to_string());
         }
+        if crate::diagnostics::missed() {
+            left.push("部分診斷日誌未能寫入".into());
+        }
         if self.buf.parked.is_some() {
             return (left.join("　"), self.enc().name().to_string());
         }

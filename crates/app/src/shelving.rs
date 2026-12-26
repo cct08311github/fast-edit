@@ -117,7 +117,7 @@ impl App {
         if content == Content::Lost && g.path.is_none() {
             // Said, rather than passed over for one closed earlier.
             let why = format!("「{}」沒有檔名，關閉時的內容超過保留上限或無法讀出，沒有保留，無法復原。", g.name());
-            return self.ask(self.id(), Ask::Error(why));
+            return self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Command, None, why));
         }
         let holder = g.path.as_ref().and_then(|p| self.holder(&p.to_string_lossy()));
         if let (Some(tab), false) = (holder, matches!(content, Content::Kept(_))) {

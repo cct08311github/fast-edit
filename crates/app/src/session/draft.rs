@@ -35,7 +35,7 @@ impl App {
             if let Some(tab) = self.tabs.iter().find(|t| t.buf.dormant_draft()) {
                 let id = tab.id;
                 self.activate(id);
-                self.ask(id, Ask::Error("仍有尚未還原的修改。請先確認這些頁籤的內容，再關閉備份。已保留備份。".into()));
+                self.ask(id, Ask::error(crate::diagnostics::Stage::Backup, None, "仍有尚未還原的修改。請先確認這些頁籤的內容，再關閉備份。已保留備份。".into()));
                 return;
             }
             self.journal.purge_backups = true;
@@ -91,6 +91,7 @@ impl App {
         let Ready { data, start, place } = match result {
             Ok(ready) => ready,
             Err(e) => {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Restore, e.raw_os_error());
                 t.buf.message = format!("無法還原備份，沒有覆蓋檔案。按 F5 重試（{e}）");
                 let tab = t.id;
                 if self.round.as_ref().is_some_and(|r| !r.plan.is_quit() && r.plan.covers(tab)) {

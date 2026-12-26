@@ -59,6 +59,12 @@ pub struct Journal {
     schedule: checkpoint::Schedule,
 }
 
+impl Journal {
+    pub(crate) fn starting(&self) -> bool {
+        self.loading.is_some()
+    }
+}
+
 fn spelling(path: &Path) -> io::Result<String> {
     path.to_str().map(String::from).ok_or_else(|| io::Error::other("檔名無法無損轉成文字，未更新工作階段"))
 }
@@ -66,6 +72,9 @@ fn spelling(path: &Path) -> io::Result<String> {
 impl Tab {
     fn session_entry(&self) -> io::Result<Option<Entry>> {
         let b = &self.buf;
+        if b.temporary_file() {
+            return Ok(None);
+        }
         let Some(path) = self.file() else { return Ok(None) };
         let enc = match b.parked {
             Some(Parked::Session(enc)) => enc,

@@ -48,6 +48,9 @@ pub struct Buffer {
     pub confirm_original: bool,
     pub omit_open: Option<u64>,
     pub omit_save: bool,
+    pub temporary: bool,
+    pub destination: crate::instance::Destination,
+    pub location_ticket: u64,
     /// Empty document until we have verified the bytes in the background.
     pub parked: Option<crate::memory::Parked>,
     /// Only available for an original source completely read and checked.
@@ -147,6 +150,9 @@ impl Tab {
             confirm_original: false,
             omit_open: None,
             omit_save: false,
+            temporary: false,
+            destination: Default::default(),
+            location_ticket: 0,
             parked: None,
             digest: None,
             token: 0,
@@ -457,7 +463,7 @@ impl App {
             Ok(stamp) => {
                 buf.doc.saved(id);
                 buf.path = Some(path.clone());
-                if !buf.omit_save {
+                if !buf.omit_save && !buf.temporary {
                     self.recent_files.add(&path);
                 }
                 buf.stamp = Some(stamp);

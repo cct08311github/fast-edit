@@ -6,3 +6,19 @@ mod status;
 
 #[cfg(test)]
 mod samples;
+#[cfg(windows)]
+mod launch;
+#[cfg(windows)]
+mod listener;
+#[cfg(windows)]
+mod open;
+
+#[cfg(windows)]
+pub(crate) use launch::{launch, Start};
+#[cfg(windows)]
+use listener::Listener;
+#[cfg(windows)]
+pub(crate) use open::{Batch, Destination};
+
+#[cfg(windows)]
+const ACTIONS: &[&str] = &["open", "show", "status"];

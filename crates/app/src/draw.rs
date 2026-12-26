@@ -194,6 +194,9 @@ impl Pane<'_> {
             State::ReadOnly => left.push("大型檔案，唯讀檢視".into()),
             _ => {}
         }
+        if self.buf.temporary {
+            left.push("暫時檔案，關閉後不保留".into());
+        }
         if let Some(why) = &self.buf.backup_warning {
             left.push(why.clone());
         }

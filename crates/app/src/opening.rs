@@ -4,6 +4,7 @@ use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
 use crate::edit::Cmd;
 use crate::files::{self, Opened, Scan};
+use crate::instance::Destination;
 use crate::shelving::Back;
 use crate::tab::{State, Tab, Version};
 use crate::text::plain;
@@ -74,15 +75,25 @@ impl App {
     /// Goes to the tab that has the file, or opens it in a new one. An empty, unnamed tab
     /// on screen is used as it is.
     pub fn open_file(&mut self, path: PathBuf) {
+        self.open_requested(path, Destination::default());
+    }
+
+    pub(crate) fn open_requested(&mut self, path: PathBuf, destination: Destination) {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
         if let Some(tab) = self.holder(&path.to_string_lossy()) {
             self.activate(tab);
+            if let Some(i) = self.at(tab) {
+                // A second open never turns an existing document into a
+                // temporary one, or revokes its backups.
+                self.request_position(i, destination.at);
+            }
             return;
         }
         let made = !self.tab().buf.is_blank();
         let tab = if made { self.add_tab() } else { self.id() };
         self.activate(tab);
+        self.tab_mut().buf.destination = destination;
         self.load(tab, path, false, Load::Asked { made });
     }
 
@@ -139,6 +150,7 @@ impl App {
         let o = match r {
             Ok(o) => o,
             Err(e) => {
+                self.tabs[i].buf.destination = Destination::default();
                 if let Load::Back(back) = how {
                     self.not_brought_back(i, &path, back, &e);
                 }
@@ -208,6 +220,7 @@ impl App {
         // A background result never takes the screen from someone who is composing.
         let composing = self.tab().view.comp.is_some();
         let unused = how.made() && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
+        let destination = std::mem::take(&mut self.tabs[i].buf.destination);
         if let Some(other) = found {
             self.tabs[i].buf.message.clear();
             // Its handles may take a while to close.
@@ -218,6 +231,7 @@ impl App {
                 self.activate(other);
             }
             if let Some(n) = self.at(other) {
+                self.request_position(n, destination.at);
                 let name = self.tabs[n].name();
                 self.tabs[n].buf.message = format!("要開啟的就是「{name}」這個檔案，沒有另開頁籤");
             }
@@ -233,6 +247,8 @@ impl App {
         if taken && omitted {
             self.tabs[n].buf.omit_open = Some(self.tabs[n].buf.opening);
         }
+        self.tabs[n].buf.temporary = destination.temporary;
+        self.tabs[n].buf.destination.at = destination.at;
         self.opened(n, o, at);
         if let Some(note) = note {
             self.tabs[n].buf.message = note;
@@ -296,7 +312,7 @@ impl App {
         t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
         let Tab { buf, view, .. } = t;
         buf.path = Some(o.path.clone());
-        if buf.omit_open != Some(buf.opening) {
+        if !buf.temporary && buf.omit_open != Some(buf.opening) {
             self.recent_files.add(&o.path);
         }
         buf.stamp = Some(o.stamp);
@@ -363,6 +379,7 @@ impl App {
                 buf.guessing = false;
                 let small = buf.source.len() <= SMALL_FILE;
                 buf.state = if small { State::Ready } else { State::ReadOnly };
+                self.position_if_ready(i);
                 self.trim_files();
             }
             Scan::Failed => {

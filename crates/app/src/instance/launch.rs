@@ -1,0 +1,174 @@
+//! Exactly one primary window. Only the winner owns the session and the
+//! server. If a request might have been delivered it is never sent again.
+use super::{status, Listener, ACTIONS};
+use crate::{background, files, window};
+use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Incoming, Open, Place, Program, Receiver, Request, Server};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+
+const EDITOR: Program = Program::FastEdit;
+
+#[derive(Default)]
+pub(crate) struct Start {
+    pub files: Vec<PathBuf>,
+    // Keep the listener alive until after the window is gone.
+    server: Option<Server>,
+}
+
+impl Start {
+    pub fn primary(&self) -> bool {
+        self.server.is_some()
+    }
+}
+
+pub(super) enum Election {
+    Owner(Server),
+    Answer(Answer),
+    NotSent,
+    NoAnswer,
+}
+
+/// The pipe itself decides the winner, including simultaneous cold
+/// starts. Both operations check the caller's elevation in fast-protocol.
+pub(super) fn elect(file: &Path, request: &Request, receiver: Arc<dyn Receiver>) -> Election {
+    match Server::start(EDITOR, receiver) {
+        Ok(server) => Election::Owner(server),
+        Err(_) => match ask(EDITOR, file, request) {
+            Ok(answer) => Election::Answer(answer),
+            Err(Failed::NoAnswer) => Election::NoAnswer,
+            Err(_) => Election::NotSent,
+        },
+    }
+}
+
+fn direct(paths: &[PathBuf]) -> Option<Request> {
+    let action = if paths.is_empty() {
+        Action::Show {}
+    } else {
+        // Resolve relative names in this process's working directory.
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let p = std::path::absolute(path).ok()?;
+            let name = p.to_str()?;
+            if !fast_protocol::is_path_accepted(name) {
+                return None;
+            }
+            files.push(Place { file: FileRef::new(name), line: None, column: None, page: None });
+        }
+        Action::Open(Open { files, temporary: false })
+    };
+    Some(Request { id: files::unique(), action })
+}
+
+fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
+    let independent = Start { files, server: None };
+    let Some(request) = direct(&independent.files) else { return Some(independent) };
+    let Ok(file) = std::env::current_exe() else { return Some(independent) };
+    match elect(&file, &request, Arc::new(Listener)) {
+        Election::Owner(server) => Some(Start { server: Some(server), ..independent }),
+        Election::Answer(answer) if answer.code == Code::TAKEN => None,
+        Election::NotSent => Some(independent),
+        result => {
+            let text = if matches!(result, Election::NoAnswer) {
+                "另一個視窗沒有回覆，可能已經開啟檔案。仍要開新視窗嗎？"
+            } else {
+                "另一個視窗無法接受這個要求。要改用新視窗嗎？"
+            };
+            (window::message(HWND::default(), text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(independent)
+        }
+    }
+}
+
+/// The protocol receiver reads only stdin pipes. Keep a caller that
+/// never closes its input or reads stdout from hanging the program.
+fn input() -> Result<Option<Start>, i32> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    background::spawn(move || {
+        let result = match fast_protocol::from_input(EDITOR, |name| ACTIONS.contains(&name)) {
+            Incoming::Done(code) => Err(code),
+            Incoming::Mine(action, reply) => {
+                let (start, answer) = cold(action);
+                reply.send(&answer);
+                Ok(start)
+            }
+        };
+        let _ = tx.send(result);
+    })
+    .map_err(|_| 2)?;
+    rx.recv_timeout(Duration::from_secs(14)).unwrap_or(Err(2))
+}
+
+fn cold(action: Action) -> (Option<Start>, Answer) {
+    match action {
+        // No instance was available to ask. Never open a window or read
+        // session files just to answer a status query.
+        Action::Status(query) => (None, status::Inventory::default().answer(&query.files)),
+        Action::Open(_) | Action::Show {} => {
+            let listener = Arc::new(Listener);
+            let Ok(server) = Server::start(EDITOR, listener.clone()) else {
+                // Another start won the race. The shared API has already
+                // consumed the id. Do not create a second owner or resend.
+                return (None, Code::BUSY.into());
+            };
+            let answer = listener.take(action);
+            let start = (answer.code == Code::TAKEN).then_some(Start { files: Vec::new(), server: Some(server) });
+            (start, answer)
+        }
+        _ => (None, Code::ACTION.into()),
+    }
+}
+
+pub(crate) fn launch() -> Option<Start> {
+    // Measurement commands and the user's instance must never meet.
+    if cfg!(feature = "bench") {
+        return Some(Start::default());
+    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let flag = |name: &str| args.first().is_some_and(|a| a == name);
+    if flag("--capabilities") {
+        if args.len() != 1
+            || writeln!(io::stdout().lock(), "{}", fast_protocol::capabilities(EDITOR, env!("CARGO_PKG_VERSION"), ACTIONS)).is_err()
+        {
+            std::process::exit(2);
+        }
+        return None;
+    }
+    if flag("--request") {
+        if args.len() != 1 {
+            std::process::exit(2);
+        }
+        return input().unwrap_or_else(|code| std::process::exit(code));
+    }
+    let separate = flag("--new-window");
+    let drop_first = separate || flag("--");
+    let files = args.into_iter().skip(usize::from(drop_first)).map(PathBuf::from).collect();
+    if separate {
+        Some(Start { files, server: None })
+    } else {
+        ordinary(files)
+    }
+}
+
+#[cfg(test)]
+mod race;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarding_resolves_in_the_callers_directory_and_never_repairs_device_names() {
+        assert!(matches!(direct(&[]).unwrap().action, Action::Show {}));
+        let request = direct(&[PathBuf::from("example.txt")]).unwrap();
+        assert_eq!(Request::read(&request.to_text().unwrap(), |s| ACTIONS.contains(&s)), Ok(request.clone()));
+        let Action::Open(open) = request.action else { panic!() };
+        assert!(Path::new(&open.files[0].file.path).is_absolute());
+        for path in [r"\\.\pipe\no", r"C:\notes:stream", r"C:\NUL.log", r"\\share\IPC$\no"] {
+            assert!(direct(&[path.into()]).is_none());
+        }
+    }
+}

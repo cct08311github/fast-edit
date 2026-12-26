@@ -67,7 +67,9 @@ fn main() {
         modules::enter();
     }
     system_libraries_only();
-    window::run();
+    if let Some(startup) = instance::launch() {
+        window::run(startup);
+    }
 }
 
 /// Libraries loaded from here on, the delayed ones included, come from the Windows

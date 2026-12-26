@@ -67,7 +67,10 @@ fn gives_up(t: &Tab) -> bool {
 /// one by one finds their places. Unsaved content is copied from memory, only if it will
 /// be kept; the disk is not asked for any of it.
 pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
-    let going = || tabs.iter().enumerate().filter(|(_, t)| gone.contains(&t.id));
+    let going = || tabs.iter().enumerate().filter(|(_, t)| {
+        // Text typed before the requested file arrived is a separate draft.
+        !t.buf.temporary && (t.buf.doc.dirty() || !t.buf.temporary_file()) && gone.contains(&t.id)
+    });
     // The first in the row is remembered last, and so is kept first.
     let mut keep = fits(going().filter(|(_, t)| gives_up(t)).map(|(_, t)| t.buf.doc.snapshot().len()));
     for (index, t) in going().rev() {
@@ -187,6 +190,9 @@ impl App {
     /// person decides.
     pub fn unrecoverable(&self, tab: u64) -> Option<&'static str> {
         let i = self.at(tab)?;
+        if self.tabs[i].buf.temporary {
+            return Some("暫時檔案不會保留備份或關閉紀錄。請先儲存需要的內容。");
+        }
         let round = self.round.as_ref().map(|r| &r.plan);
         // At the end of the program nothing closed is kept, as everyone knows.
         if !gives_up(&self.tabs[i]) || round.is_some_and(|r| r.is_quit()) {

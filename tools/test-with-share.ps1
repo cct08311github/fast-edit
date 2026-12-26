@@ -23,6 +23,19 @@ try {
     $env:FASTEDIT_TEST_DRIVE = "$drive\"
     cargo test --locked --release -p fastedit -- --test-threads=1
     $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        # Run the pipe's own tests at exactly the shared revision Cargo
+        # selected, including low-integrity and remote caller refusal.
+        $metadata = cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) { throw 'cannot identify the shared protocol' }
+        $protocol = @(($metadata | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'fast-protocol' })
+        if ($protocol.Count -ne 1 -or $protocol[0].source -cnotmatch '^git\+https://github\.com/cct08311github/fast-common\?rev=([0-9a-f]{40})#\1$') {
+            throw 'expected the pinned shared protocol'
+        }
+        $manifest = $protocol[0].manifest_path
+        cargo test --locked --release --manifest-path $manifest --target-dir target/protocol-tests -p fast-protocol --lib -- --test-threads=1
+        $code = $LASTEXITCODE
+    }
 }
 finally {
     # Try each cleanup independently and keep any original setup error or test exit code.

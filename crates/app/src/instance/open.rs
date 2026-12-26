@@ -1,0 +1,191 @@
+//! The pipe supplies data only. All decisions that need the user are
+//! made in the window, after acknowledging an accepted request.
+use super::{listener::Permit, location, network::Drives};
+use crate::app::{deliver, App, Ask};
+use crate::background;
+use crate::files;
+use crate::tab::{Buffer, State, Version};
+use crate::text::plain;
+use fast_protocol::Open;
+use fastedit_core::tabs::ASK_ABOVE;
+use fastedit_core::SMALL_FILE;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Destination {
+    pub temporary: bool,
+    pub at: Option<(u64, u64)>,
+}
+
+struct Wanted {
+    path: PathBuf,
+    server: Option<String>,
+    destination: Destination,
+}
+
+pub(crate) struct Batch {
+    pending: VecDeque<Wanted>,
+    questions: VecDeque<String>,
+    _slot: Permit,
+}
+
+impl Batch {
+    pub(super) fn checked(open: Open, slot: Permit) -> Option<Self> {
+        let mut drives = Drives::default();
+        let mut servers = BTreeSet::new();
+        let mut pending = VecDeque::with_capacity(open.files.len());
+        for place in open.files {
+            let name = &place.file.path;
+            let path = files::disk_path(Path::new(name)).ok()?;
+            if path.as_os_str() != Path::new(name).as_os_str() {
+                return None;
+            }
+            let server = drives.remote(name);
+            if let Some(host) = &server {
+                servers.insert(host.clone());
+            }
+            let at = (place.line.is_some() || place.column.is_some()).then(|| (place.line.unwrap_or(1), place.column.unwrap_or(1)));
+            pending.push_back(Wanted { path, server, destination: Destination { temporary: open.temporary, at } });
+        }
+        let mut prompt = String::new();
+        if pending.len() > ASK_ABOVE {
+            prompt = format!("要求一次開啟 {} 個檔案，需要一些時間和記憶體。\n\n", pending.len());
+        }
+        let mut questions = VecDeque::new();
+        if !servers.is_empty() {
+            // A mapped drive can be disconnected. A name in a tab, even
+            // one recently used, is not evidence of a current login.
+            let servers: Vec<_> = servers.into_iter().collect();
+            for (page, names) in servers.chunks(8).enumerate() {
+                prompt += "開啟下列位置時 Windows 可能自動傳送登入資訊。";
+                for server in names {
+                    prompt.push('\n');
+                    if server.is_empty() {
+                        prompt += "無法辨識的磁碟位置";
+                    } else {
+                        prompt += &plain(server);
+                    }
+                }
+                prompt += &format!("\n\n是否允許連線？（第 {}／{} 組，全部同意才會開啟）", page + 1, servers.len().div_ceil(8));
+                questions.push_back(std::mem::take(&mut prompt));
+            }
+        } else if !prompt.is_empty() {
+            questions.push_back(prompt + "是否開啟這批檔案？");
+        }
+        Some(Self { pending, questions, _slot: slot })
+    }
+}
+
+impl Buffer {
+    pub(crate) fn temporary_file(&self) -> bool {
+        self.temporary || (self.path.is_none() && self.wanted.is_some() && self.destination.temporary)
+    }
+}
+
+impl App {
+    /// One small slice per message. Do not end an IME composition or
+    /// apply a late request to a tab in the middle of a close round.
+    pub(crate) fn open_requests(&mut self, since_key: Option<Duration>) -> bool {
+        if self.requests.is_empty()
+            || since_key.is_some_and(|d| d < fastedit_core::timing::QUIET)
+            || self.journal.starting()
+            || self.quit
+            || self.round.is_some()
+            || self.tab().view.comp.is_some()
+            || !self.modals.is_empty()
+            || self.tab().view.pending_edits()
+        {
+            return false;
+        }
+        let mut more = false;
+        self.in_background(|a| more = a.open_slice());
+        more
+    }
+
+    fn open_slice(&mut self) -> bool {
+        let Some(mut batch) = self.requests.pop_front() else { return false };
+        if let Some(text) = batch.questions.pop_front() {
+            self.ask(self.id(), Ask::Requested(batch, text));
+            return false;
+        }
+        let start = Instant::now();
+        let mut drives = Drives::default();
+        for _ in 0..8 {
+            let Some(item) = batch.pending.pop_front() else { break };
+            let name = item.path.to_string_lossy();
+            if item.server != drives.remote(&name) {
+                self.open_failed(plain(&name), "磁碟對應已變更，請重新開啟".into());
+            } else {
+                self.open_requested(item.path, item.destination);
+            }
+            if start.elapsed() >= Duration::from_millis(3) {
+                break;
+            }
+        }
+        if !batch.pending.is_empty() {
+            self.requests.push_front(batch);
+        }
+        !self.requests.is_empty()
+    }
+
+    pub(crate) fn request_position(&mut self, i: usize, to: Option<(u64, u64)>) {
+        let b = &mut self.tabs[i].buf;
+        b.location_ticket += 1;
+        b.destination.at = to;
+        self.position_if_ready(i);
+    }
+
+    pub(crate) fn position_if_ready(&mut self, i: usize) {
+        let tab = &mut self.tabs[i];
+        let b = &mut tab.buf;
+        if b.parked.is_some() || b.wanted.is_some() || b.state == State::Loading {
+            return;
+        }
+        let Some((line, column)) = b.destination.at else { return };
+        if tab.view.comp.is_some() || !tab.view.queue.is_empty() {
+            b.destination.at = None;
+            return;
+        }
+        let Some(path) = b.path.clone() else { return };
+        let (id, ticket, start) = (tab.id, b.location_ticket, b.start);
+        let version = Version::Revision(b.token, b.doc.revision());
+        let (snap, cancel) = (b.doc.snapshot().clone(), b.cancel.clone());
+        let old = (tab.view.top, tab.view.caret, tab.view.anchor);
+        let job = background::scan_job(&path, id, snap.len() > SMALL_FILE, move || {
+            let encoding = snap.enc;
+            let result = location::position(&snap, start, line, column, &cancel);
+            deliver(id, version, move |a, i| {
+                let tab = &mut a.tabs[i];
+                if ticket != tab.buf.location_ticket {
+                    return;
+                }
+                // A parked tab invalidates the old version and will retry
+                // this destination on reload. A current result consumes it.
+                tab.buf.destination.at = None;
+                let view = &mut tab.view;
+                if encoding != tab.buf.doc.snapshot().enc
+                    || !view.queue.is_empty()
+                    || view.comp.is_some()
+                    || old != (view.top, view.caret, view.anchor)
+                {
+                    return;
+                }
+                if let Some(offset) = result {
+                    view.caret = offset;
+                    view.anchor = offset;
+                    view.goal_x = None;
+                    view.reveal = true;
+                    tab.buf.doc.break_group();
+                } else {
+                    tab.buf.message = "無法讀取指定位置，已保留游標".into();
+                }
+            });
+        });
+        if let Err(e) = job {
+            b.destination.at = None;
+            b.message = format!("無法定位至指定行列（{e}）");
+        }
+    }
+}

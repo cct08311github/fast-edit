@@ -177,7 +177,7 @@ impl Batch {
 
 impl App {
     fn dirty_for_backup(&self, tab: &Tab) -> bool {
-        tab.buf.doc.dirty() && !self.journal.backup_off && !tab.buf.protected()
+        tab.buf.doc.dirty() && !tab.buf.temporary && !self.journal.backup_off && !tab.buf.protected()
     }
 
     fn backup_due(&mut self, now: Instant) -> bool {
@@ -201,6 +201,9 @@ impl App {
         let check_receipts = self.round.as_ref().is_some_and(|r| r.plan.is_quit());
         for (i, tab) in self.tabs.iter().enumerate() {
             let b = &tab.buf;
+            if b.temporary {
+                continue;
+            }
             // A confirmed "do not save" applies to this revision alone.
             let given_up = self.leaving.as_ref().is_some_and(|plan| b.doc.dirty() && !plan.asks(tab.id, tab.facts()));
             let draft = b.doc.dirty() && !given_up && (!self.journal.backup_off || b.dormant_draft());
@@ -276,7 +279,7 @@ impl App {
         }
         if self.journal.tried_exit
             || !self.backup_enabled()
-            || !self.tabs.iter().any(|t| t.buf.doc.dirty() && !t.buf.dormant_draft())
+            || !self.tabs.iter().any(|t| t.buf.doc.dirty() && !t.buf.temporary && !t.buf.dormant_draft())
         {
             return false;
         }

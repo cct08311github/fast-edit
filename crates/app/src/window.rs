@@ -52,6 +52,7 @@ thread_local! {
     static MENU_ON: Cell<Option<u64>> = const { Cell::new(None) };
     /// The right button cancelled a drag: its release must not open a menu.
     static QUIET_RIGHT: Cell<bool> = const { Cell::new(false) };
+    static BUSY: Cell<bool> = const { Cell::new(false) };
     /// Whether the timer that waits for the graphics card runs.
     static CARD_WAIT: Cell<bool> = const { Cell::new(false) };
 }
@@ -159,7 +160,6 @@ pub fn message(h: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESUL
 }
 
 fn modals(h: HWND) {
-    thread_local!(static BUSY: Cell<bool> = const { Cell::new(false) });
     if BUSY.get() {
         return;
     }
@@ -243,6 +243,12 @@ fn modals(h: HWND) {
                     answer(|a| a.save(tab, Some(path), force, true));
                 } else {
                     answer(|a| a.stay(tab));
+                }
+            }
+            Ask::Requested(batch, text) => {
+                if message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                    answer(|a| a.requests.push_front(batch));
+                    post(|_| {});
                 }
             }
             Ask::ManyFiles(paths) => {
@@ -568,11 +574,33 @@ fn paint(h: HWND) {
 }
 const SCROLL: i32 = 1_000_000;
 
+fn requests() {
+    if BUSY.get() {
+        return;
+    }
+    // Restoring sends WM_SIZE and WM_SETFOCUS synchronously. Release
+    // the App borrow first so these messages can update the editor.
+    let front = with(|a| std::mem::take(&mut a.front_requested).then_some(a.hwnd)).flatten();
+    if let Some(h) = front {
+        // SAFETY: this is the live window on its own UI thread.
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
+    }
+    if with(|a| a.open_requests(KEY.get().map(|t| t.elapsed()))) == Some(true) {
+        post(|_| {});
+    }
+}
+
 fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
     let shift = || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     match m {
         WM_APP => {
             jobs();
+            requests();
             // What these were waiting for has only just been read.
             with(|a| a.in_background(|a| a.pump()));
             invalidate(h);
@@ -613,6 +641,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_TIMER => {
             background::kick();
             jobs();
+            requests();
             with(|a| {
                 a.blink = !a.blink || !a.focused;
                 a.in_background(|a| {
@@ -944,7 +973,7 @@ pub fn tidy_once() {
     });
 }
 
-pub fn run() {
+pub fn run(startup: crate::instance::Start) {
     std::panic::set_hook(Box::new(|i| {
         // Only where in the program it happened: never any content.
         let at = i.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
@@ -956,12 +985,12 @@ pub fn run() {
     }));
     #[cfg(feature = "bench")]
     crate::boot::mark(crate::boot::At::Ready);
-    if let Err(e) = start() {
+    if let Err(e) = start(startup) {
         message(HWND::default(), &format!("無法啟動\n\n{e}"), MB_ICONERROR);
     }
 }
 
-fn start() -> windows::core::Result<()> {
+fn start(mut startup: crate::instance::Start) -> windows::core::Result<()> {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = w!("FastEditMain");
@@ -992,6 +1021,7 @@ fn start() -> windows::core::Result<()> {
         APP.with(|a| *a.borrow_mut() = Some(app));
         SetTimer(Some(h), 1, 530, None);
 
+        #[cfg(feature = "bench")]
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         #[cfg(feature = "bench")]
         let timed = crate::boot::arguments(&args);
@@ -1009,22 +1039,29 @@ fn start() -> windows::core::Result<()> {
                 true
             }
         };
-        #[cfg(not(feature = "bench"))]
-        let bench = false;
         #[cfg(feature = "bench")]
         crate::bench::drive(&args);
-        let files: Vec<PathBuf> = args.iter().filter(|_| !bench).map(PathBuf::from).collect();
+        let files = std::mem::take(&mut startup.files);
+        #[cfg(feature = "bench")]
+        let files: Vec<PathBuf> = if bench { files } else { args.iter().map(PathBuf::from).collect() };
         // A timed start names one file among its other words.
         #[cfg(feature = "bench")]
         let files = timed.map_or(files, |f| vec![f.into()]);
         act(h, |a| {
-            // A benchmark must never read or replace a real session.
-            if cfg!(feature = "bench") {
-                a.open_files(files);
-            } else {
+            if startup.primary() {
                 a.start_session(files);
+            } else {
+                // Separate windows and measurements never own the session.
+                if !cfg!(feature = "bench") {
+                    a.kept = Some("獨立視窗，不記錄工作階段或未儲存的修改".into());
+                }
+                a.open_files(files);
             }
         });
+        // An incoming call can reach the owner before it has an HWND.
+        if startup.primary() {
+            post(|_| {});
+        }
         let _ = background::spawn(|| {
             std::thread::sleep(Duration::from_secs(5));
             tidy_once();

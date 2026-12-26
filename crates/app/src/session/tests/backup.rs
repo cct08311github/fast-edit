@@ -364,6 +364,94 @@ fn backup_failure_still_asks_and_leaves_the_previous_generation_recoverable() {
 }
 
 #[test]
+fn temporary_files_never_enter_the_session_recents_backups_or_closed_history() {
+    use crate::instance::Destination;
+
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    let path = d.0.join("temporary.txt");
+    fs::write(&path, "\u{feff}abc\r\n🙂b").unwrap();
+    a.open_requested(path.clone(), Destination { temporary: true, at: Some((2, 2)) });
+    durable(&mut a);
+    assert!(a.journal.last.as_ref().unwrap().tabs.is_empty());
+    run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().view.caret == 12);
+    assert_eq!(a.tab().view.anchor, 12);
+    assert!(a.tab().buf.temporary);
+    insert(&mut a, "new");
+    let content = bytes(&a);
+    a.save(a.id(), None, false, false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert_eq!(fs::read(&path).unwrap(), content);
+    insert(&mut a, "more");
+    durable(&mut a);
+    assert!(a.tab().buf.doc.dirty() && !a.tab().buf.protected());
+    assert!(a.journal.last.as_ref().unwrap().tabs.is_empty());
+    assert!(a.recent_files.files.is_empty() && !draft_dir(&d).exists());
+    let tab = a.id();
+    a.quit_asked();
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Dirty(After::Close))));
+    assert!(!a.may_quit());
+    let m = a.next_question(None).ok().unwrap();
+    assert!(a.present(tab, &m.ask));
+    a.answer(|a| a.stay(tab));
+    a.close_tab(tab);
+    let m = a.next_question(None).ok().unwrap();
+    assert!(a.present(tab, &m.ask));
+    a.answer(|a| a.discard_then(tab, After::Close));
+    assert!(a.closed.is_empty() && a.recent_files.files.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), content);
+}
+
+#[test]
+fn an_independent_draft_while_a_temporary_file_loads_can_be_recovered() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = PathBuf::from(d.entry(3).path.unwrap());
+    let mut a = start(&d);
+    a.open_requested(path.clone(), crate::instance::Destination { temporary: true, at: None });
+    let id = a.id();
+    insert(&mut a, "personal draft");
+    assert!(a.tab().buf.wanted.is_some() && a.tab().buf.temporary_file());
+    assert!(a.unrecoverable(id).is_none());
+    a.checkpoint(true);
+    finish(&mut a);
+    let tabs = &a.journal.last.as_ref().unwrap().tabs;
+    assert_eq!(tabs.len(), 1);
+    assert!(tabs[0].path.is_none() && tabs[0].backup.is_some());
+    run_posted(&mut a, |a| a.tabs.len() == 2 && a.tabs[1].buf.state == State::Ready);
+    assert_eq!(a.tabs[1].buf.path.as_ref(), Some(&path));
+    assert!(a.tabs[1].buf.temporary && !a.tabs[0].buf.temporary);
+    assert!(a.recent_files.files.is_empty());
+    a.remove_tabs(&[id], a.tabs[1].id);
+    assert!(!a.closed.is_empty());
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn a_second_open_cannot_turn_off_recovery_or_move_the_caret_after_typing() {
+    use crate::instance::Destination;
+
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = PathBuf::from(d.entry(3).path.unwrap());
+    let mut a = start(&d);
+    a.open_file(path.clone());
+    run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted.is_none());
+    insert(&mut a, "edit");
+    durable(&mut a);
+    a.open_requested(path, Destination { temporary: true, at: Some((2, 1)) });
+    insert(&mut a, "x");
+    let caret = a.tab().view.caret;
+    durable(&mut a);
+    assert_eq!(a.tab().view.caret, caret);
+    assert_eq!(a.tabs.len(), 1);
+    assert!(a.tab().buf.protected() && !a.tab().buf.temporary);
+    assert!(a.journal.last.as_ref().unwrap().tabs[0].backup.is_some());
+    watch::unwatch(a.id());
+}
+
+#[test]
 fn disabling_backup_cleans_both_generations_and_keeps_the_editor_dirty() {
     let _one = posted_alone();
     let d = Area::new();

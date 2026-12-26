@@ -47,6 +47,7 @@ pub enum Ask {
     SaveAs,
     /// So many files at once are worth a second thought.
     ManyFiles(Vec<PathBuf>),
+    Requested(crate::instance::Batch, String),
 }
 impl Ask {
     /// Nothing to answer, only to read.
@@ -126,6 +127,8 @@ pub struct App {
     pub find_open: Option<bool>,
     pub match_case: bool,
     pub modals: VecDeque<Modal>,
+    pub requests: VecDeque<crate::instance::Batch>,
+    pub front_requested: bool,
     /// The tab whose changes are being asked about in a dialog open now.
     asking: Option<u64>,
     /// What the list of failures waiting to be shown is made of, and since when.
@@ -165,6 +168,8 @@ impl App {
             find_open: None,
             match_case: false,
             modals: VecDeque::new(),
+            requests: VecDeque::new(),
+            front_requested: false,
             asking: None,
             failed: vec![],
             failed_since: Instant::now(),
@@ -262,6 +267,11 @@ impl App {
         self.pane(self.active)
     }
     pub fn push(&mut self, c: Cmd) {
+        let b = &mut self.tab_mut().buf;
+        b.location_ticket += 1;
+        if b.path.is_some() {
+            b.destination.at = None;
+        }
         self.here().push(c);
         if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() && !self.tab().buf.restoring {
             self.rescue_typing(self.active);

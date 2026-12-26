@@ -139,6 +139,7 @@ impl App {
                 self.tabs[i].buf.message = "已還原未儲存的修改。無法核對原檔，存檔前會再詢問".into();
             }
         }
+        self.position_if_ready(i);
         self.trim_files();
     }
 }

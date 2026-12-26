@@ -181,6 +181,28 @@ fn a_deferred_header_cannot_be_swapped_even_with_the_same_metadata() {
 }
 
 #[test]
+fn a_parked_request_retries_its_position_but_a_recoded_one_drops_it() {
+    let _one = posted_alone();
+    let f = TestFile::new("一二三\n4".as_bytes());
+    let mut a = f.open();
+    let first = a.id();
+    a.request_position(0, Some((2, 1)));
+    a.new_tab();
+    a.trim_to(0);
+    assert!(matches!(a.tabs[0].buf.parked, Some(Parked::Verified(_))));
+    assert_eq!(a.tabs[0].buf.destination.at, Some((2, 1)));
+    a.activate(first);
+    run_posted(&mut a, |a| a.tab().buf.destination.at.is_none());
+    assert_eq!(a.tab().view.caret, 10);
+    a.request_position(0, Some((1, 2)));
+    a.tab_mut().set_encoding(Enc::Big5);
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+    run_posted(&mut a, |a| a.tab().buf.destination.at.is_none());
+    assert_eq!(a.tab().view.caret, 10);
+    watch::unwatch(first);
+}
+
+#[test]
 fn late_encoding_detection_does_not_reorder_queued_typing() {
     let mut a = App::new(HWND::default(), 96.0).unwrap();
     a.tab_mut().buf.state = State::Loading;

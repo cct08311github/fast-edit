@@ -196,7 +196,7 @@ impl App {
             Ask::SessionError(_) => return self.quit,
             Ask::Copy if !self.at(tab).is_some_and(|i| self.tabs[i].buf.copy_asked) => return false,
             // About no tab at all.
-            Ask::ManyFiles(_) => return true,
+            Ask::ManyFiles(_) | Ask::Requested(_, _) => return true,
             Ask::Dirty(After::Close) => {
                 let quit = self.round.as_ref().is_some_and(|r| r.plan.is_quit());
                 let facts = self.at(tab).map(|i| self.close_facts(&self.tabs[i], quit));
@@ -223,7 +223,7 @@ impl App {
             self.put_away();
         }
         shelving::shelve(&mut self.closed, &self.tabs, gone);
-        for t in self.tabs.iter().rev().filter(|t| gone.contains(&t.id)) {
+        for t in self.tabs.iter().rev().filter(|t| !t.buf.temporary && gone.contains(&t.id)) {
             if let Some(p) = &t.buf.path {
                 self.recent_files.add(p);
             }

@@ -151,7 +151,7 @@ fn a_cross_volume_save_waits_for_the_saved_revision_not_the_dirty_text() {
         let ready = plan(&a, &request(&old, &new));
         counts(apply(&mut a, ready), 1, 0);
         assert!(a.tab().buf.comparing && a.tab().buf.confirm_original);
-        a.save(a.id(), None, false, false);
+        a.save(a.id(), None, false);
         assert!(a.tab().buf.saving && a.modals.is_empty());
         assert_eq!(fs::read(&new).unwrap(), target);
         if typing {
@@ -160,7 +160,7 @@ fn a_cross_volume_save_waits_for_the_saved_revision_not_the_dirty_text() {
         run_posted(&mut a, |a| !a.tab().buf.saving);
         assert!(!a.tab().buf.comparing);
         if mismatch {
-            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p == &new));
+            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == new));
         } else {
             assert!(a.modals.is_empty());
         }
@@ -189,9 +189,9 @@ fn a_missing_saved_revision_and_an_alias_cannot_authorize_an_overwrite() {
     fs::hard_link(&new, &alias).unwrap();
     counts(run(&mut a, request(&old, &new)), 1, 0);
     assert!(!a.tab().buf.comparing && a.tab().buf.confirm_original);
-    a.save(a.id(), Some(alias.clone()), false, false);
+    a.save(a.id(), Some(alias.clone()), false);
     run_posted(&mut a, |a| !a.tab().buf.saving);
-    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p == &alias));
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == alias));
     assert!(a.tab().buf.doc.dirty());
     watch::unwatch(a.id());
 }
@@ -232,12 +232,12 @@ fn unread_drafts_are_never_relabelled_and_a_late_efs_change_releases_the_save() 
     assert!(Taken::default().reserve(&item.row, target, false));
     target.stamp.encrypted = false;
     counts(apply(&mut a, ready), 1, 0);
-    a.save(a.id(), None, false, false);
+    a.save(a.id(), None, false);
     assert!(a.tab().buf.comparing && a.tab().buf.saving);
     a.tab_mut().buf.stamp.as_mut().unwrap().encrypted = true;
-    run_posted(&mut a, |a| !a.tab().buf.comparing);
+    run_posted(&mut a, |a| !a.tab().buf.comparing && !a.tab().buf.saving);
     assert!(a.tab().buf.confirm_original && !a.tab().buf.saving);
-    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p == &new));
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == new));
     assert_eq!(fs::read(&new).unwrap(), before);
     watch::unwatch(a.id());
 }

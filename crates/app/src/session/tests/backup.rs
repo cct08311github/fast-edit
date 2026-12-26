@@ -45,7 +45,7 @@ fn clearing_recent_covers_background_opens_and_saves_already_in_flight() {
     assert!(a.recent_files.on && a.recent_files.files.is_empty());
     insert(&mut a, "new");
     let target = d.0.join("another.txt");
-    a.save(a.id(), Some(target.clone()), false, false);
+    a.save(a.id(), Some(target.clone()), false);
     assert!(a.tab().buf.saving);
     a.toggle_recent();
     a.toggle_recent();
@@ -133,7 +133,7 @@ fn pending_name_is_never_bound_to_bytes_typed_in_an_empty_tab() {
     run_posted(&mut a, |a| !a.tab().buf.restoring);
     assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
     assert_eq!(bytes(&a), b"draft");
-    a.save(a.id(), None, false, false);
+    a.save(a.id(), None, false);
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveAs)));
 }
 
@@ -215,8 +215,9 @@ fn a_known_conflict_survives_closing_and_reopening_an_unsaved_tab() {
     assert_eq!(bytes(&a), b"kept");
     assert_eq!(a.tab().buf.digest, Some([1; 32]));
     assert!(a.tab().buf.confirm_original);
-    a.save(a.id(), None, false, false);
-    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p==&path));
+    a.save(a.id(), None, false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == path));
     watch::unwatch(a.id());
 }
 
@@ -302,8 +303,9 @@ fn modified_removed_and_unchanged_originals_never_receive_an_automatic_write() {
         assert!(a.tab().buf.doc.dirty() && a.tab().buf.protected());
         assert_eq!(a.tab().buf.confirm_original, condition != "same");
         if condition != "same" {
-            a.save(a.id(), None, false, false);
-            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p==&path));
+            a.save(a.id(), None, false);
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == path));
             assert!(!a.tab().buf.saving);
         }
         assert_eq!(fs::read(&path).ok(), now);
@@ -320,7 +322,7 @@ fn a_draft_compares_the_saved_revision_even_after_more_typing_and_a_same_stamp_c
         let mut a = start(&d);
         insert(&mut a, "stored");
         let saved = bytes(&a);
-        a.save(a.id(), Some(path.clone()), false, false);
+        a.save(a.id(), Some(path.clone()), false);
         assert!(a.tab().buf.saving);
         insert(&mut a, "-draft");
         run_posted(&mut a, |a| !a.tab().buf.saving);
@@ -355,7 +357,7 @@ fn a_draft_compares_the_saved_revision_even_after_more_typing_and_a_same_stamp_c
         if condition != "same" {
             a.save_all();
             run_posted(&mut a, |a| !a.tab().buf.saving);
-            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p == &path));
+            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == path));
             assert!(!a.tab().buf.saving);
         }
         assert_eq!(fs::read(&path).unwrap(), disk);
@@ -479,7 +481,7 @@ fn temporary_files_never_enter_the_session_recents_backups_or_closed_history() {
     assert!(a.tab().buf.temporary);
     insert(&mut a, "new");
     let content = bytes(&a);
-    a.save(a.id(), None, false, false);
+    a.save(a.id(), None, false);
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert_eq!(fs::read(&path).unwrap(), content);
     insert(&mut a, "more");

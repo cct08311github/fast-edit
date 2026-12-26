@@ -220,7 +220,7 @@ fn converting_a_paged_original_first_creates_an_independent_undo_source() {
     assert!(!a.tab().buf.source.in_memory());
     assert_eq!(std::fs::read(&path).unwrap(), b"outside changed");
     a.push(Cmd::Redo);
-    a.save(a.id(), None, false, false);
+    a.save(a.id(), None, false);
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::SaveChanged(_)));
     assert_eq!(std::fs::read(&path).unwrap(), b"outside changed");

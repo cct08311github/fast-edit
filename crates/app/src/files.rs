@@ -549,29 +549,46 @@ pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, 
 }
 
 impl FileVersion {
-    /// Recheck in bounded chunks without loading another copy of a restored
-    /// document. Check the handle before and after reading its bytes.
+    /// Observe the destination before asking for consent, even for Save As.
+    /// Missing is an explicit create-only decision. Other failures stop it.
+    pub fn capture(path: &Path, local_only: bool) -> io::Result<Option<Self>> {
+        let path = disk_path(path)?;
+        let file = match open_document(&path, local_only) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let stamp = Stamp::of(&file)?;
+        let digest = Self::hash(&file, stamp.len, None)?;
+        if Stamp::of(&file)? != stamp || Stamp::probe(&path, local_only)? != stamp {
+            return Err(io::Error::other("核對時檔案已變更，請重新儲存"));
+        }
+        Ok(Some(Self { stamp, digest: Some(digest) }))
+    }
+
+    /// Hash a fixed extent in bounded chunks, including large destinations.
+    fn hash(file: &File, len: u64, cancel: Option<&AtomicBool>) -> io::Result<[u8; 32]> {
+        let mut hash = crate::memory::Fingerprint::new()?;
+        let mut buf = vec![0; len.min(1 << 20) as usize];
+        let mut at = 0;
+        while at < len {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = (len - at).min(buf.len() as u64) as usize;
+            fastedit_core::source::read_full_at(file, at, &mut buf[..n])?;
+            hash.update(&buf[..n])?;
+            at += n as u64;
+        }
+        hash.finish()
+    }
+
     fn matches(&self, file: &File, cancel: Option<&AtomicBool>) -> io::Result<bool> {
         if Stamp::of(file)? != self.stamp {
             return Ok(false);
         }
         let Some(expected) = self.digest else { return Ok(true) };
-        if self.stamp.len > SMALL_FILE {
-            return Ok(false);
-        }
-        let mut hash = crate::memory::Fingerprint::new()?;
-        let mut buf = vec![0; self.stamp.len.min(1 << 20) as usize];
-        let mut at = 0;
-        while at < self.stamp.len {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let n = buf.len().min((self.stamp.len - at) as usize);
-            fastedit_core::source::read_full_at(file, at, &mut buf[..n])?;
-            hash.update(&buf[..n])?;
-            at += n as u64;
-        }
-        Ok(hash.finish()? == expected && Stamp::of(file)? == self.stamp)
+        Ok(Self::hash(file, self.stamp.len, cancel)? == expected && Stamp::of(file)? == self.stamp)
     }
 
     pub(crate) fn matches_original(&self, path: &Path, local_only: bool, cancel: &AtomicBool) -> io::Result<bool> {

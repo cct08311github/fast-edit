@@ -149,7 +149,7 @@ impl App {
                 continue;
             }
             let tab = t.id;
-            self.save(tab, None, false, false);
+            self.save(tab, None, false);
             if self.tabs[i].buf.saving || self.being_asked(tab) {
                 batch.current = Some(item);
                 self.saves = Some(batch);

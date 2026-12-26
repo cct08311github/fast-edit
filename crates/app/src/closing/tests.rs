@@ -46,7 +46,7 @@ fn closing_or_saving_cannot_skip_edits_waiting_for_a_scan() {
         a.push(Cmd::Insert("x".into(), EditKind::Typing));
     }
     assert!(a.unsaved());
-    a.save(ids[0], Some("pending.txt".into()), false, false);
+    a.save(ids[0], Some("pending.txt".into()), false);
     assert!(!a.tabs[0].buf.saving);
     a.activate(ids[1]);
     a.close(Which::All);

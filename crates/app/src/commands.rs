@@ -201,7 +201,7 @@ pub const COMMANDS: &[Command] = commands! { [
             })
         }),
     ),
-    first(when(|a| a.tab().buf.can_save(), command(4, "file.save", Group::File, "儲存", |h| act(h, |a| a.save(a.id(), None, false, false))))),
+    first(when(|a| a.tab().buf.can_save(), command(4, "file.save", Group::File, "儲存", |h| act(h, |a| a.save(a.id(), None, false))))),
     when(|a| a.tab().buf.can_save(), command(5, "file.save_as", Group::File, "另存新檔…", |h| act(h, |a| a.ask(a.id(), Ask::SaveAs)))),
     when(App::can_save_all, command(150, "file.save_all", Group::File, "全部儲存", |h| act(h, App::save_all))),
     when(|a| a.tab().buf.can_save(), command(151, "file.save_copy", Group::File, "另存複本…", |h| crate::window::destination(h, false))),

@@ -43,7 +43,7 @@ pub enum Ask {
     Copy,
     Conversion(Box<crate::conversion::Warning>),
     Dirty(After),
-    SaveChanged(PathBuf),
+    SaveChanged(Box<crate::tab::Replacement>),
     Replace(Box<crate::tab::Replacement>),
     SaveAs,
     /// So many files at once are worth a second thought.

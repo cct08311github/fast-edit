@@ -77,7 +77,7 @@ fn a_second_save_without_a_digest_never_trusts_timestamps_alone() {
         let mut a = app();
         let path = named(&mut a, &dir, "repeat.txt");
         a.tab_mut().buf.local_only = all;
-        a.save(a.id(), None, false, false);
+        a.save(a.id(), None, false);
         run_posted(&mut a, |a| !a.tab().buf.saving);
         assert!(!a.tab().buf.doc.dirty());
         assert_eq!(fs::read(&path).unwrap(), b"edited");
@@ -93,7 +93,7 @@ fn a_second_save_without_a_digest_never_trusts_timestamps_alone() {
         if all {
             a.save_all();
         } else {
-            a.save(a.id(), None, false, false);
+            a.save(a.id(), None, false);
         }
         run_posted(&mut a, |a| !a.tab().buf.saving);
         assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(_))));
@@ -141,7 +141,7 @@ fn cancelled_or_stale_names_do_not_lose_untitled_changes_or_block_other_saves() 
         let stale = dir.0.join("stale.txt");
         if edit {
             a.push(Cmd::Insert("!".into(), EditKind::Single));
-            a.answer(|a| a.save(tab, Some(stale.clone()), false, false));
+            a.answer(|a| a.save(tab, Some(stale.clone()), false));
         } else {
             a.answer(|a| a.stay(tab));
         }
@@ -162,7 +162,7 @@ fn save_copy_never_rebinds_the_original_or_changes_undo_recent_and_dirty_state()
     let copy = dir.0.join("copy.txt");
     let revision = a.tab().buf.doc.revision();
     let stamp = a.tab().buf.stamp;
-    a.save(a.id(), Some(copy.clone()), false, true);
+    a.save(a.id(), Some(copy.clone()), true);
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert!(a.modals.is_empty() && a.recent_files.files.is_empty());
     assert_eq!(fs::read(&copy).unwrap(), b"edited");
@@ -174,7 +174,7 @@ fn save_copy_never_rebinds_the_original_or_changes_undo_recent_and_dirty_state()
     a.push(Cmd::Undo);
     assert_eq!(bytes(a.tab()), b"initial");
     for name in [&copy, &original] {
-        a.save(a.id(), Some(name.clone()), false, true);
+        a.save(a.id(), Some(name.clone()), true);
         run_posted(&mut a, |a| !a.tab().buf.saving);
         assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
     }
@@ -185,18 +185,19 @@ fn save_copy_never_rebinds_the_original_or_changes_undo_recent_and_dirty_state()
 #[test]
 fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
     let _one = posted_alone();
-    for change in ["nothing", "target", "edit", "missing"] {
+    for change in ["nothing", "target", "same stamp", "edit", "missing"] {
         let dir = Area::new();
         let mut a = app();
         let original = named(&mut a, &dir, "from.txt");
         let dest = dir.0.join("to.txt");
         fs::write(&dest, b"theirs").unwrap();
-        a.save(a.id(), Some(dest.clone()), false, false);
+        a.save(a.id(), Some(dest.clone()), false);
         run_posted(&mut a, |a| !a.tab().buf.saving);
         let Ask::Replace(request) = a.modals.pop_front().unwrap().ask else { panic!("expected confirmation") };
         assert_eq!(fs::read(&dest).unwrap(), b"theirs");
         match change {
             "target" => fs::write(&dest, b"new version").unwrap(),
+            "same stamp" => overwrite_without_changing_stamp(&dest, b"latest"),
             "edit" => a.push(Cmd::Insert("new ".into(), EditKind::Single)),
             "missing" => fs::remove_file(&dest).unwrap(),
             _ => {}
@@ -218,10 +219,61 @@ fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
                     assert_eq!(fs::read(dest).unwrap(), b"theirs");
                 }
                 "target" => assert_eq!(fs::read(dest).unwrap(), b"new version"),
+                "same stamp" => assert_eq!(fs::read(dest).unwrap(), b"latest"),
                 _ => assert!(!dest.exists()),
             }
         }
         watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn permission_to_replace_a_changed_original_is_bound_to_both_revisions() {
+    let _one = posted_alone();
+    for local in [false, true] {
+        for change in ["identical", "create", "reappeared", "edited", "same stamp", "removed", "other file"] {
+            let dir = Area::new();
+            let mut a = app();
+            let path = named(&mut a, &dir, "conflict.txt");
+            a.tab_mut().buf.local_only = local;
+            let missing = matches!(change, "create" | "reappeared");
+            if missing {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::write(&path, b"theirs").unwrap();
+            }
+            a.save(a.id(), None, false);
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            let Ask::SaveChanged(request) = a.modals.pop_front().unwrap().ask else { panic!("expected conflict") };
+            assert_eq!(request.path, path);
+            assert_eq!(request.missing(), missing);
+            match change {
+                "reappeared" => fs::write(&path, b"new owner").unwrap(),
+                "edited" => a.push(Cmd::Insert("more ".into(), EditKind::Single)),
+                "same stamp" => overwrite_without_changing_stamp(&path, b"latest"),
+                "removed" => fs::remove_file(&path).unwrap(),
+                "other file" => {
+                    fs::remove_file(&path).unwrap();
+                    fs::write(&path, b"other").unwrap();
+                }
+                _ => {}
+            }
+            let before = fs::read(&path).ok();
+            let editor = bytes(a.tab());
+            a.answer(|a| a.replace_named_file(a.id(), *request));
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            let accepted = matches!(change, "identical" | "create");
+            assert_eq!(a.tab().buf.doc.dirty(), !accepted, "{local} {change}");
+            assert_eq!(bytes(a.tab()), editor);
+            if accepted {
+                assert!(a.modals.is_empty());
+                assert_eq!(fs::read(&path).unwrap(), b"edited");
+            } else {
+                assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+                assert_eq!(fs::read(&path).ok(), before);
+            }
+            watch::unwatch(a.id());
+        }
     }
 }
 
@@ -233,7 +285,7 @@ fn a_reload_or_old_discard_during_save_copy_cannot_drop_later_input() {
     let mut a = app();
     let original = named(&mut a, &dir, "before.txt");
     let copy = dir.0.join("another.txt");
-    a.save(a.id(), Some(copy.clone()), false, true);
+    a.save(a.id(), Some(copy.clone()), true);
     assert!(a.tab().buf.saving);
     a.leave(a.id(), After::Open(original.clone()));
     a.discard_then(a.id(), After::Open(original.clone()));
@@ -328,7 +380,7 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     a.push(Cmd::Undo);
     assert_eq!(bytes(a.tab()), b"initial");
     a.push(Cmd::Redo);
-    a.save(a.id(), None, false, false);
+    a.save(a.id(), None, false);
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert_eq!(fs::read(&final_name).unwrap(), b"edited");
     assert!(!original.exists() && !a.tab().buf.doc.dirty());

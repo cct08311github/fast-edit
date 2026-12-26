@@ -934,7 +934,7 @@ fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     wait("載入", LIMIT, |a| a.tab().buf.state == State::Ready)?;
     call(|a| {
         a.push(Cmd::Insert("新增 ".into(), fastedit_core::EditKind::Single));
-        a.save(a.id(), None, false, false);
+        a.save(a.id(), None, false);
     });
     wait("存檔", LIMIT, |a| !a.tab().buf.doc.dirty())?;
     r.fact("內容正確", std::fs::read(&p).map_err(e)? == "新增 原始內容\r\n".as_bytes());

@@ -50,12 +50,12 @@ fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {
     a.tab_mut().buf.wanted = Some(path.clone());
     crate::background::FAIL.set(true);
     for to in [None, Some(path)] {
-        a.save(a.id(), to, false, false);
+        a.save(a.id(), to, false);
         assert!(!a.tab().buf.saving && a.modals.is_empty());
     }
     crate::background::FAIL.set(false);
     a.tab_mut().buf.doc.edit(0, 0, b"draft", 0, EditKind::Single);
-    a.save(a.id(), None, false, false);
+    a.save(a.id(), None, false);
     assert!(matches!(asked(&mut a).ask, Ask::SaveAs));
 }
 
@@ -87,7 +87,7 @@ fn nothing_reaches_a_tab_that_is_gone() {
     a.discard_then(first, After::Close);
     a.close_tab(first);
     a.stay(first);
-    a.save(first, Some("x.txt".into()), true, false);
+    a.save(first, Some("x.txt".into()), false);
     a.make_copy(first);
     a.new_file(first);
     a.open(first, "x.txt".into(), false);
@@ -226,9 +226,12 @@ fn typing_during_a_save_is_still_unsaved() {
 
 #[test]
 fn a_failed_save_asks_in_that_tab() {
+    let _one = crate::window::posted_alone();
     let (mut a, first, other) = two();
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
-    a.save_ended(0, Err(SaveError::Changed), "a.txt".into(), false, id, token);
+    let dir = crate::session::tests::Area::new();
+    a.save_ended(0, Err(SaveError::Changed), dir.0.join("a.txt"), false, id, token);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
     let m = asked(&mut a);
     assert!(m.tab == first && matches!(m.ask, Ask::SaveChanged(_)));
     a.save_ended(0, Err(SaveError::Io("full".into())), "a.txt".into(), false, id, token);
@@ -249,7 +252,7 @@ fn saving_over_another_tabs_file_under_another_name_is_refused() {
     let (mut a, _, other) = two();
     a.tabs[0].buf.path = Some(held.clone());
     a.tabs[0].buf.stamp = Some(Stamp::of_path(&held).unwrap());
-    a.save(other, Some(link), false, false);
+    a.save(other, Some(link), false);
     crate::window::run_posted(&mut a, |a| !a.tabs[1].buf.saving);
     let m = asked(&mut a);
     assert!(m.tab == other && matches!(m.ask, Ask::Error(t) if t.contains("另一個頁籤")));

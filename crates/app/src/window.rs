@@ -288,10 +288,13 @@ fn modals(h: HWND) {
                     answer(|a| a.stay(tab));
                 }
             },
-            Ask::SaveChanged(path) => {
-                let t = format!("{}\n\n這個檔案開啟之後，已被其他程式修改或移除。\n\n仍要用目前的內容覆蓋嗎？選「否」可以改用另存新檔。", plain(&path.to_string_lossy()));
+            Ask::SaveChanged(approval) => {
+                let path = plain(&approval.path.to_string_lossy());
+                let action = if approval.missing() { "原檔不在這個位置。要重新建立嗎？" }
+                    else { "原檔已變更，或無法確認與原先內容相同。要取代目前的檔案嗎？" };
+                let t = format!("{path}\n\n{action}\n選「否」保留修改，之後可以另存新檔。");
                 if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
-                    answer(|a| a.save(tab, Some(path), true, false));
+                    answer(|a| a.replace_named_file(tab, *approval));
                 } else {
                     answer(|a| a.stay(tab));
                 }
@@ -320,7 +323,7 @@ fn modals(h: HWND) {
             }
             Ask::SaveAs => match save_name(h, &name.unwrap_or_default()) {
                 Some(p) => {
-                    answer(|a| a.save(tab, Some(p), false, false));
+                    answer(|a| a.save(tab, Some(p), false));
                 }
                 None => {
                     answer(|a| a.stay(tab));
@@ -416,7 +419,7 @@ pub fn destination(h: HWND, rename: bool) {
         if rename {
             a.change_file(Some(path));
         } else {
-            a.save(a.id(), Some(path), false, true);
+            a.save(a.id(), Some(path), true);
         }
     });
 }

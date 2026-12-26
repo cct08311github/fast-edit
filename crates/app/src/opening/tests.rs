@@ -224,8 +224,8 @@ fn a_built_in_text_is_read_only_and_never_asks_to_be_saved() {
         // Cutting all of it would otherwise go to the clipboard first and then remove it.
         a.push(c);
     }
-    a.save(blank, None, false, false);
-    a.save(blank, Some(path("copy.txt")), true, false);
+    a.save(blank, None, false);
+    a.save(blank, Some(path("copy.txt")), false);
     assert_eq!((a.tab().buf.doc.snapshot().len(), a.tab().buf.doc.dirty(), a.tab().buf.saving), (8, false, false));
     assert!(a.tab().buf.path.is_none() && a.modals.is_empty() && !a.unsaved());
     assert!(!crate::commands::by_name("encoding.read_big5").is_some_and(|c| (c.enabled)(&a)));

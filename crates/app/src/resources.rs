@@ -100,6 +100,6 @@ impl App {
     fn save_then_to(&mut self, tab: u64, to: PathBuf) {
         let i = self.at(tab).unwrap();
         self.tabs[i].buf.after = Some(After::Close);
-        self.save(tab, Some(to), false, false);
+        self.save(tab, Some(to), false);
     }
 }

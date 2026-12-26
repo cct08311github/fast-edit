@@ -1,5 +1,7 @@
 //! Opening, copying, watching and saving. Everything here runs off the UI thread.
 pub mod store;
+mod transform;
+pub use transform::{converted, local_copy};
 
 use fastedit_core::encoding::detect;
 use crate::background;
@@ -81,8 +83,9 @@ fn create(o: &mut OpenOptions, p: &Path, encrypted: bool) -> io::Result<File> {
         r => r?,
     };
     if encrypted && !f.metadata().is_ok_and(|m| is_encrypted(&m)) {
-        drop(f);
-        let _ = std::fs::remove_file(p);
+        // Only the just-created, still-empty file may be removed. The
+        // path might already have been reused after DELETE_ON_CLOSE.
+        let _ = delete(&f);
         return Err(io::Error::other("這份內容來自加密的檔案，但這個位置無法建立加密的檔案，已停止以免內容以未加密的方式留在磁碟"));
     }
     Ok(f)
@@ -174,7 +177,11 @@ pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only
     let file = if local_only { crate::instance::local::shared(path, true)? } else { open_regular(path)? };
     let stamp = Stamp::of(&file)?;
     let readonly = file.metadata()?.permissions().readonly();
-    let source = Source::from_file(path, file, stamp.len, on_page);
+    let source = if local_only {
+        Source::from_pinned(path, file, stamp.len, on_page)
+    } else {
+        Source::from_file(path, file, stamp.len, on_page)
+    };
     let page = if stamp.len == 0 {
         None
     } else {
@@ -197,7 +204,7 @@ pub fn header(s: &Snapshot, access: Access) -> Option<(u64, bool)> {
         Some(_) => false,
         None => s.base().and_then(|source| source.index()?.first_crlf).unwrap_or(true),
     };
-    Some((enc.bom(&head) as u64, crlf))
+    Some((s.signature().unwrap_or_else(|| enc.bom(&head) as u64), crlf))
 }
 
 pub enum Scan {
@@ -233,6 +240,11 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
     let enc = o.source.read_at(at, &mut b).ok().and_then(|_| detect(&b)).unwrap_or(Enc::Utf8);
     // A newline is one 0x0A byte in all of these, so the index stays valid.
     let enc = if enc.unit() == 1 { enc } else { Enc::Utf8 };
+    // A long ambiguous run must also have character boundaries for the
+    // final decoder, even when the first sample was plain ASCII.
+    if enc != o.enc && !o.source.build_index(enc, index_threads(), cancel, &|_| {}) {
+        return Scan::Failed;
+    }
     Scan::Done { enc, stray: enc == Enc::Utf8 }
 }
 
@@ -343,47 +355,6 @@ fn copy_name() -> String {
 fn is_copy_name(name: &str) -> bool {
     let hex = |p: &str| !p.is_empty() && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     name.strip_suffix(".tmp").is_some_and(|s| s.split('-').count() == 3 && s.split('-').all(hex))
-}
-
-/// A private local copy, deleted by Windows when the last handle closes.
-pub fn local_copy(
-    src: &Source,
-    enc: Enc,
-    cancel: &AtomicBool,
-    progress: &dyn Fn(u64),
-    on_page: Arc<dyn Fn() + Send + Sync>,
-    encrypted: bool,
-) -> io::Result<Arc<Source>> {
-    let mut o = OpenOptions::new();
-    o.read(true)
-        .write(true)
-        .create_new(true)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
-    let (mut f, path) = create_private(&local_app_data()?, "copies", &copy_name(), &mut o, encrypted)?;
-    f.set_len(src.len())?; // Fails now, not halfway, when the disk is too full.
-    let mut buf = vec![0; 4 << 20];
-    let mut at = 0;
-    while at < src.len() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let n = (src.len() - at).min(buf.len() as u64) as usize;
-        src.read_at(at, &mut buf[..n])?;
-        f.write_all(&buf[..n])?;
-        at += n as u64;
-        // Unwritten data must not pile up: it ties up the disk while the user is typing.
-        if at % (64 << 20) == 0 || at == src.len() {
-            f.sync_data()?;
-        }
-        progress(at);
-    }
-    let copy = Source::from_file(&path, f, src.len(), on_page);
-    // Counted from the copy itself: the original may have changed while it was read.
-    if !copy.build_index(enc, index_threads(), cancel, &|_| {}) {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    Ok(copy)
 }
 
 pub enum SaveError {
@@ -635,7 +606,7 @@ pub fn save(s: &Snapshot, path: &Path, expect: Option<Stamp>, in_place: bool, ke
     let attributes = meta.as_ref().map_or(0, |m| m.file_attributes());
     // Nobody else can open the new file while it is written.
     let mut o = OpenOptions::new();
-    o.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ).0).create_new(true).write(true).share_mode(0);
+    o.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0).create_new(true).write(true).share_mode(0);
     let mut f = match create(&mut o, &tmp, encrypted) {
         Ok(f) => f,
         Err(e) if meta.is_some() && e.kind() == io::ErrorKind::PermissionDenied => return Err(SaveError::NoTemp(e)),

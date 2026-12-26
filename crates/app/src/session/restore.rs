@@ -22,7 +22,7 @@ struct Restored {
 
 /// Never insert in the middle of a multibyte character, a CRLF or a BOM.
 /// Read only the surrounding display row, even near the end of a huge file.
-pub(super) fn position(s: &Snapshot, start: u64, (top, caret, anchor): (u64, u64, u64)) -> Option<(u64, u64, u64)> {
+pub(crate) fn position(s: &Snapshot, start: u64, (top, caret, anchor): (u64, u64, u64)) -> Option<(u64, u64, u64)> {
     let at = |n: u64| {
         let n = n.clamp(start.min(s.len()), s.len());
         if n == start || n == s.len() {

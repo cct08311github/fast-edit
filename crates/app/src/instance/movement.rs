@@ -149,6 +149,7 @@ impl Taken {
 fn busy(t: &Tab) -> bool {
     let b = &t.buf;
     b.saving
+        || b.changing.is_some()
         || b.wanted.is_some()
         || b.restoring
         || b.comparing

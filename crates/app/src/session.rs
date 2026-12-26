@@ -21,6 +21,7 @@ mod checkpoint;
 mod draft;
 mod restore;
 pub(crate) use checkpoint::Receipt;
+pub(crate) use restore::position;
 #[cfg(test)]
 mod crash;
 #[cfg(test)]
@@ -81,6 +82,8 @@ impl Tab {
             Some(Parked::Verified(_) | Parked::Draft(_)) => Some(b.doc.snapshot().enc),
             Some(Parked::First(_)) => None,
             None if b.path.is_none() || b.guessing => None,
+            // Without a draft the bytes on disk may predate a conversion.
+            None if b.doc.dirty() => b.doc.saved_snapshot().map(|s| s.enc),
             None => Some(b.doc.snapshot().enc),
         };
         // Without a durable draft these positions refer to the original file.

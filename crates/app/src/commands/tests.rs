@@ -86,27 +86,49 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
     let bar = menus().unwrap();
     let got: Vec<(String, Vec<(u32, String)>)> = entries(bar).into_iter().enumerate().map(|(i, (_, title))| (title, entries(unsafe { GetSubMenu(bar, i as i32) }))).collect();
     // A menu within a menu has no number; its own entries are commands.
-    let recent: Vec<(u32, String)> = (0..unsafe { GetMenuItemCount(Some(bar)) })
+    let children: Vec<_> = (0..unsafe { GetMenuItemCount(Some(bar)) })
         .flat_map(|i| {
             let m = unsafe { GetSubMenu(bar, i) };
             (0..unsafe { GetMenuItemCount(Some(m)) }).map(move |k| unsafe { GetSubMenu(m, k) })
         })
         .filter(|m| !m.is_invalid())
-        .flat_map(entries)
+        .map(entries)
         .collect();
+    assert_eq!(children.len(), 3);
+    let recent = &children[0];
+    let names = Enc::EXTRA.map(Enc::name);
+    for (sub, kind) in children[1..].iter().zip(["read", "convert"]) {
+        assert_eq!(sub.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), names);
+        for ((id, _), enc) in sub.iter().zip(Enc::EXTRA) {
+            let c = by_id(*id as usize).unwrap();
+            assert_eq!(c.name, format!("encoding.{kind}_{}", enc.key()));
+            assert!(c.group == if kind == "read" { Group::ReadExtra } else { Group::ConvertExtra });
+        }
+    }
     assert_eq!(recent.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["全部開啟", "清除最近開啟與復原紀錄（含未存檔內容）", "停用最近開啟清單"]);
-    for (id, text) in got.iter().flat_map(|m| &m.1).chain(&recent).filter(|e| !e.1.is_empty() && e.1 != RECENT_MENU) {
+    for (id, text) in got.iter().flat_map(|m| &m.1).chain(children.iter().flatten()).filter(|e| {
+        !e.1.is_empty() && !matches!(e.1.as_str(), RECENT_MENU | READ_MORE | CONVERT_MORE)
+    }) {
         let c = by_id(*id as usize).expect(text);
         assert!(*text == label(c) && c.group != Group::Keys);
     }
-    let enc: Vec<String> = Enc::ALL.iter().map(|e| e.name().into()).collect();
+    let (cp, sys) = ansi();
+    let actual = sys.map_or_else(|| format!("{cp}，未支援"), |e| e.name().to_string());
+    let read = format!("用 ANSI（{actual}） 重新解讀");
+    let write = format!("轉換成 ANSI（{actual}）");
     let line = "";
     let mut want: Vec<(&str, Vec<&str>)> = vec![
         ("檔案(&F)", vec!["開新檔案\tCtrl+N", "開啟…\tCtrl+O", "重新載入\tCtrl+R", line, "儲存\tCtrl+S", "另存新檔…\tCtrl+Alt+S", line, "關閉\tCtrl+W", "全部關閉\tCtrl+Shift+W", "關閉其他頁籤", "關閉左側頁籤", "關閉右側頁籤", "關閉未變更的頁籤", "關閉釘選以外的頁籤", line, "復原關閉的頁籤\tCtrl+Shift+T", "最近開啟", line, "在本機備份未儲存的修改", line, "結束\tAlt+F4"]),
         ("編輯(&E)", vec!["復原\tCtrl+Z", "重做\tCtrl+Y", line, "剪下\tCtrl+X", "複製\tCtrl+C", "貼上\tCtrl+V", line, "全選\tCtrl+A"]),
         ("搜尋(&S)", vec!["尋找…\tCtrl+F", "下一筆\tF3", "上一筆\tShift+F3", line, "跳到行號…\tCtrl+G"]),
         ("檢視(&V)", vec!["放大\tCtrl+滾輪", "縮小"]),
-        ("編碼(&N)", enc.iter().map(String::as_str).collect()),
+        ("編碼(&N)", vec![
+            "用 UTF-8（自動辨識 BOM） 重新解讀", "用 Big5 重新解讀", "用 GB18030（含 GB2312） 重新解讀", "用 UTF-16 LE 重新解讀", "用 UTF-16 BE 重新解讀",
+            &read, READ_MORE, line,
+            "轉換成 UTF-8（無 BOM）", "轉換成 UTF-8（有 BOM）", "轉換成 UTF-16 LE（有 BOM）", "轉換成 UTF-16 LE（無 BOM）",
+            "轉換成 UTF-16 BE（有 BOM）", "轉換成 UTF-16 BE（無 BOM）", "轉換成 Big5", "轉換成 GB18030（含 GB2312）",
+            &write, CONVERT_MORE, line, "換行轉成 Windows（CRLF）", "換行轉成 Unix（LF）", "換行轉成 Macintosh（CR）",
+        ]),
         ("頁籤(&B)", vec![
             "下一個頁籤\tCtrl+PageDown", "上一個頁籤\tCtrl+PageUp", "切換到最近用過的頁籤\tCtrl+Tab", "反向切換\tCtrl+Shift+Tab", line,
             "第一個頁籤", "最後一個頁籤", line, "頁籤往後移\tCtrl+Shift+PageDown", "頁籤往前移\tCtrl+Shift+PageUp", "頁籤移到最前", "頁籤移到最後", line, "釘選頁籤", line,

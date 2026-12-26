@@ -68,6 +68,32 @@ fn round_trip(s: &Snapshot, base: Option<&Arc<Source>>) {
 }
 
 #[test]
+fn recovery_preserves_a_leading_text_feff_and_cr_preference_without_a_break() {
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        let src = Source::from_bytes(enc.encode("x\u{feff}z\r").unwrap(), enc);
+        let mut d = Document::new(Snapshot::from_source(src.clone(), enc));
+        let u = enc.unit() as u64;
+        d.edit(0, u, b"", 0, EditKind::Single);
+        let n = d.snapshot().len();
+        d.edit(n - u, n, b"", n, EditKind::Single);
+        for base in [None, Some(&src)] {
+            let payload = encode(d.snapshot(), base.map(Arc::as_ref));
+            let (s, copy) = decode(&payload, base).unwrap();
+            assert!(s.cr_only());
+            assert_eq!(s.signature(), Some(0));
+            assert_eq!(s.read(0, s.len(), Access::Block).unwrap(), enc.encode("\u{feff}z").unwrap());
+            let mut d = Document::new(s);
+            d.edit(0, 0, &enc.encode("\r").unwrap(), 0, EditKind::Single);
+            let delta = encode(d.snapshot(), Some(&copy));
+            let (s, _) = decode(&delta, Some(&copy)).unwrap();
+            assert!(s.cr_only());
+            assert_eq!(s.newlines(), Some(1));
+            assert_eq!(s.line_start(1, Access::Block), Some(u));
+        }
+    }
+}
+
+#[test]
 fn edits_keep_bytes_index_and_undo_for_all_encodings() {
     for enc in Enc::ALL {
         let mut bytes = enc.encode("中文\r\na\nbc\n").unwrap();

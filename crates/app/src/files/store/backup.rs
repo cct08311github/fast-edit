@@ -345,7 +345,7 @@ impl Backups {
         saved.encrypted |= base.stamp.is_some_and(|s| s.encrypted);
         // Use only the validated handle. A local copy must not use the
         // shared-file reconnect path after a read error.
-        let src = Source::from_file(Path::new(""), file, base.len, on_page);
+        let src = Source::from_pinned(Path::new(""), file, base.len, on_page);
         if scan(&src, cancel, |_| Ok(()))? != base.crc {
             return Err(invalid());
         }

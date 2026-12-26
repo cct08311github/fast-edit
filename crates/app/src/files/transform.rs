@@ -1,0 +1,376 @@
+//! Background copies and conversions. Only a complete, indexed source escapes.
+use super::{copy_name, create_private, index_threads, local_app_data};
+use fastedit_core::convert::{convert, Report, Target};
+use fastedit_core::{Enc, Snapshot, Source, SMALL_FILE};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+const SYNC: usize = 64 << 20;
+
+fn check(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+fn wrong_size() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "本機副本長度與預期不符，已停止處理")
+}
+
+enum Storage {
+    Memory(Vec<u8>),
+    Disk { file: File, path: PathBuf, pending: usize },
+}
+
+struct Output {
+    storage: Storage,
+    len: u64,
+    // set_len reserves space, so metadata alone cannot detect a short write.
+    written: u64,
+}
+
+impl Output {
+    fn memory(len: u64) -> io::Result<Self> {
+        if len > SMALL_FILE {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len as usize).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        Ok(Self { storage: Storage::Memory(bytes), len, written: 0 })
+    }
+
+    fn disk(base: &Path, len: u64, encrypted: bool) -> io::Result<Self> {
+        let mut o = OpenOptions::new();
+        o.read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
+        let (file, path) = create_private(base, "copies", &copy_name(), &mut o, encrypted)?;
+        file.set_len(len)?;
+        Ok(Self { storage: Storage::Disk { file, path, pending: 0 }, len, written: 0 })
+    }
+
+    fn finish(mut self, enc: Enc, cancel: &AtomicBool, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Arc<Source>> {
+        check(cancel)?;
+        if self.written != self.len {
+            return Err(wrong_size());
+        }
+        self.flush()?;
+        check(cancel)?;
+        let source = match self.storage {
+            Storage::Memory(bytes) => Source::from_bytes(bytes, enc),
+            Storage::Disk { file, path, .. } => {
+                if file.metadata()?.len() != self.len {
+                    return Err(wrong_size());
+                }
+                let copy = Source::from_pinned(&path, file, self.len, on_page);
+                // Count the copy itself. An original may change while it is read.
+                if !copy.build_index(enc, index_threads(), cancel, &|_| {}) {
+                    check(cancel)?;
+                    return Err(io::Error::other("無法讀取本機副本以建立索引"));
+                }
+                copy
+            }
+        };
+        check(cancel)?;
+        Ok(source)
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.len - self.written {
+            return Err(wrong_size());
+        }
+        // Keep dirty data bounded even when a variable-size conversion block
+        // straddles the boundary. Sync before accepting any more bytes so an
+        // interrupted sync can never cause the caller to repeat a write.
+        if matches!(self.storage, Storage::Disk { pending: SYNC, .. }) {
+            self.flush()?;
+        }
+        let n = match &mut self.storage {
+            Storage::Memory(buf) => buf.write(bytes)?,
+            Storage::Disk { file, pending, .. } => {
+                let n = file.write(&bytes[..bytes.len().min(SYNC - *pending)])?;
+                *pending += n;
+                n
+            }
+        };
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Storage::Disk { file, pending, .. } = &mut self.storage {
+            if *pending != 0 {
+                file.sync_data()?;
+                *pending = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A private local copy, deleted by Windows when the last handle closes.
+pub fn local_copy(
+    src: &Source,
+    enc: Enc,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64),
+    on_page: Arc<dyn Fn() + Send + Sync>,
+    encrypted: bool,
+) -> io::Result<Arc<Source>> {
+    check(cancel)?;
+    let mut out = Output::disk(&local_app_data()?, src.len(), encrypted)?;
+    let mut buf = vec![0; src.len().min(4 << 20) as usize];
+    while out.written < src.len() {
+        check(cancel)?;
+        let n = (src.len() - out.written).min(buf.len() as u64) as usize;
+        src.read_at(out.written, &mut buf[..n])?;
+        check(cancel)?;
+        out.write_all(&buf[..n])?;
+        progress(out.written);
+    }
+    out.finish(enc, cancel, on_page)
+}
+
+/// Second pass after the caller has checked the report and confirmed warnings.
+pub fn converted(
+    s: &Snapshot,
+    target: Target,
+    positions: [u64; 3],
+    expected: &Report,
+    cancel: &AtomicBool,
+    on_page: Arc<dyn Fn() + Send + Sync>,
+    encrypted: bool,
+) -> io::Result<Arc<Source>> {
+    check(cancel)?;
+    if expected.errors != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "檢查時發現無法轉換的內容，已停止轉換"));
+    }
+    let out = if s.len().max(expected.bytes) > SMALL_FILE {
+        Output::disk(&local_app_data()?, expected.bytes, encrypted)?
+    } else {
+        Output::memory(expected.bytes)?
+    };
+    convert_into(s, target, positions, expected, cancel, on_page, out)
+}
+
+fn convert_into(
+    s: &Snapshot,
+    target: Target,
+    positions: [u64; 3],
+    expected: &Report,
+    cancel: &AtomicBool,
+    on_page: Arc<dyn Fn() + Send + Sync>,
+    mut out: Output,
+) -> io::Result<Arc<Source>> {
+    let actual = convert(s, target, positions, &mut out, cancel)?;
+    if actual.errors != 0 || &actual != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "轉換結果與檢查時不符，已停止轉換"));
+    }
+    let enc = match target {
+        Target::Encoding { enc, .. } => enc,
+        Target::Newlines(_) => s.enc,
+    };
+    out.finish(enc, cancel, on_page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::{is_encrypted, tests::IGNORE_ENCRYPTION, unique};
+    use fastedit_core::convert::Eol;
+    use std::fs;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ENCRYPTED;
+
+    const TARGET: Target = Target::Encoding { enc: Enc::Utf16Be, bom: true };
+    const POS: [u64; 3] = [0, 1, 5];
+
+    struct Sandbox(PathBuf);
+
+    impl Sandbox {
+        fn new() -> Self {
+            let project = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+            let work = project.join(".work");
+            fs::create_dir_all(&work).unwrap();
+            let base = work.join(format!("transform-{}", unique()));
+            fs::create_dir(&base).unwrap();
+            Self(base)
+        }
+
+        fn copies(&self) -> Vec<PathBuf> {
+            fs::read_dir(self.0.join("FastEdit").join("copies")).unwrap().map(|e| e.unwrap().path()).collect()
+        }
+
+        fn convert(&self, s: &Snapshot, report: &Report, encrypted: bool) -> io::Result<Arc<Source>> {
+            let out = Output::disk(&self.0, report.bytes, encrypted)?;
+            convert_into(s, TARGET, POS, report, &AtomicBool::new(false), Arc::new(|| {}), out)
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            // Remove only empty test directories. A leaked file must remain visible.
+            let dir = self.0.join("FastEdit");
+            let _ = fs::remove_dir(dir.join("copies"));
+            let _ = fs::remove_dir(dir);
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    fn snapshot(bytes: &[u8]) -> Snapshot {
+        Snapshot::from_source(Source::from_bytes(bytes.to_vec(), Enc::Utf8), Enc::Utf8)
+    }
+
+    fn inspect(s: &Snapshot, target: Target) -> Report {
+        convert(s, target, POS, &mut io::sink(), &AtomicBool::new(false)).unwrap()
+    }
+
+    #[test]
+    fn memory_and_disk_match_and_index_the_destination_encoding() {
+        let b = Sandbox::new();
+        let s = snapshot("a上\r\n乙\n".as_bytes());
+        let r = inspect(&s, TARGET);
+        let cancel = AtomicBool::new(false);
+        let memory = converted(&s, TARGET, POS, &r, &cancel, Arc::new(|| {}), true).unwrap();
+        let disk = b.convert(&s, &r, false).unwrap();
+        assert!(memory.in_memory() && !disk.in_memory());
+        assert_eq!(b.copies().len(), 1);
+        let expected = Enc::Utf16Be.encode("\u{feff}a上\r\n乙\n").unwrap();
+        for copy in [&memory, &disk] {
+            assert_eq!(copy.len(), expected.len() as u64);
+            let mut bytes = vec![0; expected.len()];
+            copy.read_at(0, &mut bytes).unwrap();
+            assert_eq!(bytes, expected);
+            let index = copy.index().unwrap();
+            assert_eq!(index.total, 2);
+            assert!(index.mixed && index.first_crlf == Some(true));
+        }
+        let second = Snapshot::from_source(disk, Enc::Utf16Be);
+        let to = Target::Newlines(Eol::Cr);
+        let cr = converted(&second, to, POS, &inspect(&second, to), &cancel, Arc::new(|| {}), false).unwrap();
+        assert!(cr.index().unwrap().cr_only);
+        assert_eq!(cr.index().unwrap().total, 2);
+        drop(second);
+        assert!(b.copies().is_empty());
+    }
+
+    #[test]
+    fn encryption_is_verified_before_writing_or_conversion_fails_closed() {
+        let b = Sandbox::new();
+        let s = snapshot(b"private");
+        let r = inspect(&s, TARGET);
+        let probe = b.0.join("probe");
+        let available = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .attributes(FILE_ATTRIBUTE_ENCRYPTED.0)
+            .open(&probe)
+            .is_ok_and(|file| is_encrypted(&file.metadata().unwrap()));
+        for ignored in [false, true] {
+            IGNORE_ENCRYPTION.set(ignored);
+            let result = b.convert(&s, &r, true);
+            IGNORE_ENCRYPTION.set(false);
+            match result {
+                Err(e) if ignored => assert!(e.to_string().contains("無法建立加密的檔案")),
+                Err(e) => assert!(!available, "{e}"),
+                Ok(copy) => {
+                    // Even a file created without the flag can inherit encryption.
+                    let paths = b.copies();
+                    assert_eq!(paths.len(), 1);
+                    assert!(is_encrypted(&fs::metadata(&paths[0]).unwrap()));
+                    drop(copy);
+                }
+            }
+            assert!(b.copies().is_empty());
+        }
+    }
+
+    #[test]
+    fn losing_input_after_one_block_discards_the_output_only() {
+        let b = Sandbox::new();
+        // The first 64 KiB block and its three lookahead bytes still exist.
+        let bytes = vec![b'a'; 65540];
+        let r = inspect(&snapshot(&bytes), TARGET);
+        let mut disk = Output::disk(&b.0, bytes.len() as u64 - 1, false).unwrap();
+        disk.write_all(&bytes[..bytes.len() - 1]).unwrap();
+        disk.flush().unwrap();
+        let Storage::Disk { file, path, .. } = disk.storage else { unreachable!() };
+        let src = Source::from_file(&path, file, bytes.len() as u64, Arc::new(|| {}));
+        let s = Snapshot::from_source(src, Enc::Utf8);
+        assert!(b.convert(&s, &r, false).is_err());
+        assert!(s.base().unwrap().read_failures() > 0);
+        assert_eq!(b.copies(), [path]);
+        drop(s);
+        assert!(b.copies().is_empty());
+    }
+
+    #[test]
+    fn a_block_crossing_the_sync_boundary_is_split_without_repeating_bytes() {
+        let b = Sandbox::new();
+        let mut out = Output::disk(&b.0, 3, false).unwrap();
+        let Storage::Disk { pending, .. } = &mut out.storage else { unreachable!() };
+        // Exercise the last byte of a batch without a 64 MiB fixture.
+        *pending = SYNC - 1;
+        assert_eq!(out.write(b"abc").unwrap(), 1);
+        out.write_all(b"bc").unwrap();
+        assert!(matches!(out.storage, Storage::Disk { pending: 2, .. }));
+        let source = out.finish(Enc::Utf8, &AtomicBool::new(false), Arc::new(|| {})).unwrap();
+        let mut bytes = [0; 3];
+        source.read_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"abc");
+        drop(source);
+        assert!(b.copies().is_empty());
+    }
+
+    #[test]
+    fn failed_checks_discard_every_partial_copy() {
+        let b = Sandbox::new();
+        let s = snapshot(b"abc");
+        let r = inspect(&s, TARGET);
+        let bad = snapshot(b"abc\xff");
+        let errors = inspect(&bad, TARGET);
+        assert_ne!(errors.errors, 0);
+        let cancel = AtomicBool::new(false);
+        assert!(converted(&bad, TARGET, POS, &errors, &cancel, Arc::new(|| {}), false).is_err());
+        assert!(b.convert(&bad, &r, false).is_err());
+        for changed in [
+            Report { positions: [42; 3], ..r.clone() },
+            Report { bytes: r.bytes - 1, ..r.clone() },
+            Report { bytes: r.bytes + 1, ..r.clone() },
+        ] {
+            assert!(b.convert(&s, &changed, false).is_err());
+            assert!(converted(&s, TARGET, POS, &changed, &cancel, Arc::new(|| {}), false).is_err());
+        }
+        assert!(Output::memory(SMALL_FILE + 1).is_err());
+        assert!(b.copies().is_empty());
+    }
+
+    #[test]
+    fn a_preallocated_file_never_conceals_truncation_or_cancellation() {
+        let b = Sandbox::new();
+        let finish = |out: Output, stop| out.finish(Enc::Utf8, &AtomicBool::new(stop), Arc::new(|| {}));
+        let mut short = Output::disk(&b.0, 4, false).unwrap();
+        short.write_all(b"abc").unwrap();
+        assert!(finish(short, false).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
+        let mut stopped = Output::disk(&b.0, 3, false).unwrap();
+        stopped.write_all(b"abc").unwrap();
+        assert!(finish(stopped, true).is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+        let mut truncated = Output::disk(&b.0, 3, false).unwrap();
+        truncated.write_all(b"abc").unwrap();
+        let Storage::Disk { file, .. } = &truncated.storage else { unreachable!() };
+        file.set_len(1).unwrap();
+        assert!(finish(truncated, false).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
+        assert!(b.copies().is_empty());
+    }
+}

@@ -2,6 +2,9 @@
 //!
 //! Files are never memory mapped: a mapping faults the whole process when a
 //! network share drops, and it blocks other programs from truncating the file.
+mod characters;
+pub(crate) use characters::CharacterMap;
+
 use crate::encoding::Enc;
 use crate::pool::Pool;
 use crate::watchplan;
@@ -104,11 +107,20 @@ fn identity(f: &File) -> Option<Identity> {
     Some((m.len(), m.modified().ok()?, m.created().ok()))
 }
 
+// Unique for the lifetime of this process, independent of file names,
+// timestamps and the allocator reusing addresses after a source is freed.
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct Source {
+    id: u64,
     len: u64,
     mem: OnceLock<Arc<Vec<u8>>>,
     pager: Option<Pager>,
     index: OnceLock<LineIndex>,
+    characters: OnceLock<CharacterMap>,
     failures: AtomicU64,
     /// Lowest offset found not to be UTF-8 while indexing, or `u64::MAX`.
     not_utf8: AtomicU64,
@@ -167,18 +179,24 @@ fn first_not_utf8(b: &[u8], first: bool, last: bool) -> Option<usize> {
 
 impl Source {
     pub fn from_bytes(bytes: Vec<u8>, enc: Enc) -> Arc<Source> {
+        let s = Self::resident(Arc::new(bytes));
+        s.build_index(enc, 1, &AtomicBool::new(false), &|_| {});
+        s
+    }
+
+    fn resident(bytes: Arc<Vec<u8>>) -> Arc<Source> {
         let s = Source {
+            id: next_id(),
             len: bytes.len() as u64,
             mem: OnceLock::new(),
             pager: None,
             index: OnceLock::new(),
+            characters: OnceLock::new(),
             failures: AtomicU64::new(0),
             not_utf8: AtomicU64::new(u64::MAX),
         };
-        let _ = s.mem.set(Arc::new(bytes));
-        let s = Arc::new(s);
-        s.build_index(enc, 1, &AtomicBool::new(false), &|_| {});
-        s
+        let _ = s.mem.set(bytes);
+        Arc::new(s)
     }
 
     /// `len` is fixed here: bytes appended later belong to a new source.
@@ -189,12 +207,22 @@ impl Source {
         len: u64,
         on_page: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Source> {
+        Self::with_handle(path, file, len, on_page, true)
+    }
+
+    /// A private or path-checked handle must never be reopened by name.
+    pub fn from_pinned(path: &Path, file: File, len: u64, on_page: Arc<dyn Fn() + Send + Sync>) -> Arc<Source> {
+        Self::with_handle(path, file, len, on_page, false)
+    }
+
+    fn with_handle(path: &Path, file: File, len: u64, on_page: Arc<dyn Fn() + Send + Sync>, reopen: bool) -> Arc<Source> {
         Arc::new_cyclic(|me| Source {
+            id: next_id(),
             len,
             mem: OnceLock::new(),
             pager: Some(Pager {
                 path: path.to_owned(),
-                was: identity(&file),
+                was: if reopen { identity(&file) } else { None },
                 file: RwLock::new(Some(Arc::new(file))),
                 cache: Mutex::new(PageCache {
                     map: HashMap::new(),
@@ -207,9 +235,36 @@ impl Source {
                 on_page,
             }),
             index: OnceLock::new(),
+            characters: OnceLock::new(),
             failures: AtomicU64::new(0),
             not_utf8: AtomicU64::new(u64::MAX),
         })
+    }
+
+    /// An in-process identity for comparing the bases of two revisions.
+    /// It neither authenticates the underlying file nor goes into a backup.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Build an independent index over exactly the same bytes. Share immutable
+    /// memory or duplicate the held handle, never open a possibly changed path.
+    pub fn reinterpret(&self, enc: Enc, cancel: &AtomicBool) -> io::Result<Arc<Source>> {
+        let copy = if let Some(mem) = self.mem.get() {
+            Self::resident(mem.clone())
+        } else {
+            let p = self.pager.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            let file = p.file.read().unwrap().clone().ok_or(io::ErrorKind::NotFound)?;
+            Self::from_pinned(&p.path, file.try_clone()?, self.len, p.on_page.clone())
+        };
+        if cancel.load(Ordering::Relaxed) || !copy.build_index(enc, 1, cancel, &|_| {}) {
+            return Err(if cancel.load(Ordering::Relaxed) {
+                io::ErrorKind::Interrupted.into()
+            } else {
+                io::Error::other("無法重新讀取完整檔案")
+            });
+        }
+        Ok(copy)
     }
 
     /// Hands a page to the readers.
@@ -238,6 +293,10 @@ impl Source {
     pub fn index(&self) -> Option<&LineIndex> {
         self.index.get()
     }
+    /// Exact multibyte character start at or before pos. Never requests a page.
+    pub(crate) fn character_anchor(&self, enc: Enc, pos: u64) -> Option<u64> {
+        self.characters.get()?.anchor(enc, pos)
+    }
     pub fn in_memory(&self) -> bool {
         self.mem.get().is_some()
     }
@@ -257,6 +316,8 @@ impl Source {
     pub(crate) fn retained_bound(&self) -> u64 {
         let pages = self.len.div_ceil(PAGE as u64);
         let prefixes = self.index.get().map_or(pages, |ix| ix.before.capacity() as u64);
+        // The inline CharacterMap is already counted by size_of::<Self>().
+        let anchors = self.characters.get().map_or(0, |m| m.retained_bound() - size_of::<CharacterMap>() as u64);
         let arc = 2 * size_of::<usize>() as u64;
         let buffer = arc + size_of::<Vec<u8>>() as u64;
         let bytes = if let Some(mem) = self.mem.get() {
@@ -265,7 +326,10 @@ impl Source {
             self.len.min((CACHE_PAGES * PAGE) as u64) + pages.min(CACHE_PAGES as u64) * buffer
         };
         let names = self.pager.as_ref().map_or(0, |p| p.path.capacity() as u64 + p.group.capacity() as u64);
-        bytes.saturating_add(prefixes * size_of::<u64>() as u64).saturating_add(size_of::<Self>() as u64 + arc + names)
+        bytes
+            .saturating_add(prefixes * size_of::<u64>() as u64)
+            .saturating_add(anchors)
+            .saturating_add(size_of::<Self>() as u64 + arc + names)
     }
     /// Whether a requested page is still on its way.
     #[cfg(feature = "bench")]
@@ -353,7 +417,7 @@ impl Source {
         self.failures.fetch_add(1, Ordering::Relaxed);
         // A handle to a share is dead after a disconnect. Reopen only if it is
         // plainly the same file.
-        if e.kind() != io::ErrorKind::UnexpectedEof {
+        if p.was.is_some() && e.kind() != io::ErrorKind::UnexpectedEof {
             if let Ok(f) = open_shared(&p.path) {
                 let same = p.was.is_some() && identity(&f) == p.was;
                 if same && read_full_at(&f, off, buf).is_ok() {
@@ -411,6 +475,7 @@ impl Source {
         let pages = self.len.div_ceil(PAGE as u64) as usize;
         let counts: Vec<_> = (0..pages).map(|_| OnceLock::new()).collect();
         let head = OnceLock::new();
+        let characters = characters::Scan::new(enc, self.len);
         let next = AtomicUsize::new(0);
         let ok = AtomicBool::new(true);
         std::thread::scope(|s| {
@@ -450,7 +515,10 @@ impl Source {
                         }
                     }
                     for (i, page) in bytes.chunks(PAGE).enumerate() {
-                        let _ = counts[first + i].set(PageLines::scan(enc, page));
+                        let page_off = off + (i * PAGE) as u64;
+                        let no_breaks = characters.as_ref().is_some_and(|scan| scan.record(page_off, page));
+                        let lines = if no_breaks { PageLines::default() } else { PageLines::scan(enc, page) };
+                        let _ = counts[first + i].set(lines);
                     }
                     progress(off + n as u64);
                 }
@@ -463,6 +531,10 @@ impl Source {
         });
         if !ok.load(Ordering::Relaxed) {
             return false;
+        }
+        // A late encoding correction may add this map to an existing UTF-8 line index.
+        if let Some(scan) = characters {
+            let _ = self.characters.set(scan.finish());
         }
         let _ = self.index.set(LineIndex { head: head.into_inner().unwrap_or_default(), ..LineIndex::from_pages(&counts) });
         true
@@ -825,6 +897,33 @@ mod tests {
     }
 
     #[test]
+    fn reinterpretation_preserves_memory_and_pinned_handles_and_never_reuses_an_index() {
+        let data = Enc::Utf16Be.encode("\u{feff}字\r\nx\r\n").unwrap();
+        let mem = Source::from_bytes(data.clone(), Enc::Utf8);
+        let t = Temp::new("interpret", data.len());
+        std::fs::write(&t.path, &data).unwrap();
+        let disk = Source::from_pinned(&t.path, open_shared(&t.path).unwrap(), data.len() as u64, Arc::new(|| {}));
+        let no = AtomicBool::new(false);
+        assert!(disk.build_index(Enc::Utf8, 1, &no, &|_| {}));
+        for input in [mem, disk] {
+            let indexed = input.reinterpret(Enc::Utf16Be, &no).unwrap();
+            assert_ne!(indexed.id(), input.id());
+            assert_eq!(indexed.index().unwrap().first_crlf, Some(true));
+            assert_eq!(input.index().unwrap().first_crlf, Some(false));
+            assert_eq!(input.in_memory(), indexed.in_memory());
+            if let Some(bytes) = input.mem.get() {
+                assert!(Arc::ptr_eq(bytes, indexed.mem.get().unwrap()));
+            } else {
+                assert!(indexed.pager.as_ref().unwrap().was.is_none());
+            }
+            let mut buf = vec![0; data.len()];
+            indexed.read_at(0, &mut buf).unwrap();
+            assert_eq!(buf, data);
+            assert!(input.reinterpret(Enc::Utf16Le, &AtomicBool::new(true)).is_err());
+        }
+    }
+
+    #[test]
     fn undo_charges_reserved_capacity_and_caps_paged_buffers() {
         let mut bytes = Vec::with_capacity(2 * PAGE);
         bytes.push(b'x');
@@ -842,5 +941,37 @@ mod tests {
         assert!(paged.retained_bound() >= max_buffers + prefixes);
         assert!(paged.retained_bound() < max_buffers + prefixes + PAGE as u64);
         assert_eq!(paged.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn paged_character_anchors_span_jobs_without_loading_cache_or_changing_the_line_index() {
+        let job = PAGE * PER_JOB;
+        let no = AtomicBool::new(false);
+        for (enc, code) in [
+            (Enc::Big5, &[0xa4, 0xa4][..]),
+            (Enc::ShiftJis, &[0x81, 0x81]),
+            (Enc::EucKr, &[0x81, 0x81]),
+            (Enc::Gb18030, &[0x81, b'0', 0x81, b'0']),
+        ] {
+            let mut bytes = vec![b'x'];
+            bytes.extend(code.repeat((job + PAGE) / code.len()));
+            let t = Temp::new("mbcs-index", 0);
+            std::fs::write(&t.path, &bytes).unwrap();
+            let src = Source::from_pinned(&t.path, open_shared(&t.path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+            assert!(src.build_index(Enc::Utf8, 2, &no, &|_| {}));
+            let original = src.index().unwrap();
+            assert_eq!(src.character_anchor(enc, job as u64), None);
+            assert!(!src.build_index(enc, 2, &AtomicBool::new(true), &|_| {}));
+            assert_eq!(src.character_anchor(enc, job as u64), None);
+            assert!(src.build_index(enc, 3, &no, &|_| {}));
+            assert!(std::ptr::eq(original, src.index().unwrap()));
+            for cut in [PAGE, job, job + PAGE] {
+                let anchor = src.character_anchor(enc, cut as u64).unwrap();
+                assert_eq!(anchor as usize, cut + 1 - code.len());
+                assert_eq!(enc.step_to(&bytes, anchor as usize, cut), cut + 1);
+            }
+            assert_eq!(src.cached_bytes(), 0);
+            assert_eq!(src.read_failures(), 0);
+        }
     }
 }

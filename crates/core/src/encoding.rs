@@ -1,4 +1,5 @@
 //! Encodings. The document keeps the file's own bytes; text is decoded only for display.
+use encoding_rs::{DecoderResult, EncoderResult};
 use memchr::{memchr_iter, memrchr_iter};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -8,6 +9,87 @@ pub enum Enc {
     Utf16Be,
     Big5,
     Gb18030,
+    ShiftJis,
+    EucKr,
+    Windows1250,
+    Windows1251,
+    Windows1252,
+    Windows1253,
+    Windows1254,
+    Windows1255,
+    Windows1256,
+    Windows1257,
+    Windows1258,
+    Iso8859_2,
+    Iso8859_3,
+    Iso8859_4,
+    Iso8859_5,
+    Iso8859_6,
+    Iso8859_7,
+    Iso8859_8,
+    Iso8859_13,
+    Iso8859_14,
+    Iso8859_15,
+    Koi8R,
+    Koi8U,
+    MacCyrillic,
+    Oem866,
+    Windows874,
+}
+
+// Keep command suffixes, display names and Windows code pages together.
+// Aliases share a single codec, menu choice and on-disk identifier.
+macro_rules! charsets {
+    ($($variant:ident, $key:literal, $name:literal, $codec:ident, $($cp:literal)|+;)+) => {
+        impl Enc {
+            pub const fn key(self) -> &'static str {
+                match self { $(Self::$variant => $key,)+ }
+            }
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$variant => $name,)+ }
+            }
+            pub const fn from_code_page(cp: u32) -> Option<Self> {
+                match cp { $($($cp)|+ => Some(Self::$variant),)+ _ => None }
+            }
+            pub(crate) fn rs(self) -> &'static encoding_rs::Encoding {
+                match self { $(Self::$variant => encoding_rs::$codec,)+ }
+            }
+        }
+    };
+}
+
+charsets! {
+    Utf8, "utf8", "UTF-8", UTF_8, 65001;
+    Utf16Le, "utf16le", "UTF-16 LE", UTF_16LE, 1200;
+    Utf16Be, "utf16be", "UTF-16 BE", UTF_16BE, 1201;
+    Big5, "big5", "Big5", BIG5, 950;
+    Gb18030, "gb18030", "GB18030", GB18030, 936 | 54936;
+    ShiftJis, "shift_jis", "Shift-JIS", SHIFT_JIS, 932;
+    EucKr, "euc_kr", "EUC-KR（Windows-949）", EUC_KR, 949 | 51949;
+    Windows1250, "windows1250", "Windows-1250", WINDOWS_1250, 1250;
+    Windows1251, "windows1251", "Windows-1251", WINDOWS_1251, 1251;
+    Windows1252, "windows1252", "Windows-1252（含 ISO 8859-1）", WINDOWS_1252, 1252 | 28591;
+    Windows1253, "windows1253", "Windows-1253", WINDOWS_1253, 1253;
+    Windows1254, "windows1254", "Windows-1254（含 ISO 8859-9）", WINDOWS_1254, 1254 | 28599;
+    Windows1255, "windows1255", "Windows-1255", WINDOWS_1255, 1255;
+    Windows1256, "windows1256", "Windows-1256", WINDOWS_1256, 1256;
+    Windows1257, "windows1257", "Windows-1257", WINDOWS_1257, 1257;
+    Windows1258, "windows1258", "Windows-1258", WINDOWS_1258, 1258;
+    Iso8859_2, "iso8859_2", "ISO 8859-2", ISO_8859_2, 28592;
+    Iso8859_3, "iso8859_3", "ISO 8859-3", ISO_8859_3, 28593;
+    Iso8859_4, "iso8859_4", "ISO 8859-4", ISO_8859_4, 28594;
+    Iso8859_5, "iso8859_5", "ISO 8859-5", ISO_8859_5, 28595;
+    Iso8859_6, "iso8859_6", "ISO 8859-6", ISO_8859_6, 28596;
+    Iso8859_7, "iso8859_7", "ISO 8859-7", ISO_8859_7, 28597;
+    Iso8859_8, "iso8859_8", "ISO 8859-8", ISO_8859_8, 28598;
+    Iso8859_13, "iso8859_13", "ISO 8859-13", ISO_8859_13, 28603;
+    Iso8859_14, "iso8859_14", "ISO 8859-14", ISO_8859_14, 28604;
+    Iso8859_15, "iso8859_15", "ISO 8859-15", ISO_8859_15, 28605;
+    Koi8R, "koi8_r", "KOI8-R", KOI8_R, 20866;
+    Koi8U, "koi8_u", "KOI8-U", KOI8_U, 21866;
+    MacCyrillic, "mac_cyrillic", "Macintosh Cyrillic", X_MAC_CYRILLIC, 10007;
+    Oem866, "oem866", "OEM 866", IBM866, 866;
+    Windows874, "windows874", "Windows-874（TIS-620）", WINDOWS_874, 874;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,30 +139,49 @@ impl Decoded {
 }
 
 impl Enc {
+    /// Automatic detection candidates. Explicitly selected legacy encodings
+    /// must not make an ambiguous file open with a different default.
     pub const ALL: [Enc; 5] = [Enc::Utf8, Enc::Big5, Enc::Gb18030, Enc::Utf16Le, Enc::Utf16Be];
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Enc::Utf8 => "UTF-8",
-            Enc::Utf16Le => "UTF-16 LE",
-            Enc::Utf16Be => "UTF-16 BE",
-            Enc::Big5 => "Big5",
-            Enc::Gb18030 => "GB18030",
-        }
+    /// Additional manual choices in stable command order. Append only.
+    pub const EXTRA: [Enc; 26] = [
+        Self::ShiftJis,
+        Self::EucKr,
+        Self::Windows1250,
+        Self::Windows1251,
+        Self::Windows1252,
+        Self::Windows1253,
+        Self::Windows1254,
+        Self::Windows1255,
+        Self::Windows1256,
+        Self::Windows1257,
+        Self::Windows1258,
+        Self::Iso8859_2,
+        Self::Iso8859_3,
+        Self::Iso8859_4,
+        Self::Iso8859_5,
+        Self::Iso8859_6,
+        Self::Iso8859_7,
+        Self::Iso8859_8,
+        Self::Iso8859_13,
+        Self::Iso8859_14,
+        Self::Iso8859_15,
+        Self::Koi8R,
+        Self::Koi8U,
+        Self::MacCyrillic,
+        Self::Oem866,
+        Self::Windows874,
+    ];
+
+    pub const fn is_legacy(self) -> bool {
+        !matches!(self, Self::Utf8 | Self::Utf16Le | Self::Utf16Be)
     }
     /// Bytes per code unit. Every edit keeps offsets a multiple of this.
     pub fn unit(self) -> usize {
         if matches!(self, Enc::Utf16Le | Enc::Utf16Be) { 2 } else { 1 }
     }
     pub(crate) fn mbcs(self) -> bool {
-        matches!(self, Enc::Big5 | Enc::Gb18030)
-    }
-    pub(crate) fn rs(self) -> &'static encoding_rs::Encoding {
-        match self {
-            Enc::Big5 => encoding_rs::BIG5,
-            Enc::Gb18030 => encoding_rs::GB18030,
-            _ => encoding_rs::UTF_8,
-        }
+        matches!(self, Enc::Big5 | Enc::Gb18030 | Enc::ShiftJis | Enc::EucKr)
     }
     pub fn bom(self, head: &[u8]) -> usize {
         match self {
@@ -119,7 +220,7 @@ impl Enc {
     }
 
     /// Only a CR-only source indexes CR instead of LF. Neither byte can be a
-    /// trail byte in Big5, GB18030 or UTF-8.
+    /// trail byte in a supported legacy encoding or UTF-8.
     pub fn count_breaks(self, b: &[u8], cr_only: bool) -> u64 {
         let c = if cr_only { b'\r' } else { b'\n' };
         if self.unit() == 2 {
@@ -170,6 +271,24 @@ impl Enc {
         }
     }
 
+    /// The decoder decides how much of an invalid pair to consume. A bad
+    /// Shift-JIS or EUC-KR lead before ASCII must not swallow the ASCII byte.
+    fn extra_unit(self, b: &[u8]) -> (usize, Option<u16>) {
+        let lead = match self {
+            Self::ShiftJis => matches!(b[0], 0x81..=0x9F | 0xE0..=0xFC),
+            Self::EucKr => matches!(b[0], 0x81..=0xFE),
+            _ => false,
+        };
+        let n = if lead && b.len() >= 2 { 2 } else { 1 };
+        let mut units = [0; 2];
+        let mut decoder = self.rs().new_decoder_without_bom_handling();
+        match decoder.decode_to_utf16_without_replacement(&b[..n], &mut units, true) {
+            (DecoderResult::InputEmpty, read, 1) if read == n => (n, Some(units[0])),
+            (DecoderResult::Malformed(len, _), ..) => (len as usize, None),
+            _ => (1, None),
+        }
+    }
+
     /// Length of the character at the start of `b` and whether it is valid.
     pub fn char_len(self, b: &[u8]) -> (usize, bool) {
         let c = b[0];
@@ -213,6 +332,11 @@ impl Enc {
                 };
                 if ok { (2, true) } else { (1, false) }
             }
+            _ if c.is_ascii() => (1, true),
+            _ => {
+                let (n, unit) = self.extra_unit(b);
+                (n, unit.is_some())
+            }
         }
     }
     fn u16_at(self, b: &[u8], i: usize) -> u16 {
@@ -240,24 +364,10 @@ impl Enc {
                 let low = at >= 2 && at + 1 < b.len() && (0xDC00..0xE000).contains(&self.u16_at(b, at));
                 if low && (0xD800..0xDC00).contains(&self.u16_at(b, at - 2)) { at - 2 } else { at }
             }
-            Enc::Big5 | Enc::Gb18030 => {
-                // A byte below 0x30 is never part of a multi-byte character: walk from there.
-                // Without one, try both alignments and keep the one that reads better.
-                let mut i = match b[..at].iter().rposition(|&c| c < 0x30) {
-                    Some(i) => i + 1,
-                    None => {
-                        let oddness = |mut i: usize| {
-                            let mut n = 0;
-                            while i < at {
-                                let (len, _) = self.char_len(&b[i..]);
-                                n += (len == 1) as usize;
-                                i += len;
-                            }
-                            n
-                        };
-                        (oddness(1) + 1 < oddness(0)) as usize
-                    }
-                };
+            _ if self.mbcs() => {
+                // Start on a known boundary. Counting single-byte characters
+                // to guess an alternate alignment breaks half-width kana.
+                let mut i = b[..at].iter().rposition(|&c| c < 0x30).map_or(0, |i| i + 1);
                 while i < at {
                     let n = self.char_len(&b[i..]).0;
                     if i + n > at {
@@ -267,7 +377,31 @@ impl Enc {
                 }
                 at
             }
+            _ => at,
         }
+    }
+
+    /// For a legacy multibyte slice whose first byte may be a trail, return
+    /// the first boundary at or after `at` only if every alignment agrees.
+    /// Include up to three bytes of lookahead after `at`.
+    pub(crate) fn known_boundary(self, b: &[u8], at: usize) -> Option<usize> {
+        let skips = self.boundary_skips(b, at);
+        (skips == [skips[0]; 4]).then_some(at + skips[0] as usize)
+    }
+
+    /// If the first character starts at byte i of this block, element i
+    /// gives the number of continuation bytes to skip at the next block.
+    pub(crate) fn boundary_skips(self, b: &[u8], at: usize) -> [u8; 4] {
+        debug_assert!(self.mbcs());
+        if let Some(i) = b[..at].iter().rposition(|&c| c < 0x30) {
+            return [(self.step_to(b, i + 1, at) - at) as u8; 4];
+        }
+        let skip = |from| {
+            let next = if from >= at { from } else { self.step_to(b, from, at) };
+            (next - at) as u8
+        };
+        let (a, b) = (skip(0), skip(1));
+        if self == Self::Gb18030 { [a, b, skip(2), skip(3)] } else { [a, b, a, b] }
     }
 
     /// From the character start `from`, the first character start at or after `to`.
@@ -286,6 +420,13 @@ impl Enc {
         let mut tmp = [0u16; 2];
         while i < b.len() {
             let at = i as u32;
+            if !b[i].is_ascii() && self.is_legacy() && !matches!(self, Self::Big5 | Self::Gb18030) {
+                let (n, unit) = self.extra_unit(&b[i..]);
+                d.text.push(unit.unwrap_or(0xFFFD));
+                d.offsets.push(at);
+                i += n;
+                continue;
+            }
             let (n, ok) = self.char_len(&b[i..]);
             let ch = &b[i..i + n];
             i += n;
@@ -311,19 +452,38 @@ impl Enc {
         d
     }
 
-    /// `Err` carries the first character this encoding cannot represent.
+    /// `Err` carries the first character this encoding cannot represent
+    /// exactly. An encoder can accept an alias that decodes as another
+    /// character, for example a yen sign becoming a backslash in Shift-JIS.
     pub fn encode(self, s: &str) -> Result<Vec<u8>, char> {
         match self {
             Enc::Utf8 => Ok(s.as_bytes().to_vec()),
             Enc::Utf16Le => Ok(s.encode_utf16().flat_map(u16::to_le_bytes).collect()),
             Enc::Utf16Be => Ok(s.encode_utf16().flat_map(u16::to_be_bytes).collect()),
+            _ if s.is_ascii() => Ok(s.as_bytes().to_vec()),
             _ => {
-                let (b, _, bad) = self.rs().encode(s);
-                if !bad {
-                    return Ok(b.into_owned());
+                let mut result = Vec::with_capacity(s.len());
+                let mut encoder = self.rs().new_encoder();
+                let mut remaining = s;
+                let mut buf = [0; 4096];
+                while !remaining.is_empty() {
+                    let (status, read, n) = encoder.encode_from_utf8_without_replacement(remaining, &mut buf, true);
+                    let (back, bad) = self.rs().decode_without_bom_handling(&buf[..n]);
+                    let expected = &remaining[..read];
+                    if bad || back != expected {
+                        let mut got = back.chars();
+                        if let Some(lost) = expected.chars().find(|&ch| got.next() != Some(ch)) {
+                            return Err(lost);
+                        }
+                        return Err(remaining.chars().next().expect("nonempty input"));
+                    }
+                    if let EncoderResult::Unmappable(ch) = status {
+                        return Err(ch);
+                    }
+                    result.extend_from_slice(&buf[..n]);
+                    remaining = &remaining[read..];
                 }
-                let mut t = [0; 4];
-                Err(s.chars().find(|c| self.rs().encode(c.encode_utf8(&mut t)).2).unwrap_or('?'))
+                Ok(result)
             }
         }
     }
@@ -331,9 +491,9 @@ impl Enc {
     /// Whether a match at `at` starts on a character, not inside one.
     pub fn is_boundary(self, b: &[u8], at: usize) -> bool {
         match self {
-            Enc::Utf8 => true,
-            _ if self.mbcs() => self.snap(b, at) == at,
-            _ => at % 2 == 0,
+            Enc::Utf16Le | Enc::Utf16Be => at.is_multiple_of(2),
+            _ if self.mbcs() => at <= b.len() && self.step_to(b, 0, at) == at,
+            _ => true,
         }
     }
 }

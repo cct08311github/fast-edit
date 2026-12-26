@@ -1,6 +1,6 @@
 //! Display rows: one per line, except that a very long line is cut into pieces.
 //!
-//! A cut sits at a multiple of `CUT` (moved back to a character start) when no
+//! A cut sits at a multiple of `CUT` (adjusted to a character start) when no
 //! newline lies in the `CUT` bytes before it. The rule only looks at nearby
 //! bytes, so any position in a 500 MB line finds its row without scanning the line.
 use crate::source::Access;
@@ -9,6 +9,29 @@ use crate::tree::Snapshot;
 pub const CUT: u64 = 2048;
 
 impl Snapshot {
+    fn cut(&self, b: &[u8], base: u64, i: usize, access: Access) -> Option<u64> {
+        let at = base + i as u64;
+        let start = i - CUT as usize;
+        let enc = self.enc;
+        if !enc.mbcs() {
+            return Some(at - CUT + enc.snap(&b[start..], CUT as usize) as u64);
+        }
+        // Most runs have an unambiguous alignment. If all possible starts
+        // do not converge, use the precise decoder state of the backing text.
+        if let Some(next) = enc.known_boundary(&b[start..], CUT as usize) {
+            return Some(at - CUT + next as u64);
+        }
+        let from = if base == 0 { 0 } else { self.character_anchor(at)? };
+        let offset = (at - from) as usize;
+        let next = if from >= base {
+            enc.step_to(&b[(from - base) as usize..], 0, offset)
+        } else {
+            let bytes = self.read(from, (at + 3).min(self.len()), access)?;
+            enc.step_to(&bytes, 0, offset)
+        };
+        Some(from + next as u64)
+    }
+
     /// Start of the row containing `p`. Positions past the end, left over from before an
     /// edit, count as the end.
     pub fn row_start(&self, p: u64, access: Access) -> Option<u64> {
@@ -28,8 +51,8 @@ impl Snapshot {
             }
             let i = (k - base) as usize;
             if !e.splits_crlf(&b, i) && e.count_breaks(&b[i - CUT as usize..i], self.cr_only()) == 0 {
-                let cut = k - CUT + e.snap(&b[i - CUT as usize..], CUT as usize) as u64;
-                if cut <= p {
+                let cut = self.cut(&b, base, i, access)?;
+                if cut <= p && cut < self.len() {
                     best = Some(best.map_or(cut, |x| x.max(cut)));
                 }
             }
@@ -55,8 +78,8 @@ impl Snapshot {
             }
             let i = (k - base) as usize;
             if k >= CUT && !e.splits_crlf(&b, i) && e.count_breaks(&b[i - CUT as usize..i], self.cr_only()) == 0 {
-                let cut = k - CUT + e.snap(&b[i - CUT as usize..], CUT as usize) as u64;
-                if cut > row {
+                let cut = self.cut(&b, base, i, access)?;
+                if cut > row && cut < self.len() {
                     return Some(Some(cut));
                 }
             }

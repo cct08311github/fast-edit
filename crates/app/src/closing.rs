@@ -194,6 +194,7 @@ impl App {
             // Worth reading even when its tab is gone, and no reason to move.
             Ask::Error(_) => return true,
             Ask::SessionError(_) => return self.quit,
+            Ask::Conversion(w) if !self.check_warning(tab, w) => return false,
             Ask::Copy if !self.at(tab).is_some_and(|i| self.tabs[i].buf.copy_asked) => return false,
             // About no tab at all.
             Ask::ManyFiles(_) | Ask::Requested(_, _) => return true,

@@ -4,7 +4,9 @@
 use crate::app::{App, Ask};
 use crate::edit::Cmd;
 use crate::files::wide;
-use crate::tab::{After, State};
+use crate::tab::After;
+use crate::conversion::Action;
+use fastedit_core::convert::{Eol, Target};
 use crate::text::plain;
 use crate::window::{act, clipboard, find, finish_composition, invalidate, message, pick_files, set_clipboard, show_find, with, zoom};
 use fastedit_core::tabs::{Shift, Which};
@@ -26,6 +28,8 @@ pub enum Group {
     Search,
     View,
     Encoding,
+    ReadExtra,
+    ConvertExtra,
     Tabs,
     /// A menu within the file menu, which also lists the files.
     Recent,
@@ -98,7 +102,7 @@ const fn keyed(shown: &'static str, c: Command) -> Command {
     Command { shown: Some(shown), ..c }
 }
 const fn encoding(id: u16, name: &'static str, text: &'static str, run: fn(HWND)) -> Command {
-    when(|a| a.tab().buf.state != State::Loading && a.tab().buf.fixed.is_none(), command(id, name, Group::Encoding, text, run))
+    when(App::can_change_format, command(id, name, Group::Encoding, text, run))
 }
 const fn tab_command(id: u16, name: &'static str, text: &'static str, run: fn(HWND)) -> Command {
     command(id, name, Group::Tabs, text, run)
@@ -143,11 +147,43 @@ fn cycle(h: HWND, back: bool) {
     });
 }
 fn reread(h: HWND, enc: Enc) {
-    act(h, |a| a.tab_mut().set_encoding(enc));
+    act(h, |a| a.change_format(Action::Read(enc)));
+}
+fn convert(h: HWND, enc: Enc, bom: bool) {
+    rewrite(h, Target::Encoding { enc, bom });
+}
+fn rewrite(h: HWND, target: Target) {
+    act(h, |a| a.change_format(Action::Rewrite(target)));
+}
+fn ansi() -> (u32, Option<Enc>) {
+    // SAFETY: GetACP takes no pointers and reads the system code page.
+    let cp = unsafe { windows::Win32::Globalization::GetACP() };
+    (cp, Enc::from_code_page(cp))
+}
+fn system(h: HWND, write: bool) {
+    let (cp, enc) = ansi();
+    match enc {
+        Some(enc) if write => convert(h, enc, false),
+        Some(enc) => reread(h, enc),
+        None => act(h, |a| a.ask(a.id(), Ask::Error(format!("不支援這台電腦的 ANSI 字碼頁 {cp}，文件未變更。")))),
+    }
+}
+
+const READ_MORE: &str = "用其他字元集重新解讀";
+const CONVERT_MORE: &str = "轉換成其他字元集";
+
+/// One pair of stable commands per explicitly selected character set.
+macro_rules! commands {
+    ([$($entry:tt)*] $($id:literal, $key:literal, $enc:ident;)*) => {
+        &[$($entry)* $(
+            when(App::can_change_format, command($id, concat!("encoding.read_", $key), Group::ReadExtra, Enc::$enc.name(), |h| reread(h, Enc::$enc))),
+            when(App::can_change_format, command(100 + $id, concat!("encoding.convert_", $key), Group::ConvertExtra, Enc::$enc.name(), |h| convert(h, Enc::$enc, false))),
+        )*]
+    };
 }
 
 /// Menu entries are in menu order.
-pub const COMMANDS: &[Command] = &[
+pub const COMMANDS: &[Command] = commands! { [
     command(1, "file.new", Group::File, "開新檔案", |h| act(h, |a| a.new_tab())),
     command(2, "file.open", Group::File, "開啟…", |h| {
         let files = pick_files(h);
@@ -219,11 +255,24 @@ pub const COMMANDS: &[Command] = &[
     first(command(23, "go.line", Group::Search, "跳到行號…", |h| show_find(h, Some(true)))),
     keyed("Ctrl+滾輪", command(30, "view.zoom_in", Group::View, "放大", |h| zoom(h, 1.0))),
     keyed("", command(31, "view.zoom_out", Group::View, "縮小", |h| zoom(h, -1.0))),
-    encoding(50, "encoding.read_utf8", "UTF-8", |h| reread(h, Enc::Utf8)),
-    encoding(51, "encoding.read_big5", "Big5", |h| reread(h, Enc::Big5)),
-    encoding(52, "encoding.read_gb18030", "GB18030", |h| reread(h, Enc::Gb18030)),
-    encoding(53, "encoding.read_utf16le", "UTF-16 LE", |h| reread(h, Enc::Utf16Le)),
-    encoding(54, "encoding.read_utf16be", "UTF-16 BE", |h| reread(h, Enc::Utf16Be)),
+    encoding(50, "encoding.read_utf8", "用 UTF-8（自動辨識 BOM） 重新解讀", |h| reread(h, Enc::Utf8)),
+    encoding(51, "encoding.read_big5", "用 Big5 重新解讀", |h| reread(h, Enc::Big5)),
+    encoding(52, "encoding.read_gb18030", "用 GB18030（含 GB2312） 重新解讀", |h| reread(h, Enc::Gb18030)),
+    encoding(53, "encoding.read_utf16le", "用 UTF-16 LE 重新解讀", |h| reread(h, Enc::Utf16Le)),
+    encoding(54, "encoding.read_utf16be", "用 UTF-16 BE 重新解讀", |h| reread(h, Enc::Utf16Be)),
+    encoding(55, "encoding.read_ansi", "用 ANSI 重新解讀", |h| system(h, false)),
+    first(encoding(130, "encoding.convert_utf8", "轉換成 UTF-8（無 BOM）", |h| convert(h, Enc::Utf8, false))),
+    encoding(131, "encoding.convert_utf8_bom", "轉換成 UTF-8（有 BOM）", |h| convert(h, Enc::Utf8, true)),
+    encoding(132, "encoding.convert_utf16le", "轉換成 UTF-16 LE（有 BOM）", |h| convert(h, Enc::Utf16Le, true)),
+    encoding(133, "encoding.convert_utf16le_no_bom", "轉換成 UTF-16 LE（無 BOM）", |h| convert(h, Enc::Utf16Le, false)),
+    encoding(134, "encoding.convert_utf16be", "轉換成 UTF-16 BE（有 BOM）", |h| convert(h, Enc::Utf16Be, true)),
+    encoding(135, "encoding.convert_utf16be_no_bom", "轉換成 UTF-16 BE（無 BOM）", |h| convert(h, Enc::Utf16Be, false)),
+    encoding(136, "encoding.convert_big5", "轉換成 Big5", |h| convert(h, Enc::Big5, false)),
+    encoding(137, "encoding.convert_gb18030", "轉換成 GB18030（含 GB2312）", |h| convert(h, Enc::Gb18030, false)),
+    encoding(138, "encoding.convert_ansi", "轉換成 ANSI", |h| system(h, true)),
+    first(encoding(140, "eol.crlf", "換行轉成 Windows（CRLF）", |h| rewrite(h, Target::Newlines(Eol::CrLf)))),
+    encoding(141, "eol.lf", "換行轉成 Unix（LF）", |h| rewrite(h, Target::Newlines(Eol::Lf))),
+    encoding(142, "eol.cr", "換行轉成 Macintosh（CR）", |h| rewrite(h, Target::Newlines(Eol::Cr))),
     tab_command(70, "tab.next", "下一個頁籤", |h| act(h, |a| a.step(false))),
     tab_command(71, "tab.prev", "上一個頁籤", |h| act(h, |a| a.step(true))),
     tab_command(72, "tab.switch_next", "切換到最近用過的頁籤", |h| cycle(h, false)),
@@ -262,7 +311,34 @@ pub const COMMANDS: &[Command] = &[
     })),
     command(42, "help.licences", Group::Help, NOTICES.0, |h| act(h, |a| a.show_builtin(NOTICES.0, NOTICES.1))),
     command(16, "edit.delete", Group::Keys, "刪除", |h| act(h, |a| a.push(Cmd::Delete))),
-];
+]
+    200, "shift_jis", ShiftJis;
+    201, "euc_kr", EucKr;
+    202, "windows1250", Windows1250;
+    203, "windows1251", Windows1251;
+    204, "windows1252", Windows1252;
+    205, "windows1253", Windows1253;
+    206, "windows1254", Windows1254;
+    207, "windows1255", Windows1255;
+    208, "windows1256", Windows1256;
+    209, "windows1257", Windows1257;
+    210, "windows1258", Windows1258;
+    211, "iso8859_2", Iso8859_2;
+    212, "iso8859_3", Iso8859_3;
+    213, "iso8859_4", Iso8859_4;
+    214, "iso8859_5", Iso8859_5;
+    215, "iso8859_6", Iso8859_6;
+    216, "iso8859_7", Iso8859_7;
+    217, "iso8859_8", Iso8859_8;
+    218, "iso8859_13", Iso8859_13;
+    219, "iso8859_14", Iso8859_14;
+    220, "iso8859_15", Iso8859_15;
+    221, "koi8_r", Koi8R;
+    222, "koi8_u", Koi8U;
+    223, "mac_cyrillic", MacCyrillic;
+    224, "oem866", Oem866;
+    225, "windows874", Windows874;
+};
 
 pub fn by_id(id: usize) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.id as usize == id)
@@ -293,6 +369,11 @@ pub fn invoke_on(h: HWND, c: &Command, on: Option<u64>) {
 }
 
 pub fn label(c: &Command) -> String {
+    if matches!(c.name, "encoding.read_ansi" | "encoding.convert_ansi") {
+        let (cp, enc) = ansi();
+        let name = enc.map_or_else(|| format!("{cp}，未支援"), |e| e.name().to_string());
+        return c.text.replace("ANSI", &format!("ANSI（{name}）"));
+    }
     match c.shown.or_else(|| keys::shown(c.name)) {
         Some(k) if !k.is_empty() => format!("{}\t{k}", c.text),
         _ => c.text.into(),
@@ -385,11 +466,15 @@ pub fn menus() -> windows::core::Result<HMENU> {
                 }
                 let t = wide(label(c));
                 AppendMenuW(m, MF_STRING, c.id as usize, PCWSTR(t.as_ptr()))?;
-                if c.name == "file.reopen" {
-                    let inner = recent_menu()?;
-                    let t = wide(RECENT_MENU);
-                    AppendMenuW(m, MF_POPUP, inner.0 as usize, PCWSTR(t.as_ptr()))?;
-                }
+                let extra = |which| submenu(COMMANDS.iter().filter(|c| c.group == which).map(|c| c.name));
+                let (inner, title) = match c.name {
+                    "file.reopen" => (recent_menu()?, RECENT_MENU),
+                    "encoding.read_ansi" => (extra(Group::ReadExtra)?, READ_MORE),
+                    "encoding.convert_ansi" => (extra(Group::ConvertExtra)?, CONVERT_MORE),
+                    _ => continue,
+                };
+                let t = wide(title);
+                AppendMenuW(m, MF_POPUP, inner.0 as usize, PCWSTR(t.as_ptr()))?;
             }
             let t = wide(title);
             AppendMenuW(bar, MF_POPUP, m.0 as usize, PCWSTR(t.as_ptr()))?;

@@ -81,6 +81,7 @@ impl Tab {
             && b.after.is_none()
             && !b.saving
             && !b.comparing
+            && b.changing.is_none()
             && !b.confirm_original
             && b.external.is_none()
             && !b.doc.dirty()

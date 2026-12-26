@@ -8,6 +8,7 @@ use fastedit_core::SMALL_FILE;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Receipt {
     pub revision: u64,
+    pub source: u64,
     pub saved: Saved,
 }
 
@@ -20,7 +21,8 @@ impl Buffer {
         self.dormant_draft()
             || (self.backup_warning.is_none()
                 && self.receipt.is_some_and(|r| {
-                    r.revision == self.doc.revision() && (!self.stamp.is_some_and(|s| s.encrypted) || r.saved.encrypted)
+                    r.revision == self.doc.revision() && r.source == self.source.id()
+                        && (!self.stamp.is_some_and(|s| s.encrypted) || r.saved.encrypted)
                 }))
     }
 }
@@ -150,7 +152,7 @@ impl Batch {
             match saved {
                 Ok(saved) => {
                     self.record.tabs[w.index].backup = Some(saved.id);
-                    report.receipts.push((w.tab, w.token, Receipt { revision: w.revision, saved }));
+                    report.receipts.push((w.tab, w.token, Receipt { revision: w.revision, source: w.source.id(), saved }));
                 }
                 Err(e) => {
                     report.failed.push((w.tab, w.token, format!("未能備份最新修改，請先存檔（{e}）")));
@@ -248,7 +250,9 @@ impl App {
                             encrypted: b.stamp.is_some_and(|s| s.encrypted),
                             snap: b.doc.snapshot().clone(),
                             source: b.source.clone(),
-                            previous: b.receipt,
+                            // A conversion or its undo can swap bases at the same length.
+                            // Keep the old receipt as fallback but never splice it into new bytes.
+                            previous: b.receipt.filter(|r| r.source == b.source.id()),
                             verify_base: check_receipts,
                             fallback,
                         });

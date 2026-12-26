@@ -2,7 +2,7 @@
 //! refer to the input, even when earlier replacements change its length.
 use crate::document::HISTORY_BYTES;
 use crate::tree::EditCost;
-use crate::{Document, Snapshot};
+use crate::{Access, Document, Snapshot};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -89,6 +89,54 @@ impl Boundaries {
 }
 
 impl Snapshot {
+    /// Can a UI edit with already encoded, complete characters be spliced
+    /// here? Check both old boundaries and prevent an incomplete lead before
+    /// the edit from consuming the new first character (or the suffix).
+    pub fn can_splice(&self, start: u64, end: u64, text: &[u8], access: Access) -> Option<bool> {
+        let enc = self.enc;
+        let unit = enc.unit() as u64;
+        if start > end || end > self.len() || !start.is_multiple_of(unit)
+            || (end != self.len() && !end.is_multiple_of(unit)) || (start < 3 && start < self.signature()?)
+        {
+            return Some(false);
+        }
+        let edge = |at: u64, after: Option<&[u8]>| {
+            let base = at.saturating_sub(16);
+            let limit = if after.is_some() { at } else { (at + 4).min(self.len()) };
+            let mut bytes = self.read(base, limit, access)?;
+            bytes.extend_from_slice(after.unwrap_or_default());
+            let n = (at - base) as usize;
+            if enc.splits_crlf(&bytes, n) {
+                return Some(false);
+            }
+            if !enc.mbcs() || base == 0 {
+                return Some(enc.snap(&bytes, n) == n);
+            }
+            if let Some(next) = enc.known_boundary(&bytes, n) {
+                return Some(next == n);
+            }
+            // Start before any lead that can straddle the join, even
+            // when the join itself sits exactly at a piece boundary.
+            let from = self.character_anchor(at - 4)?;
+            let mut bytes = self.read(from, limit, access)?;
+            bytes.extend_from_slice(after.unwrap_or_default());
+            let n = (at - from) as usize;
+            Some(enc.step_to(&bytes, 0, n) == n)
+        };
+        if !edge(start, None)? || (end != start && !edge(end, None)?) {
+            return Some(false);
+        }
+        let mut right = text[..text.len().min(4)].to_vec();
+        if right.len() < 4 || text.ends_with(crate::encoding::Eol::Cr.bytes(enc)) {
+            let suffix = self.read(end, (end + 4).min(self.len()), access)?;
+            if text.ends_with(crate::encoding::Eol::Cr.bytes(enc)) && suffix.starts_with(crate::encoding::Eol::Lf.bytes(enc)) {
+                return Some(false);
+            }
+            right.extend_from_slice(&suffix);
+        }
+        edge(start, Some(&right))
+    }
+
     /// Background operation. All changes must be in ascending order, with
     /// no overlaps. Insertions at one position keep their original order.
     pub fn prepare(&self, changes: &[Change<'_>], cancel: &AtomicBool) -> io::Result<Batch> {
@@ -114,12 +162,7 @@ impl Snapshot {
             if change.text.len() as u64 > HISTORY_BYTES {
                 return Err(invalid("取代文字超過復原容量"));
             }
-            let bytes = self.enc.encode(change.text).map_err(|_| invalid("取代文字無法以目前編碼表示"))?;
-            if self.enc.mbcs()
-                && self.enc.rs().decode_without_bom_handling_and_without_replacement(&bytes).as_deref() != Some(change.text)
-            {
-                return Err(invalid("取代文字無法以目前編碼無損表示"));
-            }
+            let bytes = self.enc.encode(change.text).map_err(|_| invalid("取代文字無法以目前編碼無損表示"))?;
             if change.end - change.start == bytes.len() as u64 {
                 self.read_into(change.start, change.end, &mut original)?;
                 if original == bytes {

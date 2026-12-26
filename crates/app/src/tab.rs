@@ -49,6 +49,7 @@ pub struct Buffer {
     pub local_only: bool,
     /// A move across volumes waits for a byte comparison before Save.
     pub comparing: bool,
+    pub changing: Option<crate::conversion::Pending>,
     waiting_revision: Option<u64>,
     pub omit_open: Option<u64>,
     pub omit_save: bool,
@@ -105,10 +106,22 @@ pub enum Version {
 }
 
 impl Buffer {
+    pub(crate) fn can_reinterpret(&self) -> bool {
+        !self.doc.dirty() && self.doc.revision() == 0 && !self.doc.has_history() && self.doc.snapshot().is_whole_source(&self.source)
+    }
+
+    pub(crate) fn explain_reinterpret(&mut self) {
+        self.message = if self.doc.dirty() {
+            "請先存檔，再切換編碼"
+        } else {
+            "這個頁籤已有編輯紀錄。請先重新載入檔案，再切換編碼"
+        }.into();
+    }
+
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
     pub fn is_blank(&self) -> bool {
         self.path.is_none() && self.fixed.is_none() && self.wanted.is_none() && !self.doc.dirty()
-            && !self.doc.has_history() && !self.saving && self.doc.snapshot().is_empty() && self.state == State::Ready
+            && !self.doc.has_history() && self.changing.is_none() && !self.saving && self.doc.snapshot().is_empty() && self.state == State::Ready
     }
 
     /// Reject a blank placeholder for both Save and Save As. Text typed while
@@ -154,6 +167,7 @@ impl Tab {
             confirm_original: false,
             local_only: false,
             comparing: false,
+            changing: None,
             waiting_revision: None,
             omit_open: None,
             omit_save: false,
@@ -222,6 +236,7 @@ impl Tab {
         b.progress = Default::default();
         b.token += 1;
         b.comparing = false;
+        b.changing = None;
         if b.waiting_revision.take().is_some() {
             (b.saving, b.saving_to) = (false, None);
         }
@@ -258,14 +273,10 @@ impl Tab {
         if buf.parked.is_some() {
             return;
         }
-        if buf.doc.dirty() {
-            buf.message = "請先存檔，再切換編碼".into();
-            return;
-        }
         // Saving does not rebase the piece tree onto the new file. Rebuilding it
         // from the original Source here would discard saved edits or a redo.
-        if buf.doc.revision() != 0 || buf.doc.has_history() || !buf.doc.snapshot().is_whole_source(&buf.source) {
-            buf.message = "這個頁籤已有編輯紀錄。請先重新載入檔案，再切換編碼".into();
+        if !buf.can_reinterpret() {
+            buf.explain_reinterpret();
             return;
         }
         if enc.unit() != buf.doc.snapshot().enc.unit() {
@@ -332,6 +343,7 @@ impl App {
                 view.anchor = view.anchor.min(len);
                 view.shrunk(len);
                 buf.state = State::Ready;
+                buf.confirm_original |= !same;
                 buf.message = if same {
                     "已建立本機副本，可以編輯".into()
                 } else {
@@ -341,10 +353,12 @@ impl App {
             Err(e) => {
                 let tab = *tab;
                 buf.state = State::ReadOnly;
+                buf.changing = None;
                 let name = self.tabs[i].full_name();
                 self.ask(tab, Ask::Error(format!("無法建立本機副本：{name}\n\n{e}")));
             }
         }
+        self.after_copy(i, same);
     }
 
     pub(crate) fn compared(&mut self, i: usize, verified: bool) {
@@ -387,6 +401,8 @@ impl App {
             buf.message = format!("「{name}」是唯讀內容，不能存檔");
             return;
         }
+        // Saving explicitly selects the current revision, not a delayed conversion.
+        buf.cancel_change();
         // Nothing to write while the file is still on its way.
         if !buf.can_save() {
             return;

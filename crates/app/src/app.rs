@@ -41,6 +41,7 @@ pub enum Ask {
     Error(String),
     SessionError(String),
     Copy,
+    Conversion(Box<crate::conversion::Warning>),
     Dirty(After),
     SaveChanged(PathBuf),
     SaveInPlace { path: PathBuf, force: bool, why: String },

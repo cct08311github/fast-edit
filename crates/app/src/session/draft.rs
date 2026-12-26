@@ -108,7 +108,7 @@ impl App {
         b.parked = None;
         b.state = State::Ready;
         b.start = start;
-        b.receipt = Some(Receipt { revision: b.doc.revision(), saved });
+        b.receipt = Some(Receipt { revision: b.doc.revision(), source: b.source.id(), saved });
         (t.view.top, t.view.caret, t.view.anchor) = place;
         t.view.shrunk(b.doc.snapshot().len());
         b.message = "已還原未儲存的修改".into();

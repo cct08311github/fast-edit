@@ -233,6 +233,7 @@ impl Pane<'_> {
         } else {
             "LF"
         };
-        (left.join("　"), format!("{col}{sel}　{}　{}　{eol}", size(self.snap().len()), self.enc().name()))
+        let signature = if self.buf.start > 0 { " BOM" } else { "" };
+        (left.join("　"), format!("{col}{sel}　{}　{}{signature}　{eol}", size(self.snap().len()), self.enc().name()))
     }
 }

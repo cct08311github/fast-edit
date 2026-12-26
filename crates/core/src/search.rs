@@ -2,12 +2,54 @@
 use crate::encoding::Enc;
 use crate::tree::Snapshot;
 use memchr::memmem::Finder;
+use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const STEP: u64 = 4 * 1024 * 1024;
-/// Bytes read before a step, enough to find where characters start in Big5.
+/// A short prefix usually suffices, but some runs are ambiguous for any
+/// fixed lookbehind. Resolve those from an earlier known boundary.
 const LEAD: u64 = 4096;
+
+/// For searches before indexing finishes, cache only ambiguous runs for one
+/// search. At most one entry per 64 KiB plus scan edges, across all workers.
+#[derive(Default)]
+struct Boundaries(Mutex<HashMap<u64, u8>>);
+
+impl Boundaries {
+    fn skip(&self, snap: &Snapshot, enc: Enc, mut at: u64, cancel: &AtomicBool) -> io::Result<Option<usize>> {
+        const BLOCK: u64 = 64 * 1024;
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = Vec::new();
+        let mut path = Vec::new();
+        // Walk blocks backwards until the possible alignments converge or
+        // reach a known checkpoint. Each block needs only four transitions.
+        let mut skip = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if let Some(&k) = known.get(&at) {
+                break k;
+            }
+            let base = at.saturating_sub(1) / BLOCK * BLOCK;
+            snap.read_into(base, (at + 3).min(snap.len()), &mut data)?;
+            let skips = enc.boundary_skips(&data, (at - base) as usize);
+            if base == 0 || skips == [skips[0]; 4] {
+                known.insert(at, skips[0]);
+                break skips[0];
+            }
+            path.push((at, skips));
+            at = base;
+        };
+        for (offset, skips) in path.into_iter().rev() {
+            skip = skips[skip as usize];
+            known.insert(offset, skip);
+        }
+        Ok(Some(skip as usize))
+    }
+}
 
 pub struct Query {
     needle: Vec<u8>,
@@ -54,18 +96,20 @@ impl Query {
     fn scan(
         &self,
         snap: &Snapshot,
-        start: u64,
-        end: u64,
+        range: Range<u64>,
         buf: &mut Vec<u8>,
+        boundaries: &Boundaries,
         cancel: &AtomicBool,
         hit: &mut dyn FnMut(u64) -> bool,
     ) -> io::Result<()> {
-        let base = start.saturating_sub(LEAD) / 2 * 2;
-        snap.read_into(base, (end + self.len() - 1).min(snap.len()), buf)?;
+        let Range { start, end } = range;
+        let anchor = if self.enc.mbcs() && self.enc == snap.enc { snap.character_anchor(start) } else { None };
+        let base = anchor.unwrap_or_else(|| start.saturating_sub(LEAD) / 2 * 2);
+        snap.read_into(base, end.saturating_add((self.len() - 1).max(3)).min(snap.len()), buf)?;
         let mut at = (start - base) as usize;
         let last = (end - base) as usize;
         // The latest known character start, moved forward only, so any content takes linear time.
-        let mut start = if self.enc.mbcs() { self.enc.snap(buf, at) } else { 0 };
+        let mut boundary = None;
         let mut tries = 0u32;
         while at < last {
             let found = match &self.fold {
@@ -74,13 +118,29 @@ impl Query {
             };
             let Some(i) = found.filter(|&i| i < last) else { break };
             tries += 1;
-            if tries % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+            if tries.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if self.enc.mbcs() && start < i {
-                start = self.enc.step_to(buf, start, i);
-            }
-            if if self.enc.mbcs() { start == i } else { self.enc.is_boundary(buf, i) } {
+            // No need to resolve a long ambiguous prefix in a block without
+            // any candidate matches.
+            let aligned = if self.enc.mbcs() {
+                let from = if let Some(known) = boundary {
+                    known
+                } else if base == 0 || anchor.is_some() {
+                    0
+                } else if let Some(known) = self.enc.known_boundary(buf, at) {
+                    known
+                } else {
+                    let Some(skip) = boundaries.skip(snap, self.enc, start, cancel)? else { return Ok(()) };
+                    at + skip
+                };
+                let next = if from < i { self.enc.step_to(buf, from, i) } else { from };
+                boundary = Some(next);
+                next == i
+            } else {
+                self.enc.is_boundary(buf, i)
+            };
+            if aligned {
                 if !hit(base + i as u64) {
                     break;
                 }
@@ -95,11 +155,12 @@ impl Query {
     /// First match starting at or after `from`, without wrapping.
     pub fn next(&self, snap: &Snapshot, from: u64, cancel: &AtomicBool) -> io::Result<Option<u64>> {
         let (mut at, mut buf, mut found) = (from, Vec::new(), None);
+        let boundaries = Boundaries::default();
         // Start small so a nearby match is instant, then grow.
         let mut step = 64 * 1024;
         while at < snap.len() && !self.is_empty() && !cancel.load(Ordering::Relaxed) {
             let end = (at + step).min(snap.len());
-            self.scan(snap, at, end, &mut buf, cancel, &mut |i| {
+            self.scan(snap, at..end, &mut buf, &boundaries, cancel, &mut |i| {
                 found = Some(i);
                 false
             })?;
@@ -114,11 +175,12 @@ impl Query {
 
     /// Last match starting before `before`.
     pub fn prev(&self, snap: &Snapshot, before: u64, cancel: &AtomicBool) -> io::Result<Option<u64>> {
-        let (mut end, mut buf, mut found) = (before, Vec::new(), None);
+        let (mut end, mut buf, mut found) = (before.min(snap.len()), Vec::new(), None);
+        let boundaries = Boundaries::default();
         let mut step = 64 * 1024;
         while end > 0 && !self.is_empty() && !cancel.load(Ordering::Relaxed) {
             let start = end.saturating_sub(step) / 2 * 2;
-            self.scan(snap, start, end, &mut buf, cancel, &mut |i| {
+            self.scan(snap, start..end, &mut buf, &boundaries, cancel, &mut |i| {
                 found = Some(i);
                 true
             })?;
@@ -137,6 +199,7 @@ impl Query {
             return Ok(Some(0));
         }
         let (next, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        let boundaries = Boundaries::default();
         let work = || -> io::Result<()> {
             let mut buf = Vec::new();
             loop {
@@ -145,7 +208,7 @@ impl Query {
                     return Ok(());
                 }
                 let mut n = 0;
-                self.scan(snap, start, (start + STEP).min(snap.len()), &mut buf, cancel, &mut |_| {
+                self.scan(snap, start..(start + STEP).min(snap.len()), &mut buf, &boundaries, cancel, &mut |_| {
                     n += 1;
                     true
                 })?;

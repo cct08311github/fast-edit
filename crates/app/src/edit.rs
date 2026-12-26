@@ -4,11 +4,32 @@ use crate::background;
 use crate::tab::{State, Version};
 use crate::text::class;
 use crate::view::{Pane, UI};
-use fastedit_core::EditKind;
+use fastedit_core::{EditKind, Enc};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Clipboard limit; more would need several times this much memory.
 const COPY_MAX: u64 = 100 * 1024 * 1024;
+
+/// CF_UNICODETEXT ends at the first NUL. Cutting is destructive, so
+/// also reject replacement characters and aliases that cannot round-trip.
+fn clipboard_text(enc: Enc, bytes: &[u8], cut: bool) -> Result<Vec<u16>, &'static str> {
+    let mut rest = bytes;
+    let mut text = Vec::with_capacity(bytes.len() / enc.unit());
+    while !rest.is_empty() {
+        let n = enc.snap(rest, rest.len().min(32 * 1024));
+        let chunk = &rest[..n];
+        let decoded = enc.decode(chunk).text;
+        if decoded.contains(&0) {
+            return Err("選取內容有 NUL，剪貼簿會截斷文字。沒有複製或剪下");
+        }
+        if cut && String::from_utf16(&decoded).ok().and_then(|s| enc.encode(&s).ok()).as_deref() != Some(chunk) {
+            return Err("選取內容無法無損轉成剪貼簿文字，沒有剪下");
+        }
+        text.extend_from_slice(&decoded);
+        rest = &rest[n..];
+    }
+    Ok(text)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Move {
@@ -124,7 +145,12 @@ impl Pane<'_> {
             }
         }
     }
-    fn edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) {
+    fn edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<()> {
+        if !self.snap().can_splice(a, b, text, UI)? {
+            self.buf.message = "此修改會切斷或合併相鄰字元或換行，已保留原文".into();
+            return Some(());
+        }
+        self.buf.cancel_change();
         self.buf.doc.edit(a, b, text, self.view.caret, kind);
         self.view.caret = a + text.len() as u64;
         self.view.anchor = self.view.caret;
@@ -132,6 +158,7 @@ impl Pane<'_> {
         self.view.reveal = true;
         self.buf.message.clear();
         self.shrunk();
+        Some(())
     }
     fn shrunk(&mut self) {
         let len = self.snap().len();
@@ -156,7 +183,7 @@ impl Pane<'_> {
                     s.clone()
                 };
                 match self.enc().encode(&s) {
-                    Ok(t) => self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single }),
+                    Ok(t) => self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?,
                     Err(ch) => self.buf.message = format!("{} 沒有「{ch}」這個字，未輸入", self.enc().name()),
                 }
             }
@@ -165,22 +192,26 @@ impl Pane<'_> {
                     return Some(());
                 }
                 if a != b {
-                    self.edit(a, b, b"", EditKind::Single);
+                    self.edit(a, b, b"", EditKind::Single)?;
                 } else if matches!(c, Cmd::Backspace) {
                     let p = self.left(a)?.max(self.buf.start);
                     if p < a {
-                        self.edit(p, a, b"", EditKind::Deleting);
+                        self.edit(p, a, b"", EditKind::Deleting)?;
                     }
                 } else {
                     let n = self.right(a)?;
                     if n > a {
-                        self.edit(a, n, b"", EditKind::Deleting);
+                        self.edit(a, n, b"", EditKind::Deleting)?;
                     }
                 }
             }
             Cmd::Undo | Cmd::Redo => {
+                self.buf.cancel_change();
                 let undo = matches!(c, Cmd::Undo);
                 let to = if undo { self.buf.doc.undo(self.view.caret) } else { self.buf.doc.redo(self.view.caret) };
+                if to.is_some() {
+                    self.buf.follow_format(self.view);
+                }
                 self.shrunk();
                 match to {
                     Some(to) => self.go(to, false),
@@ -248,12 +279,13 @@ impl Pane<'_> {
                     return Some(());
                 }
                 let (snap, enc) = (self.snap().clone(), self.enc());
-                let put = move |bytes: Vec<u8>| enc.decode(&bytes).text;
+                let cut = *cut;
+                let put = move |bytes: Vec<u8>| clipboard_text(enc, &bytes, cut);
                 if b - a < 1 << 20 {
                     let t = put(snap.read(a, b, UI)?);
-                    self.copied(&t, a, b, *cut);
+                    self.copied(t, a, b, cut);
                 } else {
-                    let (cut, id, token, tab) = (*cut, self.buf.doc.revision(), self.buf.token, self.tab);
+                    let (id, token, tab) = (self.buf.doc.revision(), self.buf.token, self.tab);
                     let started = background::spawn(move || {
                         let mut v = vec![];
                         let t = snap.read_into(a, b, &mut v).is_ok().then(|| put(v));
@@ -261,7 +293,11 @@ impl Pane<'_> {
                             let mut p = app.pane(i);
                             match t {
                                 // Only cut what is still there.
-                                Some(t) => p.copied(&t, a, b, cut && (p.buf.doc.revision(), p.buf.token) == (id, token)),
+                                Some(t) => {
+                                    let same = (p.buf.doc.revision(), p.buf.token) == (id, token)
+                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready;
+                                    p.copied(t, a, b, cut && same);
+                                }
                                 None => p.buf.message = "讀取失敗，沒有複製".into(),
                             }
                         });
@@ -276,11 +312,18 @@ impl Pane<'_> {
     }
 
     /// Puts text on the clipboard; what is cut goes away only after that worked.
-    fn copied(&mut self, t: &[u16], a: u64, b: u64, cut: bool) {
-        if !crate::window::set_clipboard(self.hwnd, t) {
+    fn copied(&mut self, t: Result<Vec<u16>, &'static str>, a: u64, b: u64, cut: bool) {
+        let t = match t {
+            Ok(text) => text,
+            Err(reason) => {
+                self.buf.message = reason.into();
+                return;
+            }
+        };
+        if !crate::window::set_clipboard(self.hwnd, &t) {
             self.buf.message = "剪貼簿正被其他程式使用，沒有複製".into();
-        } else if cut {
-            self.edit(a, b, b"", EditKind::Single);
+        } else if cut && self.edit(a, b, b"", EditKind::Single).is_none() {
+            self.buf.message = "已複製，但無法核對選取範圍，已保留原文".into();
         }
     }
     fn left(&mut self, p: u64) -> Option<u64> {

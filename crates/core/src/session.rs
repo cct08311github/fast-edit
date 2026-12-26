@@ -21,8 +21,42 @@ const HEADER: usize = MAGIC.len() + 4 + 8 + 3 * 4;
 const CRC: usize = 4;
 
 // The order on disk is independent of menu order and enum discriminants.
-pub(crate) const ENCODINGS: [Option<Enc>; 6] =
-    [None, Some(Enc::Utf8), Some(Enc::Utf16Le), Some(Enc::Utf16Be), Some(Enc::Big5), Some(Enc::Gb18030)];
+// Shared by the session and backup formats. Keep IDs 0 through 5 unchanged.
+// Append new IDs so older readers reject unfamiliar encodings.
+pub(crate) const ENCODINGS: [Option<Enc>; 32] = [
+    None,
+    Some(Enc::Utf8),
+    Some(Enc::Utf16Le),
+    Some(Enc::Utf16Be),
+    Some(Enc::Big5),
+    Some(Enc::Gb18030),
+    Some(Enc::ShiftJis),
+    Some(Enc::EucKr),
+    Some(Enc::Windows1250),
+    Some(Enc::Windows1251),
+    Some(Enc::Windows1252),
+    Some(Enc::Windows1253),
+    Some(Enc::Windows1254),
+    Some(Enc::Windows1255),
+    Some(Enc::Windows1256),
+    Some(Enc::Windows1257),
+    Some(Enc::Windows1258),
+    Some(Enc::Iso8859_2),
+    Some(Enc::Iso8859_3),
+    Some(Enc::Iso8859_4),
+    Some(Enc::Iso8859_5),
+    Some(Enc::Iso8859_6),
+    Some(Enc::Iso8859_7),
+    Some(Enc::Iso8859_8),
+    Some(Enc::Iso8859_13),
+    Some(Enc::Iso8859_14),
+    Some(Enc::Iso8859_15),
+    Some(Enc::Koi8R),
+    Some(Enc::Koi8U),
+    Some(Enc::MacCyrillic),
+    Some(Enc::Oem866),
+    Some(Enc::Windows874),
+];
 const PINNED: u8 = 1;
 const CRLF: u8 = 2;
 const STAMP: u8 = 4;

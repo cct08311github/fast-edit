@@ -204,6 +204,11 @@ fn modals(h: HWND) {
                     answer(|a| a.carry_on());
                 }
             }
+            Ask::Conversion(warning) => {
+                let prompt = format!("{}\n\n{}", name.unwrap_or_default(), warning.message());
+                let yes = message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                answer(|a| a.confirm_conversion(tab, *warning, yes));
+            }
             Ask::Copy => {
                 let t = format!("{}\n\n目前是唯讀檢視。要在這台電腦建立副本，並套用等待中的編輯嗎？原檔在存檔前不會變動。\n\n選「否」會放棄等待中的輸入。", name.unwrap_or_default());
                 match message(h, &t, MB_YESNO | MB_ICONQUESTION) {
@@ -709,6 +714,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let vk = VIRTUAL_KEY(w.0 as u16);
             // Any key ends a drag; Escape does nothing else.
             if mouse::cancel_drag(h) && vk == VK_ESCAPE {
+                return Some(0);
+            }
+            if vk == VK_ESCAPE && with(|a| a.tab_mut().buf.cancel_change()) == Some(true) {
+                invalidate(h);
                 return Some(0);
             }
             // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.

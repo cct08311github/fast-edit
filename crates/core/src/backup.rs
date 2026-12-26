@@ -6,12 +6,18 @@
 //!
 //! The caller retains, verifies and indexes the matching base separately.
 use crate::session::ENCODINGS;
-use crate::tree::Part;
+use crate::encoding::Eol;
+use crate::tree::{Format, Part};
 use crate::{Enc, Snapshot, Source, SMALL_FILE};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"FEDIT-P\x01";
+// Low five bits are the shared encoding ID. Preserve a CR preference
+// even after the last break was deleted, and a literal leading U+FEFF
+// even after a full backup flattens the pieces into a new source.
+const CR: u8 = 0x40;
+const LITERAL: u8 = 0x20;
 const ABSENT: u64 = u64::MAX;
 // A format limit, independent of future changes to the page cache.
 const CHUNK: usize = 256 << 10;
@@ -162,9 +168,17 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
         return Err(invalid());
     }
     let code = ENCODINGS.iter().position(|&e| e == Some(snap.enc)).ok_or_else(invalid)?;
+    let mut flags = if snap.cr_only() { CR } else { 0 };
+    if (base.is_none() || snap.format().is_some()) && !snap.enc.is_legacy() && snap.signature() == Some(0) {
+        let mut head = Vec::new();
+        snap.read_into(0, snap.len().min(3), &mut head)?;
+        if snap.enc.bom(&head) != 0 {
+            flags |= LITERAL;
+        }
+    }
     let mut out = Stream { io: out, crc: Checksum::default() };
     out.put(MAGIC)?;
-    out.put(&[code as u8])?;
+    out.put(&[code as u8 | flags])?;
     out.put(&snap.len().to_le_bytes())?;
     out.put(&base.map_or(ABSENT, Source::len).to_le_bytes())?;
     if let Some(base) = base {
@@ -182,8 +196,16 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
                 Part::File(s, off, n) if std::ptr::eq(s.as_ref(), base) => range(off, n, &[])?,
                 Part::File(..) => return Err(invalid()),
                 Part::Added(b) => {
-                    for chunk in b.chunks(CHUNK) {
-                        range(ABSENT, chunk.len() as u64, chunk)?;
+                    // Restored chunks are independently indexed pieces.
+                    // A Big5 trail, for example, must not become a new lead.
+                    let mut rest = b;
+                    while !rest.is_empty() {
+                        let mut n = CHUNK.min(rest.len());
+                        if snap.enc.mbcs() {
+                            n = snap.enc.snap(rest, n);
+                        }
+                        range(ABSENT, n as u64, &rest[..n])?;
+                        rest = &rest[n..];
                     }
                 }
             }
@@ -206,13 +228,39 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
 /// Supply a verified, indexed copy for deltas and no base for full backups.
 pub fn read(input: impl Read, bytes: u64, base: Option<Arc<Source>>) -> io::Result<(Snapshot, Arc<Source>)> {
     let parsed = parse(input, bytes, Mode::Restore(base.as_ref()))?;
-    if let Some(src) = base {
-        Ok((parsed.snap, src))
+    let (mut snap, src) = if let Some(src) = base {
+        (parsed.snap, src)
     } else {
         let enc = parsed.snap.enc;
         let src = Source::from_bytes(parsed.buf, enc);
-        Ok((Snapshot::from_source(src.clone(), enc), src))
+        (Snapshot::from_source(src.clone(), enc), src)
+    };
+    if parsed.flags != 0 {
+        snap.format = None;
+        let ix = src.index().ok_or_else(invalid)?;
+        let start = if parsed.flags & LITERAL != 0 {
+            let mut head = Vec::new();
+            snap.read_into(0, snap.len().min(3), &mut head)?;
+            if snap.enc.bom(&head) == 0 {
+                return Err(invalid());
+            }
+            0
+        } else {
+            snap.signature().ok_or_else(invalid)?
+        };
+        let eol = if parsed.flags & CR != 0 || ix.cr_only {
+            if ix.total != 0 && !ix.cr_only {
+                return Err(invalid());
+            }
+            Eol::Cr
+        } else if ix.first_crlf == Some(false) {
+            Eol::Lf
+        } else {
+            Eol::CrLf
+        };
+        snap.format = Some(Format { start, eol });
     }
+    Ok((snap, src))
 }
 
 /// Check a complete payload against its session and return the document length.
@@ -228,6 +276,7 @@ enum Mode<'a> {
 }
 
 struct Parsed {
+    flags: u8,
     len: u64,
     // Verification leaves the tree empty and reuses one chunk of scratch space.
     snap: Snapshot,
@@ -243,7 +292,11 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
         return Err(invalid());
     }
     let [code] = input.get()?;
-    let enc = ENCODINGS.get(code as usize).copied().flatten().ok_or_else(invalid)?;
+    let flags = code & (CR | LITERAL);
+    let enc = ENCODINGS.get((code & !flags) as usize).copied().flatten().ok_or_else(invalid)?;
+    if flags & LITERAL != 0 && enc.is_legacy() {
+        return Err(invalid());
+    }
     let len = u64::from_le_bytes(input.get()?);
     let original = u64::from_le_bytes(input.get()?);
     let (base_len, source) = match mode {
@@ -262,6 +315,10 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
     let mut buf = Vec::new();
     let mut snap = Snapshot::empty(enc);
     snap.base = source.cloned();
+    if flags & CR != 0 {
+        // Added pieces must count CR from the very first restored range.
+        snap.format = Some(Format { start: 0, eol: Eol::Cr });
+    }
     let mut remaining = len;
     if base_len.is_some() {
         if original > MAX_OFFSET || len > original + MAX_ADDED {
@@ -314,7 +371,7 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
     if input.crc.finish() != u32::from_le_bytes(crc) || tail.take(1).read_to_end(&mut Vec::new())? != 0 {
         return Err(invalid());
     }
-    Ok(Parsed { len, snap, buf })
+    Ok(Parsed { flags, len, snap, buf })
 }
 
 #[cfg(test)]

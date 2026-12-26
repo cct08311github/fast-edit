@@ -1,7 +1,7 @@
 //! An immutable piece tree. Every edit makes a new root that shares almost all
 //! nodes with the old one, so undo and background snapshots cost next to nothing.
 use crate::encoding::{Enc, Eol};
-use crate::source::{Access, Source};
+use crate::source::{Access, CharacterMap, Source};
 use std::cell::Cell;
 use std::io;
 use std::sync::Arc;
@@ -9,7 +9,23 @@ use std::sync::Arc;
 #[derive(Clone)]
 enum Text {
     File(Arc<Source>),
-    Added(Arc<[u8]>, bool),
+    Added(Arc<[u8]>, bool, Option<Arc<CharacterMap>>),
+}
+
+impl Text {
+    fn added(bytes: Arc<[u8]>, cr: bool, enc: Enc) -> Self {
+        let map = CharacterMap::from_bytes(&bytes, enc).map(Arc::new);
+        Self::Added(bytes, cr, map)
+    }
+
+    fn retained(&self) -> u64 {
+        match self {
+            Self::File(_) => 0,
+            Self::Added(bytes, _, map) => {
+                bytes.len() as u64 + map.as_ref().map_or(0, |m| m.retained_bound() + 2 * size_of::<usize>() as u64)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -62,10 +78,7 @@ fn rand() -> u64 {
 fn node(left: Link, piece: Piece, right: Link, prio: u64) -> Link {
     let total = len(&left) + piece.len + len(&right);
     let pieces = pieces(&left) + 1 + pieces(&right);
-    let backing = match &piece.text {
-        Text::Added(b, _) => b.len() as u64,
-        Text::File(_) => 0,
-    };
+    let backing = piece.text.retained();
     let added = added(&left).saturating_add(backing).saturating_add(added(&right));
     let nl = (|| Some(newlines(&left)? + piece.newlines? + newlines(&right)?))();
     Some(Arc::new(Node { left, right, piece, prio, len: total, pieces, added, newlines: nl }))
@@ -147,7 +160,7 @@ impl Piece {
                 // Not a number when the file was changed under us after it was counted.
                 s.newlines_before(self.off + k, enc, access)?.checked_sub(s.newlines_before(self.off, enc, access)?)
             }
-            Text::Added(b, cr) => Some(enc.count_breaks(&b[self.off as usize..(self.off + k) as usize], *cr)),
+            Text::Added(b, cr, _) => Some(enc.count_breaks(&b[self.off as usize..(self.off + k) as usize], *cr)),
         }
     }
     fn after_newline(&self, n: u64, enc: Enc, access: Access) -> Option<u64> {
@@ -156,7 +169,7 @@ impl Piece {
                 let base = s.newlines_before(self.off, enc, access)?;
                 Some(s.after_newline(base + n, enc, access)?.checked_sub(self.off)?.min(self.len))
             }
-            Text::Added(b, cr) => {
+            Text::Added(b, cr, _) => {
                 enc.after_nth_break(&b[self.off as usize..(self.off + self.len) as usize], n, *cr).map(|i| i as u64)
             }
         }
@@ -203,6 +216,9 @@ impl Snapshot {
     /// Only the original leading bytes can be a signature. An edit may
     /// expose U+FEFF in the text or insert one before the first character.
     pub fn signature(&self) -> Option<u64> {
+        if self.format.is_some_and(|f| f.start == 0) {
+            return Some(0);
+        }
         match self.parts().next() {
             Some(Part::File(src, 0, n)) => {
                 let size = self.enc.bom(&src.index()?.head) as u64;
@@ -229,7 +245,7 @@ impl Snapshot {
             let Piece { text, off, len, .. } = &n.piece;
             Some(match text {
                 Text::File(src) => Part::File(src, *off, *len),
-                Text::Added(b, _) => Part::Added(&b[*off as usize..(*off + *len) as usize]),
+                Text::Added(b, ..) => Part::Added(&b[*off as usize..(*off + *len) as usize]),
             })
         })
     }
@@ -253,7 +269,7 @@ impl Snapshot {
     pub(crate) fn append_part(&mut self, part: Part<'_>) -> io::Result<()> {
         let (text, off, len) = match part {
             Part::File(src, off, len) => (Text::File(src.clone()), off, len),
-            Part::Added(b) => (Text::Added(b.into(), self.cr_only()), 0, b.len() as u64),
+            Part::Added(b) => (Text::added(b.into(), self.cr_only(), self.enc), 0, b.len() as u64),
         };
         let mut piece = Piece { text, off, len, newlines: None };
         // Many short ranges can share one page. Count each directly rather
@@ -320,9 +336,10 @@ impl Snapshot {
             None
         } else {
             let newlines = Some(self.enc.count_breaks(&bytes, self.cr_only()));
-            let len = bytes.len() as u64;
-            node(None, Piece { text: Text::Added(bytes.into(), self.cr_only()), off: 0, len, newlines }, None, rand())
+            let text = Text::added(bytes.into(), self.cr_only(), self.enc);
+            node(None, Piece { text, off: 0, len: allocated, newlines }, None, rand())
         };
+        let retained = added(&mid);
         let root = join(join(a, mid, &mut copied), b, &mut copied);
         const ARC: u64 = 2 * size_of::<usize>() as u64;
         const NODE: u64 = size_of::<Node>() as u64 + ARC;
@@ -330,13 +347,13 @@ impl Snapshot {
         // Charge buffers disappearing from the current tree. Several pieces
         // may share a buffer, so cap the estimate by the previous bound. A
         // coalesced prefix is already charged with the copied path below.
-        let kept = added(&root) - allocated;
+        let kept = added(&root) - retained;
         let lost = added(&self.root).saturating_sub(kept).min(self.added_bound);
-        let added_bound = kept.min(self.added_bound).saturating_add(allocated);
+        let added_bound = kept.min(self.added_bound).saturating_add(retained);
         let cost = EditCost {
             changed: lost
                 .saturating_sub(prefix)
-                .saturating_add(text.len() as u64)
+                .saturating_add(retained - prefix)
                 .saturating_add(delta.saturating_mul(NODE + ARC)),
             copied: copied.saturating_mul(NODE).saturating_add(prefix + ARC),
         };
@@ -383,7 +400,7 @@ impl Snapshot {
                 let off = n.piece.off + a - l;
                 match &n.piece.text {
                     Text::File(src) => f(src, off, b - a)?,
-                    Text::Added(t, _) => g(&t[off as usize..(off + b - a) as usize])?,
+                    Text::Added(t, ..) => g(&t[off as usize..(off + b - a) as usize])?,
                 }
             }
             let r = l + n.piece.len;
@@ -447,6 +464,31 @@ impl Snapshot {
         )
     }
 
+    /// An exact character start in the same piece, for ambiguous display
+    /// cuts. Splits and joins of editable text are on character boundaries.
+    pub(crate) fn character_anchor(&self, at: u64) -> Option<u64> {
+        let (mut node, mut start) = (self.root.as_deref(), 0);
+        while let Some(n) = node {
+            let left = start + len(&n.left);
+            let end = left + n.piece.len;
+            if at < left {
+                node = n.left.as_deref();
+            } else if at >= end {
+                start = end;
+                node = n.right.as_deref();
+            } else {
+                let offset = n.piece.off + (at - left);
+                let anchor = match &n.piece.text {
+                    Text::File(src) => src.character_anchor(self.enc, offset)?,
+                    Text::Added(_, _, Some(map)) => map.anchor(self.enc, offset)?,
+                    Text::Added(_, _, None) => 0,
+                };
+                return Some(left + anchor.saturating_sub(n.piece.off));
+            }
+        }
+        (at == self.len()).then_some(at)
+    }
+
     /// Zero-based line containing `off`.
     pub fn line_of(&self, off: u64, access: Access) -> Option<u64> {
         let (mut n, mut at, mut lines) = (&self.root, off, 0);
@@ -501,7 +543,7 @@ fn last_added(n: &Link) -> Option<&[u8]> {
         n = r;
     }
     match &n.piece.text {
-        Text::Added(b, _) => Some(&b[n.piece.off as usize..(n.piece.off + n.piece.len) as usize]),
+        Text::Added(b, ..) => Some(&b[n.piece.off as usize..(n.piece.off + n.piece.len) as usize]),
         _ => None,
     }
 }

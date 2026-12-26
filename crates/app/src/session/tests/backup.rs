@@ -339,6 +339,53 @@ fn a_damaged_draft_is_never_replaced_with_an_empty_document() {
 }
 
 #[test]
+fn same_length_conversions_keep_the_previous_draft_but_never_reuse_its_bytes() {
+    use crate::conversion::Action;
+    use fastedit_core::convert::Target;
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "a中b");
+    let convert = |a: &mut App, enc| {
+        a.change_format(Action::Rewrite(Target::Encoding { enc, bom: true }));
+        run_posted(a, |a| a.tab().buf.changing.is_none());
+        assert!(a.modals.is_empty());
+        assert_eq!(a.tab().buf.doc.snapshot().enc, enc);
+    };
+    convert(&mut a, Enc::Utf16Le);
+    durable(&mut a);
+    let first = a.tab().buf.receipt.unwrap();
+    let le = bytes(&a);
+    convert(&mut a, Enc::Utf16Be);
+    let be = bytes(&a);
+    assert_eq!(le.len(), be.len());
+    assert_ne!(le, be);
+    assert_ne!(a.tab().buf.source.id(), first.source);
+    assert!(!a.tab().buf.protected());
+    durable(&mut a);
+    let second = a.tab().buf.receipt.unwrap();
+    assert_ne!(first.saved.id, second.saved.id);
+    assert_eq!(second.source, a.tab().buf.source.id());
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(&a), le);
+    assert!(!a.tab().buf.protected());
+    let file = d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SLOTS[0]);
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    a.checkpoint(true);
+    run_posted(&mut a, |a| !a.journal.writing);
+    assert!(a.journal.failed && !a.tab().buf.protected());
+    assert_eq!(bytes(&a), le);
+    drop(held);
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Utf16Be);
+    assert_eq!(a.tab().buf.start, 2);
+    assert_eq!(bytes(&a), be);
+    assert!(a.tab().buf.protected());
+}
+
+#[test]
 fn backup_failure_still_asks_and_leaves_the_previous_generation_recoverable() {
     let _one = posted_alone();
     let d = Area::new();

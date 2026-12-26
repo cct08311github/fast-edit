@@ -14,6 +14,8 @@ mod closing;
 #[cfg(windows)]
 mod commands;
 #[cfg(windows)]
+mod conversion;
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 mod edit;

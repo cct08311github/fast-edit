@@ -164,13 +164,13 @@ fn character<'a>(from: Enc, target: Target, raw: &'a [u8], first: bool, buf: &'a
         // Preserve even non-canonical byte spellings during a newline edit.
         return Ok(raw);
     };
-    // Valid Unicode encodings have a unique representation. Both legacy
-    // codecs have aliases, so verify both legs of the round trip.
-    if from.mbcs() && encode(from, text, &mut [0; 8]) != Ok(raw) {
+    // Valid Unicode encodings have a unique representation. Legacy codecs
+    // can have aliases, so verify both legs of the round trip.
+    if from.is_legacy() && encode(from, text, &mut [0; 8]) != Ok(raw) {
         return Err(ProblemKind::Irreversible);
     }
     let bytes = encode(enc, text, buf)?;
-    if enc.mbcs() && decode(enc, bytes, &mut [0; 8]) != Some(text) {
+    if enc.is_legacy() && decode(enc, bytes, &mut [0; 8]) != Some(text) {
         return Err(ProblemKind::Irreversible);
     }
     // A leading U+FEFF would be lost as a signature on reopen. In UTF-16

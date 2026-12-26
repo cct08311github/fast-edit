@@ -135,6 +135,20 @@ fn a_read_error_is_not_a_miss_and_a_failed_count_keeps_the_match() {
 }
 
 #[test]
+fn a_match_with_no_queued_input_selects_immediately_even_during_a_scan_or_copy() {
+    use windows::Win32::Foundation::HWND;
+    use crate::tab::State;
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tab_mut().buf.doc.edit(0, 0, b"abcd", 0, fastedit_core::EditKind::Single);
+    for (state, at) in [(State::Loading, 0), (State::Copying, 2)] {
+        a.tab_mut().buf.state = state;
+        a.found(0, Ok(Some(at)), 2);
+        assert!(a.tab().view.queue.is_empty());
+        assert_eq!(a.tab().view.selection(), (at, at + 2));
+    }
+}
+
+#[test]
 fn a_match_cannot_select_over_pending_typing_or_composition() {
     use windows::Win32::Foundation::HWND;
     use fastedit_core::EditKind;

@@ -10,7 +10,8 @@ use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
     System::{
         Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER},
-        Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE},
+        SystemInformation::GetTickCount64,
+        Threading::{CreateEventW, SetEvent, Sleep, WaitForSingleObject, INFINITE},
     },
 };
 
@@ -39,6 +40,8 @@ struct Signals {
     registered: Event,
     wake: Event,
     done: Event,
+    #[cfg(test)]
+    contended: Event,
     image: Option<(usize, u32)>,
     slot: AtomicU8,
     code: AtomicI32,
@@ -57,6 +60,8 @@ impl Signals {
     fn new() -> io::Result<Self> {
         Ok(Self {
             registered: Event::new(true)?, wake: Event::new(false)?, done: Event::new(false)?,
+            #[cfg(test)]
+            contended: Event::new(false)?,
             image: image(), slot: AtomicU8::new(FREE),
             code: AtomicI32::new(0), offset: AtomicU32::new(OUTSIDE),
         })
@@ -64,7 +69,21 @@ impl Signals {
 
     fn notify(&self, code: i32, pc: usize, timeout: u32) -> bool {
         match self.slot.swap(BUSY, Ordering::AcqRel) {
-            BUSY => return false,
+            BUSY => {
+                // Returning to the OS could terminate the process before
+                // the first fault is recorded. Never consume its auto-reset
+                // acknowledgement or block indefinitely on a recursive fault.
+                #[cfg(test)]
+                self.contended.signal();
+                // SAFETY: both calls take no handles, buffers or pointers.
+                unsafe {
+                    let start = GetTickCount64();
+                    while self.slot.load(Ordering::Acquire) == BUSY && GetTickCount64().wrapping_sub(start) < u64::from(timeout) {
+                        Sleep(1);
+                    }
+                }
+                return false;
+            }
             // Only the new owner may consume a late acknowledgement.
             LATE if !self.done.wait(0) => {
                 self.slot.store(LATE, Ordering::Release);
@@ -140,6 +159,31 @@ pub fn install() -> io::Result<()> {
     let _ = PREVIOUS.set(previous);
     s.registered.signal();
     Ok(())
+}
+
+#[test]
+fn a_second_fault_gives_the_first_time_to_finish_without_stealing_its_signal() {
+    let s = Signals::new().unwrap();
+    s.slot.store(BUSY, Ordering::Release);
+    assert!(s.done.signal());
+    // Even if the owner cannot run, the second filter must return.
+    assert!(!s.notify(2, 0, 1));
+    assert!(s.contended.wait(0));
+    assert_eq!(s.slot.load(Ordering::Acquire), BUSY);
+    assert!(s.done.wait(0));
+    assert!(!s.wake.wait(0));
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| s.notify(3, 0, 5000));
+        // Wait for the second thread to enter its wait, then let the
+        // first filter complete. No second write may start in this slot.
+        assert!(s.contended.wait(5000));
+        assert!(!other.is_finished());
+        assert!(s.done.signal());
+        s.slot.store(FREE, Ordering::Release);
+        assert!(!other.join().unwrap());
+        assert!(s.done.wait(0));
+        assert!(!s.wake.wait(0));
+    });
 }
 
 #[test]

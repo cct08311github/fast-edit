@@ -126,10 +126,12 @@ fn errors_and_panics_leave_separate_private_traces() {
     let buf = &mut app.tabs[0].buf;
     buf.doc.edit(0, 0, b"synthetic-content", 0, fastedit_core::EditKind::Single);
     let (id, token) = (buf.doc.revision(), buf.token);
-    let full = io::Error::from_raw_os_error(112);
-    app.save_ended(0, Err(full.into()), "synthetic-path.txt".into(), false, id, token);
-    assert!(app.tabs[0].buf.doc.dirty());
-    assert!(matches!(&app.modals.front().unwrap().ask, crate::app::Ask::Error(text) if text.contains("synthetic-path.txt")));
+    for code in [5, 32, 112] {
+        let error = io::Error::from_raw_os_error(code);
+        app.save_ended(0, Err(error.into()), "synthetic-path.txt".into(), false, id, token);
+        assert!(app.tabs[0].buf.doc.dirty());
+        assert!(matches!(app.modals.pop_front().unwrap().ask, crate::app::Ask::Error(text) if text.contains("synthetic-path.txt")));
+    }
     diagnostics::failure(Stage::Backup, None);
     // Exercise an error shown only in the search bar. The running logger
     // must still accept events when new worker threads cannot be created.
@@ -167,8 +169,10 @@ fn errors_and_panics_leave_separate_private_traces() {
     assert_eq!(records.matches("stage=Backup").count(), 1);
     assert_eq!(records.matches("event=E013 stage=Search at=find.rs:").count(), 1);
     assert!(records.contains("code=0x00000002"));
-    assert_eq!(records.matches("stage=Save").count(), 1);
-    assert!(records.lines().any(|l| l.contains("stage=Save") && l.contains("code=0x00000070")));
+    assert_eq!(records.matches("stage=Save").count(), 3);
+    for code in ["code=0x00000005", "code=0x00000020", "code=0x00000070"] {
+        assert_eq!(records.lines().filter(|l| l.contains("stage=Save") && l.contains(code)).count(), 1);
+    }
     println!("{PASSED}");
 }
 
@@ -205,6 +209,54 @@ fn diagnostics_append_by_day_without_replacing_collisions_links_or_partial_recor
     drop(full);
     assert!(diagnostic_at(&b.0, &crash).is_err());
     assert_eq!(fs::metadata(overflow).unwrap().len(), LOG_LIMIT);
+}
+
+#[test]
+fn diagnostics_preserve_incomplete_headers_and_use_the_other_segment() {
+    for partial in ["", "FastEdit log v1 "] {
+        let b = Sandbox::new();
+        let log = b.0.join("FastEdit").join("Logs");
+        let error = crate::diagnostics::example(false);
+        diagnostic_at(&b.0, &error).unwrap();
+        let first = log.join(error.name());
+        let second = log.join(format!("more-{}", error.name()));
+        fs::write(&first, partial).unwrap();
+        diagnostic_at(&b.0, &error).unwrap();
+        assert_eq!(fs::read_to_string(&first).unwrap(), partial);
+        assert!(fs::read_to_string(&second).unwrap().ends_with(&error.line()));
+        fs::write(&second, partial).unwrap();
+        assert!(diagnostic_at(&b.0, &error).is_err());
+        for path in [first, second] {
+            assert_eq!(fs::read_to_string(path).unwrap(), partial);
+        }
+    }
+}
+
+#[test]
+fn diagnostics_fall_back_on_full_or_busy_segments_and_never_replace_them() {
+    for busy in [false, true] {
+        let b = Sandbox::new();
+        let error = crate::diagnostics::example(false);
+        diagnostic_at(&b.0, &error).unwrap();
+        let log = b.0.join("FastEdit").join("Logs");
+        let first = log.join(error.name());
+        let second = log.join(format!("more-{}", error.name()));
+        let mut original = fs::read(&first).unwrap();
+        if !busy {
+            original.resize(LOG_LIMIT as usize, b'\n');
+            fs::write(&first, &original).unwrap();
+        }
+        let lock = |path: &Path| OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+        let held = busy.then(|| lock(&first));
+        diagnostic_at(&b.0, &error).unwrap();
+        let overflow = fs::read(&second).unwrap();
+        assert!(overflow.ends_with(error.line().as_bytes()));
+        let both = lock(&second);
+        assert!(diagnostic_at(&b.0, &error).is_err());
+        drop((held, both));
+        assert_eq!(fs::read(&first).unwrap(), original);
+        assert_eq!(fs::read(&second).unwrap(), overflow);
+    }
 }
 
 #[test]

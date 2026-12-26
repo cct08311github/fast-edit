@@ -49,13 +49,15 @@ impl App {
         }
         let mut out: Vec<Line> = vec![];
         let (mut at, mut y) = (loaded.then_some(p.view.top), y0);
+        // A parked tab has no pages. App::resumed clears wanted and
+        // surfaces the error in the status bar if verification fails.
         let mut waiting = (!loaded && p.buf.wanted.is_some()).then_some(y0);
         let mut unreadable = false;
         while y < y0 + body {
             let Some(start) = at else { break };
-            let failures = p.buf.source.failed_lookups();
-            let Some(row) = p.row(start) else {
-                unreadable = p.buf.source.failed_lookups() != failures;
+            let (row, failed) = fastedit_core::source::cached_read(|| p.row(start));
+            let Some(row) = row else {
+                unreadable = failed;
                 waiting = Some(y);
                 complete = false;
                 break;

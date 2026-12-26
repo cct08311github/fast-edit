@@ -153,6 +153,8 @@ fn failure_to_start_never_makes_a_placeholder_writable() {
     assert!(a.tab().buf.parked.is_some());
     assert!(a.tab().buf.wanted.is_none() && !a.tab().buf.can_save());
     assert!(a.tab().buf.message.contains("F5"));
+    assert!(a.tab().buf.message.contains("無法確認與原檔相同"));
+    assert!(!a.tab().buf.message.contains("正在重讀"));
     a.push(Cmd::Insert("draft".into(), EditKind::Single));
     assert!(a.tab().buf.doc.dirty());
     a.activate(first);

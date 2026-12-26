@@ -168,8 +168,8 @@ impl App {
                 if b.location_ticket != ticket || b.path.as_ref() != Some(&path) || !a.needs_local_check(i) {
                     return;
                 }
-                if checked.is_err() {
-                    return a.open_failed(plain(&path.to_string_lossy()), "無法確認本機位置，請直接切換到原頁籤".into(), None);
+                if let Err(e) = checked {
+                    return a.open_failed(plain(&path.to_string_lossy()), "無法確認本機位置，請直接切換到原頁籤".into(), e.raw_os_error());
                 }
                 if (a.id(), a.tab().facts()) == front && !a.requests_busy() {
                     // The actual open repeats the check on every component.

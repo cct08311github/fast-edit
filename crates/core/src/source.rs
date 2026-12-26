@@ -16,6 +16,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+thread_local! {
+    static FAILED_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Distinguish an unavailable page from an ordinary in-flight read. A
+/// background lookup on the same source cannot change this thread's result.
+pub fn cached_read<T>(read: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    FAILED_LOOKUPS.with(|n| {
+        let before = n.get();
+        let value = read();
+        let failed = value.is_none() && n.get() != before;
+        (value, failed)
+    })
+}
+
 pub const PAGE: usize = 256 * 1024;
 /// Files up to this size are loaded completely, so nobody can change them under us.
 pub const SMALL_FILE: u64 = 256 * 1024 * 1024;
@@ -138,7 +153,6 @@ pub struct Source {
     index: OnceLock<LineIndex>,
     characters: OnceLock<CharacterMap>,
     failures: AtomicU64,
-    failed_lookups: AtomicU64,
     /// Lowest offset found not to be UTF-8 while indexing, or `u64::MAX`.
     not_utf8: AtomicU64,
 }
@@ -210,7 +224,6 @@ impl Source {
             index: OnceLock::new(),
             characters: OnceLock::new(),
             failures: AtomicU64::new(0),
-            failed_lookups: AtomicU64::new(0),
             not_utf8: AtomicU64::new(u64::MAX),
         };
         let _ = s.mem.set(bytes);
@@ -257,7 +270,6 @@ impl Source {
             index: OnceLock::new(),
             characters: OnceLock::new(),
             failures: AtomicU64::new(0),
-            failed_lookups: AtomicU64::new(0),
             not_utf8: AtomicU64::new(u64::MAX),
         })
     }
@@ -331,12 +343,6 @@ impl Source {
     }
     pub fn read_failures(&self) -> u64 {
         self.failures.load(Ordering::Relaxed)
-    }
-    /// A cached lookup actually encountered a page with an outstanding
-    /// error. Does not count background reads, retries that recovered, or
-    /// a page that is simply not in memory yet.
-    pub fn failed_lookups(&self) -> u64 {
-        self.failed_lookups.load(Ordering::Relaxed)
     }
     /// Where indexing as UTF-8 met bytes that are not UTF-8.
     pub fn not_utf8(&self) -> Option<u64> {
@@ -441,7 +447,7 @@ impl Source {
             return Some(Chunk { start, end: data.len(), data });
         }
         let waiting = c.failed.get(&page).is_some_and(|t| {
-            self.failed_lookups.fetch_add(1, Ordering::Relaxed);
+            FAILED_LOOKUPS.with(|n| n.set(n.get().wrapping_add(1)));
             t.elapsed() < RETRY
         });
         if !waiting && c.pending.insert(page) {
@@ -812,22 +818,33 @@ mod tests {
     #[test]
     fn only_a_lookup_of_the_failed_page_counts_as_a_visible_error() {
         let t = Temp::new("visible-read", PAGE + 1);
+        let baseline = FAILED_LOOKUPS.with(std::cell::Cell::get);
+        let failures = || FAILED_LOOKUPS.with(std::cell::Cell::get).wrapping_sub(baseline);
         let s = &t.src;
         let end = PAGE as u64;
         let file = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
         file.set_len(end).unwrap();
         assert!(s.chunk(end, Access::Block).is_none());
         assert!(s.read_failures() > 0);
-        assert_eq!(s.failed_lookups(), 0);
+        assert_eq!(failures(), 0);
         assert!(s.chunk(0, Access::Block).is_some());
         assert!(s.chunk(0, Access::Cached).is_some());
-        assert_eq!(s.failed_lookups(), 0);
-        assert!(s.chunk(end, Access::Cached).is_none());
-        assert_eq!(s.failed_lookups(), 1);
+        assert_eq!(failures(), 0);
+        let (_, failed) = cached_read(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| assert!(cached_read(|| s.chunk(end, Access::Cached)).1));
+            });
+            None::<()>
+        });
+        assert!(!failed);
+        assert_eq!(failures(), 0);
+        let (page, failed) = cached_read(|| s.chunk(end, Access::Cached));
+        assert!(page.is_none() && failed);
+        assert_eq!(failures(), 1);
         file.set_len(end + 1).unwrap();
         assert!(s.chunk(end, Access::Block).is_some());
         assert!(s.chunk(end, Access::Cached).is_some());
-        assert_eq!(s.failed_lookups(), 1);
+        assert_eq!(failures(), 1);
     }
 
     /// A paged source over a temporary file, removed again on drop.

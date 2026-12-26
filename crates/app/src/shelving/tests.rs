@@ -307,7 +307,7 @@ fn a_deferred_restore_bounds_offsets_against_the_file_not_the_placeholder() {
     b.start = 3;
     b.parked = Some(crate::memory::Parked::First([1; 32]));
     let back = super::Back {
-        top: 6, caret: 11, anchor: 8, stamp: Some(stamp), enc: fastedit_core::Enc::Utf8, lost: false, generation: 0,
+        local_only: false, top: 6, caret: 11, anchor: 8, stamp: Some(stamp), enc: fastedit_core::Enc::Utf8, lost: false, generation: 0,
     };
     a.restored(0, back);
     let v = &a.tab().view;

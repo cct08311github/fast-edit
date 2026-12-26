@@ -80,6 +80,8 @@ impl Tab {
             && b.wanted.is_none()
             && b.after.is_none()
             && !b.saving
+            && !b.comparing
+            && !b.confirm_original
             && b.external.is_none()
             && !b.doc.dirty()
             && b.doc.revision() == 0
@@ -171,6 +173,7 @@ impl App {
         let b = &mut t.buf;
         let (Some(why), Some(path), Some(stamp), None) = (b.parked, b.path.clone(), b.stamp, &b.wanted) else { return };
         let (tab, enc, cancel) = (t.id, b.doc.snapshot().enc, b.cancel.clone());
+        let local_only = b.local_only;
         b.opening += 1;
         let of = Version::Opening(b.opening);
         b.wanted = Some(path.clone());
@@ -180,7 +183,7 @@ impl App {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let result = checked(&path, stamp, why, enc, &cancel);
+            let result = checked(&path, stamp, why, enc, &cancel, local_only);
             deliver(tab, of, move |a, i| a.resumed(i, result));
         });
         if let Err(e) = queued {
@@ -202,7 +205,7 @@ impl App {
                 t.buf.locked = o.readonly;
                 t.buf.message.clear();
                 t.buf.external = None;
-                if !watch::watch(t.id, t.buf.token, o.path, o.stamp) {
+                if !watch::watch(t.id, t.buf.token, o.path, o.stamp, t.buf.local_only) {
                     t.buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
                 }
                 self.scanned(i, scan, digest);
@@ -239,8 +242,8 @@ impl App {
     }
 }
 
-fn checked(path: &Path, stamp: Stamp, why: Parked, enc: Enc, cancel: &AtomicBool) -> io::Result<(Opened, Scan, Option<[u8; 32]>)> {
-    let mut o = files::open(path, repaint_later())?;
+fn checked(path: &Path, stamp: Stamp, why: Parked, enc: Enc, cancel: &AtomicBool, local_only: bool) -> io::Result<(Opened, Scan, Option<[u8; 32]>)> {
+    let mut o = files::open_scoped(path, repaint_later(), local_only)?;
     if o.stamp != stamp || stamp.len > SMALL_FILE {
         return Err(io::Error::other("檔案狀態已變更"));
     }
@@ -265,7 +268,7 @@ fn checked(path: &Path, stamp: Stamp, why: Parked, enc: Enc, cancel: &AtomicBool
             return Err(io::Error::other("檔案內容已變更或無法核對"));
         }
     }
-    if Stamp::of_path(path)? != stamp {
+    if Stamp::probe(path, local_only)? != stamp {
         return Err(io::Error::other("讀取期間檔案狀態已變更"));
     }
     Ok((o, scan, digest))

@@ -372,7 +372,7 @@ fn temporary_files_never_enter_the_session_recents_backups_or_closed_history() {
     let mut a = start(&d);
     let path = d.0.join("temporary.txt");
     fs::write(&path, "\u{feff}abc\r\n🙂b").unwrap();
-    a.open_requested(path.clone(), Destination { temporary: true, at: Some((2, 2)) });
+    a.open_requested(path.clone(), Destination { temporary: true, local_only: false, at: Some((2, 2)) });
     durable(&mut a);
     assert!(a.journal.last.as_ref().unwrap().tabs.is_empty());
     run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().view.caret == 12);
@@ -409,7 +409,7 @@ fn an_independent_draft_while_a_temporary_file_loads_can_be_recovered() {
     let d = Area::new();
     let path = PathBuf::from(d.entry(3).path.unwrap());
     let mut a = start(&d);
-    a.open_requested(path.clone(), crate::instance::Destination { temporary: true, at: None });
+    a.open_requested(path.clone(), crate::instance::Destination { temporary: true, local_only: false, at: None });
     let id = a.id();
     insert(&mut a, "personal draft");
     assert!(a.tab().buf.wanted.is_some() && a.tab().buf.temporary_file());
@@ -440,7 +440,7 @@ fn a_second_open_cannot_turn_off_recovery_or_move_the_caret_after_typing() {
     run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted.is_none());
     insert(&mut a, "edit");
     durable(&mut a);
-    a.open_requested(path, Destination { temporary: true, at: Some((2, 1)) });
+    a.open_requested(path, Destination { temporary: true, local_only: false, at: Some((2, 1)) });
     insert(&mut a, "x");
     let caret = a.tab().view.caret;
     durable(&mut a);

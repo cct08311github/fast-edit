@@ -15,6 +15,7 @@ struct File {
     token: u64,
     path: PathBuf,
     was: Stamp,
+    local_only: bool,
     group: String,
     due: Instant,
     /// What the tab was last told; a new watch starts over.
@@ -54,11 +55,11 @@ impl Watched {
 }
 
 /// False if the file cannot be watched for now.
-pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp) -> bool {
+pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp, local_only: bool) -> bool {
     let group = watchplan::group(&path.to_string_lossy());
     let ok = with(|w| {
         let due = Instant::now() + if w.front == tab { FRONT } else { w.behind(&group) };
-        w.files.insert(tab, File { token, path, was, group: group.clone(), due, told: None });
+        w.files.insert(tab, File { token, path, was, local_only, group: group.clone(), due, told: None });
         w.start(&group)
     });
     WAKE.notify_all();
@@ -84,7 +85,7 @@ pub fn focus(tab: u64) {
 
 /// Sleeps until a file of this group is due. `None` when the group has none left.
 /// `last` is when a tab behind was last looked at, which sets their pace.
-fn next(group: &str, last: &mut Instant) -> Option<(u64, u64, PathBuf, Stamp)> {
+fn next(group: &str, last: &mut Instant) -> Option<(u64, u64, PathBuf, Stamp, bool)> {
     let mut lock: MutexGuard<Option<Watched>> = WATCHED.lock().unwrap();
     loop {
         let w = lock.get_or_insert_with(Default::default);
@@ -103,7 +104,7 @@ fn next(group: &str, last: &mut Instant) -> Option<(u64, u64, PathBuf, Stamp)> {
             if tab != front {
                 *last = now;
             }
-            return Some((tab, f.token, f.path.clone(), f.was));
+            return Some((tab, f.token, f.path.clone(), f.was, f.local_only));
         }
         lock = WAKE.wait_timeout(lock, at - now).unwrap().0;
     }
@@ -113,8 +114,8 @@ fn run(group: String) {
     // Longer than usual while the drive or server does not answer.
     let mut wait = FRONT;
     let mut last = Instant::now();
-    while let Some((tab, token, path, was)) = next(&group, &mut last) {
-        let found = Stamp::peek(&path);
+    while let Some((tab, token, path, was, local_only)) = next(&group, &mut last) {
+        let found = Stamp::probe(&path, local_only);
         let away = found.as_ref().is_err_and(|e| e.raw_os_error().is_some_and(watchplan::unreachable));
         let note = match found {
             Ok(now) if now == was => None,
@@ -140,7 +141,7 @@ fn run(group: String) {
             let front = w.front == tab;
             let behind = w.behind(&group);
             // The file may have been saved or replaced while we were looking.
-            let Some(f) = w.files.get_mut(&tab).filter(|f| (f.token, f.was) == (token, was)) else { return false };
+            let Some(f) = w.files.get_mut(&tab).filter(|f| (f.token, f.was) == (token, was) && f.path == path) else { return false };
             if !away {
                 f.due = now + if front { FRONT } else { behind };
             }
@@ -151,7 +152,7 @@ fn run(group: String) {
         }
         deliver(tab, Version::Content(token), move |a, i| {
             let buf = &mut a.tabs[i].buf;
-            if buf.stamp == Some(was) && buf.external != note {
+            if buf.stamp == Some(was) && buf.path.as_ref() == Some(&path) && buf.external != note {
                 buf.external = note;
                 a.stats.external_at = note.map(|_| Instant::now());
             }
@@ -187,13 +188,13 @@ mod tests {
         let path = PathBuf::from(PATH);
         let was = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted: false };
         let start = || {
-            assert!(watch(TAB, 1, path.clone(), was));
+            assert!(watch(TAB, 1, path.clone(), was, false));
             focus(TAB);
         };
         start();
         until(told);
         // Watched again, as after saving: the same news is news once more.
-        assert!(watch(TAB, 1, path.clone(), was));
+        assert!(watch(TAB, 1, path.clone(), was, false));
         assert!(!with(told));
         unwatch(TAB);
         until(|w| !w.threads.contains(GROUP));

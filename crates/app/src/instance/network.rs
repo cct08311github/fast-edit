@@ -20,6 +20,17 @@ impl Drives {
         self.resolve(path, query)
     }
 
+    /// For an unattended move, pin the direct local device instead of
+    /// resolving a possibly reassigned drive letter for each component.
+    #[cfg(windows)]
+    pub(super) fn local_device(&mut self, path: &str) -> Option<String> {
+        if self.remote(path).is_some() {
+            return None;
+        }
+        let Root::Drive(letter) = drive(path) else { return None };
+        query(letter).filter(|s| direct_device(s))
+    }
+
     fn resolve(&mut self, path: &str, mut lookup: impl FnMut(u8) -> Option<String>) -> Option<String> {
         let mut root = path_root(&path.replace('/', r"\"));
         // A SUBST can itself point at a mapped drive or another SUBST.
@@ -102,6 +113,10 @@ fn server(unc: &str) -> Root {
     Root::Server(host.to_ascii_lowercase())
 }
 
+fn direct_device(name: &str) -> bool {
+    matches!(device(name), Root::Local) && name.matches('\\').count() == 2
+}
+
 fn device(target: &str) -> Root {
     let target = target.to_ascii_lowercase();
     if let Some(path) = target.strip_prefix(r"\??\") {
@@ -157,6 +172,14 @@ mod tests {
         assert_eq!(drives.remote(r"\\host.example.test\share").as_deref(), Some("host.example.test"));
         for path in [r"\\.\C:\file", r"\\?\GLOBALROOT\Device\folder", r"\\host", r"\\\share", r"\\host@SSL\share", r"C:file", ""] {
             assert_eq!(drives.resolve(path, |_| unreachable!()).as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn unattended_checks_require_the_exact_local_device() {
+        assert!(direct_device(r"\Device\HarddiskVolume22"));
+        for name in [r"\Device\HarddiskVolume22\other", r"\Device\Mup\server\share", r"\??\D:\", r"\Device\Unknown"] {
+            assert!(!direct_device(name));
         }
     }
 

@@ -462,3 +462,55 @@ fn a_healthy_or_unrelated_dormant_draft_does_not_stop_cleanup() {
         s.check_backup(current, Enc::Utf8, false).unwrap();
     }
 }
+
+#[test]
+fn moving_a_dormant_draft_checks_the_retiring_revision_under_either_name() {
+    let from = r"C:\samples\before.txt";
+    let to = r"C:\samples\after.txt";
+    for (retiring, damaged) in [(from, true), (to, true), (from, false)] {
+        let b = Sandbox::new();
+        let mut s = b.store();
+        let first = save(&s, b"older revision", false).unwrap();
+        let second = save(&s, b"current revision", false).unwrap();
+        let mut old = session(first);
+        old.tabs[0].path = Some(retiring.into());
+        s.write_session(&old).unwrap();
+        let mut current = session(second);
+        current.tabs[0].path = Some(from.into());
+        let other = save(&s, b"unrelated", false).unwrap();
+        current.tabs.push(Entry { backup: Some(other.id), enc: Some(Enc::Utf8), untitled: 4, ..Entry::default() });
+        s.write_session(&current).unwrap();
+        if damaged {
+            // Break the payload only. Checking the filename or header alone
+            // would still allow cleanup to remove the recoverable revision.
+            let p = path(&s, Key::Draft(second.id));
+            let mut bytes = fs::read(&p).unwrap();
+            let at = bytes.len() - 5;
+            bytes[at] ^= 1;
+            fs::write(p, bytes).unwrap();
+        }
+        let mut moved = current.clone();
+        moved.tabs[0].path = Some(to.into());
+        // A match on the old name must not extend to an unrelated ID.
+        let held = OpenOptions::new().read(true).share_mode(0).open(path(&s, Key::Draft(other.id))).unwrap();
+        s.write_checked(&moved, &HashSet::from([second.id, other.id])).unwrap();
+        drop(held);
+        assert_eq!(s.load().session, moved);
+        if damaged {
+            assert!(s.clean_backups().is_err());
+            let archive = fs::read_dir(&s.dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "bad"))
+                .unwrap();
+            assert_eq!(Session::decode_generation(&fs::read(archive).unwrap()).unwrap(), (1, old));
+            s.check_backup(first, Enc::Utf8, false).unwrap();
+            assert!(read(&s, second.id, false).is_err());
+        } else {
+            s.clean_backups().unwrap();
+            assert_eq!(s.generations().unwrap(), [moved, current]);
+            assert!(!path(&s, Key::Draft(first.id)).exists());
+            s.check_backup(second, Enc::Utf8, false).unwrap();
+        }
+    }
+}

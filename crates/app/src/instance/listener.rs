@@ -7,7 +7,7 @@ use fast_protocol::{Action, Answer, Code, Receiver};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(super) struct Listener;
+pub(crate) struct Listener;
 
 #[derive(Default)]
 struct Used {
@@ -70,6 +70,7 @@ impl Receiver for Listener {
                 });
                 Code::TAKEN.into()
             }
+            Action::Moved(request) => super::movement::live(request),
             Action::Status(query) => {
                 let Some(slot) = Permit::take(0, 0) else { return Code::BUSY.into() };
                 let (send, recv) = mpsc::sync_channel(1);

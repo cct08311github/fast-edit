@@ -50,8 +50,9 @@ fn read(
     enc: Option<Enc>,
     place: (u64, u64, u64),
     cancel: &AtomicBool,
+    local_only: bool,
 ) -> io::Result<Restored> {
-    let mut o = files::open(path, repaint_later())?;
+    let mut o = files::open_scoped(path, repaint_later(), local_only)?;
     if stamp.is_some_and(|was| o.stamp != was) {
         return Err(io::Error::other("檔案與上次關閉時不同"));
     }
@@ -77,7 +78,7 @@ fn read(
     let snap = Snapshot::from_source(o.source.clone(), o.enc);
     let (start, crlf) = files::header(&snap, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?;
     let position = position(&snap, start, place).ok_or(io::ErrorKind::UnexpectedEof)?;
-    if Stamp::of_path(path)? != o.stamp {
+    if Stamp::probe(path, local_only)? != o.stamp {
         return Err(io::Error::other("檔案在讀取時變動"));
     }
     Ok(Restored { file: o, scan, digest, start, crlf, position })
@@ -97,11 +98,12 @@ impl App {
         b.message = "正在還原頁籤…".into();
         let of = Version::Opening(b.opening);
         let large = stamp.is_some_and(|s| s.len > SMALL_FILE);
+        let local_only = b.local_only;
         let started = background::scan_job(&path.clone(), tab, large, move || {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let result = read(&path, stamp, digest, enc, place, &cancel);
+            let result = read(&path, stamp, digest, enc, place, &cancel, local_only);
             deliver(tab, of, move |a, i| a.read_session_entry(i, result));
         });
         if let Err(e) = started {

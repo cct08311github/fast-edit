@@ -21,6 +21,7 @@ pub struct Gone {
     stamp: Option<Stamp>,
     digest: Option<[u8; 32]>,
     confirm_original: bool,
+    local_only: bool,
     enc: Enc,
     crlf: bool,
     start: u64,
@@ -34,6 +35,7 @@ pub struct Gone {
 /// What to put back once a closed tab's file has been read again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Back {
+    pub(crate) local_only: bool,
     top: u64,
     caret: u64,
     anchor: u64,
@@ -46,7 +48,7 @@ pub struct Back {
 
 impl Gone {
     fn back(&self, lost: bool, generation: u64) -> Back {
-        Back { top: self.top, caret: self.caret, anchor: self.anchor, stamp: self.stamp, enc: self.enc, lost, generation }
+        Back { local_only: self.local_only, top: self.top, caret: self.caret, anchor: self.anchor, stamp: self.stamp, enc: self.enc, lost, generation }
     }
     /// What it was called.
     fn name(&self) -> String {
@@ -94,6 +96,7 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
             stamp: t.buf.stamp,
             digest: t.buf.digest,
             confirm_original: t.buf.confirm_original,
+            local_only: t.buf.local_only,
             enc: snap.enc,
             crlf: t.buf.crlf,
             start: t.buf.start,
@@ -175,12 +178,13 @@ impl App {
         if t.buf.path.is_some() {
             t.buf.digest = g.digest;
             t.buf.confirm_original = g.confirm_original;
+            t.buf.local_only = g.local_only;
         }
         (t.buf.stamp, t.buf.state) = (g.stamp, State::Ready);
         (t.buf.crlf, t.buf.start, t.buf.locked) = (g.crlf, g.start, g.locked);
         t.buf.message = if taken { "原檔可能已在另一個頁籤開啟；還原的內容改為未命名，請用另存新檔" } else { "已還原未存檔的內容" }.into();
         if let (Some(path), Some(stamp)) = (t.buf.path.clone(), t.buf.stamp) {
-            if !watch::watch(t.id, t.buf.token, path, stamp) {
+            if !watch::watch(t.id, t.buf.token, path, stamp, t.buf.local_only) {
                 t.buf.message = "已還原未存檔的內容；系統資源不足，暫時無法監看原檔".into();
             }
         }
@@ -219,8 +223,8 @@ impl App {
             return;
         }
         let t = &self.tabs[i];
-        let Back { top, caret, anchor, stamp, enc, lost, generation } = back;
-        let gone = Gone { index: i, mark: t.mark, path: Some(path.to_path_buf()), stamp, digest: None, confirm_original: false, enc, crlf: true, start: 0, locked: false, untitled: t.buf.untitled, caret, anchor, top };
+        let Back { local_only, top, caret, anchor, stamp, enc, lost, generation } = back;
+        let gone = Gone { local_only, index: i, mark: t.mark, path: Some(path.to_path_buf()), stamp, digest: None, confirm_original: false, enc, crlf: true, start: 0, locked: false, untitled: t.buf.untitled, caret, anchor, top };
         self.closed.retry(gone, lost, generation);
     }
 

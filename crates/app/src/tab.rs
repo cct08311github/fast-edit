@@ -46,6 +46,10 @@ pub struct Buffer {
     pub receipt: Option<crate::session::Receipt>,
     pub backup_warning: Option<String>,
     pub confirm_original: bool,
+    pub local_only: bool,
+    /// A move across volumes waits for a byte comparison before Save.
+    pub comparing: bool,
+    waiting_revision: Option<u64>,
     pub omit_open: Option<u64>,
     pub omit_save: bool,
     pub temporary: bool,
@@ -148,6 +152,9 @@ impl Tab {
             receipt: None,
             backup_warning: None,
             confirm_original: false,
+            local_only: false,
+            comparing: false,
+            waiting_revision: None,
             omit_open: None,
             omit_save: false,
             temporary: false,
@@ -214,6 +221,10 @@ impl Tab {
         b.cancel = Default::default();
         b.progress = Default::default();
         b.token += 1;
+        b.comparing = false;
+        if b.waiting_revision.take().is_some() {
+            (b.saving, b.saving_to) = (false, None);
+        }
         b.receipt = None;
         let old = (std::mem::replace(&mut b.doc, doc), std::mem::replace(&mut b.source, source));
         // Freeing a large document takes a while, which the screen must not notice.
@@ -231,6 +242,7 @@ impl Tab {
         b.restoring = false;
         b.backup_warning = None;
         b.confirm_original = false;
+        b.local_only = false;
         b.start = 0;
         b.external = None;
         b.locked = false;
@@ -294,11 +306,12 @@ impl App {
         let of = Version::Content(buf.token);
         let (cancel, progress) = (buf.cancel.clone(), buf.progress.clone());
         let (src, path, stamp, enc) = (buf.source.clone(), buf.path.clone(), buf.stamp, buf.doc.snapshot().enc);
+        let local_only = buf.local_only;
         let started = background::spawn(move || {
-            let r = files::must_encrypt(stamp, path.as_deref()).and_then(|encrypted| {
+            let r = files::must_encrypt(stamp, path.as_deref(), local_only).and_then(|encrypted| {
                 files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later(), encrypted)
             });
-            let same = path.and_then(|p| Stamp::of_path(&p).ok()) == stamp;
+            let same = path.and_then(|p| Stamp::probe(&p, local_only).ok()) == stamp;
             deliver(tab, of, move |a, i| a.copy_ended(i, r, same));
         });
         if let Err(e) = started {
@@ -334,6 +347,29 @@ impl App {
         }
     }
 
+    pub(crate) fn compared(&mut self, i: usize, verified: bool) {
+        let tab = self.tabs[i].id;
+        let b = &mut self.tabs[i].buf;
+        b.comparing = false;
+        b.confirm_original = !verified;
+        b.message = if verified {
+            "已更新路徑，移動後的檔案內容相同".into()
+        } else {
+            "無法確認移動前後內容相同，存檔前需確認".into()
+        };
+        let Some(revision) = b.waiting_revision.take() else { return };
+        b.saving = false;
+        let path = b.saving_to.take();
+        if b.abandon {
+            return self.finish(tab);
+        }
+        if revision != b.doc.revision() || self.tabs[i].view.comp.is_some() {
+            self.tabs[i].buf.message = "等候比對時內容已變更，請重新儲存".into();
+            return self.stay(tab);
+        }
+        self.save(tab, path, false, false);
+    }
+
     // ---- Saving --------------------------------------------------------------------
 
     pub fn save(&mut self, tab: u64, to: Option<PathBuf>, force: bool, in_place: bool) {
@@ -359,7 +395,14 @@ impl App {
             self.ask(tab, Ask::SaveAs);
             return;
         };
-        let same = buf.path.as_ref() == Some(&path);
+        if buf.comparing {
+            buf.waiting_revision = Some(buf.doc.revision());
+            buf.saving = true;
+            buf.saving_to = Some(path);
+            buf.message = "正在比對移動後的檔案，核對完再儲存…".into();
+            return;
+        }
+        let same = buf.path.as_ref().is_some_and(|p| same_path(&p.to_string_lossy(), &path.to_string_lossy()));
         if same && buf.confirm_original && !force {
             self.ask(tab, Ask::SaveChanged(path));
             return;
@@ -384,10 +427,17 @@ impl App {
         buf.message = "正在存檔…".into();
         let expect = if same && !force { buf.stamp } else { None };
         let (opened, own) = (buf.stamp, buf.path.clone());
+        let confirm_alias = !same && !force && buf.confirm_original;
+        let local_only = buf.local_only;
         let protected = buf.stamp.is_some_and(|s| s.encrypted);
         let (snap, id, token) = (buf.doc.snapshot().clone(), buf.doc.revision(), buf.token);
         let name = plain(&path.to_string_lossy());
         let started = background::spawn(move || {
+            // Save As through a second name cannot bypass the check.
+            if confirm_alias && own.as_ref().is_some_and(|old| files::same_file(&path, old) != Some(false)) {
+                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(SaveError::Changed), path, force, id, token));
+                return;
+            }
             let elsewhere = if same { Elsewhere::No } else { files::open_elsewhere(&path, &held, loading) };
             let refused = match elsewhere {
                 Elsewhere::No => None,
@@ -402,7 +452,7 @@ impl App {
             // Encryption follows the content, under whatever name it is saved. If the original
             // cannot be reached (a dropped share), saving elsewhere must still work, so what
             // was seen when it was opened has to do.
-            let keep_encrypted = protected || files::must_encrypt(opened, own.as_deref()).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
+            let keep_encrypted = protected || files::must_encrypt(opened, own.as_deref(), local_only).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
             let r = files::save(&snap, &path, expect, in_place, keep_encrypted);
             // Whatever the tab holds by now, its save is over.
             deliver(tab, Version::Any, move |a, i| a.save_ended(i, r, path, force, id, token));
@@ -462,6 +512,7 @@ impl App {
         match r {
             Ok(stamp) => {
                 buf.doc.saved(id);
+                buf.local_only &= buf.path.as_ref() == Some(&path);
                 buf.path = Some(path.clone());
                 if !buf.omit_save && !buf.temporary {
                     self.recent_files.add(&path);
@@ -478,7 +529,7 @@ impl App {
                     buf.opening += 1;
                     buf.message = "已存檔；先前要求的重新載入已取消".into();
                 }
-                watch::watch(tab, buf.token, path, stamp);
+                watch::watch(tab, buf.token, path, stamp, buf.local_only);
                 // Typing during the save leaves changes that are not on disk, which
                 // whatever waits for the save asks about again.
                 if let Some(next @ After::Open(_)) = buf.after.take() {

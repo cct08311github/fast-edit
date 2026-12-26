@@ -107,6 +107,7 @@ fn cold(action: Action) -> (Option<Start>, Answer) {
         // No instance was available to ask. Never open a window or read
         // session files just to answer a status query.
         Action::Status(query) => (None, status::Inventory::default().answer(&query.files)),
+        Action::Moved(request) => (None, super::movement::cold(request)),
         Action::Open(_) | Action::Show {} => {
             let listener = Arc::new(Listener);
             let Ok(server) = Server::start(EDITOR, listener.clone()) else {

@@ -66,6 +66,18 @@ impl Document {
     pub fn snapshot(&self) -> &Snapshot {
         &self.cur
     }
+    /// The last saved bytes, if still held by the document or its undo
+    /// or redo history. Looking them up must not keep another copy alive.
+    pub fn saved_snapshot(&self) -> Option<&Snapshot> {
+        if self.id == self.saved_id {
+            return Some(&self.cur);
+        }
+        // Undo and redo swap the current state with a neighbour, so the
+        // other revisions stay ordered even across a branch or a trim.
+        let index = self.history.binary_search_by_key(&self.saved_id, |s| s.id).ok()?;
+        Some(&self.history[index].snap)
+    }
+
     /// Changes whenever the content does.
     pub fn revision(&self) -> u64 {
         self.id

@@ -40,6 +40,18 @@ fn session(n: u32) -> Session {
 }
 
 #[test]
+fn an_absent_session_is_not_created_by_a_move_notification() {
+    let b = Sandbox::new();
+    assert!(matches!(Store::lease(b.0.clone(), false), Err(e) if e.kind() == io::ErrorKind::NotFound));
+    assert!(fs::read_dir(&b.0).unwrap().next().is_none());
+    let mut writer = b.store();
+    writer.write_session(&session(1)).unwrap();
+    assert!(matches!(Store::lease(b.0.clone(), false), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    drop(writer);
+    assert_eq!(Store::lease(b.0.clone(), false).unwrap().load().session, session(1));
+}
+
+#[test]
 fn one_writer_and_a_stale_lock_is_never_truncated() {
     fn require_send<T: Send>() {}
     require_send::<Store>();

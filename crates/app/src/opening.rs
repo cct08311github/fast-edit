@@ -129,12 +129,17 @@ impl App {
         buf.reloading = how == Load::Here;
         buf.message = "正在開啟…".into();
         let (cancel, asked) = (buf.cancel.clone(), path.clone());
+        let local_only = match how {
+            Load::Here => buf.local_only,
+            Load::Back(back) => back.local_only,
+            Load::Asked { .. } => buf.destination.local_only,
+        };
         let queued = background::open_job(&asked, tab, move || {
             // Closed while it was waiting its turn.
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let r = files::open(&path, repaint_later());
+            let r = files::open_scoped(&path, repaint_later(), local_only);
             deliver(tab, of, move |a, i| a.open_ended(i, r, path, seen, at, how));
         });
         match queued {
@@ -312,6 +317,7 @@ impl App {
         t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
         let Tab { buf, view, .. } = t;
         buf.path = Some(o.path.clone());
+        buf.local_only = o.local_only;
         if !buf.temporary && buf.omit_open != Some(buf.opening) {
             self.recent_files.add(&o.path);
         }
@@ -337,7 +343,7 @@ impl App {
         let buf = &mut self.tabs[i].buf;
         buf.guessing = o.guess;
         let of = Version::Content(buf.token);
-        if !watch::watch(tab, buf.token, o.path.clone(), o.stamp) {
+        if !watch::watch(tab, buf.token, o.path.clone(), o.stamp, buf.local_only) {
             buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
         }
         let (cancel, progress) = (buf.cancel.clone(), buf.progress.clone());

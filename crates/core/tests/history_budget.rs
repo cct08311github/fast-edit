@@ -21,6 +21,29 @@ fn trim(docs: &mut [Document], active: usize, budget: u64) -> usize {
 }
 
 #[test]
+fn saved_bytes_are_available_only_while_their_exact_version_survives() {
+    let mut d = doc(b"original");
+    assert!(d.saved_snapshot().unwrap().same_as(d.snapshot()));
+    append(&mut d, b" saved", EditKind::Single);
+    d.saved(d.revision());
+    let saved = d.snapshot().clone();
+    append(&mut d, b" dirty", EditKind::Single);
+    assert!(d.saved_snapshot().unwrap().same_as(&saved));
+    d.undo(20).unwrap();
+    d.undo(14).unwrap();
+    assert!(d.saved_snapshot().unwrap().same_as(&saved));
+    append(&mut d, b" new branch", EditKind::Single);
+    assert!(d.saved_snapshot().is_none());
+    d.saved(d.revision());
+    append(&mut d, b"!", EditKind::Single);
+    assert!(d.saved_snapshot().is_some());
+    trim(std::slice::from_mut(&mut d), 0, 0);
+    assert!(d.saved_snapshot().is_none());
+    d.unsaved();
+    assert!(d.saved_snapshot().is_none());
+}
+
+#[test]
 fn oldest_background_steps_go_first_even_after_reordering_tabs() {
     let mut tabs = [doc(b""), doc(b""), doc(b"")];
     append(&mut tabs[0], b"a", EditKind::Single); // oldest, on screen

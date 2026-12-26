@@ -114,11 +114,12 @@ impl App {
         b.message = "已還原未儲存的修改".into();
         if let Some(path) = b.path.clone() {
             let needs_confirmation = b.confirm_original;
+            let local_only = b.local_only;
             b.confirm_original = true;
             b.message = "已還原未儲存的修改，正在核對原檔…".into();
             let (tab, token, stamp, digest, cancel) = (t.id, b.token, b.stamp, b.digest, b.cancel.clone());
             let started = background::scan_job(&path.clone(), tab, false, move || {
-                let changed = original(&path, stamp, digest, &cancel);
+                let changed = original(&path, stamp, digest, &cancel, local_only);
                 deliver(tab, Version::Content(token), move |a, i| {
                     let b = &mut a.tabs[i].buf;
                     if b.stamp != stamp || b.path.as_ref() != Some(&path) {
@@ -131,7 +132,7 @@ impl App {
                         None => "已還原未儲存的修改".into(),
                     };
                     if let Some(s) = stamp {
-                        watch::watch(tab, token, path, s);
+                        watch::watch(tab, token, path, s, local_only);
                     }
                 });
             });
@@ -149,11 +150,12 @@ fn original(
     stamp: Option<Stamp>,
     digest: Option<[u8; 32]>,
     cancel: &std::sync::atomic::AtomicBool,
+    local_only: bool,
 ) -> Option<&'static str> {
     const UNKNOWN: &str = "無法核對原檔";
     const CHANGED: &str = "原檔已變動";
     let Some(old) = stamp else { return Some(UNKNOWN) };
-    match Stamp::peek(path) {
+    match Stamp::probe(path, local_only) {
         Ok(now) if now == old => {}
         Ok(_) => return Some(CHANGED),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Some("原檔已移除或無法連線"),
@@ -163,7 +165,7 @@ fn original(
         if old.len > SMALL_FILE {
             return Some(UNKNOWN);
         }
-        let Ok(file) = files::open(path, Arc::new(|| {})) else { return Some(UNKNOWN) };
+        let Ok(file) = files::open_scoped(path, Arc::new(|| {}), local_only) else { return Some(UNKNOWN) };
         if file.stamp != old || file.source.load_all(cancel).is_err() || fingerprint(&file.source) != Some(hash) {
             return Some(CHANGED);
         }

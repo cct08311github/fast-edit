@@ -37,6 +37,7 @@ fn two_hundred_tabs_keep_order_view_and_file_state() {
             untitled: i as u32 + 1,
             digest: Some([i as u8; 32]),
             confirm_original: i % 4 == 1,
+            local_only: i % 5 == 2,
             ..file(&path)
         });
         if i < RECENT as u64 {

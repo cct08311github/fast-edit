@@ -513,9 +513,19 @@ impl Store {
         let key = |e: &Entry| (e.path.as_deref().map(path_key), e.path.is_none().then_some(e.untitled));
         let kept: HashSet<_> = current.tabs.iter().chain(&next.tabs).filter_map(|e| e.backup).collect();
         let retired: HashSet<_> = old.tabs.iter().filter(|e| e.backup.is_some_and(|id| !kept.contains(&id))).map(key).collect();
+        if retired.is_empty() {
+            return false;
+        }
+        // A move changes the path without loading the draft. Match the
+        // same backup ID under both its current and its incoming name.
+        let previous_matches: HashSet<_> = current
+            .tabs
+            .iter()
+            .filter_map(|e| e.backup.filter(|id| unverified.contains(id) && retired.contains(&key(e))))
+            .collect();
         next.tabs.iter().any(|e| {
             let Some(id) = e.backup else { return false };
-            if !unverified.contains(&id) || !retired.contains(&key(e)) {
+            if !unverified.contains(&id) || !(previous_matches.contains(&id) || retired.contains(&key(e))) {
                 return false;
             }
             let Some(enc) = e.enc else { return true };

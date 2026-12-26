@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Destination {
     pub temporary: bool,
+    pub local_only: bool,
     pub at: Option<(u64, u64)>,
 }
 
@@ -47,7 +48,8 @@ impl Batch {
                 servers.insert(host.clone());
             }
             let at = (place.line.is_some() || place.column.is_some()).then(|| (place.line.unwrap_or(1), place.column.unwrap_or(1)));
-            pending.push_back(Wanted { path, server, destination: Destination { temporary: open.temporary, at } });
+            let destination = Destination { temporary: open.temporary, local_only: server.is_none(), at };
+            pending.push_back(Wanted { path, server, destination });
         }
         let mut prompt = String::new();
         if pending.len() > ASK_ABOVE {

@@ -574,6 +574,13 @@ fn paint(h: HWND) {
 }
 const SCROLL: i32 = 1_000_000;
 
+#[cfg(all(test, not(feature = "bench")))]
+mod requests_test;
+
+pub(crate) fn dialog_open() -> bool {
+    BUSY.get()
+}
+
 fn requests() {
     if BUSY.get() {
         return;

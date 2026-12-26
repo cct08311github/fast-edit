@@ -24,7 +24,7 @@ pub(crate) use checkpoint::Receipt;
 #[cfg(test)]
 mod crash;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 impl From<Stamp> for FileState {
     fn from(s: Stamp) -> Self {
@@ -99,6 +99,7 @@ impl Tab {
             backup: None,
             digest: b.digest,
             confirm_original: b.confirm_original,
+            local_only: b.local_only,
         }))
     }
 
@@ -116,6 +117,7 @@ impl Tab {
         t.buf.stamp = e.stamp.map(Into::into);
         t.buf.digest = e.digest;
         t.buf.confirm_original = e.confirm_original;
+        t.buf.local_only = e.local_only;
         t.buf.state = State::Loading;
         t.buf.parked = Some(if let Some(id) = e.backup {
             // Never treat this placeholder as an empty saved document.

@@ -123,6 +123,23 @@ fn never_reclaim_uncertain_unsaved_or_redoable_bytes() {
 }
 
 #[test]
+fn an_unconfirmed_target_never_becomes_the_only_copy() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"original");
+    let mut a = f.open();
+    let tab = a.id();
+    a.new_tab();
+    std::fs::write(&f.0, b"external").unwrap();
+    let b = &mut a.tabs[0].buf;
+    b.stamp = Some(Stamp::of_path(&f.0).unwrap());
+    b.confirm_original = true;
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none());
+    assert_eq!(a.tabs[0].buf.doc.snapshot().read(0, 8, Access::Cached).unwrap(), b"original");
+    watch::unwatch(tab);
+}
+
+#[test]
 fn failure_to_start_never_makes_a_placeholder_writable() {
     let _one = posted_alone();
     let f = TestFile::new(b"test");
@@ -176,7 +193,7 @@ fn a_deferred_header_cannot_be_swapped_even_with_the_same_metadata() {
     let why = Parked::First(first.head_hash.unwrap());
     std::fs::write(&f.0, b"newtext").unwrap();
     let stamp = Stamp::of_path(&f.0).unwrap();
-    let result = checked(&f.0, stamp, why, first.enc, &AtomicBool::new(false));
+    let result = checked(&f.0, stamp, why, first.enc, &AtomicBool::new(false), false);
     assert!(matches!(result, Err(e) if e.to_string().contains("開頭已變更")));
 }
 

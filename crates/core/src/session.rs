@@ -32,6 +32,7 @@ const DIGEST: u8 = 32;
 const EXTENDED: u8 = 64;
 const IDENTITY: u8 = 1;
 const CONFIRM: u8 = 2;
+const LOCAL_ONLY: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileState {
@@ -62,6 +63,8 @@ pub struct Entry {
     pub digest: Option<[u8; 32]>,
     /// For example a move where the original bytes could no longer be checked.
     pub confirm_original: bool,
+    /// Never turn a path accepted as local into an unattended network access.
+    pub local_only: bool,
 }
 
 impl Entry {
@@ -72,6 +75,9 @@ impl Entry {
         }
         if self.confirm_original {
             bits |= CONFIRM;
+        }
+        if self.local_only {
+            bits |= LOCAL_ONLY;
         }
         bits
     }
@@ -354,7 +360,7 @@ impl Reader<'_> {
         }
         let extensions = if has(EXTENDED) {
             let [bits] = self.take()?;
-            if bits == 0 || bits & !(IDENTITY | CONFIRM) != 0 || (bits & IDENTITY != 0 && !has(STAMP)) {
+            if bits == 0 || bits & !(IDENTITY | CONFIRM | LOCAL_ONLY) != 0 || (bits & IDENTITY != 0 && !has(STAMP)) {
                 return Err(invalid());
             }
             bits
@@ -391,6 +397,7 @@ impl Reader<'_> {
             backup: has(BACKUP).then(|| self.take()).transpose()?,
             digest: has(DIGEST).then(|| self.take()).transpose()?,
             confirm_original: extensions & CONFIRM != 0,
+            local_only: extensions & LOCAL_ONLY != 0,
         })
     }
 }

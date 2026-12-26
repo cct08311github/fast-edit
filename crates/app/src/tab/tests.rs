@@ -126,7 +126,7 @@ fn a_result_reaches_its_tab_when_another_is_on_screen() {
 /// A file as a background thread would bring it for a reload of `first`.
 fn reloaded() -> Opened {
     let source = Source::from_bytes(b"from disk".to_vec(), Enc::Utf8);
-    Opened { path: "late.txt".into(), stamp: STAMP, source, head_hash: None, enc: Enc::Utf8, guess: false, readonly: false }
+    Opened { local_only: false, path: "late.txt".into(), stamp: STAMP, source, head_hash: None, enc: Enc::Utf8, guess: false, readonly: false }
 }
 
 #[test]

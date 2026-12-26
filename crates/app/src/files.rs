@@ -50,6 +50,13 @@ impl Stamp {
     pub fn peek(p: &Path) -> io::Result<Stamp> {
         Stamp::of(&open_to_ask(p)?)
     }
+    pub(crate) fn probe(p: &Path, local_only: bool) -> io::Result<Stamp> {
+        if local_only {
+            Stamp::of(&crate::instance::local::shared(p, false)?)
+        } else {
+            Self::peek(p)
+        }
+    }
 }
 
 fn is_encrypted(m: &std::fs::Metadata) -> bool {
@@ -83,8 +90,8 @@ fn create(o: &mut OpenOptions, p: &Path, encrypted: bool) -> io::Result<File> {
 
 /// Whether a private copy has to be encrypted: the file may have been encrypted after it
 /// was opened. If it is gone by now, what was seen when it was opened still counts.
-pub fn must_encrypt(opened: Option<Stamp>, path: Option<&Path>) -> io::Result<bool> {
-    let now = match path.map(Stamp::of_path) {
+pub fn must_encrypt(opened: Option<Stamp>, path: Option<&Path>, local_only: bool) -> io::Result<bool> {
+    let now = match path.map(|p| Stamp::probe(p, local_only)) {
         Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         r => r.and_then(Result::ok),
     };
@@ -93,6 +100,7 @@ pub fn must_encrypt(opened: Option<Stamp>, path: Option<&Path>) -> io::Result<bo
 
 pub struct Opened {
     pub path: PathBuf,
+    pub local_only: bool,
     pub stamp: Stamp,
     pub source: Arc<Source>,
     /// Binds detection and BOM offsets to a header that may be deferred.
@@ -147,7 +155,7 @@ fn open_to_ask(p: &Path) -> io::Result<File> {
     o.access_mode(FILE_READ_ATTRIBUTES.0).share_mode(1 | 2 | 4).security_qos_flags(1 << 16);
     regular(o.open(disk_path(p)?)?)
 }
-fn regular(f: File) -> io::Result<File> {
+pub(crate) fn regular(f: File) -> io::Result<File> {
     if unsafe { GetFileType(HANDLE(f.as_raw_handle())) } != FILE_TYPE_DISK || !f.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "這不是一般檔案"));
     }
@@ -155,10 +163,15 @@ fn regular(f: File) -> io::Result<File> {
 }
 
 /// Reads just enough to show the first screen.
+#[cfg(test)]
 pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Opened> {
+    open_scoped(path, on_page, false)
+}
+
+pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only: bool) -> io::Result<Opened> {
     let full = disk_path(path)?;
     let path = full.as_path();
-    let file = open_regular(path)?;
+    let file = if local_only { crate::instance::local::shared(path, true)? } else { open_regular(path)? };
     let stamp = Stamp::of(&file)?;
     let readonly = file.metadata()?.permissions().readonly();
     let source = Source::from_file(path, file, stamp.len, on_page);
@@ -171,7 +184,7 @@ pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Ope
     let head = &head[..head.len().min(64 * 1024)];
     let found = detect(head);
     let head_hash = if !head.is_empty() && stamp.len <= SMALL_FILE { crate::memory::sha256(head).ok() } else { None };
-    Ok(Opened { path: path.to_owned(), stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
+    Ok(Opened { path: path.to_owned(), local_only, stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
 }
 
 /// Text origin and first observed line ending, from the same source as the view.
@@ -197,7 +210,7 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
     let small = o.stamp.len <= SMALL_FILE;
     if small {
         let same = |a: io::Result<Stamp>| a.is_ok_and(|s| s == o.stamp);
-        if o.source.load_all(cancel).is_err() || !same(Stamp::of_path(&o.path)) {
+        if o.source.load_all(cancel).is_err() || !same(Stamp::probe(&o.path, o.local_only)) {
             return Scan::Failed;
         }
         if let Some(expected) = o.head_hash {
@@ -719,7 +732,7 @@ fn overwrite(s: &Snapshot, path: &Path, unchanged: &dyn Fn() -> Result<(), SaveE
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
     use std::sync::Mutex;
@@ -798,7 +811,7 @@ mod tests {
         let gone = folder("gone").join("gone.txt");
         for encrypted in [true, false] {
             let opened = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted };
-            assert_eq!(must_encrypt(Some(opened), Some(&gone)).unwrap(), encrypted);
+            assert_eq!(must_encrypt(Some(opened), Some(&gone), false).unwrap(), encrypted);
         }
         let _ = std::fs::remove_dir_all(gone.parent().unwrap());
     }
@@ -828,7 +841,7 @@ mod tests {
         let was = open(&p, Arc::new(|| {})).unwrap().stamp;
         assert!(was.encrypted);
         // Encrypted after it was opened.
-        assert!(!plain.encrypted && must_encrypt(Some(plain), Some(&p)).unwrap());
+        assert!(!plain.encrypted && must_encrypt(Some(plain), Some(&p), false).unwrap());
 
         let before = private("copies", ".tmp");
         let copy = copy_of(b"secret", true).unwrap();
@@ -936,7 +949,7 @@ mod tests {
         assert!(!stale.exists());
     }
 
-    pub(super) fn junction(link: &Path, target: &Path) {
+    pub(crate) fn junction(link: &Path, target: &Path) {
         let o = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
         assert!(o.status.success(), "mklink: {}", String::from_utf8_lossy(&o.stderr));
     }

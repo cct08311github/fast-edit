@@ -17,7 +17,7 @@ fn app() -> App {
 fn file(name: &str, id: u64) -> io::Result<Opened> {
     let source = Source::from_bytes(b"from disk".to_vec(), Enc::Utf8);
     let stamp = Stamp { len: 9, modified: 1, id: (7, id), identity: None, encrypted: false };
-    Ok(Opened { path: path(name), stamp, source, head_hash: None, enc: Enc::Utf8, guess: false, readonly: false })
+    Ok(Opened { local_only: false, path: path(name), stamp, source, head_hash: None, enc: Enc::Utf8, guess: false, readonly: false })
 }
 fn path(name: &str) -> PathBuf {
     std::path::absolute(name).unwrap()

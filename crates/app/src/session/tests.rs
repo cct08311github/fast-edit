@@ -10,15 +10,15 @@ use windows::Win32::Foundation::HWND;
 
 mod backup;
 
-struct Area(PathBuf);
+pub(crate) struct Area(pub(crate) PathBuf);
 impl Area {
-    fn new() -> Area {
+    pub(crate) fn new() -> Area {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
         let base = d.join(format!("fe-session-{}", files::unique()));
         fs::create_dir(&base).unwrap();
         Area(base)
     }
-    fn entry(&self, n: usize) -> Entry {
+    pub(crate) fn entry(&self, n: usize) -> Entry {
         let path = self.0.join(format!("tab-{n}.txt"));
         fs::write(&path, "\u{feff}中文\r\nabc").unwrap();
         Entry {
@@ -32,7 +32,7 @@ impl Area {
             ..Default::default()
         }
     }
-    fn seed(&self, record: &Session) {
+    pub(crate) fn seed(&self, record: &Session) {
         let mut store = Store::at(self.0.clone()).unwrap();
         store.load();
         store.write_session(record).unwrap();

@@ -51,8 +51,17 @@ impl Store {
         Self::at(local_app_data()?)
     }
 
+    /// A background move notification must not create a profile.
+    pub fn existing() -> io::Result<Self> {
+        Self::lease(local_app_data()?, false)
+    }
+
     /// The base is a known folder or a pre-existing, isolated test folder.
     pub fn at(base: PathBuf) -> io::Result<Self> {
+        Self::lease(base, true)
+    }
+
+    fn lease(base: PathBuf, create: bool) -> io::Result<Self> {
         let base = disk_path(&base)?;
         local_drive(&base)?;
         let base = fs::canonicalize(base)?;
@@ -61,11 +70,12 @@ impl Store {
         let parent = base.join("FastEdit");
         let dir = parent.join(FOLDER);
         // Check the parent before creating anything underneath it.
-        let folders = [pin(&parent, expected.parent().unwrap())?, pin(&dir, &expected)?];
+        let hold = if create { pin } else { pin_existing };
+        let folders = [hold(&parent, expected.parent().unwrap())?, hold(&dir, &expected)?];
         let lock = options()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .share_mode(FILE_SHARE_NONE.0)
             .open(dir.join(LOCK))
@@ -370,6 +380,10 @@ fn pin(path: &Path, expected: &Path) -> io::Result<File> {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
+    pin_existing(path, expected)
+}
+
+fn pin_existing(path: &Path, expected: &Path) -> io::Result<File> {
     let f = options()
         .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
         .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)

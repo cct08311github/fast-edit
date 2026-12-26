@@ -52,7 +52,7 @@ fn reports_only_implemented_actions_and_no_window_is_needed() {
     assert_eq!(fields["program"], "FastEdit");
     assert_eq!(fields["version"], 1);
     assert_eq!(fields["program_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(fields["actions"], serde_json::json!(["open", "show", "status"]));
+    assert_eq!(fields["actions"], serde_json::json!(["open", "show", "status", "moved"]));
     let answer = reply(br#"{"version":1,"request_id":"q1","action":"status","files":[{"path":"C:\\synthetic\\a"},{"path":"\\\\offline\\share\\b"}]}"#, "q1");
     assert_eq!(answer.code, Code::TAKEN);
     assert_eq!(answer.result["states"], serde_json::json!(["closed", "closed"]));

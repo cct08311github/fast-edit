@@ -62,6 +62,7 @@ struct Work {
     token: u64,
     revision: u64,
     original: Option<PathBuf>,
+    local_only: bool,
     stamp: Option<Stamp>,
     encrypted: bool,
     snap: Snapshot,
@@ -99,9 +100,9 @@ impl Batch {
             let Some(path) = w.original.clone() else { continue };
             w.encrypted = true;
             let send = send.clone();
-            let stamp = w.stamp;
+            let (stamp, local_only) = (w.stamp, w.local_only);
             let _ = background::open_job(&path.clone(), w.tab, move || {
-                let _ = send.send((i, files::must_encrypt(stamp, Some(&path))));
+                let _ = send.send((i, files::must_encrypt(stamp, Some(&path), local_only)));
             });
         }
         drop(send);
@@ -242,6 +243,7 @@ impl App {
                             token: b.token,
                             revision: b.doc.revision(),
                             original: b.path.clone(),
+                            local_only: b.local_only,
                             stamp: b.stamp,
                             encrypted: b.stamp.is_some_and(|s| s.encrypted),
                             snap: b.doc.snapshot().clone(),

@@ -21,18 +21,31 @@ pub(super) struct Permit {
     bytes: usize,
 }
 
+const BYTES: usize = 8 << 20;
 static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, files: 0, bytes: 0 });
 
 impl Permit {
     fn take(files: usize, bytes: usize) -> Option<Self> {
         let mut used = USED.lock().ok()?;
-        if used.jobs >= 64 || files > 12_000 - used.files || bytes > (8 << 20) - used.bytes {
+        if used.jobs >= 64 || files > 12_000 - used.files || bytes > BYTES - used.bytes {
             return None;
         }
         used.jobs += 1;
         used.files += files;
         used.bytes += bytes;
         Some(Self { files, bytes })
+    }
+
+    /// A short drive name can expand into a long UNC path. Include both
+    /// until the confirmation has been answered and the batch released.
+    pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), Code> {
+        let mut used = USED.lock().map_err(|_| Code::BUSY)?;
+        if bytes > BYTES - used.bytes {
+            return Err(Code::BUSY);
+        }
+        used.bytes += bytes;
+        self.bytes += bytes;
+        Ok(())
     }
 }
 
@@ -63,7 +76,10 @@ impl Receiver for Listener {
             Action::Open(open) => {
                 let names = open.files.iter().map(|p| p.file.path.len()).sum();
                 let Some(slot) = Permit::take(open.files.len(), names) else { return Code::BUSY.into() };
-                let Some(batch) = Batch::checked(open, slot) else { return Code::PATH.into() };
+                let batch = match Batch::checked(open, slot) {
+                    Ok(batch) => batch,
+                    Err(code) => return code.into(),
+                };
                 post(move |a| {
                     a.front_requested = true;
                     a.requests.push_back(batch);
@@ -186,8 +202,50 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_drive_request_keeps_its_unc_path_for_later_reads() {
+        use std::env::{var, VarError};
+        let (drive, share) = (var("FASTEDIT_TEST_DRIVE"), var("FASTEDIT_TEST_SHARE"));
+        if matches!((&drive, &share), (Err(VarError::NotPresent), Err(VarError::NotPresent))) {
+            return;
+        }
+        let _one = posted_alone();
+        let (drive, share) = (drive.unwrap(), share.unwrap());
+        assert!(share.starts_with(r"\\localhost\fastedit-test-"));
+        let mut app = App::new(Default::default(), 96.0).unwrap();
+        let leaf = format!("Mapped-{}.txt", crate::files::unique());
+        let direct = format!(r"{share}\{leaf}");
+        let file = format!("{drive}{leaf}");
+        let files = vec![opened(&file)];
+        assert_eq!(Listener.take(Action::Open(Open { files, temporary: false })).code, Code::TAKEN);
+        run_posted(&mut app, |a| !a.requests.is_empty());
+        assert!(!app.open_requests(None));
+        let crate::app::Ask::Requested(batch, prompt) = app.modals.pop_front().unwrap().ask else { panic!() };
+        assert!(prompt.contains("localhost") && prompt.contains("UNC"));
+        assert!(app.tab().buf.is_blank() && app.requests.is_empty());
+
+        // Create the synthetic file only after the consent question.
+        use std::io::Write;
+        std::fs::File::create_new(&direct).unwrap().write_all(b"sample").unwrap();
+        app.requests.push_front(batch);
+        assert!(!app.open_requests(None));
+        let request = app.tab().session_entry().unwrap().unwrap();
+        assert!(request.path.unwrap().eq_ignore_ascii_case(&direct));
+        run_posted(&mut app, |a| a.tab().buf.state == crate::tab::State::Ready && a.tab().buf.path.is_some());
+        let loaded = app.tab().session_entry().unwrap().unwrap();
+        assert!(loaded.path.unwrap().eq_ignore_ascii_case(&direct));
+        assert_eq!(app.tab().buf.doc.snapshot().read(0, 6, fastedit_core::Access::Cached).unwrap(), b"sample");
+        crate::watch::unwatch(app.id());
+        std::fs::remove_file(&direct).unwrap();
+    }
+
+    #[test]
     fn the_queue_is_bounded_even_before_the_window_is_ready() {
         let _one = posted_alone();
+        let mut last = Permit::take(1, BYTES - 1).unwrap();
+        assert_eq!(last.reserve(2), Err(Code::BUSY));
+        assert!(last.reserve(1).is_ok());
+        assert_eq!(last.reserve(1), Err(Code::BUSY));
+        drop(last);
         let full = Permit::take(12_000, 8 << 20).unwrap();
         assert!(Permit::take(1, 0).is_none());
         assert!(Permit::take(0, 1).is_none());

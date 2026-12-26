@@ -198,6 +198,20 @@ fn a_deferred_header_cannot_be_swapped_even_with_the_same_metadata() {
 }
 
 #[test]
+fn deferred_checks_cover_the_last_byte_read_beyond_the_encoding_sample() {
+    let mut bytes = vec![b'x'; fastedit_core::source::PAGE + 1];
+    let f = TestFile::new(&bytes);
+    let first = files::open(&f.0, repaint_later()).unwrap();
+    let why = Parked::First(first.head_hash.unwrap());
+    bytes[fastedit_core::source::PAGE - 1] = b'y';
+    std::fs::write(&f.0, &bytes).unwrap();
+    // Even if the stamp is indistinguishable, the full first page was observed.
+    let stamp = Stamp::of_path(&f.0).unwrap();
+    let result = checked(&f.0, stamp, why, first.enc, &AtomicBool::new(false), false);
+    assert!(matches!(result, Err(e) if e.to_string().contains("開頭已變更")));
+}
+
+#[test]
 fn a_parked_request_retries_its_position_but_a_recoded_one_drops_it() {
     let _one = posted_alone();
     let f = TestFile::new("一二三\n4".as_bytes());

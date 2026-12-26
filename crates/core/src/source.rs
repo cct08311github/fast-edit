@@ -472,22 +472,53 @@ impl Source {
 
     /// Reads everything into memory. Call from a background thread.
     pub fn load_all(&self, cancel: &AtomicBool) -> io::Result<()> {
-        if self.in_memory() {
-            return Ok(());
+        self.load_all_checked(cancel, |_| Ok(()))
+    }
+
+    /// Verify the candidate before making it visible to readers. Do not
+    /// hold the page lock across disk I/O or caller-supplied verification.
+    pub fn load_all_checked(&self, cancel: &AtomicBool, verify: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        if let Some(mem) = self.mem.get() {
+            return verify(mem);
         }
-        let mut v = vec![0; self.len as usize];
+        let p = self.pager.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut v = Vec::new();
+        v.try_reserve_exact(self.len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        v.resize(self.len as usize, 0);
         for (i, part) in v.chunks_mut(4 * PAGE).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             self.read_at((i * 4 * PAGE) as u64, part)?;
         }
-        let _ = self.mem.set(Arc::new(v));
-        if let Some(p) = &self.pager {
-            p.cache.lock().unwrap().map.clear();
-            // Let go of the file, so nothing of ours stands in the way of replacing it.
-            *p.file.write().unwrap() = None;
+        verify(&v)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
+        // A user may have scrolled while this read was in flight. Check
+        // the displayed pages too, even with an unchanged file stamp.
+        // load_page uses the same lock when deciding what to publish.
+        let mut cache = p.cache.lock().unwrap();
+        if let Some(mem) = self.mem.get() {
+            drop(cache);
+            return if mem.as_slice() == v { Ok(()) } else { Err(io::ErrorKind::InvalidData.into()) };
+        }
+        for (&page, (bytes, _)) in &cache.map {
+            let start = page as usize * PAGE;
+            if v.get(start..start + bytes.len()) != Some(bytes.as_slice()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        // All publishers for this paged source hold its cache lock.
+        self.mem.set(Arc::new(v)).map_err(|_| io::ErrorKind::AlreadyExists)?;
+        let pages = std::mem::take(&mut cache.map);
+        drop(cache);
+        drop(pages);
+        // Retire the handle outside the cache lock. A close can block.
+        *p.file.write().unwrap() = None;
         Ok(())
     }
 
@@ -817,6 +848,52 @@ mod tests {
         assert!(t.pending().pending.is_empty());
         assert_eq!(t.src.cached_bytes(), 0);
         assert_eq!(t.src.read_failures(), 0);
+    }
+
+    #[test]
+    fn failed_cancelled_and_impossible_full_loads_leave_the_pager_intact() {
+        let t = Temp::new("verify-before-publish", 77);
+        let cancel = AtomicBool::new(false);
+        let checked = |bytes: &[u8]| {
+            assert_eq!(bytes.len(), 77);
+            // Readers are not locked out while a caller verifies the bytes.
+            assert!(t.src.chunk(0, Access::Block).is_some());
+            Err(io::ErrorKind::InvalidData.into())
+        };
+        assert_eq!(t.src.load_all_checked(&cancel, checked).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!t.src.in_memory());
+        let result = t.src.load_all_checked(&cancel, |_| {
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!t.src.in_memory());
+        assert_eq!(t.src.chunk(0, Access::Cached).unwrap().len(), 77);
+        let too_big = Source::from_file(&t.path, open_shared(&t.path).unwrap(), u64::MAX, Arc::new(|| {}));
+        assert_eq!(too_big.load_all(&cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(too_big.load_all(&cancel).unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+        t.src.load_all(&cancel).unwrap();
+        assert!(t.src.in_memory());
+    }
+
+    #[test]
+    fn a_full_load_cannot_replace_already_cached_bytes() {
+        let t = Temp::new("changed-page", PAGE + 47);
+        let at = PAGE as u64 + 46;
+        let old = t.src.chunk(at, Access::Block).unwrap()[0];
+        let mut changed = std::fs::read(&t.path).unwrap();
+        changed[at as usize] ^= 1;
+        std::fs::write(&t.path, &changed).unwrap();
+        let no = AtomicBool::new(false);
+        assert_eq!(t.src.load_all(&no).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!t.src.in_memory());
+        assert_eq!(t.src.chunk(at, Access::Cached).unwrap()[0], old);
+        changed[at as usize] = old;
+        std::fs::write(&t.path, &changed).unwrap();
+        t.src.load_all(&no).unwrap();
+        assert!(t.src.in_memory());
+        assert_eq!(t.src.cached_bytes(), 0);
     }
 
     #[test]

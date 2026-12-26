@@ -22,7 +22,7 @@ pub const RESIDENT_LIMIT: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Parked {
-    /// Only its header has ever been read. Still needs encoding detection.
+    /// Only its first page has been read. Still needs full encoding detection.
     First([u8; 32]),
     /// Not opened in this process. Positions are untrusted until checked.
     Session(Option<Enc>),

@@ -8,7 +8,7 @@ pub use transform::{converted, local_copy};
 
 use fastedit_core::encoding::detect;
 use crate::background;
-use fastedit_core::source::open_shared;
+use fastedit_core::source::{open_shared, PAGE};
 use fastedit_core::{filelist, watchplan};
 use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
@@ -118,7 +118,7 @@ pub struct Opened {
     pub local_only: bool,
     pub stamp: Stamp,
     pub source: Arc<Source>,
-    /// Binds detection and BOM offsets to a header that may be deferred.
+    /// Covers every byte read on first open, including those beyond the encoding sample.
     pub head_hash: Option<[u8; 32]>,
     pub enc: Enc,
     /// The head was plain ASCII, so the encoding may still turn out differently.
@@ -235,8 +235,7 @@ pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only
         Some(source.chunk(0, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?)
     };
     let head = page.as_deref().unwrap_or_default();
-    let head = &head[..head.len().min(64 * 1024)];
-    let found = detect(head);
+    let found = detect(&head[..head.len().min(64 * 1024)]);
     let head_hash = if !head.is_empty() && stamp.len <= SMALL_FILE { crate::memory::sha256(head).ok() } else { None };
     Ok(Opened { prefetch_tail, path: path.to_owned(), local_only, stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
 }
@@ -263,15 +262,17 @@ pub enum Scan {
 pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) -> Scan {
     let small = o.stamp.len <= SMALL_FILE;
     if small {
-        let same = |a: io::Result<Stamp>| a.is_ok_and(|s| s == o.stamp);
-        if o.source.load_all(cancel).is_err() || !same(Stamp::probe(&o.path, o.local_only)) {
-            return Scan::Failed;
-        }
-        if let Some(expected) = o.head_hash {
-            let Some(full) = o.source.chunk(0, Access::Cached) else { return Scan::Failed };
-            if crate::memory::sha256(&full[..full.len().min(64 * 1024)]).ok() != Some(expected) {
-                return Scan::Failed;
+        let verify = |full: &[u8]| {
+            if let Some(expected) = o.head_hash {
+                if crate::memory::sha256(&full[..full.len().min(PAGE)])? != expected {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
             }
+            Ok(())
+        };
+        let same = |a: io::Result<Stamp>| a.is_ok_and(|s| s == o.stamp);
+        if o.source.load_all_checked(cancel, verify).is_err() || !same(Stamp::probe(&o.path, o.local_only)) {
+            return Scan::Failed;
         }
     }
     if !o.source.build_index(o.enc, index_threads(), cancel, progress) {

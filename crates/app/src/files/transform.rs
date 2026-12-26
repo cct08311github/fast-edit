@@ -302,12 +302,20 @@ mod tests {
         // The first 64 KiB block and its three lookahead bytes still exist.
         let bytes = vec![b'a'; 65540];
         let r = inspect(&snapshot(&bytes), TARGET);
-        let mut disk = Output::disk(&b.0, bytes.len() as u64 - 1, false).unwrap();
-        disk.write_all(&bytes[..bytes.len() - 1]).unwrap();
+        let mut disk = Output::disk(&b.0, bytes.len() as u64, false).unwrap();
+        disk.write_all(&bytes).unwrap();
         disk.flush().unwrap();
         let Storage::Disk { file, path, .. } = disk.storage else { unreachable!() };
-        let src = Source::from_file(&path, file, bytes.len() as u64, Arc::new(|| {}));
+        let writer = file.try_clone().unwrap();
+        let src = Source::from_pinned(&path, file, bytes.len() as u64, Arc::new(|| {}));
+        assert!(src.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|_| {}));
         let s = Snapshot::from_source(src, Enc::Utf8);
+        assert_eq!(s.signature(), Some(0));
+        // The index and first pass must succeed before the simulated loss.
+        assert_eq!(inspect(&s, TARGET), r);
+        writer.set_len(bytes.len() as u64 - 1).unwrap();
+        drop(writer);
+        assert_eq!(s.base().unwrap().read_failures(), 0);
         assert!(b.convert(&s, &r, false).is_err());
         assert!(s.base().unwrap().read_failures() > 0);
         assert_eq!(b.copies(), [path]);

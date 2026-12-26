@@ -670,6 +670,27 @@ impl LineIndex {
 mod tests {
     use super::*;
 
+    #[test]
+    fn conversion_detects_truncation_after_the_first_complete_block() {
+        use crate::convert::{convert, Target};
+        let no = AtomicBool::new(false);
+        let bytes = 65540;
+        let t = Temp::new("short-conversion", bytes);
+        let s = crate::Snapshot::from_source(t.src.clone(), Enc::Utf8);
+        let target = Target::Encoding { enc: Enc::Utf16Be, bom: true };
+        // No header information yet: a different error from a lost second block.
+        assert!(convert(&s, target, [0; 3], &mut io::sink(), &no).is_err());
+        assert_eq!(t.src.read_failures(), 0);
+        assert!(t.build(&no));
+        let expected = convert(&s, target, [0; 3], &mut io::sink(), &no).unwrap();
+        assert_eq!(expected.bytes, (bytes * 2 + 2) as u64);
+        std::fs::OpenOptions::new().write(true).open(&t.path).unwrap().set_len((bytes - 1) as u64).unwrap();
+        let mut out = Vec::new();
+        assert!(convert(&s, target, [0; 3], &mut out, &no).is_err());
+        assert!(out.len() >= 2 * 65536 && (out.len() as u64) < expected.bytes);
+        assert!(t.src.read_failures() > 0);
+    }
+
     /// A paged source over a temporary file, removed again on drop.
     struct Temp {
         src: Arc<Source>,

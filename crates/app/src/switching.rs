@@ -44,6 +44,8 @@ impl App {
     pub fn shown(&mut self) {
         self.blink = true;
         self.selecting = None;
+        self.resume_file();
+        self.trim_files();
         watch::focus(self.id());
         background::first(self.id());
         self.pump();

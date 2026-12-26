@@ -212,7 +212,10 @@ impl App {
     pub fn receive(&mut self, tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
         self.in_background(|a| {
             match a.at(tab).filter(|&i| a.tabs[i].is(of)) {
-                Some(i) => f(a, i),
+                Some(i) => {
+                    f(a, i);
+                    a.trim_undo();
+                }
                 None => background::release(f),
             }
             // A round may have been waiting for just this.
@@ -257,9 +260,16 @@ impl App {
     }
     pub fn push(&mut self, c: Cmd) {
         self.here().push(c);
+        if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() {
+            self.rescue_typing(self.active);
+        }
+        self.trim_undo();
     }
     pub fn pump(&mut self) {
-        self.here().pump();
+        if !self.tab().view.queue.is_empty() {
+            self.here().pump();
+            self.trim_undo();
+        }
     }
     pub fn ask(&mut self, tab: u64, ask: Ask) {
         self.modals.push_back(Modal { tab, ask, background: false });

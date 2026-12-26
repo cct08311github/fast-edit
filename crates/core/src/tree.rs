@@ -27,12 +27,23 @@ pub(crate) struct Node {
     piece: Piece,
     prio: u64,
     len: u64,
+    /// Count a removed subtree without visiting all its pieces.
+    pieces: u64,
+    /// An added piece can keep its whole backing allocation alive. File
+    /// ranges only point into an existing source, however long they are.
+    added: u64,
     newlines: Option<u64>,
 }
 pub(crate) type Link = Option<Arc<Node>>;
 
 fn len(n: &Link) -> u64 {
     n.as_ref().map_or(0, |n| n.len)
+}
+fn pieces(n: &Link) -> u64 {
+    n.as_ref().map_or(0, |n| n.pieces)
+}
+fn added(n: &Link) -> u64 {
+    n.as_ref().map_or(0, |n| n.added)
 }
 fn newlines(n: &Link) -> Option<u64> {
     n.as_ref().map_or(Some(0), |n| n.newlines)
@@ -50,30 +61,58 @@ fn rand() -> u64 {
 }
 fn node(left: Link, piece: Piece, right: Link, prio: u64) -> Link {
     let total = len(&left) + piece.len + len(&right);
+    let pieces = pieces(&left) + 1 + pieces(&right);
+    let backing = match &piece.text {
+        Text::Added(b) => b.len() as u64,
+        Text::File(_) => 0,
+    };
+    let added = added(&left).saturating_add(backing).saturating_add(added(&right));
     let nl = (|| Some(newlines(&left)? + piece.newlines? + newlines(&right)?))();
-    Some(Arc::new(Node { left, right, piece, prio, len: total, newlines: nl }))
+    Some(Arc::new(Node { left, right, piece, prio, len: total, pieces, added, newlines: nl }))
 }
-fn join(a: Link, b: Link) -> Link {
+fn join(a: Link, b: Link, copied: &mut u64) -> Link {
+    if a.is_some() && b.is_some() {
+        *copied += 1;
+    }
     match (a, b) {
         (None, x) | (x, None) => x,
         (Some(a), Some(b)) if a.prio >= b.prio => {
-            node(a.left.clone(), a.piece.clone(), join(a.right.clone(), Some(b)), a.prio)
+            node(a.left.clone(), a.piece.clone(), join(a.right.clone(), Some(b), copied), a.prio)
         }
-        (a, Some(b)) => node(join(a, b.left.clone()), b.piece.clone(), b.right.clone(), b.prio),
+        (a, Some(b)) => node(join(a, b.left.clone(), copied), b.piece.clone(), b.right.clone(), b.prio),
     }
 }
-fn split(n: &Link, at: u64, enc: Enc) -> (Link, Link) {
+fn split(n: &Link, at: u64, enc: Enc, copied: &mut u64) -> (Link, Link) {
     let Some(n) = n else { return (None, None) };
+    *copied += 1;
     let l = len(&n.left);
     if at <= l {
-        let (a, b) = split(&n.left, at, enc);
+        let (a, b) = split(&n.left, at, enc, copied);
         (a, node(b, n.piece.clone(), n.right.clone(), n.prio))
     } else if at >= l + n.piece.len {
-        let (a, b) = split(&n.right, at - l - n.piece.len, enc);
+        let (a, b) = split(&n.right, at - l - n.piece.len, enc, copied);
         (node(n.left.clone(), n.piece.clone(), a, n.prio), b)
     } else {
         let (a, b) = n.piece.split(at - l, enc);
         (node(n.left.clone(), a, None, n.prio), node(None, b, n.right.clone(), n.prio))
+    }
+}
+
+/// Estimate the storage of an edit in either direction. Inserted and removed
+/// bytes accumulate, as do changes in piece count. Typing in one undo step
+/// repeatedly replaces the same paths and short prefix, so keep their peak.
+pub(crate) struct EditCost {
+    changed: u64,
+    copied: u64,
+}
+
+impl EditCost {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.changed.saturating_add(self.copied)
+    }
+    pub(crate) fn extend(&mut self, next: Self) {
+        self.changed = self.changed.saturating_add(next.changed);
+        self.copied = self.copied.max(next.copied);
     }
 }
 
@@ -112,6 +151,9 @@ impl Piece {
 pub struct Snapshot {
     pub(crate) root: Link,
     pub enc: Enc,
+    /// Upper bound on distinct added buffers. Splitting an existing piece
+    /// creates references but cannot itself increase that bound.
+    added_bound: u64,
 }
 
 impl Snapshot {
@@ -122,7 +164,7 @@ impl Snapshot {
         } else {
             node(None, Piece { text: Text::File(src), off: 0, len, newlines }, None, rand())
         };
-        Snapshot { root, enc }
+        Snapshot { root, enc, added_bound: 0 }
     }
     pub fn len(&self) -> u64 {
         len(&self.root)
@@ -140,17 +182,20 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn replace(&self, start: u64, end: u64, text: &[u8]) -> Snapshot {
-        let (a, rest) = split(&self.root, start, self.enc);
-        let (_, b) = split(&rest, end - start, self.enc);
+    pub(crate) fn replace(&self, start: u64, end: u64, text: &[u8]) -> (Snapshot, EditCost) {
+        let mut copied = 0;
+        let (a, rest) = split(&self.root, start, self.enc, &mut copied);
+        let (_, b) = split(&rest, end - start, self.enc, &mut copied);
         let (a, bytes) = match (text.is_empty(), last_added(&a)) {
             // Keep typing in one small piece instead of one piece per key.
             (false, Some(prev)) if prev.len() + text.len() <= 1024 => {
                 let joined: Vec<u8> = [prev, text].concat();
-                (split(&a, len(&a) - prev.len() as u64, self.enc).0, joined)
+                (split(&a, len(&a) - prev.len() as u64, self.enc, &mut copied).0, joined)
             }
             _ => (a, text.to_vec()),
         };
+        let allocated = bytes.len() as u64;
+        let prefix = allocated - text.len() as u64;
         let mid = if bytes.is_empty() {
             None
         } else {
@@ -158,7 +203,24 @@ impl Snapshot {
             let len = bytes.len() as u64;
             node(None, Piece { text: Text::Added(bytes.into()), off: 0, len, newlines }, None, rand())
         };
-        Snapshot { root: join(join(a, mid), b), enc: self.enc }
+        let root = join(join(a, mid, &mut copied), b, &mut copied);
+        const ARC: u64 = 2 * size_of::<usize>() as u64;
+        const NODE: u64 = size_of::<Node>() as u64 + ARC;
+        let delta = pieces(&self.root).abs_diff(pieces(&root));
+        // Charge buffers disappearing from the current tree. Several pieces
+        // may share a buffer, so cap the estimate by the previous bound. A
+        // coalesced prefix is already charged with the copied path below.
+        let kept = added(&root) - allocated;
+        let lost = added(&self.root).saturating_sub(kept).min(self.added_bound);
+        let added_bound = kept.min(self.added_bound).saturating_add(allocated);
+        let cost = EditCost {
+            changed: lost
+                .saturating_sub(prefix)
+                .saturating_add(text.len() as u64)
+                .saturating_add(delta.saturating_mul(NODE + ARC)),
+            copied: copied.saturating_mul(NODE).saturating_add(prefix + ARC),
+        };
+        (Snapshot { root, enc: self.enc, added_bound }, cost)
     }
 
     /// Fills in line counts that were unknown while the index was being built.
@@ -174,7 +236,7 @@ impl Snapshot {
             }
             node(go(&x.left, enc), p, go(&x.right, enc), x.prio)
         }
-        Snapshot { root: go(&self.root, self.enc), enc: self.enc }
+        Snapshot { root: go(&self.root, self.enc), enc: self.enc, added_bound: self.added_bound }
     }
 
     fn visit<E>(

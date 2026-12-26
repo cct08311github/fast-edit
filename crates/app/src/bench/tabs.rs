@@ -1,6 +1,8 @@
-//! With 200 tabs open: what switching, typing and scrolling cost.
+//! Switching, typing and scrolling with 200 tabs, then memory with 100 larger files.
 use super::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+
+mod memory;
 
 const COUNT: usize = 200;
 const SUB: &str = "fe-tabs";
@@ -27,7 +29,8 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(f);
     }
     let _ = std::fs::remove_dir(&sub);
-    result
+    result?;
+    memory::run(r, dir)
 }
 
 fn measure(r: &mut Report, sub: &Path, files: &[PathBuf]) -> Result<(), String> {

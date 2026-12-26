@@ -134,6 +134,10 @@ impl Recent {
             self.order.insert(0, t);
         }
     }
+    /// Release cold tabs in this order without changing the Ctrl+Tab cycle.
+    pub fn oldest_first(&self) -> impl Iterator<Item = u64> + '_ {
+        self.order.iter().rev().copied()
+    }
     /// The most recently used tab other than `not`.
     pub fn previous(&self, not: u64) -> Option<u64> {
         self.order.iter().copied().find(|&t| t != not)

@@ -1,0 +1,264 @@
+//! Reclaim only bytes that can be read again. Unsaved changes, history,
+//! unverified sources and private copies never become empty placeholders.
+use crate::app::{deliver, repaint_later, App};
+use crate::background;
+use crate::edit::Cmd;
+use crate::files::{self, Opened, Scan, Stamp};
+use crate::tab::{State, Tab, Version};
+use crate::watch;
+use fastedit_core::document::{trim_history, HISTORY_BYTES};
+use fastedit_core::{Access, Document, Enc, Snapshot, Source, SMALL_FILE};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Security::Cryptography::{CryptHashCertificate2, BCRYPT_SHA256_ALGORITHM};
+
+/// Budget for reloadable bytes, including the front tab. A larger front tab
+/// is allowed on its own. Private or edited content must stay available.
+pub const RESIDENT_LIMIT: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parked {
+    /// Only its header has ever been read. Still needs encoding detection.
+    First([u8; 32]),
+    /// Read in full before eviction. Content must match before it is shown.
+    Verified([u8; 32]),
+}
+
+/// Windows' SHA-256 implementation. A digest failure keeps the original resident.
+pub fn sha256(bytes: &[u8]) -> io::Result<[u8; 32]> {
+    let mut hash = [0u8; 32];
+    let mut n = hash.len() as u32;
+    u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: both slices live for the synchronous call, with n set to the
+    // capacity of the output, and no input length can be truncated.
+    unsafe {
+        CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, None, Some(bytes), Some(hash.as_mut_ptr()), &mut n)?;
+    }
+    if n != hash.len() as u32 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(hash)
+}
+
+pub fn fingerprint(source: &Source) -> Option<[u8; 32]> {
+    if source.is_empty() || !source.in_memory() || source.len() > SMALL_FILE {
+        return None;
+    }
+    let bytes = source.chunk(0, Access::Cached)?;
+    sha256(&bytes).ok()
+}
+
+impl Tab {
+    fn resident(&self) -> u64 {
+        let b = &self.buf;
+        if b.parked.is_some() {
+            // Reserve for a re-read already on the way.
+            return if b.wanted.is_some() { b.stamp.map_or(0, |s| s.len) } else { 0 };
+        }
+        if b.path.is_none() {
+            return 0;
+        }
+        if b.source.len() <= SMALL_FILE {
+            // Reserve the full amount even while the scan is still queued.
+            b.source.len()
+        } else {
+            b.source.cached_bytes() as u64
+        }
+    }
+
+    fn reclaimable(&self) -> bool {
+        let b = &self.buf;
+        b.parked.is_none()
+            && b.path.is_some()
+            && b.stamp.is_some()
+            && b.fixed.is_none()
+            && b.wanted.is_none()
+            && b.after.is_none()
+            && !b.saving
+            && b.external.is_none()
+            && !b.doc.dirty()
+            && b.doc.revision() == 0
+            && !b.doc.has_history()
+            && self.view.comp.is_none()
+            && self.view.queue.is_empty()
+    }
+
+    fn park(&mut self, why: Parked) {
+        let enc = self.buf.doc.snapshot().enc;
+        let source = Source::from_bytes(vec![], enc);
+        self.replace_bytes(Document::new(Snapshot::from_source(source.clone(), enc)), source);
+        self.buf.parked = Some(why);
+        self.buf.state = State::Loading;
+        self.view.find_cancel.store(true, Ordering::Relaxed);
+        self.view.drop_layouts();
+        self.view.rows.clear();
+        watch::unwatch(self.id);
+    }
+}
+
+impl App {
+    pub fn trim_undo(&mut self) {
+        let removed = trim_history(&mut self.tabs, self.active, HISTORY_BYTES, |t| &mut t.buf.doc);
+        if removed != 0 && self.tab().buf.message.is_empty() {
+            self.tab_mut().buf.message = format!("復原記錄已達上限，已移除較遠的 {removed} 個復原或重做步驟");
+        }
+    }
+
+    /// Decide before the background worker allocates the full buffer. A batch
+    /// of concurrent opens must not transiently materialise all its files.
+    pub fn defer_scan(&mut self, i: usize, head: Option<[u8; 32]>) -> bool {
+        let Some(head) = head else { return false };
+        if i == self.active || self.tabs[i].buf.source.len() > SMALL_FILE || !self.tabs[i].reclaimable() {
+            return false;
+        }
+        if self.tabs.iter().map(Tab::resident).sum::<u64>() <= RESIDENT_LIMIT {
+            return false;
+        }
+        self.tabs[i].park(Parked::First(head));
+        true
+    }
+
+    pub fn trim_files(&mut self) {
+        self.trim_to(RESIDENT_LIMIT);
+    }
+
+    fn trim_to(&mut self, budget: u64) {
+        let mut bytes = self.tabs.iter().map(Tab::resident).sum::<u64>();
+        if bytes <= budget {
+            return;
+        }
+        for id in self.recent.oldest_first() {
+            let Some(i) = self.tabs.iter().position(|t| t.id == id) else { continue };
+            if i == self.active {
+                continue;
+            }
+            let t = &mut self.tabs[i];
+            let size = t.resident();
+            if size == 0 || t.buf.parked.is_some() {
+                continue;
+            }
+            if t.buf.source.len() > SMALL_FILE {
+                // Pages, unlike the backing file or private copy, are expendable.
+                t.buf.source.drop_pages();
+            } else if t.reclaimable() && t.buf.state == State::Ready {
+                let Some(hash) = t.buf.digest else { continue };
+                t.park(Parked::Verified(hash));
+            } else {
+                continue;
+            }
+            bytes = bytes.saturating_sub(size);
+            if bytes <= budget {
+                break;
+            }
+        }
+    }
+
+    /// Only the active tab asks to come back. Opening and verification run in
+    /// the same background job. No unverified bytes reach the display.
+    pub fn resume_file(&mut self) {
+        let t = self.tab_mut();
+        let b = &mut t.buf;
+        let (Some(why), Some(path), Some(stamp), None) = (b.parked, b.path.clone(), b.stamp, &b.wanted) else { return };
+        let (tab, enc, cancel) = (t.id, b.doc.snapshot().enc, b.cancel.clone());
+        b.opening += 1;
+        let of = Version::Opening(b.opening);
+        b.wanted = Some(path.clone());
+        b.reloading = false;
+        b.message = "正在重讀並核對檔案…".into();
+        let queued = background::scan_job(&path.clone(), tab, false, move || {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = checked(&path, stamp, why, enc, &cancel);
+            deliver(tab, of, move |a, i| a.resumed(i, result));
+        });
+        if let Err(e) = queued {
+            self.resumed(self.active, Err(e));
+        }
+    }
+
+    fn resumed(&mut self, i: usize, result: io::Result<(Opened, Scan, Option<[u8; 32]>)>) {
+        let t = &mut self.tabs[i];
+        t.buf.wanted = None;
+        match result {
+            Err(e) => {
+                t.buf.message = format!("無法確認與原檔相同，沒有套用。按 F5 重新載入（{e}）");
+                self.rescue_typing(i);
+            }
+            Ok((o, scan, digest)) => {
+                t.replace_bytes(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source);
+                t.buf.parked = None;
+                t.buf.locked = o.readonly;
+                t.buf.message.clear();
+                t.buf.external = None;
+                if !watch::watch(t.id, t.buf.token, o.path, o.stamp) {
+                    t.buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
+                }
+                self.scanned(i, scan, digest);
+            }
+        }
+    }
+
+    /// Pending insertions have no trustworthy destination after a failed
+    /// verification. Keep the exact input, without applying cuts or navigation.
+    pub fn rescue_typing(&mut self, i: usize) {
+        let mut input = String::new();
+        for c in self.tabs[i].view.queue.drain(..) {
+            if let Cmd::Insert(text, _) = c {
+                input.push_str(&text);
+            }
+        }
+        if input.is_empty() {
+            return;
+        }
+        let name = self.tabs[i].name();
+        let encrypted = self.tabs[i].buf.stamp.filter(|s| s.encrypted);
+        let id = self.add_tab();
+        let draft = self.tabs.last_mut().unwrap();
+        // As with detached closed drafts, never drop EFS protection.
+        draft.buf.stamp = encrypted;
+        draft.buf.doc.edit(0, 0, input.as_bytes(), 0, fastedit_core::EditKind::Single);
+        draft.view.caret = input.len() as u64;
+        draft.view.anchor = draft.view.caret;
+        draft.buf.message = format!("無法核對「{name}」，等待期間輸入的文字另存於此，尚未寫入磁碟");
+        if i == self.active && self.tabs[i].view.comp.is_none() {
+            self.activate(id);
+        }
+        self.trim_undo();
+    }
+}
+
+fn checked(path: &Path, stamp: Stamp, why: Parked, enc: Enc, cancel: &AtomicBool) -> io::Result<(Opened, Scan, Option<[u8; 32]>)> {
+    let mut o = files::open(path, repaint_later())?;
+    if o.stamp != stamp || stamp.len > SMALL_FILE {
+        return Err(io::Error::other("檔案狀態已變更"));
+    }
+    match why {
+        Parked::Verified(_) => {
+            o.enc = enc;
+            o.guess = false;
+        }
+        Parked::First(expected) if Some(expected) != o.head_hash => {
+            return Err(io::Error::other("檔案開頭已變更或無法核對"));
+        }
+        Parked::First(_) => {}
+    }
+    let scan = files::scan(&o, cancel, &|_| {});
+    if matches!(scan, Scan::Failed) {
+        return Err(io::Error::other("檔案讀取不完整"));
+    }
+    let digest = fingerprint(&o.source);
+    if let Parked::Verified(expected) = why {
+        if digest != Some(expected) {
+            return Err(io::Error::other("檔案內容已變更或無法核對"));
+        }
+    }
+    if Stamp::of_path(path)? != stamp {
+        return Err(io::Error::other("讀取期間檔案狀態已變更"));
+    }
+    Ok((o, scan, digest))
+}
+
+#[cfg(test)]
+mod tests;

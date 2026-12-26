@@ -16,7 +16,7 @@ impl App {
         let Tab { id: tab, buf, view, .. } = self.tab_mut();
         view.find_cancel.store(true, Ordering::Relaxed);
         view.find_cancel = Default::default();
-        if text.is_empty() {
+        if text.is_empty() || buf.parked.is_some() {
             view.find_note.clear();
             return;
         }

@@ -30,8 +30,9 @@ impl App {
         let closing = self.closing_after_save();
         let mut p = self.here();
         p.view.frame += 1;
-        let mut complete = p.view.queue.is_empty();
-        if p.view.reveal && p.show_caret().is_none() {
+        let loaded = p.buf.parked.is_none();
+        let mut complete = loaded && p.view.queue.is_empty();
+        if loaded && p.view.reveal && p.show_caret().is_none() {
             complete = false;
         }
         let (w, h) = (p.dip(p.size.0), p.dip(p.size.1));
@@ -46,8 +47,8 @@ impl App {
             row: Row,
         }
         let mut out: Vec<Line> = vec![];
-        let (mut at, mut y) = (Some(p.view.top), y0);
-        let mut waiting = None;
+        let (mut at, mut y) = (loaded.then_some(p.view.top), y0);
+        let mut waiting = (!loaded && p.buf.wanted.is_some()).then_some(y0);
         while y < y0 + body {
             let Some(start) = at else { break };
             let Some(row) = p.row(start) else {
@@ -200,6 +201,9 @@ impl Pane<'_> {
             left.push(self.buf.message.clone());
         } else if let Some(k) = kept {
             left.push(k.to_string());
+        }
+        if self.buf.parked.is_some() {
+            return (left.join("　"), self.enc().name().to_string());
         }
         let line = self.snap().line_of(self.view.caret, UI);
         let col = line.and_then(|n| self.snap().line_start(n, UI)).map(|s| self.view.caret.saturating_sub(s) / self.enc().unit() as u64);

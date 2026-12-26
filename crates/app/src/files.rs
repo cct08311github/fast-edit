@@ -1,7 +1,7 @@
 //! Opening, copying, watching and saving. Everything here runs off the UI thread.
 use fastedit_core::encoding::detect;
 use crate::background;
-use fastedit_core::source::{open_shared, read_full_at};
+use fastedit_core::source::open_shared;
 use fastedit_core::{filelist, watchplan};
 use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
@@ -92,6 +92,8 @@ pub struct Opened {
     pub path: PathBuf,
     pub stamp: Stamp,
     pub source: Arc<Source>,
+    /// Binds detection and BOM offsets to a header that may be deferred.
+    pub head_hash: Option<[u8; 32]>,
     pub enc: Enc,
     /// The head was plain ASCII, so the encoding may still turn out differently.
     pub guess: bool,
@@ -156,14 +158,17 @@ pub fn open(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Ope
     let file = open_regular(path)?;
     let stamp = Stamp::of(&file)?;
     let readonly = file.metadata()?.permissions().readonly();
-    let mut head = vec![0; stamp.len.min(64 * 1024) as usize];
-    read_full_at(&file, 0, &mut head)?;
-    let found = detect(&head);
     let source = Source::from_file(path, file, stamp.len, on_page);
-    if stamp.len > 0 {
-        source.chunk(0, Access::Block);
-    }
-    Ok(Opened { path: path.to_owned(), stamp, source, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
+    let page = if stamp.len == 0 {
+        None
+    } else {
+        Some(source.chunk(0, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?)
+    };
+    let head = page.as_deref().unwrap_or_default();
+    let head = &head[..head.len().min(64 * 1024)];
+    let found = detect(head);
+    let head_hash = if !head.is_empty() && stamp.len <= SMALL_FILE { crate::memory::sha256(head).ok() } else { None };
+    Ok(Opened { path: path.to_owned(), stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
 }
 
 pub enum Scan {
@@ -178,6 +183,12 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
         let same = |a: io::Result<Stamp>| a.is_ok_and(|s| s == o.stamp);
         if o.source.load_all(cancel).is_err() || !same(Stamp::of_path(&o.path)) {
             return Scan::Failed;
+        }
+        if let Some(expected) = o.head_hash {
+            let Some(full) = o.source.chunk(0, Access::Cached) else { return Scan::Failed };
+            if crate::memory::sha256(&full[..full.len().min(64 * 1024)]).ok() != Some(expected) {
+                return Scan::Failed;
+            }
         }
     }
     if !o.source.build_index(o.enc, index_threads(), cancel, progress) {

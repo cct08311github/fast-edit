@@ -146,7 +146,12 @@ impl App {
                 // A background result never takes the screen from someone who is composing.
                 let composing = self.tab().view.comp.is_some();
                 let unused = how.made() && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
-                self.tabs[i].buf.message.clear();
+                if self.tabs[i].buf.parked.is_some() {
+                    self.tabs[i].buf.message = "檔案無法重讀，請按 F5 再試一次".into();
+                    self.rescue_typing(i);
+                } else {
+                    self.tabs[i].buf.message.clear();
+                }
                 if unused && !(shown && composing) {
                     let back = if shown { self.recent.previous(tab).unwrap_or(tab) } else { self.id() };
                     self.remove_tabs(&[tab], back);
@@ -162,6 +167,9 @@ impl App {
             if buf.doc.revision() != seen || view.comp.is_some() || view.pending_edits() {
                 buf.message = "重新載入期間有新的修改，沒有重新載入".into();
                 background::release(o);
+                if buf.parked.is_some() {
+                    self.rescue_typing(i);
+                }
             } else if buf.saving {
                 buf.message = "正在存檔，沒有重新載入".into();
                 background::release(o);
@@ -303,6 +311,12 @@ impl App {
             // Offsets may have moved; row_start snaps them to something valid.
             view.queue.push_back(Cmd::ScrollTo(at.0 as f64 / buf.doc.snapshot().len().max(1) as f64));
         }
+        if self.defer_scan(i, o.head_hash) {
+            background::release(o);
+            return;
+        }
+        self.trim_files();
+        let buf = &mut self.tabs[i].buf;
         let of = Version::Content(buf.token);
         if !watch::watch(tab, buf.token, o.path.clone(), o.stamp) {
             buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
@@ -317,7 +331,8 @@ impl App {
             let r = files::scan(&o, &cancel, &|n| {
                 progress.fetch_max(n, Ordering::Relaxed);
             });
-            deliver(tab, of, move |a, i| a.scanned(i, r));
+            let digest = crate::memory::fingerprint(&o.source);
+            deliver(tab, of, move |a, i| a.scanned(i, r, digest));
         });
         match queued {
             Err(e) => {
@@ -330,7 +345,7 @@ impl App {
         }
     }
 
-    fn scanned(&mut self, i: usize, r: Scan) {
+    pub(crate) fn scanned(&mut self, i: usize, r: Scan, digest: Option<[u8; 32]>) {
         match r {
             Scan::Done { enc, stray } => {
                 if enc != self.tabs[i].buf.doc.snapshot().enc {
@@ -341,8 +356,10 @@ impl App {
                 }
                 let buf = &mut self.tabs[i].buf;
                 buf.doc.index_ready();
+                buf.digest = digest;
                 let small = buf.source.len() <= SMALL_FILE;
                 buf.state = if small { State::Ready } else { State::ReadOnly };
+                self.trim_files();
             }
             Scan::Failed => {
                 let buf = &mut self.tabs[i].buf;

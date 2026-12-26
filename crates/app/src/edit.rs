@@ -85,6 +85,9 @@ impl Pane<'_> {
     }
     /// Runs queued commands until one needs a page that is still being read.
     pub fn pump(&mut self) {
+        if self.buf.parked.is_some() {
+            return;
+        }
         while let Some(c) = self.view.queue.pop_front() {
             if self.run(&c).is_none() {
                 self.view.queue.push_front(c);

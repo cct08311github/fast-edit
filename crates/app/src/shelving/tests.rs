@@ -299,6 +299,25 @@ fn a_file_brought_back_gets_its_caret_and_scroll_again() {
 }
 
 #[test]
+fn a_deferred_restore_bounds_offsets_against_the_file_not_the_placeholder() {
+    let mut a = app();
+    let stamp = crate::files::Stamp { len: 20, modified: 1, id: (1, 2), encrypted: false };
+    let b = &mut a.tab_mut().buf;
+    b.stamp = Some(stamp);
+    b.start = 3;
+    b.parked = Some(crate::memory::Parked::First([1; 32]));
+    let back = super::Back {
+        top: 6, caret: 11, anchor: 8, stamp: Some(stamp), enc: fastedit_core::Enc::Utf8, lost: false, generation: 0,
+    };
+    a.restored(0, back);
+    let v = &a.tab().view;
+    assert_eq!((v.top, v.caret, v.anchor), (6, 11, 8));
+    a.restored(0, super::Back { top: 0, caret: 0, anchor: 0, ..back });
+    let v = &a.tab().view;
+    assert_eq!((v.top, v.caret, v.anchor), (0, 3, 3));
+}
+
+#[test]
 fn clearing_the_lists_forgets_the_content_too() {
     let mut a = app();
     filled(&mut a, 3);

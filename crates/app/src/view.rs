@@ -256,11 +256,10 @@ impl Pane<'_> {
             }
             if at != row {
                 self.view.top = self.up(row, n / 2)?;
-                while self.view.top > 0 && self.shows_end()? {
+                if self.view.top > 0 && self.shows_end()? {
                     // Near the end, fill the screen instead of centering.
                     let last = self.snap().row_start(self.snap().len(), UI)?;
                     self.view.top = self.up(last, n - 1)?;
-                    break;
                 }
             } else if i >= n {
                 self.view.top = self.up(row, n - 1)?;

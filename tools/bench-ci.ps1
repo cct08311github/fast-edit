@@ -158,7 +158,7 @@ if (-not $closed) { throw 'tabs : did not close' }
 New-Item -ItemType Directory planted | Out-Null
 Copy-Item $exe planted/fastedit.exe
 $names = 'version', 'dwrite', 'd2d1', 'psapi', 'imm32', 'comdlg32', 'uxtheme', 'dwmapi', 'textinputframework', 'cryptbase', 'propsys', 'profapi', 'd3d11', 'dxgi', 'd3d10warp', 'windowscodecs', 'vcruntime140', 'comctl32',
-    'shell32', 'ole32', 'oleaut32', 'combase', 'advapi32', 'shlwapi', 'shcore', 'sechost', 'rpcrt4', 'msctf', 'clbcatq', 'cfgmgr32', 'windows.storage'
+    'shell32', 'ole32', 'oleaut32', 'combase', 'advapi32', 'crypt32', 'shlwapi', 'shcore', 'sechost', 'rpcrt4', 'msctf', 'clbcatq', 'cfgmgr32', 'windows.storage'
 foreach ($n in $names) {
     Set-Content "planted/$n.dll" 'not a library'
 }

@@ -26,6 +26,8 @@ mod gfx;
 #[cfg(all(windows, feature = "bench"))]
 mod modules;
 #[cfg(windows)]
+mod memory;
+#[cfg(windows)]
 mod mouse;
 #[cfg(windows)]
 mod opening;
@@ -33,6 +35,7 @@ mod opening;
 mod resources;
 #[cfg(windows)]
 mod shelving;
+#[cfg(windows)]
 mod switching;
 #[cfg(windows)]
 mod tab;

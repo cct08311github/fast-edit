@@ -3,7 +3,6 @@
 //! version it was started for.
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
-use crate::edit::Cmd;
 use crate::files::{self, Elsewhere, SaveError, Stamp};
 use crate::text::plain;
 use crate::view::View;
@@ -41,6 +40,10 @@ pub struct Buffer {
     pub path: Option<PathBuf>,
     pub stamp: Option<Stamp>,
     pub state: State,
+    /// Empty document until we have verified the bytes in the background.
+    pub parked: Option<crate::memory::Parked>,
+    /// Only available for an original source completely read and checked.
+    pub digest: Option<[u8; 32]>,
     /// Changes whenever another document takes this one's place.
     pub token: u64,
     /// The latest request to open a file; the current one stays usable until it succeeds.
@@ -96,7 +99,7 @@ impl Buffer {
     /// Reject a blank placeholder for both Save and Save As. Text typed while
     /// opening the file belongs to a separate draft and can still be saved.
     pub fn can_save(&self) -> bool {
-        !self.saving && self.fixed.is_none() && (self.wanted.is_none() || self.path.is_some() || self.doc.dirty())
+        self.parked.is_none() && !self.saving && self.fixed.is_none() && (self.wanted.is_none() || self.path.is_some() || self.doc.dirty())
     }
     /// Stops what runs for it, and hands over what takes time to free.
     pub fn close(self) -> (Document, Arc<Source>) {
@@ -129,6 +132,8 @@ impl Tab {
             path: None,
             stamp: None,
             state: State::Ready,
+            parked: None,
+            digest: None,
             token: 0,
             opening: 0,
             wanted: None,
@@ -181,8 +186,8 @@ impl Tab {
         }
     }
 
-    /// Puts another document in the tab.
-    pub fn reset(&mut self, doc: Document, source: Arc<Source>) {
+    /// Replaces the bytes while retaining the tab's position and pending input.
+    pub(crate) fn replace_bytes(&mut self, doc: Document, source: Arc<Source>) {
         let b = &mut self.buf;
         b.cancel.store(true, Ordering::Relaxed);
         b.cancel = Default::default();
@@ -192,6 +197,14 @@ impl Tab {
         // Freeing a large document takes a while, which the screen must not notice.
         // Without a thread, it is freed here and now.
         let _ = background::spawn(move || drop(old));
+    }
+
+    /// Puts another document in the tab.
+    pub fn reset(&mut self, doc: Document, source: Arc<Source>) {
+        self.replace_bytes(doc, source);
+        let b = &mut self.buf;
+        b.parked = None;
+        b.digest = None;
         b.start = 0;
         b.external = None;
         b.locked = false;
@@ -204,6 +217,9 @@ impl Tab {
     /// Reads the same bytes with another encoding. Only for an unedited document.
     pub fn set_encoding(&mut self, enc: Enc) {
         let Tab { buf, view, .. } = self;
+        if buf.parked.is_some() {
+            return;
+        }
         if buf.doc.dirty() {
             buf.message = "請先存檔，再切換編碼".into();
             return;
@@ -219,8 +235,10 @@ impl Tab {
             return;
         }
         buf.doc = Document::new(Snapshot::from_source(buf.source.clone(), enc));
-        view.forget_texts();
-        view.queue.push_back(Cmd::Select(view.caret, view.caret));
+        // Detection can finish with typing still queued. An old selection
+        // appended to that queue would move the caret back after insertion.
+        view.clear_texts();
+        view.rows.clear();
     }
 }
 

@@ -221,11 +221,14 @@ impl App {
     pub(crate) fn restored(&mut self, i: usize, back: Back) {
         let t = &mut self.tabs[i];
         let snap = t.buf.doc.snapshot();
-        let (len, enc) = (snap.len(), snap.enc);
+        // A deferred open holds the header and stamp, but no document bytes.
+        let len = if t.buf.parked.is_some() { t.buf.stamp.map_or(0, |s| s.len) } else { snap.len() };
+        let enc = snap.enc;
         if back.lost {
             t.buf.message = "未存檔的修改超過保留上限或無法讀出，沒有保留；開啟的是磁碟上的內容".into();
         } else if t.buf.stamp == back.stamp && enc == back.enc {
-            (t.view.top, t.view.caret, t.view.anchor) = (back.top.min(len), back.caret.min(len), back.anchor.min(len));
+            let bound = |n: u64| n.clamp(t.buf.start.min(len), len);
+            (t.view.top, t.view.caret, t.view.anchor) = (back.top.min(len), bound(back.caret), bound(back.anchor));
         } else if back.stamp.is_some() {
             t.buf.message = "檔案或編碼與關閉時不同，游標與捲動位置沒有還原".into();
         }

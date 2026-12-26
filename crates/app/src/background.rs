@@ -2,10 +2,10 @@
 //! more of them leaves the program running and the documents in it. Opening and indexing
 //! files wait in line, at most four at once for one drive or share.
 use fastedit_core::pool::{Job, Pool};
-use fastedit_core::watchplan;
+use fastedit_core::{watchplan, Document, Source};
 use std::io;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const LINGER: Duration = Duration::from_secs(2);
@@ -68,6 +68,14 @@ pub fn release_file(path: Option<&Path>, value: impl Send + 'static) {
     let _ = allowed().and_then(|_| releasers().submit(&group, 0, move || drop(value)));
 }
 
+/// The reader closes a file when loading all its bytes. Such buffers need
+/// not wait behind slow closes on the same share. Undo or redo can still
+/// retain other sources, even when the current document is clean.
+pub fn release_document(path: Option<&Path>, old: (Document, Arc<Source>)) {
+    let resident = !old.0.has_history() && old.1.in_memory() && old.0.snapshot().base().is_none_or(|base| base.in_memory());
+    release_file(if resident { None } else { path }, old);
+}
+
 pub fn open_job(path: &Path, tab: u64, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
     let group = watchplan::group(&path.to_string_lossy());
     allowed().and_then(|_| openers().submit(&group, tab, f)).map_err(explain)
@@ -95,7 +103,8 @@ pub fn first(tab: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::{channel, Sender};
+    use fastedit_core::{EditKind, Enc, Snapshot};
+    use std::sync::mpsc::{channel, Receiver, Sender};
     use std::thread::{current, ThreadId};
 
     struct Ticket(usize, Sender<(usize, ThreadId)>);
@@ -123,6 +132,63 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, (0..100).collect::<Vec<_>>());
         assert!(workers.len() < 100);
+    }
+
+    // Hold both slots of a group until the returned senders are dropped.
+    // Earlier work in that group must have finished once both slots are held.
+    fn occupy(path: Option<&Path>) -> [Sender<()>; 2] {
+        struct Hold {
+            caller: ThreadId,
+            started: Sender<ThreadId>,
+            resume: Receiver<()>,
+        }
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                let worker = current().id();
+                // Never block the caller on a synchronous fallback.
+                if self.started.send(worker).is_ok() && worker != self.caller {
+                    let _ = self.resume.recv();
+                }
+            }
+        }
+
+        let caller = current().id();
+        std::array::from_fn(|_| {
+            let (started, ready) = channel();
+            let (release, resume) = channel();
+            release_file(path, Hold { caller, started, resume });
+            assert_ne!(ready.recv_timeout(Duration::from_secs(10)).unwrap(), caller);
+            release
+        })
+    }
+
+    #[test]
+    fn resident_documents_do_not_wait_for_two_slow_closes_on_their_share() {
+        // Only the queue sees this name. All bytes are synthetic and resident.
+        let path = Some(Path::new(r"\\synthetic\slow-closes\file.txt"));
+        let share = occupy(path);
+        let local = occupy(None);
+        let document = || {
+            let source = Source::from_bytes(b"sample".to_vec(), Enc::Utf8);
+            let doc = Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
+            (Arc::downgrade(&source), (doc, source))
+        };
+        let (resident, old) = document();
+        release_document(path, old);
+        let (history, (mut doc, source)) = document();
+        doc.edit(0, 0, b"x", 0, EditKind::Single);
+        assert_eq!(doc.undo(1), Some(0));
+        assert!(doc.has_history() && !doc.dirty());
+        release_document(path, (doc, source));
+
+        assert!(resident.upgrade().is_some());
+        drop(local);
+        drop(occupy(None));
+        assert!(resident.upgrade().is_none());
+        assert!(history.upgrade().is_some());
+        drop(share);
+        drop(occupy(path));
+        assert!(history.upgrade().is_none());
     }
 
     #[test]

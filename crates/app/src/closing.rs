@@ -2,7 +2,6 @@
 //! each shown while it is asked about, then everything closes at once. Cancelling any
 //! of them closes nothing.
 use crate::app::{App, Ask};
-use crate::background;
 use crate::shelving;
 use crate::tab::{After, Tab};
 use crate::watch;
@@ -231,21 +230,17 @@ impl App {
                 self.recent_files.add(p);
             }
         }
-        let mut bin = vec![];
         let mut kept = vec![];
         for t in std::mem::take(&mut self.tabs) {
             if gone.contains(&t.id) {
                 watch::unwatch(t.id);
                 self.recent.remove(t.id);
                 t.view.find_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                bin.push(t.buf.close());
+                t.buf.close();
             } else {
                 kept.push(t);
             }
         }
-        // Freeing large documents takes a while, which the screen must not notice.
-        // Without a thread, they are freed here and now.
-        let _ = background::spawn(move || drop(bin));
         self.tabs = kept;
         self.active = 0;
         let next = if self.tabs.is_empty() {

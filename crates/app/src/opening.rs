@@ -57,7 +57,7 @@ thread_local! {
 fn discard(o: Opened) {
     #[cfg(test)]
     RELEASED.set(RELEASED.get() + 1);
-    background::release_file(Some(&o.path), o.source);
+    background::release_file((!o.source.in_memory()).then_some(o.path.as_path()), o.source);
 }
 
 impl App {

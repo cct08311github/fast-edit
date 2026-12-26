@@ -101,6 +101,17 @@ struct Pager {
     on_page: Arc<dyn Fn() + Send + Sync>,
 }
 
+impl Pager {
+    /// A late retry must not reinstall a handle after load_all has
+    /// retired it, or replace the result of a different successful retry.
+    fn reconnected(&self, failed: &Arc<File>, replacement: File) {
+        let mut slot = self.file.write().unwrap();
+        if slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, failed)) {
+            *slot = Some(Arc::new(replacement));
+        }
+    }
+}
+
 type Identity = (u64, std::time::SystemTime, Option<std::time::SystemTime>);
 fn identity(f: &File) -> Option<Identity> {
     let m = f.metadata().ok()?;
@@ -352,6 +363,15 @@ impl Source {
         let res = self.read_at(page * PAGE as u64, &mut buf);
         let mut c = p.cache.lock().unwrap();
         c.pending.remove(&page);
+        if let Some(mem) = self.mem.get() {
+            // This request started before the full read finished. Prefer
+            // the immutable bytes and do not refill an obsolete cache.
+            drop(c);
+            let start = page as usize * PAGE;
+            let end = start + buf.len();
+            buf.copy_from_slice(&mem[start..end]);
+            return Some(Arc::new(buf));
+        }
         if res.is_err() {
             c.failed.insert(page, Instant::now());
             return None;
@@ -406,13 +426,17 @@ impl Source {
         if off > self.len || buf.len() as u64 > self.len - off {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if let Some(m) = self.mem.get() {
+        // load_all publishes the resident bytes before retiring the handle.
+        // If the handle just went away, consult those bytes again.
+        let disk = self.pager.as_ref().filter(|_| !self.in_memory()).and_then(|p| {
+            p.file.read().unwrap().clone().map(|f| (p, f))
+        });
+        let Some((p, file)) = disk else {
+            let m = self.mem.get().ok_or(io::ErrorKind::NotFound)?;
             let o = off as usize;
             buf.copy_from_slice(&m[o..o + buf.len()]);
             return Ok(());
-        }
-        let p = self.pager.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        let file = p.file.read().unwrap().clone().ok_or(io::ErrorKind::NotFound)?;
+        };
         let Err(e) = read_full_at(&file, off, buf) else { return Ok(()) };
         self.failures.fetch_add(1, Ordering::Relaxed);
         // A handle to a share is dead after a disconnect. Reopen only if it is
@@ -421,7 +445,7 @@ impl Source {
             if let Ok(f) = open_shared(&p.path) {
                 let same = p.was.is_some() && identity(&f) == p.was;
                 if same && read_full_at(&f, off, buf).is_ok() {
-                    *p.file.write().unwrap() = Some(Arc::new(f));
+                    p.reconnected(&file, f);
                     return Ok(());
                 }
             }
@@ -734,6 +758,29 @@ mod tests {
         }));
         assert_eq!(end.load(Ordering::Relaxed), t.src.len());
         assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn a_late_retry_and_page_cannot_revive_a_fully_buffered_file() {
+        let t = Temp::new("late-page", PAGE + 19);
+        let pager = t.src.pager.as_ref().unwrap();
+        let first = pager.file.read().unwrap().clone().unwrap();
+        pager.reconnected(&first, open_shared(&t.path).unwrap());
+        let second = pager.file.read().unwrap().clone().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        pager.reconnected(&first, open_shared(&t.path).unwrap());
+        assert!(Arc::ptr_eq(&second, pager.file.read().unwrap().as_ref().unwrap()));
+        t.pending().pending.insert(1);
+        t.src.load_all(&AtomicBool::new(false)).unwrap();
+        std::fs::write(&t.path, b"changed").unwrap();
+        pager.reconnected(&second, open_shared(&t.path).unwrap());
+        assert!(pager.file.read().unwrap().is_none());
+        let last = t.src.load_page(1).unwrap();
+        assert_eq!(&last[..], &t.src.mem.get().unwrap()[PAGE..]);
+        assert_eq!(last.len(), 19);
+        assert!(t.pending().pending.is_empty());
+        assert_eq!(t.src.cached_bytes(), 0);
+        assert_eq!(t.src.read_failures(), 0);
     }
 
     #[test]

@@ -160,9 +160,9 @@ impl Buffer {
         self.parked.is_none() && !self.saving && self.fixed.is_none() && (self.wanted.is_none() || self.path.is_some() || self.doc.dirty())
     }
     /// Stops what runs for it, and hands over what takes time to free.
-    pub fn close(self) -> (Document, Arc<Source>) {
+    pub fn close(self) {
         self.cancel.store(true, Ordering::Relaxed);
-        (self.doc, self.source)
+        background::release_document(self.path.as_deref(), (self.doc, self.source));
     }
 }
 
@@ -277,7 +277,7 @@ impl Tab {
         let old = (std::mem::replace(&mut b.doc, doc), std::mem::replace(&mut b.source, source));
         // Freeing a large document takes a while, which the screen must not notice.
         // Without a thread, it is freed here and now.
-        background::release_file(b.path.as_deref(), old);
+        background::release_document(b.path.as_deref(), old);
     }
 
     /// Puts another document in the tab.
@@ -372,7 +372,7 @@ impl App {
                 let doc = Document::new(Snapshot::from_source(copy.clone(), buf.doc.snapshot().enc));
                 // The last handle of the original may be among these, on a share.
                 let old = (std::mem::replace(&mut buf.doc, doc), std::mem::replace(&mut buf.source, copy));
-                background::release_file(buf.path.as_deref(), old);
+                background::release_document(buf.path.as_deref(), old);
                 buf.doc.index_ready();
                 let len = buf.doc.snapshot().len();
                 view.caret = view.caret.min(len);

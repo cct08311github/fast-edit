@@ -24,9 +24,10 @@ try {
     cargo test --locked --release -p fastedit -- --test-threads=1
     $code = $LASTEXITCODE
     if ($code -eq 0) {
-        # Real windows racing for the session. A build of its own: the hook it
-        # needs is never in the program that is released.
-        cargo test --locked --release -p fastedit --features test-hooks --target-dir target/hook-tests --test session_race
+        # Real windows racing for the session, and requests answered over a state
+        # folder of their own. A build of its own: the hook they need is never in
+        # the program that is released.
+        cargo test --locked --release -p fastedit --features test-hooks --target-dir target/hook-tests --test session_race --test requests -- --test-threads=1
         $code = $LASTEXITCODE
     }
     if ($code -eq 0) {

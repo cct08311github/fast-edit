@@ -2,11 +2,12 @@
 //! which keeps their state away from the user's. The pipe's name cannot be
 //! changed, so this refuses to run while a FastEdit is open.
 #![cfg(all(windows, feature = "test-hooks", not(feature = "bench")))]
-use fast_protocol::{Action, Answer, Code, Program, Receiver, Server};
+use fast_protocol::{ask, Action, Answer, Code, FileRef, Files, Program, Receiver, Request, Server};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,16 @@ impl Receiver for Nobody {
     fn take(&self, _: Action) -> Answer {
         Code::ACTION.into()
     }
+}
+
+/// Whether the running window has the file among its tabs.
+fn open(path: &Path) -> bool {
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    let id = format!("race-{}", ASKED.fetch_add(1, Ordering::Relaxed));
+    let action = Action::Status(Files { files: vec![FileRef::new(path.to_str().unwrap())] });
+    let program = Path::new(env!("CARGO_BIN_EXE_fastedit"));
+    ask(Program::FastEdit, program, &Request { id, action })
+        .is_ok_and(|a| a.code == Code::TAKEN && a.result.get("states").is_some_and(|s| s[0] == "open"))
 }
 
 /// Only programs started here are ever ended.
@@ -85,6 +96,7 @@ fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
     assert_eq!(waiting.running(), 1);
     drop(kept);
     until("a briefly held session was given up", || held(&lock));
+    until("the file asked for was not opened", || open(&file));
     drop(waiting);
 
     until("the lock was not released", || exclusive(&lock).is_ok());

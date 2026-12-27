@@ -147,11 +147,13 @@ fn a_confirmation_requires_the_exact_saved_bytes_and_an_unchanged_path() {
     let path = t.buf.path.as_ref().unwrap();
     let cancel = AtomicBool::new(false);
     // Another program holding the file open for writing is not in the way
-    // of the comparison, and is not held off by it.
+    // of reading and comparing the bytes, and is not held off by it.
     let writer = File::options().write(true).open(path).unwrap();
     assert!(crate::instance::same_saved(snap, path, Stamp::of_path(path).unwrap(), &cancel, None).unwrap());
     // A deadline that has passed ends the reading.
     assert!(!crate::instance::same_saved(snap, path, Stamp::of_path(path).unwrap(), &cancel, Some(std::time::Instant::now())).unwrap());
+    // The whole check also pins the file, which a writer in it refuses.
+    assert!(origin.checked(snap, &cancel, None).is_err());
     drop(writer);
     origin.checked(snap, &cancel, None).unwrap();
     File::options().write(true).open(path).unwrap();

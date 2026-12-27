@@ -298,8 +298,8 @@ impl Origin {
         Ok(bytes)
     }
 
-    /// Compares without holding anyone off; the stamp on both sides of the
-    /// reading tells of a change.
+    /// The reading holds nobody off, and the stamp on both sides of it tells
+    /// of a change. The pin before it refuses a file that is being written.
     fn checked(&self, snap: &Snapshot, cancel: &AtomicBool, until: Option<Instant>) -> io::Result<()> {
         let path = local_name(&self.entry).ok_or(io::ErrorKind::InvalidInput)?;
         let stamp = self.entry.stamp.ok_or(io::ErrorKind::InvalidInput)?.into();

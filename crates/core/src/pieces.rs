@@ -55,6 +55,27 @@ pub fn split(t: &[u16]) -> Vec<Piece> {
     out
 }
 
+/// Keep the interior of a long, simple row aligned with its previous
+/// contents. A small edit in an earlier row shifts the byte-based row
+/// boundaries. Starting at a nearby, content-dependent cut lets the same
+/// layouts survive that shift. The cut is only a hint, never a match test.
+pub fn for_display(t: &[u16]) -> Vec<Piece> {
+    if t.len() <= WHOLE || !t.iter().all(|&c| plain(c)) {
+        return split(t);
+    }
+    // A short prefix limits reshaping on each key. Choose a stable cut
+    // even in unspaced text. No other unit can be part of a cluster here.
+    const SPAN: usize = 160;
+    const { assert!(WHOLE + 1 >= 56 + 8 && TARGET >= SPAN); }
+    let first = (8..=56).min_by_key(|&i| &t[i..i + 8]).unwrap();
+    let mut out = Vec::with_capacity(1 + (t.len() - first).div_ceil(SPAN));
+    out.push(Piece { start: 0, end: first, simple: true });
+    for start in (first..t.len()).step_by(SPAN) {
+        out.push(Piece { start, end: (start + SPAN).min(t.len()), simple: true });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +103,48 @@ mod tests {
             assert_eq!(q.simple, t[q.start..q.end].iter().all(|&c| plain(c)));
         }
         p
+    }
+
+    #[test]
+    fn displayed_pieces_remain_useful_after_earlier_insertions() {
+        let body = units(&"連續記錄 id=1234 flag=closed path=/local/01, ".repeat(44));
+        let pieces = for_display(&body);
+        for prefix in ["x", "中", "兩個", "abc"] {
+            let mut moved = units(prefix);
+            let shift = moved.len();
+            moved.extend_from_slice(&body[..body.len() - shift]);
+            let next = for_display(&moved);
+            let matched = pieces.iter().zip(&next).filter(|(a, b)| {
+                body[a.start..a.end] == moved[b.start..b.end]
+            }).count();
+            assert!(matched >= pieces.len() - 2, "only {matched} matches after {prefix}");
+            // Deleting the inserted prefix moves the later row back left.
+            moved.drain(..shift);
+            moved.extend_from_slice(&body[body.len() - shift..]);
+            assert_eq!(for_display(&moved), pieces);
+            assert_eq!(next.first().unwrap().start, 0);
+            assert_eq!(next.last().unwrap().end, moved.len());
+            assert!(next.iter().all(|p| p.simple && p.start < p.end && p.end - p.start <= TARGET));
+            assert!(next.windows(2).all(|p| p[0].end == p[1].start));
+        }
+    }
+
+    #[test]
+    fn display_preserves_complex_text_and_short_rows() {
+        for mark in ["\t", "e\u{301}", "😀", "，", "क", "א", "葛\u{E0100}"] {
+            let t = units(&format!("{}{}{}", "行".repeat(777), mark, "b".repeat(600)));
+            assert_eq!(for_display(&t), split(&t));
+        }
+        for length in [0, 1, 8, 56, WHOLE] {
+            let t = vec![b'c' as u16; length];
+            assert_eq!(for_display(&t), split(&t));
+        }
+        for length in [WHOLE + 1, 2048] {
+            let t = vec![b'a' as u16; length];
+            let pieces = for_display(&t);
+            assert!(pieces.iter().all(|p| p.simple && p.start < p.end && p.end - p.start <= TARGET));
+            assert_eq!(pieces.iter().flat_map(|p| p.start..p.end).collect::<Vec<_>>(), (0..length).collect::<Vec<_>>());
+        }
     }
 
     #[test]

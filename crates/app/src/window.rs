@@ -1157,6 +1157,7 @@ pub mod trace {
     thread_local! {
         static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
         static LABELS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+        static PIECES: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
         static COPY: Cell<Option<u64>> = const { Cell::new(None) };
         static LONGEST_LABEL: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
     }
@@ -1176,6 +1177,16 @@ pub mod trace {
     }
     pub fn take_labels() -> [u64; 3] {
         LABELS.with(Cell::take)
+    }
+    pub fn piece(units: usize, reused: bool) {
+        PIECES.with(|counts| {
+            let mut n = counts.get();
+            n[usize::from(reused)] += units as u64;
+            counts.set(n);
+        });
+    }
+    pub fn take_pieces() -> [u64; 2] {
+        PIECES.with(Cell::take)
     }
     pub fn mark(name: &'static str) {
         STEPS.with(|s| s.borrow_mut().push((name, Instant::now())));

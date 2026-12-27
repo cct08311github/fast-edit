@@ -9,7 +9,7 @@ use crate::text;
 use fastedit_core::encoding::Decoded;
 use fastedit_core::{Access, Enc, Snapshot};
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
@@ -34,6 +34,8 @@ pub struct Row {
     pub to: u64,
     pub next: Option<u64>,
     pub text: Rc<Text>,
+    // Present only while an old frame still occupies the cache.
+    deferred: Option<Vec<u8>>,
 }
 impl Row {
     pub fn x(&self, off: u64) -> f32 {
@@ -68,6 +70,10 @@ pub struct View {
     pub read_warning: crate::diagnostics::ReadWarning,
     /// The rows on screen: where each starts, and its y.
     pub rows: Vec<(u64, f32)>,
+    // Unlike hit-test positions, these hints can survive edits. A hint
+    // must never keep evicted content or a background tab's layouts alive.
+    previous: Vec<Weak<Text>>,
+    trimmed: Option<u64>,
     pub gutter: f32,
     pub comp: Option<(Vec<u16>, usize)>,
     /// For the scroll bar: position, page and range.
@@ -91,6 +97,8 @@ impl Default for View {
             frame: 0,
             read_warning: Default::default(),
             rows: vec![],
+            previous: vec![],
+            trimmed: None,
             gutter: 50.0,
             comp: None,
             scroll: (0, 1, 1),
@@ -121,6 +129,8 @@ impl View {
     }
     pub fn forget_texts(&mut self) {
         self.texts.clear();
+        self.previous.clear();
+        self.trimmed = None;
         self.units = 0;
     }
     pub fn clear_texts(&mut self) {
@@ -138,8 +148,72 @@ impl View {
     }
     /// Forgets the layouts and gives their memory back.
     pub fn drop_layouts(&mut self) {
-        self.texts = HashMap::new();
-        self.units = 0;
+        self.forget_texts();
+        self.texts.shrink_to_fit();
+        self.previous.shrink_to_fit();
+    }
+
+    pub fn visible_rows<'a>(&mut self, rows: impl Iterator<Item = (&'a mut Row, f32)>) {
+        self.rows.clear();
+        let mut deferred = Vec::new();
+        for (i, (row, y)) in rows.enumerate() {
+            self.rows.push((row.start, y));
+            let hint = Rc::downgrade(&row.text);
+            if let Some(last) = self.previous.get_mut(i) {
+                if let Some(text) = last.upgrade() {
+                    row.text.line.reuse(&text.line);
+                }
+                *last = hint;
+            } else {
+                self.previous.push(hint);
+            }
+            if let Some(bytes) = row.deferred.take() {
+                deferred.push((i, bytes, &mut row.text));
+            }
+        }
+        self.previous.truncate(self.rows.len());
+        if !deferred.is_empty() {
+            // All hints have been consumed. Even when two tall viewports
+            // do not fit together, keep the current one for the next key.
+            self.trim(self.frame);
+            for (i, bytes, text) in deferred {
+                if let Some((_, first)) = self.texts.get(&bytes) {
+                    // Another deferred row with identical bytes got here first.
+                    *text = first.clone();
+                    self.previous[i] = Rc::downgrade(text);
+                } else if self.fits(text.dec.text.len()) {
+                    self.cache(bytes, text);
+                }
+            }
+        }
+    }
+
+    fn cache(&mut self, bytes: Vec<u8>, text: &Rc<Text>) {
+        debug_assert!(self.fits(text.dec.text.len()) && !self.texts.contains_key(&bytes));
+        self.units += text.dec.text.len();
+        self.texts.insert(bytes, (self.frame, text.clone()));
+    }
+
+    fn trim(&mut self, oldest: u64) {
+        self.texts.retain(|_, (frame, row)| {
+            if *frame >= oldest { return true }
+            self.units -= row.dec.text.len();
+            false
+        });
+        self.trimmed = Some(self.frame);
+    }
+
+    fn fits(&self, n: usize) -> bool {
+        self.texts.len() < TEXT_ROWS && n <= TEXT_UNITS.saturating_sub(self.units)
+    }
+
+    /// Never grow the cache past either bound, even when one viewport
+    /// alone is too large. Such rows can still be drawn in this frame.
+    fn room(&mut self, n: usize) -> bool {
+        if !self.fits(n) && self.trimmed != Some(self.frame) {
+            self.trim(self.frame.saturating_sub(1));
+        }
+        self.fits(n)
     }
 
     /// Neither IME composition nor edits waiting for data have reached
@@ -213,25 +287,18 @@ impl Pane<'_> {
         let to = from + b.len() as u64;
         if let Some((used, t)) = v.texts.get_mut(&b) {
             *used = v.frame;
-            return Some(Row { start, from, to, next, text: t.clone() });
+            return Some(Row { start, from, to, next, text: t.clone(), deferred: None });
         }
         let dec = e.decode(&b);
         // Control characters get visible stand-ins of the same length.
         let text = Rc::new(Text { line: self.gfx.line(text::shown(&dec.text))?, dec });
-        let n = text.dec.text.len();
-        if v.texts.len() > TEXT_ROWS || v.units + n > TEXT_UNITS {
-            let (old, units) = (v.frame.saturating_sub(2), &mut v.units);
-            v.texts.retain(|_, v| {
-                let keep = v.0 >= old;
-                if !keep {
-                    *units -= v.1.dec.text.len();
-                }
-                keep
-            });
-        }
-        v.units += n;
-        v.texts.insert(b, (v.frame, text.clone()));
-        Some(Row { start, from, to, next, text })
+        let deferred = if v.room(text.dec.text.len()) {
+            v.cache(b, &text);
+            None
+        } else {
+            Some(b)
+        };
+        Some(Row { start, from, to, next, text, deferred })
     }
 
     /// Whether the last row already fits on screen.
@@ -330,6 +397,118 @@ mod tests {
         }
         p.view.clear_texts();
         assert_eq!(p.view.units, 0);
+    }
+
+    #[test]
+    fn a_single_frame_never_overfills_the_cache_or_hides_uncached_text() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        for (count, width) in [(TEXT_ROWS + 7, 8), (TEXT_UNITS / 2000 + 7, 2000)] {
+            let mut bytes = Vec::new();
+            for i in 0..count {
+                bytes.extend_from_slice(format!("{i:0width$}\n").as_bytes());
+            }
+            let source = Source::from_bytes(bytes, Enc::Utf8);
+            app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+            let mut p = app.here();
+            let mut pos = 0;
+            for i in 0..count {
+                let row = p.row(pos).unwrap();
+                assert_eq!(String::from_utf16(&row.text.dec.text).unwrap(), format!("{i:0width$}"));
+                assert!(p.view.units <= TEXT_UNITS && p.view.texts.len() <= TEXT_ROWS);
+                pos = row.next.unwrap();
+            }
+            assert_eq!(pos, p.snap().len());
+            assert_eq!(p.view.units, p.view.texts.values().map(|t| t.1.dec.text.len()).sum::<usize>());
+            assert!(p.view.texts.len() < count);
+        }
+    }
+
+    #[test]
+    fn duplicate_rows_deferred_by_the_row_limit_share_one_cache_entry() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let count = TEXT_ROWS / 2 + 10;
+        let bytes = (0..count * 2).flat_map(|i| format!("{:08}\n", i.min(count * 2 - 2)).into_bytes()).collect();
+        let source = Source::from_bytes(bytes, Enc::Utf8);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let mut p = app.here();
+        for frame in 0..2 {
+            p.view.frame += 1;
+            let mut rows: Vec<_> = (0..count).map(|i| p.row(((frame * count + i) * 9) as u64).unwrap()).collect();
+            if frame == 1 {
+                assert!(rows[count - 2..].iter().all(|r| r.deferred.is_some()));
+            }
+            p.view.visible_rows(rows.iter_mut().map(|row| (row, 0.0)));
+            if frame == 1 {
+                assert!(Rc::ptr_eq(&rows[count - 2].text, &rows[count - 1].text));
+                assert_eq!(p.view.texts.len(), count - 1);
+                assert_eq!(p.view.units, (count - 1) * 8);
+            }
+            drop(rows);
+            assert!(p.view.previous.iter().all(|hint| hint.upgrade().is_some()));
+        }
+    }
+
+    #[test]
+    fn tall_view_keeps_the_latest_frame_even_when_two_do_not_fit() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let count = TEXT_UNITS / 2048 / 2 + 10;
+        let mut bytes = vec![b'a'; count * 2048];
+        for (i, row) in bytes.chunks_exact_mut(2048).enumerate() {
+            row[1400..1408].copy_from_slice(format!("{i:08}").as_bytes());
+        }
+        let source = Source::from_bytes(bytes, Enc::Utf8);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let mut p = app.here();
+        for frame in 1..=5 {
+            p.view.frame = frame;
+            let mut rows: Vec<_> = (0..count).map(|i| p.row(i as u64 * 2048).unwrap()).collect();
+            p.view.visible_rows(rows.iter_mut().map(|row| (row, 0.0)));
+            assert!(p.view.units <= TEXT_UNITS);
+            for row in &rows {
+                if frame > 1 {
+                    assert!(row.text.line.laid_out() > 0);
+                }
+                row.x(row.start + 400);
+            }
+            drop(rows);
+            assert!(p.view.previous.iter().all(|hint| hint.upgrade().is_some()));
+            p.push(Cmd::Insert("x".into(), fastedit_core::EditKind::Typing));
+        }
+        let mut row = p.row(2048).unwrap();
+        p.view.visible_rows([(&mut row, 0.0)].into_iter());
+        assert_eq!(p.view.previous.len(), 1);
+        assert_eq!(p.view.rows, [(2048, 0.0)]);
+    }
+
+    #[test]
+    fn shifted_rows_reuse_shapes_but_not_old_click_positions() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let mut bytes = b" id=1234 | abcdef | 2026-01-01 code=closed ".repeat(240);
+        let source = Source::from_bytes(bytes.clone(), Enc::Utf8);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let mut p = app.here();
+        let mut reused = 0;
+        for input in ["x", "a", "中", " ", "b", "文", "x", "z"] {
+            p.view.frame += 1;
+            let mut first = p.row(0).unwrap();
+            let mut row = p.row(first.next.unwrap()).unwrap();
+            assert_eq!(row.start, 2048);
+            p.view.visible_rows([(&mut first, 0.0), (&mut row, 21.0)].into_iter());
+            reused += usize::from(row.text.line.laid_out() > 0);
+            let cursor = row.start + 407;
+            let x = row.x(cursor);
+            assert_eq!(row.at_x(x), cursor);
+            assert_eq!(row.text.dec.text, Enc::Utf8.decode(&bytes[2048..4096]).text);
+            let caret = p.view.caret as usize;
+            p.push(Cmd::Insert(input.into(), fastedit_core::EditKind::Typing));
+            bytes.splice(caret..caret, input.bytes());
+            assert!(p.view.rows.is_empty());
+            assert_eq!(p.snap().read(0, p.snap().len(), UI).unwrap(), bytes);
+        }
+        assert!(reused > 0);
+        let weak = p.view.previous[1].clone();
+        p.view.drop_layouts();
+        assert!(weak.upgrade().is_none() && p.view.previous.is_empty());
     }
 
     #[test]

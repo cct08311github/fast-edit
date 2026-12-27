@@ -372,7 +372,7 @@ pub struct Line {
 }
 impl Line {
     fn new(shaper: Rc<Shaper>, text: Vec<u16>) -> Option<Line> {
-        let pieces = pieces::split(&text);
+        let pieces = pieces::for_display(&text);
         let layouts: Vec<OnceCell<Option<IDWriteTextLayout>>> = pieces.iter().map(|_| OnceCell::new()).collect();
         if pieces.len() == 1 {
             let _ = layouts[0].set(Some(shaper.layout(&text).ok()?));
@@ -380,9 +380,33 @@ impl Line {
         Some(Line { shaper, text, pieces, layouts, starts: RefCell::new(vec![0.0]) })
     }
 
+    /// Only lend immutable DirectWrite layouts, never offsets, measured
+    /// positions, selection or composition state. Each row still computes
+    /// its own advances, even when a changed prefix shifts every piece.
+    pub fn reuse(&self, old: &Line) {
+        if self.pieces.len() < 2 || std::ptr::eq(self, old) || !Rc::ptr_eq(&self.shaper, &old.shaper) {
+            return;
+        }
+        for (k, (p, q)) in self.pieces.iter().zip(&old.pieces).enumerate() {
+            if !p.simple || !q.simple || self.layouts[k].get().is_some() {
+                continue;
+            }
+            let Some(Some(layout)) = old.layouts[k].get() else { continue };
+            if self.text[p.start..p.end] == old.text[q.start..q.end] {
+                let _ = self.layouts[k].set(Some(layout.clone()));
+                #[cfg(feature = "bench")]
+                crate::window::trace::piece(p.end - p.start, true);
+            }
+        }
+    }
+
     fn layout(&self, k: usize) -> Option<&IDWriteTextLayout> {
         let p = self.pieces[k];
-        self.layouts[k].get_or_init(|| self.shaper.layout(&self.text[p.start..p.end]).ok()).as_ref()
+        self.layouts[k].get_or_init(|| {
+            #[cfg(feature = "bench")]
+            crate::window::trace::piece(p.end - p.start, false);
+            self.shaper.layout(&self.text[p.start..p.end]).ok()
+        }).as_ref()
     }
 
     /// X of piece `k`, or of the end of the row if there are `k` pieces.
@@ -458,7 +482,7 @@ impl Line {
     }
 
     #[cfg(test)]
-    fn laid_out(&self) -> usize {
+    pub(crate) fn laid_out(&self) -> usize {
         self.layouts.iter().filter(|l| l.get().is_some()).count()
     }
 }
@@ -770,6 +794,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reuse_checks_each_piece_and_never_crosses_font_sizes() {
+        let mut g = gfx();
+        let text = repeat("紀錄 id=004 code=closed 2026/01/01 ok ");
+        let old = g.line(text.clone()).unwrap();
+        let drawn = old.shown(0.0, 5600.0).count();
+        assert!(drawn >= 3 && drawn < old.pieces.len());
+        let mut changed = text;
+        changed.insert(0, b'x' as u16);
+        changed.pop();
+        changed[250] = b'?' as u16;
+        let new = g.line(changed.clone()).unwrap();
+        new.reuse(&old);
+        assert!(new.laid_out() > 0 && new.laid_out() < drawn);
+        for (k, slot) in new.layouts.iter().enumerate() {
+            let Some(Some(l)) = slot.get() else { continue };
+            let (p, q) = (old.pieces[k], new.pieces[k]);
+            assert_eq!(old.text[p.start..p.end], new.text[q.start..q.end]);
+            assert_eq!(l.as_raw(), old.layout(k).unwrap().as_raw());
+        }
+        let all = g.layout(&changed).unwrap();
+        for i in 0..=changed.len() {
+            assert!((new.x_of(i) - x_of(&all, i)).abs() <= 0.5);
+        }
+        g.set_font_size(18.0).unwrap();
+        let zoomed = g.line(changed).unwrap();
+        zoomed.reuse(&new);
+        assert_eq!(zoomed.laid_out(), 0);
+    }
+
+    #[test]
+    fn reuse_ignores_failed_and_already_populated_slots() {
+        let g = gfx();
+        let text = repeat("abc");
+        let old = g.line(text.clone()).unwrap();
+        old.layouts[0].set(None).unwrap();
+        let _ = old.layout(1).unwrap();
+        let _ = old.layout(2).unwrap();
+        let line = g.line(text[..900].to_vec()).unwrap();
+        let first = line.layout(1).unwrap().as_raw();
+        line.reuse(&old);
+        assert!(line.layouts[0].get().is_none());
+        assert_eq!(line.layout(1).unwrap().as_raw(), first);
+        assert_eq!(line.layout(2).unwrap().as_raw(), old.layout(2).unwrap().as_raw());
     }
 
     #[test]

@@ -73,7 +73,7 @@ impl App {
             out.push(Line { y, number, row });
             y += lh;
         }
-        p.view.rows = out.iter().map(|l| (l.row.start, l.y)).collect();
+        p.view.visible_rows(out.iter_mut().map(|l| (&mut l.row, l.y)));
         let len = p.snap().len();
         let bottom = at.unwrap_or(len);
         p.view.scroll = (p.view.top, bottom.saturating_sub(p.view.top).max(1), len.max(1));

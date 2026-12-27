@@ -672,8 +672,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
         }
         timed(|a| a.push(Cmd::ScrollTo(0.5)), scrolled)?;
         if card && !call(|a| a.gfx.on_card) {
-            r.line("    顯示卡不可用（未切換），沒有數字");
-            return Ok(());
+            return Err("顯示卡不可用（未切換），沒有數字".into());
         }
         let mut scroll = vec![];
         for _ in 0..200 {
@@ -686,11 +685,39 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             }
         };
         timed(click, located)?;
+        let (id, token, revision, start, len) = call(|a| {
+            let t = a.tab();
+            let doc = &t.buf.doc;
+            let at = t.view.caret;
+            if t.buf.state != State::Ready || doc.dirty() || doc.snapshot().enc != Enc::Utf8
+                || t.view.selection() != (at, at) || at == 0 || at >= doc.snapshot().len()
+            {
+                return None;
+            }
+            crate::window::trace::take_pieces();
+            Some((t.id, t.buf.token, doc.revision(), at, doc.snapshot().len()))
+        }).ok_or("大視窗輸入前檔案或游標位置不符")?;
+        let mut expected = String::new();
         let mut typing = vec![];
         for i in 0..200 {
             let c = ["a", "中", " ", "z"][i % 4];
+            expected.push_str(c);
             typing.push(timed(move |a| a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing)), located)?);
         }
+        let end = start + expected.len() as u64;
+        let keys = typing.len() as u64;
+        let (snap, [fresh, reused]) = call(move |a| {
+            let t = a.tab();
+            let doc = &t.buf.doc;
+            if (t.id, t.buf.token) != (id, token) || doc.revision().checked_sub(revision) != Some(keys)
+                || !doc.dirty() || t.view.selection() != (end, end) || t.view.pending() != 0
+            {
+                return None;
+            }
+            Some((doc.snapshot().clone(), crate::window::trace::take_pieces()))
+        }).ok_or("大視窗逐鍵輸入未完成")?;
+        verify_typed(&snap, start, len, expected.as_bytes())?;
+        r.line(&format!("    200 鍵內容核對相同，長列分段排版（UTF-16 單位）：新建 {fresh}，重用 {reused}"));
         for (what, mut v) in [("捲動", scroll), ("打字", typing)] {
             v.sort_by(f64::total_cmp);
             r.line(&format!(
@@ -699,9 +726,14 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
                 v[v.len() * 99 / 100],
                 v[v.len() - 1]
             ));
+            if what == "打字" {
+                r.check("大視窗打字畫面時間（200 鍵，99%）", v[v.len() * 99 / 100], "毫秒", 16.0);
+            }
+            r.check(&format!("大視窗{what}最長停頓"), v[v.len() - 1], "毫秒", 50.0);
         }
         let u = own_usage()?;
         r.line(&format!("    記憶體：工作集 {:.1} MB，私有 {:.1} MB", u.working, u.private));
+        r.check("大視窗工作集", u.working, "MB", 150.0);
         r.fact("    量測期間繪圖方式沒有改變", call(|a| a.gfx.on_card) == card);
         Ok(())
     })
@@ -949,10 +981,8 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
     let Some((mut keys, mut frames)) = sample.and_then(|s| s.elapsed(&sent, id, revision)) else {
         return Err("未能核對每次按鍵和顯示畫面".into());
     };
-    let bytes = expected.as_bytes();
-    let mut actual = Vec::new();
-    snap.read_into(start, start + bytes.len() as u64, &mut actual).map_err(|e| e.to_string())?;
-    if !typed || frames.len() < 100 || snap.enc != Enc::Utf8 || snap.len() != len + bytes.len() as u64 || actual != bytes {
+    verify_typed(&snap, start, len, expected.as_bytes())?;
+    if !typed || frames.len() < 100 {
         return Err("輸入測試未完成或內容不符".into());
     }
     keys.sort_by(f64::total_cmp);
@@ -963,6 +993,15 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
     r.line(&format!("參考  逐鍵反應時間中位數 {:.1} 毫秒", keys[keys.len() / 2]));
     r.check("輸入期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
+    Ok(())
+}
+
+fn verify_typed(snap: &fastedit_core::Snapshot, start: u64, len: u64, bytes: &[u8]) -> Result<(), String> {
+    let mut actual = Vec::new();
+    snap.read_into(start, start + bytes.len() as u64, &mut actual).map_err(|e| e.to_string())?;
+    if snap.enc != Enc::Utf8 || snap.len() != len + bytes.len() as u64 || actual != bytes {
+        return Err("輸入測試未完成或內容不符".into());
+    }
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::Ask;
 use crate::edit::Cmd;
-use crate::instance::Listener;
+use crate::instance::{request as numbered, Listener};
 use crate::session::tests::Area;
 use crate::watch;
 use crate::window::{posted_alone, run_posted};
@@ -38,7 +38,7 @@ fn plan(a: &App, req: &Moved) -> Vec<Checked> {
 }
 
 fn run(a: &mut App, req: Moved) -> Answer {
-    let worker = std::thread::spawn(move || Listener.take(Action::Moved(req)));
+    let worker = std::thread::spawn(move || Listener.take(numbered(Action::Moved(req))));
     run_posted(a, |_| worker.is_finished());
     worker.join().unwrap()
 }

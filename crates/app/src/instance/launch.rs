@@ -44,6 +44,8 @@ pub(super) fn elect(file: &Path, request: &Request, receiver: Arc<dyn Receiver>)
     contest(|| match Server::start(EDITOR, receiver.clone()) {
         Ok(server) => Some(Election::Owner(server)),
         Err(_) => match ask(EDITOR, file, request) {
+            // It may have been taken over: the same as no answer.
+            Ok(answer) if answer.code == Code::NO_ANSWER => Some(Election::NoAnswer),
             Ok(answer) => Some(Election::Answer(answer)),
             Err(Failed::NoAnswer) => Some(Election::NoAnswer),
             // The other window has just gone. Nothing was sent.
@@ -151,8 +153,8 @@ fn input() -> Result<Option<Start>, i32> {
         Incoming::Done(code) => {
             let _ = done.send(code);
         }
-        Incoming::Mine(action, reply) => {
-            let (start, answer) = cold(action, until);
+        Incoming::Mine(request, reply) => {
+            let (start, answer) = cold(request.action, until);
             let _ = tx.send((start, answer, move |answer: &Answer| reply.send(answer)));
         }
     })
@@ -371,6 +373,41 @@ mod tests {
         assert_eq!(run(MARGIN + Duration::from_secs(1), takes), (Ok(()), Some(Code::TAKEN)));
         // Too late to begin, though the deadline has not passed.
         assert_eq!(run(MARGIN / 2, Duration::ZERO), (Err(2), None));
+    }
+
+    #[test]
+    fn actions_of_other_tools_are_not_offered_through_standard_input() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        const ARGS: [&str; 4] = [
+            "--exact",
+            "instance::launch::tests::actions_of_other_tools_are_not_offered_through_standard_input",
+            "--test-threads=1",
+            "--nocapture",
+        ];
+        if std::env::args_os().skip(1).eq(ARGS) {
+            std::process::exit(match input() {
+                Ok(None) => 0,
+                Ok(Some(_)) => 3,
+                Err(code) => code,
+            });
+        }
+        for (id, action) in [("hide", Action::HideResults {}), ("note", Action::QuickNote {})] {
+            let text = Request { id: id.into(), action }.to_text().unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(ARGS)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&text).unwrap();
+            // The answer follows what libtest printed before the protocol took the output.
+            let mut printed = String::new();
+            child.stdout.take().unwrap().read_to_string(&mut printed).unwrap();
+            assert!(child.wait().unwrap().success());
+            let answer = &printed[printed.find('{').unwrap()..];
+            assert_eq!(Answer::read(answer.as_bytes(), id).unwrap().code, Code::ACTION);
+        }
     }
 
     #[test]

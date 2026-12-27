@@ -1,7 +1,7 @@
 use super::*;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::UI::Shell::DROPFILES;
-use crate::instance::Listener;
+use crate::instance::{request, Listener};
 use fast_protocol::{Action, Code, Receiver};
 use std::sync::Arc;
 
@@ -103,7 +103,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         DispatchMessageW(&first);
         assert!(early.load(Ordering::Relaxed));
 
-        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
         assert!(IsIconic(h).as_bool());
         let mut message = MSG::default();
         assert!(PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
@@ -152,7 +152,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
 
         // A blank isolated app, so WM_CLOSE has no save questions.
         APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
-        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
         assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
         assert!(IsWindow(Some(h)).as_bool());
         assert_eq!(with(|a| a.quit), Some(false));
@@ -168,7 +168,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
         resume_after_failed_close(h);
         assert_eq!(MAIN.load(Ordering::Relaxed), 0);
-        assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
         struct Probe;
         impl Drop for Probe {
             fn drop(&mut self) {
@@ -192,12 +192,12 @@ fn exercise_reopening(h: HWND) {
         a.quit_asked();
         assert!(a.may_quit() && Listener::finish(a));
     }).unwrap();
-    assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+    assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
     resume_after_failed_close(h);
     assert_eq!(with(|a| a.quit), Some(false));
 
     let place = Place { file: FileRef::new(r"C:\FastEdit-test\pending.txt"), line: None, column: None, page: None };
-    assert_eq!(Listener.take(Action::Open(Open { files: vec![place], temporary: true })).code, Code::TAKEN);
+    assert_eq!(Listener.take(request(Action::Open(Open { files: vec![place], temporary: true }))).code, Code::TAKEN);
     assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
     assert_eq!(with(|a| a.quit), Some(false));
     // No file access. Model an IME session beginning before the open.
@@ -212,7 +212,7 @@ fn exercise_reopening(h: HWND) {
         a.quit_asked();
         assert!(a.quit);
     }).unwrap();
-    assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+    assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
     assert_eq!(handle(h, WM_APP, WPARAM(0), LPARAM(0)), Some(0));
     assert_eq!(with(|a| (a.quit, a.front_requested)), Some((false, false)));
     assert!(!pending_jobs());

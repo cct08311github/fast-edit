@@ -28,6 +28,8 @@ mod open;
 pub(crate) use launch::{launch, Start};
 #[cfg(windows)]
 pub(crate) use listener::Listener;
+#[cfg(all(windows, test))]
+pub(crate) use listener::request;
 #[cfg(windows)]
 pub(crate) use open::{session_questions, Batch, Destination};
 

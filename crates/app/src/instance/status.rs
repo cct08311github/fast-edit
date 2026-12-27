@@ -7,6 +7,21 @@ use std::ops::Bound::{Included, Unbounded};
 
 pub(super) type Identity = (u64, [u8; 16]);
 
+/// A Windows name with an unpaired UTF-16 unit has no protocol spelling.
+/// Keep complete parent components for folder queries, without inventing a
+/// replacement character that could identify a different file.
+#[cfg(windows)]
+pub(super) fn known_name(path: &std::path::Path) -> Option<&str> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    match std::str::from_utf8(raw) {
+        Ok(name) => Some(name),
+        Err(e) => {
+            let prefix = std::str::from_utf8(&raw[..e.valid_up_to()]).ok()?;
+            Some(&prefix[..=prefix.rfind(['\\', '/'])?])
+        }
+    }
+}
+
 /// The volume is a number. Each pair of file ID digits names one byte, in handle order.
 pub(super) fn identity(file: &FileRef) -> Option<Identity> {
     let (volume, id) = file.identity()?;
@@ -41,6 +56,10 @@ fn contains(paths: &BTreeSet<String>, name: &str) -> bool {
 }
 
 impl Inventory {
+    pub(super) fn uncertain(&mut self) {
+        self.unidentified = true;
+    }
+
     /// A file with an unrepresentable name still counts, even without an identity.
     pub(super) fn add(&mut self, path: Option<&str>, identity: Option<Identity>, dirty: bool) {
         if let Some(path) = path {
@@ -51,7 +70,7 @@ impl Inventory {
             Some((volume, id)) if volume != 0 && volume != u64::MAX && id != [0; 16] && id != [0xff; 16] => {
                 *self.ids.entry((volume, id)).or_default() |= dirty;
             }
-            _ => self.unidentified = true,
+            _ => self.uncertain(),
         }
     }
 

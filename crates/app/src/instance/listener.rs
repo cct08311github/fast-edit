@@ -1,6 +1,6 @@
 //! A pipe thread never owns the editor. File and byte limits cover all
 //! queued requests, including those waiting for a confirmation or the IME.
-use super::{open::Batch, status::Inventory, ACTIONS};
+use super::{open::Batch, status::{known_name, Inventory}, ACTIONS};
 use crate::app::App;
 use crate::window::post;
 use fast_protocol::{Action, Answer, Code, Receiver};
@@ -200,14 +200,23 @@ impl App {
         let mut inv = Inventory::default();
         for tab in &self.tabs {
             let b = &tab.buf;
-            let dirty = b.doc.dirty() || tab.view.pending_edits();
+            let dirty = b.needs_backup() || tab.view.pending_edits();
             if let Some(path) = &b.path {
-                inv.add(path.to_str(), b.stamp.and_then(|s| s.identity), dirty);
-            }
-            for path in [&b.wanted, &b.saving_to].into_iter().flatten() {
-                if Some(path) != b.path.as_ref() {
-                    inv.add(path.to_str(), None, dirty);
+                inv.add(known_name(path), b.stamp.and_then(|s| s.identity), dirty);
+                // The original ID can still identify an alias. It cannot
+                // rule out the ID of a replacement that we have not checked.
+                if b.confirm_original || b.external.is_some() {
+                    inv.uncertain();
                 }
+            }
+            // Keep pending IDs unknown even when the name is unchanged.
+            // While opening into a blank tab the user's input is a separate
+            // draft. A reload already has its dirty entry above.
+            if let Some(path) = &b.wanted {
+                inv.add(known_name(path), None, false);
+            }
+            if let Some(path) = &b.saving_to {
+                inv.add(known_name(path), None, dirty);
             }
         }
         inv
@@ -249,6 +258,148 @@ mod tests {
         assert!(app.modals.is_empty() && app.requests.is_empty());
         assert!(app.tabs[0].buf.doc.dirty() && app.tabs[1].buf.wanted.is_some());
         assert!(app.recent_files.files.is_empty());
+    }
+
+    #[test]
+    fn a_pending_open_does_not_claim_an_independent_draft() {
+        let _one = posted_alone();
+        let mut a = App::new(Default::default(), 96.0).unwrap();
+        let name = r"C:\incoming\new.txt";
+        let query = [name, r"C:\incoming", r"D:\drafts\mine.txt", r"D:\drafts"].map(FileRef::new);
+        a.tab_mut().buf.wanted = Some(name.into());
+        a.push(Cmd::Insert("separate".into(), EditKind::Typing));
+        assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
+        assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["open", "open", "unknown", "unknown"]));
+        let b = &mut a.tab_mut().buf;
+        b.saving = true;
+        b.saving_to = Some(query[2].path.clone().into());
+        assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["open", "open", "dirty", "dirty"]));
+        assert!(a.tab().buf.doc.dirty() && a.modals.is_empty());
+    }
+
+    fn alias(path: &str, id: u8) -> FileRef {
+        FileRef { path: path.into(), volume: Some(format!("{:016x}", 7)), file_id: Some(format!("{id:02x}").repeat(16)) }
+    }
+
+    fn stamp(id: u8) -> crate::files::Stamp {
+        crate::files::Stamp { identity: Some((7, [id; 16])), id: (7, id.into()), modified: 9, len: 0, encrypted: false }
+    }
+
+    #[test]
+    fn an_unrepresentable_name_is_known_only_through_its_complete_parents() {
+        use std::os::windows::ffi::OsStringExt;
+        let _one = posted_alone();
+        let mut a = App::new(Default::default(), 96.0).unwrap();
+        let root = PathBuf::from(r"C:\incoming\sub");
+        let odd = std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x62]);
+        let path = root.join(&odd).join("file");
+        a.tab_mut().buf.path = Some(path.clone());
+        a.push(Cmd::Insert("separate".into(), EditKind::Typing));
+        let query = [r"C:\incoming", r"C:\incoming\sub", r"C:\incoming\sub\a", r"C:\incoming\sub\a�b\file"].map(FileRef::new);
+        assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["dirty", "dirty", "unknown", "unknown"]));
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+        a.tab_mut().buf.stamp = Some(stamp(1));
+        let aliases = [alias(r"D:\same", 1), alias(r"D:\different", 2), alias(r"C:\incoming\sub\a�b\file", 2)];
+        assert_eq!(a.inventory().answer(&aliases).result["states"], serde_json::json!(["dirty", "closed", "closed"]));
+        let b = &mut a.tab_mut().buf;
+        b.stamp = None;
+        b.wanted = b.path.take();
+        assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["open", "open", "unknown", "unknown"]));
+        let b = &mut a.tab_mut().buf;
+        b.saving = true;
+        b.saving_to = b.wanted.take();
+        assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["dirty", "dirty", "unknown", "unknown"]));
+        assert_eq!(a.tab().buf.saving_to.as_ref(), Some(&path));
+        assert!(a.tab().buf.doc.dirty() && a.modals.is_empty());
+    }
+
+    #[test]
+    fn a_same_name_switch_cannot_rule_out_an_alias_before_the_reply() {
+        let _one = posted_alone();
+        let mut a = App::new(Default::default(), 96.0).unwrap();
+        let name = r"C:\folder\open.txt";
+        let query = [FileRef::new(name), alias(r"D:\old", 1), alias(r"D:\new", 2)];
+        let states = |a: &App| a.inventory().answer(&query).result["states"].clone();
+        let b = &mut a.tab_mut().buf;
+        b.path = Some(name.into());
+        b.stamp = Some(stamp(1));
+        assert_eq!(states(&a), serde_json::json!(["open", "open", "closed"]));
+        a.tab_mut().buf.wanted = Some(name.into());
+        assert_eq!(states(&a), serde_json::json!(["open", "open", "unknown"]));
+        a.tab_mut().view.comp = Some((vec![0x4e2d], 0));
+        assert_eq!(states(&a), serde_json::json!(["dirty", "dirty", "unknown"]));
+        a.tab_mut().view.comp = None;
+        a.tab_mut().buf.wanted = None;
+        a.push(Cmd::Insert("a".into(), EditKind::Typing));
+        a.tab_mut().buf.saving_to = Some(name.into());
+        assert_eq!(states(&a), serde_json::json!(["dirty", "dirty", "unknown"]));
+        a.tab_mut().buf.saving_to = None;
+        a.tab_mut().buf.confirm_original = true;
+        assert_eq!(states(&a), serde_json::json!(["dirty", "dirty", "unknown"]));
+        a.tab_mut().buf.confirm_original = false;
+        a.tab_mut().buf.external = Some("已變更");
+        assert_eq!(states(&a), serde_json::json!(["dirty", "dirty", "unknown"]));
+        a.tab_mut().buf.external = None;
+        a.tab_mut().buf.stamp = Some(stamp(2));
+        assert_eq!(states(&a), serde_json::json!(["dirty", "closed", "dirty"]));
+        assert!(a.tab().buf.doc.dirty() && a.modals.is_empty());
+    }
+
+    #[test]
+    fn an_actual_replacement_can_be_queried_by_its_new_identity() {
+        use crate::files::{interruption::{before_reply, fail_at, Point}, Stamp};
+        use crate::session::tests::Area;
+        let _one = posted_alone();
+        for (lost, undo) in [(false, false), (true, false), (false, true), (true, true)] {
+            let area = Area::new();
+            let path = area.0.join("saved.txt");
+            std::fs::write(&path, b"text").unwrap();
+            let mut a = App::new(Default::default(), 96.0).unwrap();
+            a.open_file(path.clone());
+            run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == crate::tab::State::Ready);
+            let before = a.tab().buf.stamp.unwrap().identity.unwrap();
+            a.push(Cmd::Insert("new ".into(), EditKind::Typing));
+            let mut write = || before_reply(|| a.save(a.id(), None, false));
+            if lost {
+                fail_at(Point::AfterRename, 64, write);
+            } else {
+                write();
+            }
+            assert!(a.tab().buf.saving);
+            if undo {
+                a.push(Cmd::Undo);
+                assert!(!a.tab().buf.doc.dirty() && a.tab().buf.needs_backup());
+            }
+            let pending = a.inventory();
+            let after = Stamp::of_path(&path).unwrap().identity.unwrap();
+            assert_ne!(before, after);
+            let query = [before, after].map(|(volume, id)| FileRef {
+                path: r"D:\other-name".into(),
+                volume: Some(format!("{volume:016x}")),
+                file_id: Some(format!("{:032x}", u128::from_be_bytes(id))),
+            });
+            assert_eq!(pending.answer(&query).result["states"], serde_json::json!(["dirty", "unknown"]));
+            let names = [FileRef::new(path.to_str().unwrap()), FileRef::new(area.0.to_str().unwrap())];
+            assert_eq!(pending.answer(&names).result["states"], serde_json::json!(["dirty", "dirty"]));
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            let current = a.inventory().answer(&query);
+            if lost {
+                assert!(a.tab().buf.doc.dirty() && a.tab().buf.confirm_original);
+                assert_eq!(current.result["states"], serde_json::json!(["dirty", "unknown"]));
+            } else if undo {
+                assert!(a.tab().buf.doc.dirty() && a.modals.is_empty());
+                assert_eq!(current.result["states"], serde_json::json!(["closed", "dirty"]));
+            } else {
+                assert!(!a.tab().buf.doc.dirty() && a.modals.is_empty());
+                assert_eq!(current.result["states"], serde_json::json!(["closed", "open"]));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"new text");
+            if undo {
+                let snap = a.tab().buf.doc.snapshot();
+                assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap(), b"text");
+            }
+            crate::watch::unwatch(a.id());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! A move notification may change a name. It never supplies bytes, opens
 //! a document, or grants permission to overwrite the new file.
-use super::{local, move_commit::MoveCommit, redirect::Redirect, status, status::Identity};
+use super::{local, move_commit::MoveCommit, redirect::{Match, Redirect}, status, status::Identity};
 use crate::app::App;
 use crate::background;
 use crate::files::{store::Store, Stamp};
@@ -42,8 +42,8 @@ struct Row {
     id: u64,
     token: u64,
     name: String,
+    // Only the current, idle document may supply an identity for a move.
     stamp: Option<Stamp>,
-    busy: bool,
 }
 
 struct Checked {
@@ -84,13 +84,25 @@ fn check(request: &Moved, rows: Vec<Row>, until: Instant, pins: &mut Vec<local::
     let mut handles = 16_384usize;
     let redirect = Redirect::new(&request.from.path, &request.to.path);
     let mut remaining = MAX_BYTES;
-    let mut checked = Vec::new();
+    let mut checked: Vec<Checked> = Vec::new();
     for row in rows {
         if Instant::now() >= until {
             return None;
         }
-        let Some((path, exact)) = redirect.target(&row.name) else { continue };
-        let target = row.stamp.filter(|s| !row.busy && s.identity.is_some_and(|id| valid(&id))).and_then(|old| {
+        // All names held by a tab are consecutive. A pending operation
+        // blocks a move of the whole tab, so count its first match once.
+        if checked.last().is_some_and(|c| c.row.id == row.id) {
+            continue;
+        }
+        let (path, exact) = match redirect.target(&row.name) {
+            Match::Unrelated => continue,
+            Match::InvalidSuffix => {
+                checked.push(Checked { row, target: None });
+                continue;
+            }
+            Match::Target(path, exact) => (path, exact),
+        };
+        let target = row.stamp.filter(|s| s.identity.is_some_and(|id| valid(&id))).and_then(|old| {
             remaining = remaining.checked_sub(path.len())?;
             if handles == 0 {
                 return None;
@@ -117,10 +129,14 @@ struct Taken {
 }
 
 impl Taken {
-    fn add(&mut self, owner: u64, path: &str, stamp: Option<Stamp>) {
-        let name = self.names.entry(path_key(path)).or_insert(owner);
-        if *name != owner {
-            *name = u64::MAX;
+    fn add(&mut self, owner: u64, path: Option<&str>, stamp: Option<Stamp>) {
+        // A name with an unpaired surrogate cannot equal a protocol
+        // spelling. Keep its ID, without reserving a different name.
+        if let Some(path) = path {
+            let name = self.names.entry(path_key(path)).or_insert(owner);
+            if *name != owner {
+                *name = u64::MAX;
+            }
         }
         if let Some(id) = stamp.and_then(|s| s.identity) {
             let current = self.ids.entry(id).or_insert(owner);
@@ -142,21 +158,27 @@ impl Taken {
         {
             return false;
         }
-        self.add(owner, &t.path, Some(t.stamp));
+        self.add(owner, Some(&t.path), Some(t.stamp));
         true
     }
 }
 
-fn busy(t: &Tab) -> bool {
+fn movable(t: &Tab) -> Option<Stamp> {
     let b = &t.buf;
-    b.saving
+    // An incomplete name can count as kept, never as a move target.
+    b.path.as_ref()?.to_str()?;
+    if b.saving
+        || b.pending_paths().next().is_some()
         || b.changing.is_some()
-        || b.wanted.is_some()
         || b.restoring
         || b.comparing
         || b.after.is_some()
         || matches!(b.state, State::Copying | State::Incomplete)
         || (b.state == State::Loading && b.parked.is_none())
+    {
+        return None;
+    }
+    b.stamp
 }
 
 fn available(a: &App) -> bool {
@@ -167,9 +189,11 @@ fn rows(a: &App) -> Option<Vec<Row>> {
     let mut remaining = MAX_BYTES;
     let mut rows = Vec::new();
     for t in &a.tabs {
-        let Some(path) = t.file().and_then(|p| p.to_str()) else { continue };
-        remaining = remaining.checked_sub(path.len())?;
-        rows.push(Row { id: t.id, token: t.buf.token, name: path.to_owned(), stamp: t.buf.stamp, busy: busy(t) });
+        let stamp = movable(t);
+        for path in t.buf.held_paths().filter_map(|p| status::known_name(p)) {
+            remaining = remaining.checked_sub(path.len())?;
+            rows.push(Row { id: t.id, token: t.buf.token, name: path.to_owned(), stamp });
+        }
     }
     Some(rows)
 }
@@ -181,10 +205,10 @@ fn apply(a: &mut App, checked: Vec<Checked>) -> Answer {
         index.insert(tab.id, i);
         let b = &tab.buf;
         if let Some(path) = &b.path {
-            taken.add(tab.id, &path.to_string_lossy(), b.stamp);
+            taken.add(tab.id, path.to_str(), b.stamp);
         }
-        for p in [&b.wanted, &b.saving_to].into_iter().flatten() {
-            taken.add(tab.id, &p.to_string_lossy(), None);
+        for p in b.pending_paths() {
+            taken.add(tab.id, p.to_str(), None);
         }
     }
 
@@ -192,11 +216,21 @@ fn apply(a: &mut App, checked: Vec<Checked>) -> Answer {
     for Checked { row, target } in checked {
         let Some(&i) = index.get(&row.id) else { continue };
         let t = &mut a.tabs[i];
-        if t.buf.token != row.token || t.file().and_then(|p| p.to_str()) != Some(&row.name) {
+        let current = movable(t);
+        // A pending name may now be the newly saved file. Count the
+        // old request without replacing its confirmation with a warning.
+        if t.buf.token != row.token
+            || (current.is_some() && current != row.stamp)
+            || !t.buf.held_paths().any(|p| status::known_name(p) == Some(&row.name))
+        {
             result.kept += 1;
             continue;
         }
-        let target = target.filter(|new| !busy(t) && t.buf.stamp == row.stamp && taken.reserve(&row, new, t.buf.dormant_draft()));
+        let target = target.filter(|new| {
+            t.buf.path.as_ref().and_then(|p| p.to_str()) == Some(&row.name)
+                && current.is_some()
+                && taken.reserve(&row, new, t.buf.dormant_draft())
+        });
         let b = &mut t.buf;
         let Some(new) = target else {
             result.kept += 1;
@@ -292,8 +326,8 @@ fn on_disk(store: &mut Store, request: &Moved) -> Answer {
     for (index, entry) in session.tabs.iter().enumerate() {
         let Some(name) = &entry.path else { continue };
         let stamp = entry.stamp.map(Into::into);
-        taken.add(index as u64, name, stamp);
-        rows.push(Row { id: index as u64, token: 0, name: name.clone(), stamp, busy: false });
+        taken.add(index as u64, Some(name), stamp);
+        rows.push(Row { id: index as u64, token: 0, name: name.clone(), stamp });
     }
     let mut pins = Vec::new();
     let Some(checked) = check(request, rows, until, &mut pins) else { return Code::BUSY.into() };

@@ -103,6 +103,158 @@ fn moving_a_folder_checks_each_tab_preserves_edits_and_never_moves_a_similar_pre
 }
 
 #[test]
+fn an_unusable_descendant_counts_as_kept_without_changing_the_tab() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let (old, new) = (d.0.join("a"), d.0.join("b"));
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    // No file system lookup can make a trailing dot safe to rebase.
+    let special = PathBuf::from(format!(r"\\?\{}\item.", old.display()));
+    a.tab_mut().buf.path = Some(special.clone());
+    a.push(Cmd::Insert("unsaved".into(), EditKind::Typing));
+    let before = a.tab().buf.doc.snapshot().clone();
+    let active = a.id();
+    counts(run(&mut a, request(&old, &new)), 0, 1);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&special));
+    assert!(a.tab().buf.doc.snapshot().same_as(&before));
+    let regular = old.join("regular");
+    fs::write(&regular, b"example").unwrap();
+    opened(&mut a, &regular);
+    let current = a.id();
+    let moved = new.join("regular");
+    fs::rename(&regular, &moved).unwrap();
+    counts(run(&mut a, request(&old, &new)), 1, 1);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&moved));
+    a.activate(active);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&special));
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().same_as(&before));
+    a.push(Cmd::Undo);
+    assert!(!a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().is_empty());
+    a.push(Cmd::Redo);
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().same_as(&before));
+    assert_eq!(fs::read(moved).unwrap(), b"example");
+    watch::unwatch(current);
+}
+
+#[test]
+fn an_unrepresentable_name_stays_under_the_original_folder() {
+    use std::os::windows::ffi::OsStringExt;
+    let _one = posted_alone();
+    let d = Area::new();
+    let (old, new) = (d.0.join("a"), d.0.join("b"));
+    fs::create_dir(&new).unwrap();
+    let other = new.join("a�b");
+    fs::write(&other, b"different").unwrap();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    let path = old.join(std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x62]));
+    a.tab_mut().buf.path = Some(path.clone());
+    // Even with matching IDs never let a lossy spelling choose the target.
+    a.tab_mut().buf.stamp = Some(Stamp::of_path(&other).unwrap());
+    a.push(Cmd::Insert("pending".into(), EditKind::Typing));
+    let before = a.tab().buf.doc.snapshot().clone();
+    counts(run(&mut a, request(&old, &new)), 0, 1);
+    counts(run(&mut a, request(&old.join("a�b"), &other)), 0, 0);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().same_as(&before));
+    assert_eq!(fs::read(other).unwrap(), b"different");
+}
+
+#[test]
+fn an_unpaired_surrogate_does_not_reserve_a_real_replacement_character() {
+    use std::os::windows::ffi::OsStringExt;
+    let _one = posted_alone();
+    let d = Area::new();
+    let from = d.0.join("old");
+    let to = d.0.join("a�b");
+    let other = d.0.join("other");
+    fs::write(&from, b"document").unwrap();
+    fs::write(&other, b"different").unwrap();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    opened(&mut a, &from);
+    let tab = a.id();
+    fs::rename(&from, &to).unwrap();
+    let invalid = d.0.join(std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x62]));
+    assert!(invalid.to_str().is_none());
+    assert_eq!(invalid.to_string_lossy(), to.to_string_lossy());
+    let second = a.add_tab();
+    a.activate(second);
+    assert_eq!(a.id(), second);
+    a.tab_mut().buf.path = Some(invalid.clone());
+    a.tab_mut().buf.stamp = Some(Stamp::of_path(&to).unwrap());
+    counts(run(&mut a, request(&from, &to)), 0, 1);
+    a.tab_mut().buf.stamp = Some(Stamp::of_path(&other).unwrap());
+    counts(run(&mut a, request(&from, &to)), 1, 0);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&invalid));
+    a.activate(tab);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&to));
+    assert_eq!(fs::read(&to).unwrap(), b"document");
+    assert_eq!(fs::read(&other).unwrap(), b"different");
+    watch::unwatch(tab);
+}
+
+#[test]
+fn every_held_name_counts_but_each_busy_tab_is_kept_only_once() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let (from, to) = (d.0.join("old"), d.0.join("new"));
+    let owned = from.join("edit").join("mine");
+    let incoming = from.join("open").join("another");
+    let writing = from.join("save").join("chosen");
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    a.push(Cmd::Insert("unsaved".into(), EditKind::Typing));
+    let before = a.tab().buf.doc.snapshot().clone();
+    // Give a tempting target the same ID as the current file. No
+    // pending path is entitled to borrow that ID or even pin the target.
+    let target = to.join("moved");
+    fs::create_dir(&to).unwrap();
+    fs::write(&target, b"other").unwrap();
+    let b = &mut a.tab_mut().buf;
+    b.stamp = Some(Stamp::of_path(&target).unwrap());
+    b.path = Some(owned.clone());
+    b.wanted = Some(incoming.clone());
+    b.saving_to = Some(writing.clone());
+    b.saving = true;
+    for path in [owned.as_path(), &incoming, &writing, &from, incoming.parent().unwrap(), writing.parent().unwrap()] {
+        let mut pins = Vec::new();
+        let checked = check(&request(path, &target), rows(&a).unwrap(), Instant::now() + WAIT, &mut pins).unwrap();
+        assert!(pins.is_empty());
+        assert_eq!(checked.len(), 1);
+        assert!(checked[0].target.is_none());
+        a.tab_mut().buf.message.clear();
+        counts(apply(&mut a, checked), 0, 1);
+        let t = a.tab();
+        assert!(t.buf.message.contains("已保留原路徑"));
+        assert!(t.buf.doc.dirty() && t.buf.doc.snapshot().same_as(&before));
+        assert_eq!(t.buf.held_paths().collect::<Vec<_>>(), [&owned, &incoming, &writing]);
+    }
+    counts(run(&mut a, request(&d.0.join("older"), &to)), 0, 0);
+    let late = plan(&a, &request(&writing, &target));
+    let saved = plan(&a, &request(&writing, &target));
+    let b = &mut a.tab_mut().buf;
+    b.saving = false;
+    b.saving_to = None;
+    b.wanted = None;
+    b.message = "ready".into();
+    counts(apply(&mut a, late), 0, 1);
+    assert_eq!(a.tab().buf.message, "ready");
+    counts(run(&mut a, request(&writing, &target)), 0, 0);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&owned));
+    let b = &mut a.tab_mut().buf;
+    b.path = Some(writing.clone());
+    b.message = "已存檔".into();
+    counts(apply(&mut a, saved), 0, 1);
+    assert_eq!(a.tab().buf.message, "已存檔");
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&writing));
+    a.push(Cmd::Undo);
+    assert!(!a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().is_empty());
+    a.push(Cmd::Redo);
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().same_as(&before));
+    assert_eq!(fs::read(&target).unwrap(), b"other");
+}
+
+#[test]
 fn saves_and_new_owners_are_checked_again_after_the_disk_answer() {
     let _one = posted_alone();
     let dir = Area::new();
@@ -112,6 +264,18 @@ fn saves_and_new_owners_are_checked_again_after_the_disk_answer() {
     opened(&mut a, &old);
     fs::rename(&old, &new).unwrap();
     let req = request(&old, &new);
+    let stale = plan(&a, &req);
+    assert!(stale[0].target.is_some());
+    let original = a.tab().buf.stamp.unwrap();
+    let replacement = Stamp { modified: original.modified ^ 1, ..original };
+    let b = &mut a.tab_mut().buf;
+    b.stamp = Some(replacement);
+    b.message = "已重新核對".into();
+    counts(apply(&mut a, stale), 0, 1);
+    assert_eq!(a.tab().buf.message, "已重新核對");
+    assert_eq!(a.tab().buf.stamp, Some(replacement));
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&old));
+    a.tab_mut().buf.stamp = Some(original);
     let ready = plan(&a, &req);
     assert!(ready[0].target.is_some());
     a.tab_mut().buf.saving = true;

@@ -1,5 +1,7 @@
 //! Direct2D and DirectWrite.
 use crate::card::Card;
+use crate::text::Marks;
+use fastedit_core::theme::LIGHT as COLOR;
 use fastedit_core::pieces::{self, Piece};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -97,8 +99,7 @@ impl Gfx {
         }
     }
 
-    /// `None` if DirectWrite cannot lay out a row that stays whole.
-    pub fn line(&self, text: Vec<u16>) -> Option<Line> {
+    pub fn line(&self, text: Vec<u16>) -> Line {
         Line::new(self.shaper.clone(), text)
     }
 
@@ -188,7 +189,7 @@ impl Gfx {
                 let canvas = Canvas {
                     rt: t.cast().unwrap(), brush, dw: &self.shaper.dw, ui: &self.ui,
                     retained: matches!(buffer, BackBuffer::Ready),
-                    labels: RefCell::new(&mut self.labels), used: Cell::new(0),
+                    labels: RefCell::new(&mut self.labels), used: Cell::new(0), faint: OnceCell::new(),
                 };
                 draw(&canvas);
                 #[cfg(feature = "bench")]
@@ -401,6 +402,10 @@ fn unit_at(l: &IDWriteTextLayout, x: f32) -> usize {
     clusters(l).iter().take_while(|c| c.2 + c.3 / 2.0 <= x).last().map_or(0, |c| c.0 + c.1)
 }
 
+// Stands in for a failing DirectWrite: text holding this unit is not laid out.
+#[cfg(test)]
+thread_local!(static FAIL_LAYOUT: Cell<Option<u16>> = const { Cell::new(None) });
+
 /// What laying out rows needs. Another font size makes another one, and new widths.
 struct Shaper {
     dw: IDWriteFactory,
@@ -412,6 +417,10 @@ struct Shaper {
 }
 impl Shaper {
     fn layout(&self, text: &[u16]) -> Result<IDWriteTextLayout> {
+        #[cfg(test)]
+        if FAIL_LAYOUT.get().is_some_and(|unit| text.contains(&unit)) {
+            return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
+        }
         unsafe { self.dw.CreateTextLayout(text, &self.text, 1.0e6, self.line_height) }
     }
 
@@ -457,15 +466,18 @@ pub struct Line {
     cache: Vec<PieceCache>,
     /// X of the pieces measured so far, then of the end of the last of them.
     starts: RefCell<Vec<f32>>,
+    /// What is drawn differently; empty unless the view sets it.
+    pub marks: Marks,
 }
 impl Line {
-    fn new(shaper: Rc<Shaper>, text: Vec<u16>) -> Option<Line> {
+    /// A row DirectWrite cannot lay out is still a row: see `layout_failed`.
+    fn new(shaper: Rc<Shaper>, text: Vec<u16>) -> Line {
         let pieces = pieces::for_display(&text);
         let cache: Vec<_> = pieces.iter().map(|_| PieceCache::default()).collect();
         if pieces.len() == 1 {
-            let _ = cache[0].layout.set(Some(shaper.layout(&text).ok()?));
+            let _ = cache[0].layout.set(shaper.layout(&text).ok());
         }
-        Some(Line { shaper, text, pieces, cache, starts: RefCell::new(vec![0.0]) })
+        Line { shaper, text, pieces, cache, starts: RefCell::new(vec![0.0]), marks: Marks::default() }
     }
 
     /// A narrow repaint needs a bound on the ink of every row, including
@@ -619,8 +631,8 @@ impl Line {
     }
 
     /// Layouts, with their x, of the pieces that reach into `from..to`. A whole row always does.
-    fn shown(&self, from: f32, to: f32) -> impl Iterator<Item = (f32, &IDWriteTextLayout)> {
-        self.visible_pieces(from, to).filter_map(move |k| Some((self.start(k), self.layout(k)?)))
+    fn shown(&self, from: f32, to: f32) -> impl Iterator<Item = (Piece, f32, &IDWriteTextLayout)> {
+        self.visible_pieces(from, to).filter_map(move |k| Some((self.pieces[k], self.start(k), self.layout(k)?)))
     }
 
     #[cfg(any(test, feature = "bench"))]
@@ -647,6 +659,8 @@ pub struct Canvas<'a> {
     ui: &'a IDWriteTextFormat,
     labels: RefCell<&'a mut Vec<Label>>,
     used: Cell<usize>,
+    /// For stand-ins and look-alike spaces, made when a row first needs it.
+    faint: OnceCell<Option<ID2D1SolidColorBrush>>,
 }
 impl Canvas<'_> {
     pub fn clear(&self, c: D2D1_COLOR_F) {
@@ -682,11 +696,35 @@ impl Canvas<'_> {
     /// Draws a row starting at `x`, as far as it shows between `left` and `right`.
     pub fn line(&self, x: f32, y: f32, l: &Line, c: D2D1_COLOR_F, bounds: (f32, f32)) {
         let (from, to) = l.visible_range(x, bounds);
-        let mut shown = l.shown(from, to);
-        let Some((at, first)) = shown.next() else { return };
-        self.layout(x + at, y, first, c);
-        for (at, piece) in shown {
+        let marks = &l.marks;
+        unsafe { self.brush.SetColor(&c) };
+        for (p, at, piece) in l.shown(from, to) {
+            let first = marks.stand_ins.partition_point(|r| r.end <= p.start);
+            let spaces = marks.spaces.partition_point(|&i| i < p.start);
+            let stand_ins = marks.stand_ins[first..].iter().take_while(|r| r.start < p.end);
+            let mut spaces = marks.spaces[spaces..].iter().take_while(|&&i| i < p.end).peekable();
+            let mut runs = stand_ins.peekable();
+            let faint = (runs.peek().is_some() || spaces.peek().is_some())
+                .then(|| self.faint.get_or_init(|| unsafe { self.rt.CreateSolidColorBrush(&rgb(COLOR.faint), None) }.ok()).as_ref())
+                .flatten();
+            if let Some(brush) = faint {
+                for r in runs {
+                    let from = r.start.max(p.start);
+                    let range = DWRITE_TEXT_RANGE { startPosition: (from - p.start) as u32, length: (r.end.min(p.end) - from) as u32 };
+                    // SAFETY: the layout keeps its own hold on the brush, which is set
+                    // again before every draw, so never one of another target.
+                    let _ = unsafe { piece.SetDrawingEffect(brush, range) };
+                }
+            }
             self.draw_layout(x + at, y, piece);
+            if let Some(brush) = faint {
+                for &i in spaces {
+                    let mid = x + at + (x_of(piece, i - p.start) + x_of(piece, i + 1 - p.start)) / 2.0;
+                    let point = Vector2 { X: mid, Y: y + l.shaper.line_height / 2.0 };
+                    // SAFETY: a live brush of this target.
+                    unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: 1.2, radiusY: 1.2 }, brush) };
+                }
+            }
         }
     }
     /// The slot is only a hint. Check the exact text and rectangle even
@@ -780,7 +818,7 @@ mod tests {
     #[test]
     fn an_oversized_glyph_excludes_even_a_simple_row_from_a_narrow_repaint() {
         let g = gfx();
-        let line = g.line(vec![b'W' as u16]).unwrap();
+        let line = g.line(vec![b'W' as u16]);
         assert!(line.pieces.len() == 1 && line.pieces[0].simple);
         let layout = line.layout(0).unwrap();
         // SAFETY: test-only layout, before its first use or measurement.
@@ -796,7 +834,7 @@ mod tests {
     #[test]
     fn narrow_repaint_checks_exactly_the_visible_pieces_including_overhang() {
         let g = gfx();
-        let line = g.line(repeat("W")).unwrap();
+        let line = g.line(repeat("W"));
         let k = line.pieces.len() - 1;
         let x = line.start(k);
         assert!(line.stays_near_segmented_row(0.0, (0.0, 500.0)));
@@ -954,7 +992,7 @@ mod tests {
         for (row, text) in rows().into_iter().enumerate() {
             assert!(text.len() > WHOLE);
             let whole = g.layout(&text).unwrap();
-            let line = g.line(text.clone()).unwrap();
+            let line = g.line(text.clone());
             cut += (line.pieces.len() > 1) as usize;
             let mut at: Vec<usize> = clusters(&whole).iter().map(|c| c.0).collect();
             assert!(!at.is_empty());
@@ -976,7 +1014,7 @@ mod tests {
         let g = gfx();
         for (row, text) in rows().into_iter().enumerate() {
             let whole = g.layout(&text).unwrap();
-            let line = g.line(text.clone()).unwrap();
+            let line = g.line(text.clone());
             let end = width(&whole);
             let mut xs = vec![-10.0, end + 100.0];
             for k in 0..line.pieces.len() {
@@ -1000,14 +1038,14 @@ mod tests {
     fn reuse_checks_each_piece_and_never_crosses_font_sizes() {
         let mut g = gfx();
         let text = repeat("紀錄 id=004 code=closed 2026/01/01 ok ");
-        let old = g.line(text.clone()).unwrap();
+        let old = g.line(text.clone());
         let drawn = old.shown(0.0, 5600.0).count();
         assert!(drawn >= 3 && drawn < old.pieces.len());
         let mut changed = text;
         changed.insert(0, b'x' as u16);
         changed.pop();
         changed[250] = b'?' as u16;
-        let new = g.line(changed.clone()).unwrap();
+        let new = g.line(changed.clone());
         new.reuse(&old);
         assert!(new.laid_out() > 0 && new.laid_out() < drawn);
         for (k, slot) in new.cache.iter().enumerate() {
@@ -1021,7 +1059,7 @@ mod tests {
             assert!((new.x_of(i) - x_of(&all, i)).abs() <= 0.5);
         }
         g.set_font_size(18.0).unwrap();
-        let zoomed = g.line(changed).unwrap();
+        let zoomed = g.line(changed);
         zoomed.reuse(&new);
         assert_eq!(zoomed.laid_out(), 0);
         assert!(zoomed.cache.iter().all(|entry| entry.advance.get().is_none()));
@@ -1032,12 +1070,12 @@ mod tests {
         let g = gfx();
         let mut text = repeat("abc 速度 1234    ");
         text.pop();
-        let old = g.line(text.clone()).unwrap();
+        let old = g.line(text.clone());
         let drawn = old.shown(0.0, 8000.0).count();
         assert!(drawn > 3);
         text.insert(0, '寬' as u16);
-        let new = g.line(text.clone()).unwrap();
-        let fresh = g.line(text.clone()).unwrap();
+        let new = g.line(text.clone());
+        let fresh = g.line(text.clone());
         new.reuse(&old);
         assert_eq!(new.laid_out(), drawn - 1);
         assert!(new.cache[0].advance.get().is_none());
@@ -1057,7 +1095,7 @@ mod tests {
             }
         }
         for (from, to) in [(0.0, 1200.0), (5000.0, 6000.0), (9500.0, 12_000.0)] {
-            let xs = |line: &Line| line.shown(from, to).map(|(at, _)| at).collect::<Vec<_>>();
+            let xs = |line: &Line| line.shown(from, to).map(|(_, at, _)| at).collect::<Vec<_>>();
             assert_eq!(xs(&new), xs(&fresh));
         }
     }
@@ -1066,19 +1104,19 @@ mod tests {
     fn widths_left_of_the_viewport_do_not_need_a_layout_to_be_reused() {
         let g = gfx();
         let mut text = repeat("abc 紀錄 1234    ");
-        let old = g.line(text.clone()).unwrap();
+        let old = g.line(text.clone());
         let left = old.x_of(text.len()) - 1100.0;
         assert!(old.shown(left, left + 900.0).count() > 0);
         assert!(old.cache[0].layout.get().is_none());
         text[300] = '新' as u16;
         text[1950] = '字' as u16;
-        let new = g.line(text.clone()).unwrap();
-        let fresh = g.line(text).unwrap();
+        let new = g.line(text.clone());
+        let fresh = g.line(text);
         new.reuse(&old);
         assert!(new.cache[0].advance.get().is_some());
         assert!(new.cache[new.piece(300)].advance.get().is_none());
         assert!(new.cache[new.piece(1950)].advance.get().is_none());
-        let positions = |line: &Line| line.shown(left, left + 900.0).map(|(x, _)| x).collect::<Vec<_>>();
+        let positions = |line: &Line| line.shown(left, left + 900.0).map(|(_, x, _)| x).collect::<Vec<_>>();
         assert_eq!(positions(&new), positions(&fresh));
         assert_eq!(new.x_of(1950), fresh.x_of(1950));
         assert_eq!(new.unit_at(left), fresh.unit_at(left));
@@ -1089,12 +1127,12 @@ mod tests {
     fn reuse_ignores_failed_and_already_populated_slots() {
         let g = gfx();
         let text = repeat("abc");
-        let old = g.line(text.clone()).unwrap();
+        let old = g.line(text.clone());
         old.cache[0].layout.set(None).unwrap();
         assert!(old.start(1) > 0.0 && old.cache[0].advance.get().is_some());
         let _ = old.layout(1).unwrap();
         let _ = old.layout(2).unwrap();
-        let line = g.line(text[..900].to_vec()).unwrap();
+        let line = g.line(text[..900].to_vec());
         let first = line.layout(1).unwrap().as_raw();
         line.reuse(&old);
         assert!(line.cache[0].layout.get().is_none());
@@ -1107,12 +1145,12 @@ mod tests {
     fn far_right_lays_out_only_what_shows() {
         let g = gfx();
         for s in ["0123456789 abcdefghij ", "交易編號=123 處理完成 elapsed=45ms "] {
-            let line = g.line(repeat(s)).unwrap();
+            let line = g.line(repeat(s));
             assert!(line.pieces.len() > 4);
             let end = line.x_of(line.text.len());
             assert!(end > 10_000.0);
             assert_eq!(line.laid_out(), 0);
-            let shown: Vec<f32> = line.shown(end - 1000.0, end + 20.0).map(|p| p.0).collect();
+            let shown: Vec<f32> = line.shown(end - 1000.0, end + 20.0).map(|p| p.1).collect();
             assert!(!shown.is_empty() && shown[0] > 0.0);
             assert_eq!(line.laid_out(), shown.len());
             assert!(shown.len() <= 2, "{} pieces for 1,000 DIP", shown.len());

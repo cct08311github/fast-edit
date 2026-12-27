@@ -62,6 +62,7 @@ const CARD_TIMER: usize = 2;
 /// Runs while a question waits to be put.
 const ASK_TIMER: usize = 4;
 const JOB_TIMER: usize = 6;
+const REDRAW_TIMER: usize = 7;
 const JOB_BATCH: usize = 16;
 const JOB_TIME: Duration = Duration::from_millis(3);
 
@@ -852,12 +853,20 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
 fn paint(h: HWND) {
     let mut ps = PAINTSTRUCT::default();
     unsafe { BeginPaint(h, &mut ps) };
-    let r = with(|a| (a.paint(), a.tab().title(), a.tab().view.scroll));
+    let r = with(|a| {
+        let caret = a.paint();
+        (caret, flagged(a.tab().title(), a.draw_failures), a.tab().view.scroll, a.draw_failures)
+    });
     if with(|a| a.find_open.is_some() && a.strip.height() as i32 != FIND_BELOW.get()) == Some(true) {
         place_find(h);
     }
     let _ = unsafe { EndPaint(h, &ps) };
-    let Some((caret, title, (pos, page, range))) = r else { return };
+    let Some((caret, title, (pos, page, range), failures)) = r else { return };
+    if failures > 0 {
+        // EndPaint has taken the window as drawn: ask again, ever less often.
+        // SAFETY: our own window; the same timer is only set anew.
+        unsafe { SetTimer(Some(h), REDRAW_TIMER, redraw_delay(failures), None) };
+    }
     thread_local! {
         static TITLE: RefCell<String> = const { RefCell::new(String::new()) };
         static BAR: Cell<(i32, u32)> = const { Cell::new((-1, 0)) };
@@ -888,6 +897,15 @@ fn paint(h: HWND) {
     modals(h);
 }
 const SCROLL: i32 = 1_000_000;
+
+/// Milliseconds before a frame that failed is tried again.
+pub(crate) fn redraw_delay(failures: u32) -> u32 {
+    (50 << failures.saturating_sub(1).min(7)).min(5000)
+}
+/// The window's title, saying so once drawing keeps failing.
+pub(crate) fn flagged(title: String, failures: u32) -> String {
+    if failures < 5 { title } else { format!("（畫面無法更新）{title}") }
+}
 
 #[cfg(all(test, not(feature = "bench")))]
 mod requests_test;
@@ -965,6 +983,11 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             invalidate(h);
         }
         WM_TIMER if w.0 == CARD_TIMER => card(h),
+        WM_TIMER if w.0 == REDRAW_TIMER => {
+            // SAFETY: only cancel our own retry timer.
+            let _ = unsafe { KillTimer(Some(h), REDRAW_TIMER) };
+            invalidate(h);
+        }
         WM_TIMER if w.0 == TIP_TIMER => mouse::tip_due(h),
         WM_TIMER if w.0 == mouse::DRAG_TIMER => mouse::drag_due(h),
         WM_TIMER if w.0 == ASK_TIMER => {

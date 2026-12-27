@@ -133,6 +133,8 @@ pub struct App {
     /// The round that decided to quit, to be checked again right before doing so.
     pub leaving: Option<Closing>,
     pub frame_complete: bool,
+    /// Frames in a row that could not be drawn.
+    pub draw_failures: u32,
     pub(crate) painted: Option<crate::draw::Body>,
     #[cfg(any(test, feature = "bench"))]
     pub body_reuses: u64,
@@ -180,6 +182,7 @@ impl App {
             quit: false,
             leaving: None,
             frame_complete: false,
+            draw_failures: 0,
             painted: None,
             #[cfg(any(test, feature = "bench"))]
             body_reuses: 0,

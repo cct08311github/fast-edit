@@ -1,5 +1,6 @@
 use super::*;
 use crate::tab::After;
+use crate::watch;
 use std::os::windows::fs::OpenOptionsExt;
 use crate::memory::Parked;
 use crate::protection::Protection;
@@ -262,6 +263,38 @@ fn successful_quit_restores_untitled_drafts_only_when_selected() {
     assert_eq!(a.id(), first);
     assert_eq!(bytes(&a), "甲🙂".as_bytes());
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Dirty(After::Close))));
+}
+
+#[test]
+fn a_launch_file_opened_during_the_wait_gives_way_to_its_draft() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("kept.txt");
+    fs::write(&path, b"on disk").unwrap();
+    let ready = |a: &App| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready;
+    let mut a = start(&d);
+    a.open_file(path.clone());
+    run_posted(&mut a, ready);
+    insert(&mut a, "draft ");
+    a.quit_asked();
+    finish(&mut a);
+    assert!(a.quit);
+    drop(a);
+
+    let held = files::store::Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.journal.initial.push(path.clone());
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, ready);
+    assert!(a.journal.loading.is_some() && !a.tab().buf.doc.dirty());
+    drop(held);
+    run_posted(&mut a, |a| a.journal.loading.is_none() && !a.tab().buf.restoring);
+    assert_eq!(a.tabs.len(), 1);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+    assert_eq!(bytes(&a), b"draft on disk");
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(fs::read(&path).unwrap(), b"on disk");
+    watch::unwatch(a.id());
 }
 
 #[test]

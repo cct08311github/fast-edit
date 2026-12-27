@@ -352,6 +352,65 @@ fn giving_up_on_the_session_stays_visible() {
 }
 
 #[test]
+fn closing_ends_the_wait_and_still_asks_about_what_was_typed() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let s = Session { tabs: vec![d.entry(1)], ..Default::default() };
+    d.seed(&s);
+    let mut held = Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| a.journal.waiting);
+    a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+    let asked = Instant::now();
+    a.quit_asked();
+    assert!(!a.quit);
+    run_posted(&mut a, |a| a.journal.loading.is_none());
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert!(!a.quit && a.journal.store.is_none() && a.journal.notice() == Some("⚠ 這次執行沒有備份"));
+    assert!(a.modals.iter().any(|m| matches!(m.ask, Ask::Dirty(_))));
+    assert_eq!(held.load().session, s);
+}
+
+#[test]
+fn launch_files_do_not_wait_for_a_held_session_and_are_not_opened_twice() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut saved = d.entry(1);
+    saved.mark.color = 3;
+    let path = PathBuf::from(saved.path.clone().unwrap());
+    d.seed(&Session { tabs: vec![saved, d.entry(2)], ..Default::default() });
+    let held = Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.journal.initial.push(path.clone());
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
+    assert!(a.journal.loading.is_some() && a.journal.store.is_none());
+    let opened = a.id();
+    drop(held);
+    run_posted(&mut a, |a| a.journal.loading.is_none());
+    assert_eq!((a.tabs.len(), a.id()), (2, opened));
+    assert_eq!(a.tabs.iter().filter(|t| t.file() == Some(&path)).count(), 1);
+    assert_eq!(a.tab().mark.color, 3);
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn many_launch_files_are_still_asked_about_during_the_wait() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let _held = Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.journal.initial = (0..=fastedit_core::tabs::ASK_ABOVE).map(|n| d.0.join(n.to_string())).collect();
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    assert!(a.journal.loading.is_some() && a.tabs.len() == 1);
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::ManyFiles(f)) if f.len() == 101));
+    a.quit_asked();
+    run_posted(&mut a, |a| a.journal.loading.is_none());
+}
+
+#[test]
 fn settings_and_recent_actions_during_load_survive_the_read() {
     let _one = posted_alone();
     let d = Area::new();

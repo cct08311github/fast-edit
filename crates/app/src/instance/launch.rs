@@ -14,6 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNI
 const EDITOR: Program = Program::FastEdit;
 // How long before the deadline the writing of "taken" must have begun.
 const MARGIN: Duration = Duration::from_secs(1);
+// How long the protocol waits for an answer to be written before it returns
+// all the same, without saying which of the two happened.
+const SEND: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct Start {
@@ -116,9 +119,9 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
 /// Code 0 is only ever given in time: after the deadline this program ends,
 /// and the caller must not have been told that a window took the request.
 /// So "taken" is begun with time to spare or not at all, and once begun is
-/// waited for until the deadline. A caller that does not read must not hold
-/// this thread, so the answer is written by another, which is left behind if
-/// it does not finish.
+/// waited for until the deadline. Sending gives up only after `SEND`, which may
+/// be past the deadline, so it has a thread of its own. A "taken" that took
+/// that long to send may not have been written and does not count.
 fn settle<R: FnOnce(&Answer) + Send + 'static>(ready: &mpsc::Receiver<(Option<Start>, Answer, R)>, until: Instant) -> Result<Option<Start>, i32> {
     let (start, answer, reply) = ready.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| 2)?;
     let taken = answer.code == Code::TAKEN;
@@ -128,8 +131,11 @@ fn settle<R: FnOnce(&Answer) + Send + 'static>(ready: &mpsc::Receiver<(Option<St
     let theirs = claimed.clone();
     background::spawn(move || {
         if !taken || (Instant::now() + MARGIN < until && !theirs.swap(true, Ordering::SeqCst)) {
+            let from = Instant::now();
             reply(&answer);
-            let _ = done.send(());
+            if !taken || from.elapsed() < SEND {
+                let _ = done.send(());
+            }
         }
     })
     .map_err(|_| 2)?;
@@ -143,8 +149,8 @@ fn settle<R: FnOnce(&Answer) + Send + 'static>(ready: &mpsc::Receiver<(Option<St
     Ok(start)
 }
 
-/// The protocol receiver reads only stdin pipes. Keep a caller that
-/// never closes its input or reads stdout from hanging the program.
+/// The protocol bounds reading, passing on and replying one by one. This
+/// bounds them together with the checks of a cold start.
 fn input() -> Result<Option<Start>, i32> {
     let until = Instant::now() + Duration::from_secs(14);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -354,6 +360,14 @@ mod tests {
             assert!(from.elapsed() < Duration::from_secs(10));
             drop(release);
         }
+    }
+
+    #[test]
+    fn a_reply_that_gave_up_is_not_counted_as_taken() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        // As the protocol does when nobody reads: returns after its limit.
+        tx.send((None, Code::TAKEN.into(), |_: &Answer| std::thread::sleep(SEND))).unwrap();
+        assert_eq!(settle(&rx, Instant::now() + Duration::from_secs(30)).map(|_| ()), Err(2));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::*;
 use crate::tab::After;
 use std::os::windows::fs::OpenOptionsExt;
+use std::sync::atomic::AtomicBool;
 
 fn start(area: &Area) -> App {
     let mut a = app();
@@ -128,6 +129,15 @@ fn pending_name_is_never_bound_to_bytes_typed_in_an_empty_tab() {
     assert!(entries[0].path.is_none() && entries[0].backup.is_some());
     assert_eq!(entries[1].path.as_deref(), path.to_str());
     assert!(entries[1].backup.is_none());
+    // A detached draft can carry the EFS requirement of a former file.
+    // This metadata is not evidence about the file still opening.
+    let t = a.tab_mut();
+    t.buf.stamp = Some(Stamp { encrypted: true, ..Stamp::of_path(&path).unwrap() });
+    t.buf.digest = Some([9; 32]);
+    t.buf.confirm_original = true;
+    let pending = t.session_entry().unwrap().unwrap();
+    assert_eq!(pending.path.as_deref(), path.to_str());
+    assert!(pending.stamp.is_none() && pending.digest.is_none() && !pending.confirm_original);
     drop(a);
     let mut a = start(&d);
     run_posted(&mut a, |a| !a.tab().buf.restoring);
@@ -612,20 +622,30 @@ fn undo_while_saving_as_keeps_the_draft_separate_from_the_new_name() {
     }
 }
 
+fn encrypt_fixture(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::{EncryptFileW, FILE_ATTRIBUTE_ENCRYPTED}};
+    // SAFETY: the terminated path belongs to this test's synthetic area.
+    let result = unsafe { EncryptFileW(PCWSTR(files::wide(path).as_ptr())) };
+    let meta = fs::metadata(path).unwrap();
+    let encrypted = meta.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED.0 != 0;
+    if meta.is_file() {
+        assert_eq!(Stamp::of_path(path).unwrap().encrypted, encrypted);
+    }
+    if result.is_ok() || std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(encrypted, "expected EFS on the test volume: {result:?}");
+    }
+    encrypted
+}
+
 #[test]
 fn missing_original_after_lost_reply_preserves_the_backup_encryption_requirement() {
     use files::interruption::{before_reply, fail_at, Point};
-    use windows::{core::PCWSTR, Win32::Storage::FileSystem::EncryptFileW};
     let _one = posted_alone();
     let d = Area::new();
     let path = d.0.join("original.txt");
     fs::write(&path, b"before").unwrap();
-    // SAFETY: only this test's synthetic file, with a terminated path.
-    let result = unsafe { EncryptFileW(PCWSTR(files::wide(&path).as_ptr())) };
-    let encrypted = Stamp::of_path(&path).unwrap().encrypted;
-    if result.is_ok() || std::env::var_os("GITHUB_ACTIONS").is_some() {
-        assert!(encrypted, "expected EFS on the test volume: {result:?}");
-    }
+    let encrypted = encrypt_fixture(&path);
     let mut a = start(&d);
     a.open_file(path.clone());
     run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
@@ -664,6 +684,10 @@ fn missing_original_after_lost_reply_preserves_the_backup_encryption_requirement
             assert_ne!(first, Some(saved.id));
             let entry = &a.journal.last.as_ref().unwrap().tabs[0];
             assert_eq!((entry.backup, entry.previous_backup), (Some(saved.id), first));
+            assert_eq!(read_generation(&a, saved.id, true), expected);
+            if let Some(id) = first {
+                assert_eq!(read_generation(&a, id, true), b"before");
+            }
             first = Some(saved.id);
             let mut count = 0;
             for file in fs::read_dir(draft_dir(&d)).unwrap() {
@@ -683,6 +707,165 @@ fn missing_original_after_lost_reply_preserves_the_backup_encryption_requirement
     fs::rename(&away, &path).unwrap();
     if encrypted {
         assert_conflict_after_recovery(&d, &path, b"next before");
+    }
+}
+
+fn read_generation(a: &App, id: [u8; 16], encrypted: bool) -> Vec<u8> {
+    let draft = a.journal.store.as_ref().unwrap().lock().unwrap()
+        .read_backup(id, Enc::Utf8, encrypted, &Default::default(), Arc::new(|| {})).unwrap();
+    assert_eq!(draft.saved.id, id);
+    draft.snap.read(0, draft.snap.len(), Access::Block).unwrap()
+}
+
+#[test]
+fn an_approved_replacement_protects_both_drafts_without_transferring_identity() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    for (named, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        let d = Area::new();
+        let (mut a, old) = if named {
+            let (a, path) = open_before_change(&d);
+            (a, Some(path))
+        } else {
+            (start(&d), None)
+        };
+        let identity = a.tab().buf.stamp.and_then(|s| s.identity);
+        let was_encrypted = a.tab().buf.stamp.is_some_and(|s| s.encrypted);
+        let to = d.0.join("selected.txt");
+        fs::write(&to, b"old target").unwrap();
+        let encrypted = encrypt_fixture(&to);
+        insert(&mut a, "draft ");
+        a.tab_mut().buf.doc.break_group();
+        let before = bytes(&a);
+        // Undo will reach an already backed-up revision in these cases.
+        // A receipt for plaintext cannot satisfy a new EFS requirement.
+        let earlier = named.then(|| {
+            durable(&mut a);
+            a.tab().buf.receipt.unwrap().saved
+        });
+        insert(&mut a, "+");
+        let published = bytes(&a);
+        a.save(a.id(), Some(to.clone()), false);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        let Ask::Replace(request) = a.modals.pop_front().unwrap().ask else { panic!("expected confirmation") };
+        assert_eq!(fs::read(&to).unwrap(), b"old target");
+        let write = || before_reply(|| a.answer(|a| a.replace_named_file(a.id(), *request)));
+        if lost {
+            fail_at(Point::AfterRename, 64, write);
+        } else {
+            write();
+        }
+        assert_eq!(fs::read(&to).unwrap(), published);
+        assert_eq!(Stamp::of_path(&to).unwrap().encrypted, encrypted);
+        a.push(Cmd::Undo);
+        assert!(a.tab().buf.saving && a.tab().buf.doc.dirty());
+        assert_eq!(bytes(&a), before);
+        if let Some(previous) = earlier {
+            assert_eq!(a.tab().buf.protected(), !encrypted || previous.encrypted);
+        }
+        before_reply(|| a.session_ending());
+        let recorded = a.journal.store.as_ref().unwrap().lock().unwrap().load();
+        assert!(recorded.warning.is_empty());
+        let entry = &recorded.session.tabs[0];
+        assert_eq!(entry.path.as_deref().map(Path::new), old.as_deref());
+        assert_eq!(entry.stamp.and_then(|s| s.identity), identity);
+        assert_eq!(entry.stamp.is_some_and(|s| s.encrypted), encrypted);
+        assert_eq!(entry.confirm_original, named && encrypted && !was_encrypted);
+        let first = entry.backup.unwrap();
+        if let Some(previous) = earlier.filter(|s| encrypted && !s.encrypted) {
+            assert_ne!(first, previous.id);
+            assert_eq!(entry.previous_backup, Some(previous.id));
+        }
+        finish(&mut a);
+        assert!(a.tab().buf.protected());
+        let name = if lost { old.as_ref() } else { Some(&to) };
+        assert_eq!(a.tab().buf.path.as_ref(), name);
+        if lost {
+            assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(msg) if msg.contains("無法確認是否已存檔")));
+            assert_eq!(a.tab().buf.stamp.and_then(|s| s.identity), identity);
+        } else {
+            assert!(a.modals.is_empty());
+            assert_eq!(a.tab().buf.stamp, Some(Stamp::of_path(&to).unwrap()));
+        }
+        insert(&mut a, "more ");
+        let after = bytes(&a);
+        assert_ne!(after, before);
+        durable(&mut a);
+        let second = a.tab().buf.receipt.unwrap().saved;
+        assert_eq!(a.journal.last.as_ref().unwrap().tabs[0].previous_backup, Some(first));
+        assert_ne!(first, second.id);
+        assert_eq!(read_generation(&a, first, encrypted), before);
+        assert_eq!(read_generation(&a, second.id, encrypted), after);
+        watch::unwatch(a.id());
+        drop(a);
+        let mut a = start(&d);
+        run_posted(&mut a, |a| {
+            let b = &a.tab().buf;
+            !b.restoring && b.protected() && name.is_none_or(|p| watch::registered(a.id(), b.token, p))
+        });
+        assert_eq!(a.tab().buf.path.as_ref(), name);
+        assert_eq!(a.tab().buf.stamp.is_some_and(|s| s.encrypted), encrypted);
+        assert!(a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.confirm_original, lost && named);
+        assert_eq!(bytes(&a), after);
+        assert_eq!(fs::read(&to).unwrap(), published);
+        if let Some(path) = old {
+            assert_eq!(fs::read(path).unwrap(), b"before");
+        }
+        watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn a_new_file_inherits_efs_before_any_save_reply_is_dispatched() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    for lost in [false, true] {
+        let d = Area::new();
+        let folder = d.0.join("protected");
+        fs::create_dir(&folder).unwrap();
+        let encrypted = encrypt_fixture(&folder);
+        let to = folder.join("new.txt");
+        let mut a = start(&d);
+        insert(&mut a, "draft");
+        a.tab_mut().buf.doc.break_group();
+        insert(&mut a, " published");
+        let mut write = || before_reply(|| a.save(a.id(), Some(to.clone()), false));
+        if lost {
+            fail_at(Point::AfterRename, 64, write);
+        } else {
+            write();
+        }
+        assert_eq!(fs::read(&to).unwrap(), b"draft published");
+        assert_eq!(Stamp::of_path(&to).unwrap().encrypted, encrypted);
+        a.push(Cmd::Undo);
+        before_reply(|| a.session_ending());
+        assert!(a.tab().buf.saving && a.journal.writing);
+        let recorded = a.journal.store.as_ref().unwrap().lock().unwrap().load();
+        assert!(recorded.warning.is_empty());
+        let entry = &recorded.session.tabs[0];
+        assert!(entry.path.is_none() && entry.stamp.and_then(|s| s.identity).is_none());
+        assert_eq!(entry.stamp.is_some_and(|s| s.encrypted), encrypted);
+        assert_eq!(read_generation(&a, entry.backup.unwrap(), encrypted), b"draft");
+        // Drain callbacks to release the store. No later checkpoint
+        // may supply the bytes or the EFS decision used by the restart.
+        finish(&mut a);
+        assert_eq!(a.journal.last.as_ref(), Some(&recorded.session));
+        assert_eq!(a.tab().buf.path.as_ref(), (!lost).then_some(&to));
+        assert_eq!(a.tab().buf.stamp.is_some_and(|s| s.encrypted), encrypted);
+        assert_eq!(a.modals.is_empty(), !lost);
+        watch::unwatch(a.id());
+        drop(a);
+        let mut a = start(&d);
+        run_posted(&mut a, |a| !a.tab().buf.restoring && a.tab().buf.protected());
+        assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.stamp.is_some_and(|s| s.encrypted), encrypted);
+        assert_eq!(bytes(&a), b"draft");
+        insert(&mut a, " again");
+        durable(&mut a);
+        let saved = a.tab().buf.receipt.unwrap().saved;
+        assert_eq!(read_generation(&a, saved.id, encrypted), b"draft again");
+        assert_eq!(fs::read(&to).unwrap(), b"draft published");
     }
 }
 
@@ -876,7 +1059,7 @@ fn quit_after_delayed_save(case: ExitCase) {
     // the newer draft. Exercise both success and failed replacement.
     let b = &mut a.tab_mut().buf;
     let (revision, content) = (b.doc.revision(), b.token);
-    let saved = files::save_new(b.doc.snapshot(), &path, false).ok().unwrap();
+    let saved = files::save_new(b.doc.snapshot(), &path, &AtomicBool::new(false)).ok().unwrap();
     b.saving = true;
     b.saving_to = Some(path.clone());
     b.doc.break_group();

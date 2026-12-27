@@ -22,7 +22,7 @@ impl Buffer {
             || (self.backup_warning.is_none()
                 && self.receipt.is_some_and(|r| {
                     r.revision == self.doc.revision() && r.source == self.source.id()
-                        && (!self.stamp.is_some_and(|s| s.encrypted) || r.saved.encrypted)
+                        && (!self.backup_stamp().is_some_and(|s| s.encrypted) || r.saved.encrypted)
                 }))
     }
 }
@@ -227,10 +227,11 @@ impl App {
                 let e = entry.get_or_insert_with(Entry::default);
                 // A clean revision only needs a draft if another revision
                 // may already be on disk. Require confirmation after restart.
-                e.confirm_original |= !b.doc.dirty() && b.path.is_some();
+                let stamp = b.backup_stamp();
+                e.confirm_original |= b.path.is_some() && (!b.doc.dirty() || stamp != b.stamp);
                 e.mark = tab.mark;
                 e.untitled = b.untitled;
-                e.stamp = b.stamp.map(Into::into);
+                e.stamp = stamp.map(Into::into);
                 e.enc = Some(b.doc.snapshot().enc);
                 e.crlf = b.crlf;
                 (e.top, e.caret, e.anchor, e.x) = (tab.view.top, tab.view.caret, tab.view.anchor, tab.view.x);
@@ -259,8 +260,8 @@ impl App {
                             revision: b.doc.revision(),
                             original: b.path.clone(),
                             local_only: b.local_only,
-                            stamp: b.stamp,
-                            encrypted: b.stamp.is_some_and(|s| s.encrypted),
+                            stamp,
+                            encrypted: stamp.is_some_and(|s| s.encrypted),
                             snap: b.doc.snapshot().clone(),
                             source: b.source.clone(),
                             // A conversion or its undo can swap bases at the same length.

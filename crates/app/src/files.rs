@@ -773,9 +773,19 @@ impl PendingFile {
         result
     }
 
-    fn publish(mut self, staged: &Path, path: &Path, replace: bool, check: impl Fn(&File) -> Result<(), SaveError>) -> Result<Stamp, SaveError> {
+    fn publish(
+        mut self, staged: &Path, path: &Path, replace: bool, protection: &AtomicBool,
+        check: impl Fn(&File) -> Result<(), SaveError>,
+    ) -> Result<Stamp, SaveError> {
         self.sync()?;
         let stamp = Stamp::of(&self.file)?;
+        // A new file can inherit EFS from its parent. Tell the checkpoint
+        // writer before any rename, including one with a lost reply.
+        if stamp.encrypted {
+            protection.store(true, Ordering::Release);
+        } else if protection.load(Ordering::Acquire) {
+            return Err(SaveError::Io(io::Error::other("未能確認加密保護，沒有取代檔案")));
+        }
         for attempt in 0..10 {
             check(&self.file)?;
             match self.rename(staged, path, replace) {
@@ -810,22 +820,22 @@ pub(crate) fn outside_private(f: &File) -> io::Result<PathBuf> {
 
 /// A new name never grants permission to replace an existing file, even
 /// one created after the selection dialog closed.
-pub fn save_new(s: &Snapshot, path: &Path, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_to(s, disk_path(path)?, None, None, true, keep_encrypted, None)
+pub fn save_new(s: &Snapshot, path: &Path, protection: &AtomicBool) -> Result<FileVersion, SaveError> {
+    save_to(s, disk_path(path)?, None, None, true, protection, None)
 }
 
-pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_to(s, pin.path().to_owned(), None, None, true, keep_encrypted, Some(&mut pin))
+pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, protection: &AtomicBool) -> Result<FileVersion, SaveError> {
+    save_to(s, pin.path().to_owned(), None, None, true, protection, Some(&mut pin))
 }
 
 #[cfg(test)]
 pub fn save(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_checked(s, path, expect, None, keep_encrypted, false)
+    save_checked(s, path, expect, None, &AtomicBool::new(keep_encrypted), false)
 }
 
 #[cfg(test)]
 pub fn save_local(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_checked(s, path, expect, None, keep_encrypted, true)
+    save_checked(s, path, expect, None, &AtomicBool::new(keep_encrypted), true)
 }
 
 pub fn save_checked(
@@ -833,14 +843,14 @@ pub fn save_checked(
     path: &Path,
     expect: Option<FileVersion>,
     saved: Option<&Snapshot>,
-    keep_encrypted: bool,
+    protection: &AtomicBool,
     local_only: bool,
 ) -> Result<FileVersion, SaveError> {
     if local_only {
         let mut pin = crate::instance::local::pin_parent(path)?;
-        save_to(s, pin.path().to_owned(), expect, saved, false, keep_encrypted, Some(&mut pin))
+        save_to(s, pin.path().to_owned(), expect, saved, false, protection, Some(&mut pin))
     } else {
-        save_to(s, disk_path(path)?, expect, saved, false, keep_encrypted, None)
+        save_to(s, disk_path(path)?, expect, saved, false, protection, None)
     }
 }
 
@@ -852,9 +862,10 @@ fn save_to(
     expect: Option<FileVersion>,
     saved: Option<&Snapshot>,
     new_only: bool,
-    keep_encrypted: bool,
+    protection: &AtomicBool,
     local: Option<&mut crate::instance::local::Parent>,
 ) -> Result<FileVersion, SaveError> {
+    let keep_encrypted = protection.load(Ordering::Acquire);
     // Never follow links on behalf of a local-only open. Do not inspect
     // the leaf at all when publication will require a new name.
     if !new_only && local.is_none() {
@@ -981,9 +992,9 @@ fn save_to(
     }
     let stamp = if let Some(pin) = local {
         pin.prepare_rename()?;
-        pending.publish(&staged, path, opened.is_some(), |file| unchanged(Some(pin), file))
+        pending.publish(&staged, path, opened.is_some(), protection, |file| unchanged(Some(pin), file))
     } else {
-        pending.publish(&staged, path, opened.is_some(), |file| unchanged(None, file))
+        pending.publish(&staged, path, opened.is_some(), protection, |file| unchanged(None, file))
     }?;
     Ok(FileVersion { stamp, digest })
 }
@@ -1059,7 +1070,7 @@ pub(crate) mod tests {
         IGNORE_ENCRYPTION.set(true);
         let copy = copy_of(b"secret", true);
         let beside = save(&snap(b"secret".to_vec()), &p, None, true);
-        let recovery = save_new(&snap(b"secret".to_vec()), &d.join("recovery.txt"), true);
+        let recovery = save_new(&snap(b"secret".to_vec()), &d.join("recovery.txt"), &AtomicBool::new(true));
         let elsewhere = save(&snap(b"secret".to_vec()), &d.join("new.txt"), None, true);
         IGNORE_ENCRYPTION.set(false);
         // The reason must be this one, not some other failure.
@@ -1163,7 +1174,7 @@ pub(crate) mod tests {
         assert!(encrypted(&p));
 
         let other = d.join("new.txt");
-        save_new(&snap(b"elsewhere".to_vec()), &other, true).ok().unwrap();
+        save_new(&snap(b"elsewhere".to_vec()), &other, &AtomicBool::new(true)).ok().unwrap();
         assert_eq!(std::fs::read(&other).unwrap(), b"elsewhere");
         assert!(encrypted(&other));
 
@@ -1177,7 +1188,7 @@ pub(crate) mod tests {
         assert_eq!(private("saves", &bare_name), before);
         assert_eq!(std::fs::read(&bare).unwrap(), b"bare");
         let safe = d.join("protected-copy.txt");
-        save_new(&snap(b"secret".to_vec()), &safe, true).ok().unwrap();
+        save_new(&snap(b"secret".to_vec()), &safe, &AtomicBool::new(true)).ok().unwrap();
         assert!(encrypted(&safe));
         assert_eq!(std::fs::read(&safe).unwrap(), b"secret");
 
@@ -1190,7 +1201,7 @@ pub(crate) mod tests {
         assert!(matches!(failed, Err(SaveError::Io(_))));
         assert_eq!(private("saves", &name), saves);
         let kept = d.join("kept.txt");
-        save_new(&snap(b"kept".to_vec()), &kept, true).ok().unwrap();
+        save_new(&snap(b"kept".to_vec()), &kept, &AtomicBool::new(true)).ok().unwrap();
         assert!(encrypted(&kept));
         assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
         assert!(encrypted(&p));
@@ -1598,7 +1609,7 @@ pub(crate) mod tests {
         std::fs::hard_link(&p, &alias).unwrap();
         let new = snap(b"new".to_vec());
         assert!(matches!(save(&new, &p, Some(was.into()), false), Err(SaveError::NoTemp(_))));
-        assert!(save_new(&new, &p, false).is_err());
+        assert!(save_new(&new, &p, &AtomicBool::new(false)).is_err());
         for file in [&p, &alias] {
             assert_eq!(std::fs::read(file).unwrap(), b"a longer old content");
             assert_eq!(Stamp::of_path(file).unwrap(), was);
@@ -1619,7 +1630,7 @@ pub(crate) mod tests {
         let mut pending = PendingFile::new(&temp, false).unwrap();
         pending.file.write_all(b"mine").unwrap();
         let staged = real_path(&pending.file).unwrap();
-        assert!(pending.publish(&staged, &name, false, |_| {
+        assert!(pending.publish(&staged, &name, false, &AtomicBool::new(false), |_| {
             std::fs::write(&name, b"theirs")?;
             Ok(())
         }).is_err());
@@ -1664,7 +1675,7 @@ pub(crate) mod tests {
             0x17, 0x86, 0x00, 0xa5, 0xec, 0xd6, 0x59, 0x90, 0x58, 0xf0, 0xc3, 0x59, 0x79, 0x4b, 0xaa, 0x07,
             0x00, 0xc9, 0x71, 0x49, 0x9b, 0x46, 0x4b, 0x75, 0x42, 0x72, 0xf3, 0x97, 0x19, 0x93, 0x24, 0x39,
         ]);
-        let result = save_new(&snap(input.clone()), &path, false).ok().unwrap();
+        let result = save_new(&snap(input.clone()), &path, &AtomicBool::new(false)).ok().unwrap();
         assert_eq!(result.digest, Some(wanted));
         assert_eq!(std::fs::read(&path).unwrap(), input);
         std::fs::remove_dir_all(d).unwrap();
@@ -1678,7 +1689,7 @@ pub(crate) mod tests {
         let was = Stamp::of_path(&p).unwrap();
         std::fs::write(&p, "theirs").unwrap();
         assert!(matches!(save(&snap(b"mine".to_vec()), &p, Some(was.into()), false), Err(SaveError::Changed)));
-        assert!(save_new(&snap(b"mine".to_vec()), &p, false).is_err());
+        assert!(save_new(&snap(b"mine".to_vec()), &p, &AtomicBool::new(false)).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
         // Deleted in the meantime counts as changed too.
         std::fs::remove_file(&p).unwrap();

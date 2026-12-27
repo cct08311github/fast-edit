@@ -65,7 +65,7 @@ fn write(path: &Path, mut session: Session) -> io::Result<()> {
     // Keep every parent pinned through publication. Do not resolve the
     // drive letter again or follow a junction when creating the sibling.
     let pin = instance::local::pin_parent(path).map_err(location_error)?;
-    match files::save_new_local(&snap, pin, encrypted) {
+    match files::save_new_local(&snap, pin, &std::sync::atomic::AtomicBool::new(encrypted)) {
         Ok(_) => Ok(()),
         Err(SaveError::Io(e) | SaveError::NoTemp(e)) => Err(e),
         Err(SaveError::Unconfirmed(e)) => Err(io::Error::other(format!("請先確認工作階段檔是否已建立（{e}）"))),

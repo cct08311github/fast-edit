@@ -90,10 +90,13 @@ impl Tab {
             None => Some(b.doc.snapshot().enc),
         };
         // Without a durable draft these positions refer to the original file.
-        let limit = b.stamp.map_or(0, |s| s.len);
+        // A separate pending open must not acquire the draft's EFS
+        // requirement, identity or proof of the previously saved bytes.
+        let stamp = b.path.as_ref().and(b.stamp);
+        let limit = stamp.map_or(0, |s| s.len);
         Ok(Some(Entry {
             path: Some(spelling(path)?),
-            stamp: b.stamp.map(Into::into),
+            stamp: stamp.map(Into::into),
             enc,
             top: self.view.top.min(limit),
             caret: self.view.caret.min(limit),
@@ -104,8 +107,8 @@ impl Tab {
             untitled: b.untitled,
             backup: None,
             previous_backup: None,
-            digest: b.digest,
-            confirm_original: b.confirm_original,
+            digest: b.path.as_ref().and(b.digest),
+            confirm_original: b.path.is_some() && b.confirm_original,
             local_only: b.local_only_for(path),
         }))
     }

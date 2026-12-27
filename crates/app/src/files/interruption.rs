@@ -122,11 +122,44 @@ fn interruption_before_the_switch_leaves_the_original_intact_or_the_new_name_unu
         assert_eq!(fs::read(&path).unwrap(), old);
         assert_eq!(Stamp::of_path(&path).unwrap(), before.stamp);
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
-        let result = fail_at(point, code, || save_new(&snap, &new, false));
+        let result = fail_at(point, code, || save_new(&snap, &new, &AtomicBool::new(false)));
         assert!(matches!(result, Err(SaveError::Io(e)) if e.raw_os_error() == Some(code)));
         assert!(!new.try_exists().unwrap());
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn a_required_but_missing_efs_attribute_stops_publication_before_rename() {
+    let area = Area::new();
+    let target = area.0.join("existing");
+    fs::write(&target, b"original").unwrap();
+    let before = Stamp::of_path(&target).unwrap();
+    let temp = area.0.join("staging");
+    let mut pending = PendingFile::new(&temp, false).unwrap();
+    pending.file.write_all(b"synthetic").unwrap();
+    let staged = store::single_name(&pending.file).unwrap();
+    let encrypted = Stamp::of(&pending.file).unwrap().encrypted;
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(!encrypted, "this case requires a plaintext staging file");
+    }
+    let required = AtomicBool::new(true);
+    let checked = Cell::new(false);
+    let result = pending.publish(&staged, &target, true, &required, |_| {
+        checked.set(true);
+        Err(SaveError::Changed)
+    });
+    // An already encrypted test volume can reach the second guard.
+    assert_eq!(checked.get(), encrypted);
+    if encrypted {
+        assert!(matches!(result, Err(SaveError::Changed)));
+    } else {
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.to_string().contains("加密保護")));
+    }
+    assert!(required.load(Ordering::Acquire));
+    assert!(!temp.try_exists().unwrap());
+    assert_eq!(Stamp::of_path(&target).unwrap(), before);
+    assert_eq!(fs::read(target).unwrap(), b"original");
 }
 
 #[test]
@@ -146,7 +179,7 @@ fn local_conflict(changed: bool) {
     pending.file.write_all(b"complete").unwrap();
     let staged = real_path(&pending.file).unwrap();
     let checks = Cell::new(0);
-    let result = pending.publish(&staged, &path, true, |_| {
+    let result = pending.publish(&staged, &path, true, &AtomicBool::new(false), |_| {
         checks.set(checks.get() + 1);
         if checks.get() == 2 {
             drop(lock.take());
@@ -196,7 +229,7 @@ fn unconfirmed(staged: Option<&Path>, locked: bool) {
     let staged = staged.unwrap_or(&alternate);
     let lock = locked.then(|| OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
     let checks = Cell::new(0);
-    let result = pending.publish(staged, &path, locked, |_| {
+    let result = pending.publish(staged, &path, locked, &AtomicBool::new(false), |_| {
         checks.set(checks.get() + 1);
         Ok(())
     });
@@ -242,7 +275,7 @@ fn a_lost_rename_reply_never_deletes_or_retries_the_published_document() {
         assert!(matches!(result, Err(SaveError::Unconfirmed(e)) if e.raw_os_error() == Some(code)));
         assert_eq!(fs::read(&path).unwrap(), input);
         assert_ne!(Stamp::of_path(&path).unwrap().id, before.stamp.id);
-        let result = fail_at(Point::AfterRename, code, || save_new(&snap, &new, false));
+        let result = fail_at(Point::AfterRename, code, || save_new(&snap, &new, &AtomicBool::new(false)));
         assert!(matches!(result, Err(SaveError::Unconfirmed(e)) if e.raw_os_error() == Some(code)));
         assert_eq!(fs::read(&new).unwrap(), input);
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);

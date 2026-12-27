@@ -36,6 +36,11 @@ enum SaveMode {
     Approved(Option<files::FileVersion>),
 }
 
+struct Publication {
+    revision: u64,
+    encrypted: Arc<AtomicBool>,
+}
+
 #[derive(Clone)]
 pub enum After {
     /// Go on with the round of closing tabs.
@@ -114,7 +119,7 @@ pub struct Buffer {
     pub saving_to: Option<PathBuf>,
     /// The revision a dispatched save can publish before the reply arrives.
     /// A copy, attribute change or rename cannot replace this document's bytes.
-    publishing: Option<u64>,
+    publishing: Option<Publication>,
     /// The person chose to drop unsaved changes.
     abandon: bool,
     /// What to do once it is safe to leave this document.
@@ -138,7 +143,19 @@ impl Buffer {
     /// Undo can reach the last acknowledged revision after a different
     /// one has replaced it on disk. Keep the visible bytes recoverable.
     pub(crate) fn needs_backup(&self) -> bool {
-        self.doc.dirty() || self.publishing.is_some_and(|id| id != self.doc.revision())
+        self.doc.dirty() || self.publishing.as_ref().is_some_and(|p| p.revision != self.doc.revision())
+    }
+
+    /// A file saved with EFS can already be on disk. Inherit its
+    /// protection, never its name or identity. A detached draft without
+    /// an original has no file ID and cannot authorize an overwrite.
+    pub(crate) fn backup_stamp(&self) -> Option<Stamp> {
+        if self.publishing.as_ref().is_some_and(|p| p.encrypted.load(Ordering::Acquire)) {
+            let old = self.stamp.unwrap_or_else(|| fastedit_core::session::FileState::default().into());
+            Some(Stamp { encrypted: true, ..old })
+        } else {
+            self.stamp
+        }
     }
 
     pub(crate) fn can_reinterpret(&self) -> bool {
@@ -634,7 +651,10 @@ impl App {
         let protected_name = buf.read_only || buf.locked;
         let confirm_alias = !same && (!approved && buf.confirm_original || protected_name);
         let local_only = buf.local_only;
-        let protected = buf.stamp.is_some_and(|s| s.encrypted);
+        let encrypted = Arc::new(AtomicBool::new(
+            buf.stamp.is_some_and(|s| s.encrypted) || expect.is_some_and(|v| v.stamp.encrypted),
+        ));
+        let protection = encrypted.clone();
         let (snap, id, token) = (buf.doc.snapshot().clone(), buf.doc.revision(), buf.token);
         let name = plain(&path.to_string_lossy());
         let started = files::write_job(move || {
@@ -675,15 +695,17 @@ impl App {
             // Encryption follows the content, under whatever name it is saved. If the original
             // cannot be reached (a dropped share), saving elsewhere must still work, so what
             // was seen when it was opened has to do.
-            let keep_encrypted = protected || files::must_encrypt(opened, own.as_deref(), local_only).unwrap_or_else(|_| opened.is_some_and(|s| s.encrypted));
+            if !protection.load(Ordering::Acquire) && files::must_encrypt(opened, own.as_deref(), local_only).unwrap_or(false) {
+                protection.store(true, Ordering::Release);
+            }
             let r = if let Some(expected) = expect {
-                files::save_checked(&snap, &path, Some(expected), saved.as_ref(), keep_encrypted, same && local_only)
+                files::save_checked(&snap, &path, Some(expected), saved.as_ref(), &protection, same && local_only)
             } else if same && local_only {
                 crate::instance::local::pin_parent(&path)
                     .map_err(SaveError::from)
-                    .and_then(|pin| files::save_new_local(&snap, pin, keep_encrypted))
+                    .and_then(|pin| files::save_new_local(&snap, pin, &protection))
             } else {
-                files::save_new(&snap, &path, keep_encrypted)
+                files::save_new(&snap, &path, &protection)
             };
             let r = match r {
                 Err(SaveError::Changed) if approved => Err(SaveError::Io(std::io::Error::other("確認後目標已變更，請重新儲存或另存新檔"))),
@@ -701,7 +723,7 @@ impl App {
             // The selected revision must survive the next keystroke
             // even if the background result has not reached us yet.
             let buf = &mut self.tabs[i].buf;
-            buf.publishing = Some(id);
+            buf.publishing = Some(Publication { revision: id, encrypted });
             buf.doc.break_group();
         }
     }
@@ -737,6 +759,7 @@ impl App {
     /// `id` and `token` tell which content was written.
     pub(crate) fn save_ended(&mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
+        let backup_stamp = buf.backup_stamp();
         buf.publishing = None;
         let code = match &r {
             Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::Unconfirmed(e)) => e.raw_os_error(),
@@ -814,6 +837,7 @@ impl App {
                 // even if Undo reached it before this reply arrived.
                 if !copy {
                     buf.doc.unsaved();
+                    buf.stamp = backup_stamp;
                     buf.confirm_original = buf.path.is_some();
                 }
                 let mut why = save_failed(&path, e);

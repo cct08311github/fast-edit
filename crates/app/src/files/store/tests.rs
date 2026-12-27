@@ -635,6 +635,42 @@ fn a_lost_reply_keeps_the_new_settings_and_both_session_generations() {
 }
 
 #[test]
+fn rename_errors_distinguish_locks_collisions_and_other_hresult_values() {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_LOCK_VIOLATION};
+    for code in [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS] {
+        let error = rename_error(code.into());
+        assert_eq!(error.raw_os_error(), Some(code.0 as i32));
+        assert_eq!(error.kind() == io::ErrorKind::AlreadyExists, matches!(code, ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS));
+    }
+    // A different facility, extra flags, a zero code or a success must
+    // not be interpreted as a failed Win32 operation.
+    for value in [0x8004_0020u32, 0xd007_0020, 0x8007_0000, 0x0007_0020] {
+        let hr = windows::core::HRESULT(value as i32);
+        assert_eq!(rename_error(hr.into()).raw_os_error(), Some(hr.0));
+    }
+}
+
+#[test]
+fn rename_preserves_both_files_on_a_collision_or_lock() {
+    let b = Sandbox::new();
+    let from = b.0.join("writing");
+    let to = b.0.join("existing");
+    fs::write(&from, b"complete").unwrap();
+    fs::write(&to, b"original").unwrap();
+    let file = OpenOptions::new().access_mode((FILE_GENERIC_READ | DELETE).0).share_mode(0).open(&from).unwrap();
+    let collision = rename(&file, &to, false).unwrap_err();
+    assert_eq!(collision.kind(), io::ErrorKind::AlreadyExists, "{collision:?}");
+    assert_eq!(fs::read(&to).unwrap(), b"original");
+    let lock = OpenOptions::new().read(true).share_mode(0).open(&to).unwrap();
+    let conflict = rename(&file, &to, true).unwrap_err();
+    assert!(matches!(conflict.raw_os_error(), Some(5 | 32 | 33)), "{conflict:?}");
+    drop(lock);
+    drop(file);
+    assert_eq!(fs::read(&from).unwrap(), b"complete");
+    assert_eq!(fs::read(&to).unwrap(), b"original");
+}
+
+#[test]
 fn errors_before_the_rename_leave_both_generations_untouched() {
     let b = Sandbox::new();
     let mut store = b.store();

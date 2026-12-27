@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, WIN32_ERROR};
 use windows::Win32::Storage::FileSystem::*;
 
 pub const FOLDER: &str = "state";
@@ -552,9 +552,19 @@ pub(super) fn rename(file: &File, to: &Path, replace: bool) -> io::Result<()> {
         (*info).FileNameLength = (bytes - 2) as u32;
         let dest = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
         std::ptr::copy_nonoverlapping(name.as_ptr(), dest, name.len());
-        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size32)?;
+        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size32).map_err(rename_error)?;
     }
     Ok(())
+}
+
+// The binding wraps GetLastError in an HRESULT. io::Error expects the
+// original Win32 code for both ErrorKind and raw_os_error. Only unwrap
+// exact Win32 results, never infer a retry from the low bits alone.
+fn rename_error(error: windows::core::Error) -> io::Error {
+    match WIN32_ERROR::from_error(&error).filter(|code| code.to_hresult() == error.code()) {
+        Some(code) => io::Error::from_raw_os_error(code.0 as i32),
+        None => error.into(),
+    }
 }
 
 #[cfg(test)]

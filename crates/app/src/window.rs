@@ -1089,7 +1089,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 a.blink = !a.blink || !a.focused;
                 a.in_background(|a| {
                     a.pump();
-                    a.recount_lines();
+                    a.recount_lines(Instant::now());
                     a.checkpoint(false);
                 })
             });

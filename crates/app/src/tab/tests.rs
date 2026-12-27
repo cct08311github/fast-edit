@@ -565,7 +565,10 @@ fn counting_waits_for_a_conversion_and_is_redone_after_an_edit_or_a_failed_read(
     a.count_lines();
     assert!(matches!(a.tab().buf.counting, Counting::Failed));
     std::fs::write(&path, original).unwrap();
-    a.recount_lines();
+    // Not at the very next tick either.
+    a.recount_lines(std::time::Instant::now());
+    assert!(matches!(a.tab().buf.counting, Counting::Failed));
+    a.recount_lines(std::time::Instant::now() + std::time::Duration::from_secs(5));
     crate::window::run_posted(&mut a, |a| lines(a).is_some());
     assert_eq!(lines(&a), total());
     drop(a);

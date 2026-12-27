@@ -9,11 +9,13 @@ use crate::view::View;
 use crate::watch;
 use fastedit_core::filelist::same_path;
 use fastedit_core::tabs::Mark;
+use fastedit_core::timing::Retry;
 use fastedit_core::{Document, Enc, Snapshot, Source};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// The precise destination and content behind an overwrite confirmation.
 /// Neither a changed file nor a later edit inherits permission to overwrite.
@@ -103,6 +105,8 @@ pub struct Buffer {
     /// Empty document until we have verified the bytes in the background.
     pub parked: Option<crate::memory::Parked>,
     pub counting: Counting,
+    /// Holds the next try back after a count has failed.
+    count_retry: Retry,
     /// Only available for an original source completely read and checked.
     pub digest: Option<[u8; 32]>,
     /// Changes whenever another document takes this one's place.
@@ -301,6 +305,7 @@ impl Tab {
             location_ticket: 0,
             parked: None,
             counting: Counting::Idle,
+            count_retry: Retry::default(),
             digest: None,
             token: 0,
             opening: 0,
@@ -376,6 +381,7 @@ impl Tab {
         if let Counting::Running(stop, _) = std::mem::take(&mut b.counting) {
             stop.store(true, Ordering::Relaxed);
         }
+        b.count_retry = Retry::default();
         if b.waiting_revision.take().is_some() || b.save_after_copy.take().is_some() {
             (b.saving, b.saving_to) = (false, None);
         }
@@ -553,14 +559,15 @@ impl App {
             });
             if started.is_err() {
                 b.counting = Counting::Failed;
+                b.count_retry.failed(Instant::now());
             }
         }
     }
 
     /// The timer's turn to try again what could not be read.
-    pub(crate) fn recount_lines(&mut self) {
+    pub(crate) fn recount_lines(&mut self, now: Instant) {
         for t in &mut self.tabs {
-            if matches!(t.buf.counting, Counting::Failed) {
+            if matches!(t.buf.counting, Counting::Failed) && !t.buf.count_retry.blocked(now) {
                 t.buf.counting = Counting::Idle;
             }
         }
@@ -575,12 +582,16 @@ impl App {
         let current = revision == b.doc.revision() && b.changing.is_none() && !b.saving;
         match &counted {
             Ok(counted) if current && b.doc.counted(&snap, counted.clone()) => {
+                b.count_retry.succeeded();
                 // What waited for line numbers can go on.
                 self.window_loaded(i);
                 self.position_if_ready(i);
             }
             // Stopped or overtaken work is not a failure of the file.
-            Err(e) if current && e.kind() != io::ErrorKind::Interrupted => b.counting = Counting::Failed,
+            Err(e) if current && e.kind() != io::ErrorKind::Interrupted => {
+                b.counting = Counting::Failed;
+                b.count_retry.failed(Instant::now());
+            }
             _ => {}
         }
         // It may hold the last handle of a source that history has let go.

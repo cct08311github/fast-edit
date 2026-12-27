@@ -10,7 +10,7 @@ use crate::tab::{State, Tab, Version};
 use crate::text::plain;
 use crate::view::UI;
 use crate::watch;
-use fastedit_core::filelist::path_key;
+use fastedit_core::filelist::{path_key, same_path};
 use fastedit_core::tabs::ASK_ABOVE;
 use fastedit_core::{Document, Enc, Snapshot, Source, SMALL_FILE};
 use std::collections::HashMap;
@@ -414,8 +414,12 @@ impl App {
 
     fn opened(&mut self, i: usize, o: Opened, at: (u64, u64)) {
         let t = &mut self.tabs[i];
+        // Reading the same file again keeps the read-only asked for; another document does not.
+        let same = |p: &PathBuf| same_path(&p.to_string_lossy(), &o.path.to_string_lossy());
+        let read_only = t.buf.read_only && t.buf.path.as_ref().is_some_and(same);
         t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
         let Tab { buf, view, .. } = t;
+        buf.read_only = read_only;
         buf.path = Some(o.path.clone());
         buf.local_only = o.local_only;
         if !buf.temporary && buf.omit_open != Some(buf.opening) {

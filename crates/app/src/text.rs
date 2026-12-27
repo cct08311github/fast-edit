@@ -52,6 +52,12 @@ pub fn composed(text: &[u16], at: usize, comp: &[u16]) -> Vec<u16> {
     t.splice(at..at, comp.iter().copied());
     t
 }
+/// Clipboard text ends at its first NUL. An unpaired surrogate is refused: replacing
+/// it would change what was copied without saying so.
+pub fn pasted(units: &[u16]) -> Option<String> {
+    let n = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16(&units[..n]).ok()
+}
 /// For file names in titles and questions.
 pub fn plain(s: &str) -> String {
     let mut t: Vec<u16> = s.encode_utf16().collect();
@@ -125,6 +131,18 @@ mod tests {
             mark(&mut expected, false);
             assert_eq!(shown(&raw), expected);
         }
+    }
+
+    #[test]
+    fn pasted_text_ends_at_nul_and_never_replaces_a_lone_surrogate() {
+        let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(pasted(&units("甲\r\n😀\0rest")).as_deref(), Some("甲\r\n😀"));
+        assert_eq!(pasted(&[]).as_deref(), Some(""));
+        for lone in [[0xd800, b'a' as u16], [b'a' as u16, 0xdc00]] {
+            assert_eq!(pasted(&lone), None);
+        }
+        // What follows the end is not part of the text.
+        assert_eq!(pasted(&[b'a' as u16, 0, 0xd800]).as_deref(), Some("a"));
     }
 
     #[test]

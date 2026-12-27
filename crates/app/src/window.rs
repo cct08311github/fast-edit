@@ -561,7 +561,8 @@ fn offer_text(h: HWND, text: &[u16]) -> bool {
     }
 }
 const PASTE_MAX: usize = 200 * 1024 * 1024;
-pub fn clipboard(h: HWND) -> Option<String> {
+/// The clipboard's UTF-16 units as they are; only copied here, on the screen's thread.
+pub fn clipboard(h: HWND) -> Option<Vec<u16>> {
     unsafe {
         if let Err(e) = OpenClipboard(Some(h)) {
             crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
@@ -580,10 +581,18 @@ pub fn clipboard(h: HWND) -> Option<String> {
                 return None;
             }
             let all = std::slice::from_raw_parts(p, GlobalSize(m) / 2);
-            let n = all.iter().position(|&c| c == 0).unwrap_or(all.len());
-            let s = String::from_utf16_lossy(&all[..n]);
+            let mut units = Vec::new();
+            let room = units.try_reserve_exact(all.len()).is_ok();
+            if room {
+                units.extend_from_slice(all);
+            }
             let _ = GlobalUnlock(m);
-            Some(s)
+            if !room {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+                with(|a| a.tab_mut().buf.message = "記憶體不足，無法貼上".into());
+                return None;
+            }
+            Some(units)
         });
         let _ = CloseClipboard();
         s
@@ -780,25 +789,36 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
 /// result is delivered. Never move the insertion point in either case.
 #[must_use]
 pub fn finish_composition(h: HWND) -> bool {
-    // SAFETY: release the window's input context after the synchronous
-    // call, with no borrow of App across the IME callback.
-    request_completion(h, || unsafe {
-        let c = ImmGetContext(h);
-        if !c.is_invalid() {
-            let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-            let _ = ImmReleaseContext(h, c);
+    request_completion(h, || {
+        #[cfg(test)]
+        if let Some(ime) = TEST_IME.get() {
+            return ime(h);
+        }
+        // SAFETY: release the window's input context after the synchronous
+        // call, with no borrow of App across the IME callback.
+        unsafe {
+            let c = ImmGetContext(h);
+            if !c.is_invalid() {
+                let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+                let _ = ImmReleaseContext(h, c);
+            }
         }
     })
 }
+// Stands in for an input method's answer to a completion request.
+#[cfg(test)]
+thread_local!(static TEST_IME: Cell<Option<fn(HWND)>> = const { Cell::new(None) });
+const NOT_SENT: &str = "輸入法沒有送出文字，操作未執行，請再試一次";
 
 fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
     if COMPLETION.get() != Completion::Idle {
         return false;
     }
-    let target = match with(|a| ((a.id(), a.tab().buf.token), a.tab().view.comp.is_some())) {
-        Some((_, false)) => return true,
+    let seen = |a: &App| (a.tab().buf.doc.revision(), a.tab().buf.message.clone(), a.modals.len());
+    let (target, before) = match with(|a| ((a.id(), a.tab().buf.token), a.tab().view.comp.is_some(), seen(a))) {
+        Some((_, false, _)) => return true,
         None => return false,
-        Some((target, true)) => target,
+        Some((target, true, before)) => (target, before),
     };
     // A dialog must not take focus from inside the IME callback. An
     // invalidation schedules any queued questions after the call.
@@ -814,6 +834,10 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
         if a.tab().view.comp.is_some() {
             a.tab_mut().buf.message = "輸入法仍在組字，請完成選字或取消後再試".into();
             return false;
+        }
+        // Say why nothing happened, unless something else already does.
+        if outcome != Completion::Inserted && seen(a) == before {
+            a.tab_mut().buf.message = NOT_SENT.into();
         }
         outcome == Completion::Inserted && !a.tab().view.pending_edits()
     }) == Some(true);
@@ -1025,9 +1049,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_SYSCHAR if w.0 == 8 => {}
         WM_CHAR => {
             let c = w.0 as u16;
-            // Ctrl+Tab has switched tabs; it must not type one too.
+            // Ctrl+H, Ctrl+I, Ctrl+M and Ctrl+Tab arrive as these too, and are not
+            // typing. AltGr is Ctrl+Alt and is.
             let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-            if c == 9 && down(VK_CONTROL) && down(VK_TAB) {
+            if matches!(c, 8 | 9 | 13) && down(VK_CONTROL) && !down(VK_MENU) {
                 return Some(0);
             }
             match c {
@@ -1443,11 +1468,16 @@ pub fn tidy_once() {
 pub fn install_panic_report() {
     std::panic::set_hook(Box::new(|i| {
         let (at, logged) = crate::diagnostics::panic_report(i.location());
-        let note = if logged { r"診斷日誌位於 %LOCALAPPDATA%\FastEdit\Logs" } else { "未能寫入診斷日誌" };
-        let t = wide(format!("程式發生錯誤，必須關閉。請重新開啟 FastEdit 檢查還原的內容。未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}"));
+        let t = wide(panic_text(&at.to_string(), logged));
         // SAFETY: the strings are terminated and live until the dialog closes.
-        unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
+        unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), PANIC_BOX) };
     }));
+}
+/// Over everything else: what is typed into a program about to end is lost.
+const PANIC_BOX: MESSAGEBOX_STYLE = MESSAGEBOX_STYLE(MB_ICONERROR.0 | MB_TASKMODAL.0 | MB_SETFOREGROUND.0 | MB_TOPMOST.0);
+fn panic_text(at: &str, logged: bool) -> String {
+    let note = if logged { r"診斷日誌位於 %LOCALAPPDATA%\FastEdit\Logs" } else { "未能寫入診斷日誌" };
+    format!("程式發生錯誤，必須關閉。按下「確定」後程式會關閉，下次開啟會還原最近一次備份。尚未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}")
 }
 
 pub fn run(mut startup: crate::instance::Start) {

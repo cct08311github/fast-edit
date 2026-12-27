@@ -283,7 +283,7 @@ impl App {
         if b.path.is_some() {
             b.destination.at = None;
         }
-        if b.state == State::Incomplete && matches!(c, Cmd::Insert(..)) {
+        if b.state == State::Incomplete && matches!(c, Cmd::Insert(..) | Cmd::Paste(_)) {
             self.tab_mut().view.queue.push_back(c);
             return self.rescue_typing(self.active);
         }

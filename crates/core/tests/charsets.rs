@@ -93,6 +93,53 @@ fn explicit_charsets_do_not_expand_automatic_detection_or_duplicate_aliases() {
 }
 
 #[test]
+fn utf8_display_preserves_byte_offsets_for_every_scalar_and_broken_suffixes() {
+    let check = |s: &str| {
+        let d = Enc::Utf8.decode(s.as_bytes());
+        assert!(d.text.iter().copied().eq(s.encode_utf16()));
+        let offsets = s.char_indices().flat_map(|(i, c)| std::iter::repeat_n(i as u32, c.len_utf16()));
+        assert!(d.offsets.iter().copied().eq(offsets.chain([s.len() as u32])));
+        // An invalid byte forces the general decoder. Neither the units nor
+        // their offsets before that byte may differ between the two paths.
+        let mut broken = s.as_bytes().to_vec();
+        broken.extend([0xff, 0xe2, 0x82]);
+        let fallback = Enc::Utf8.decode(&broken);
+        assert_eq!(&fallback.text[..d.text.len()], d.text);
+        assert_eq!(&fallback.offsets[..d.offsets.len()], d.offsets);
+        assert_eq!(&fallback.text[d.text.len()..], [0xfffd; 3]);
+        let end = s.len() as u32;
+        assert_eq!(&fallback.offsets[d.offsets.len()..], [end + 1, end + 2, end + 3]);
+    };
+    check("");
+    check(&"abc\t\r\n\0\u{7f}".repeat(256));
+    check("\u{feff}A中\u{301}🌟\u{e0100}\u{200d}字");
+    for first in (0..=0x10ffff).step_by(1024) {
+        check(&(first..first + 1024).filter_map(char::from_u32).collect::<String>());
+    }
+}
+
+#[test]
+fn malformed_utf8_preserves_each_bad_byte_and_resumes_at_the_next_scalar() {
+    for invalid in [
+        &[0xc0, 0x80][..], &[0xed, 0xa0, 0x80], &[0xf4, 0x90, 0x80, 0x80], &[0xe4, 0xb8],
+        &[0x80], &[0xff], &[0xf0, 0x90, 0x80], &[0xe0, 0x80, 0x80],
+    ] {
+        let mut row = "文".repeat(682).into_bytes();
+        row.extend(invalid);
+        row.extend("😀A".as_bytes());
+        let d = Enc::Utf8.decode(&row);
+        let next = 682 + invalid.len();
+        assert_eq!(&d.text[..682], ['文' as u16; 682]);
+        assert!(d.offsets[..682].iter().copied().eq((0..682).map(|i| i * 3)));
+        assert_eq!(&d.text[682..next], vec![0xfffd; invalid.len()]);
+        assert_eq!(&d.text[next..], "😀A".encode_utf16().collect::<Vec<_>>());
+        let at = 2046 + invalid.len() as u32;
+        assert!(d.offsets[682..next].iter().copied().eq(2046..at));
+        assert_eq!(&d.offsets[next..], [at, at, at + 4, at + 5]);
+    }
+}
+
+#[test]
 fn all_single_byte_assignments_match_the_codec_and_keep_offsets() {
     for &(enc, _, codec) in &CODES[7..] {
         let bytes: Vec<u8> = (0..=255).collect();

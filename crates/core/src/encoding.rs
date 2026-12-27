@@ -414,8 +414,33 @@ impl Enc {
         i
     }
 
+    /// Decode a bounded slice such as one display row. Offsets are
+    /// relative to the slice, not the entire file.
+    ///
+    /// # Panics
+    /// If the caller supplies more than u32::MAX bytes at once.
     pub fn decode(self, b: &[u8]) -> Decoded {
+        let end = u32::try_from(b.len()).expect("decode input must fit in a u32");
         let mut d = Decoded { text: Vec::with_capacity(b.len()), offsets: Vec::with_capacity(b.len() + 1) };
+        // Decode a valid UTF-8 row in one pass after validation. Invalid or
+        // partial sequences still follow the byte-wise recovery rules below.
+        if self == Self::Utf8 {
+            if b.is_ascii() {
+                d.text.extend(b.iter().map(|&c| u16::from(c)));
+                d.offsets.extend(0..=end);
+                return d;
+            }
+            if let Ok(row) = std::str::from_utf8(b) {
+                for (at, c) in row.char_indices() {
+                    for &unit in c.encode_utf16(&mut [0; 2]).iter() {
+                        d.text.push(unit);
+                        d.offsets.push(at as u32);
+                    }
+                }
+                d.offsets.push(end);
+                return d;
+            }
+        }
         let mut i = 0;
         let mut tmp = [0u16; 2];
         while i < b.len() {
@@ -448,7 +473,7 @@ impl Enc {
                 if bad { push(0xFFFD) } else { s.encode_utf16().for_each(push) }
             }
         }
-        d.offsets.push(b.len() as u32);
+        d.offsets.push(end);
         d
     }
 

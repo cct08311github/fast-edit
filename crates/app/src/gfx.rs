@@ -365,16 +365,17 @@ impl Shaper {
     /// together, once. `None` if they do not come back as one cluster each.
     fn sum(&self, text: &[u16]) -> Option<f32> {
         let mut widths = self.widths.borrow_mut();
-        let mut new: Vec<u16> = text.iter().filter(|u| !widths.contains_key(u)).copied().collect();
-        if !new.is_empty() {
-            new.sort_unstable();
-            new.dedup();
-            let found = clusters(&self.layout(&new).ok()?);
-            if found.len() != new.len() || found.iter().any(|c| c.1 != 1) {
-                return None;
-            }
-            widths.extend(new.iter().zip(&found).map(|(&u, c)| (u, c.3)));
+        if let Some(w) = text.iter().try_fold(0.0f32, |x, u| widths.get(u).map(|w| x + *w)) {
+            return Some(w);
         }
+        let mut new: Vec<u16> = text.iter().filter(|u| !widths.contains_key(u)).copied().collect();
+        new.sort_unstable();
+        new.dedup();
+        let found = clusters(&self.layout(&new).ok()?);
+        if found.len() != new.len() || found.iter().any(|c| c.1 != 1) {
+            return None;
+        }
+        widths.extend(new.iter().zip(&found).map(|(&u, c)| (u, c.3)));
         Some(text.iter().map(|u| widths[u]).sum())
     }
 
@@ -385,39 +386,61 @@ impl Shaper {
     }
 }
 
+#[derive(Default)]
+struct PieceCache {
+    layout: OnceCell<Option<IDWriteTextLayout>>,
+    // Only a successful sum of simple character widths. Never an estimate
+    // or a subtraction of two rounded positions from another line.
+    advance: Cell<Option<f32>>,
+}
+
 /// The shown text of a row. A long one is laid out piece by piece, only where needed.
 pub struct Line {
     shaper: Rc<Shaper>,
     text: Vec<u16>,
     pieces: Vec<Piece>,
-    layouts: Vec<OnceCell<Option<IDWriteTextLayout>>>,
+    cache: Vec<PieceCache>,
     /// X of the pieces measured so far, then of the end of the last of them.
     starts: RefCell<Vec<f32>>,
 }
 impl Line {
     fn new(shaper: Rc<Shaper>, text: Vec<u16>) -> Option<Line> {
         let pieces = pieces::for_display(&text);
-        let layouts: Vec<OnceCell<Option<IDWriteTextLayout>>> = pieces.iter().map(|_| OnceCell::new()).collect();
+        let cache: Vec<_> = pieces.iter().map(|_| PieceCache::default()).collect();
         if pieces.len() == 1 {
-            let _ = layouts[0].set(Some(shaper.layout(&text).ok()?));
+            let _ = cache[0].layout.set(Some(shaper.layout(&text).ok()?));
         }
-        Some(Line { shaper, text, pieces, layouts, starts: RefCell::new(vec![0.0]) })
+        Some(Line { shaper, text, pieces, cache, starts: RefCell::new(vec![0.0]) })
     }
 
-    /// Only lend immutable DirectWrite layouts, never offsets, measured
-    /// positions, selection or composition state. Each row still computes
-    /// its own advances, even when a changed prefix shifts every piece.
+    /// Only lend immutable layouts and their simple advances. Each row
+    /// adds those widths to its own prefix. Selection and composition
+    /// belong to the view and do not enter the cache.
     pub fn reuse(&self, old: &Line) {
         if self.pieces.len() < 2 || std::ptr::eq(self, old) || !Rc::ptr_eq(&self.shaper, &old.shaper) {
             return;
         }
         for (k, (p, q)) in self.pieces.iter().zip(&old.pieces).enumerate() {
-            if !p.simple || !q.simple || self.layouts[k].get().is_some() {
+            let (here, prior) = (&self.cache[k], &old.cache[k]);
+            if !p.simple || !q.simple || here.layout.get().is_some() {
                 continue;
             }
-            let Some(Some(layout)) = old.layouts[k].get() else { continue };
-            if self.text[p.start..p.end] == old.text[q.start..q.end] {
-                let _ = self.layouts[k].set(Some(layout.clone()));
+            // Horizontally scrolled-off pieces can have a measured
+            // advance without ever needing a layout. Skip failed layouts.
+            let advance = prior.advance.get();
+            let layout = match prior.layout.get() {
+                Some(Some(layout)) => Some(layout),
+                None if advance.is_some() => None,
+                _ => continue,
+            };
+            if self.text[p.start..p.end] != old.text[q.start..q.end] {
+                continue;
+            }
+            if advance.is_some() {
+                here.advance.set(advance);
+            }
+            if let Some(layout) = layout {
+                let _ = here.layout.set(Some(layout.clone()));
                 #[cfg(feature = "bench")]
                 crate::window::trace::piece(p.end - p.start, true);
             }
@@ -426,7 +449,7 @@ impl Line {
 
     fn layout(&self, k: usize) -> Option<&IDWriteTextLayout> {
         let p = self.pieces[k];
-        self.layouts[k].get_or_init(|| {
+        self.cache[k].layout.get_or_init(|| {
             #[cfg(feature = "bench")]
             crate::window::trace::piece(p.end - p.start, false);
             self.shaper.layout(&self.text[p.start..p.end]).ok()
@@ -440,7 +463,12 @@ impl Line {
             let j = starts.len() - 1;
             let p = self.pieces[j];
             let t = &self.text[p.start..p.end];
-            let simple = if p.simple { self.shaper.sum(t) } else { None };
+            let advance = &self.cache[j].advance;
+            let simple = advance.get().or_else(|| {
+                let w = if p.simple { self.shaper.sum(t) } else { None };
+                advance.set(w);
+                w
+            });
             let w = simple.unwrap_or_else(|| self.layout(j).map_or_else(|| self.shaper.estimate(t), width));
             let next = starts[j] + w;
             starts.push(next);
@@ -507,7 +535,7 @@ impl Line {
 
     #[cfg(test)]
     pub(crate) fn laid_out(&self) -> usize {
-        self.layouts.iter().filter(|l| l.get().is_some()).count()
+        self.cache.iter().filter(|entry| entry.layout.get().is_some()).count()
     }
 }
 
@@ -554,17 +582,21 @@ impl Canvas<'_> {
         }
     }
     pub fn layout(&self, x: f32, y: f32, l: &IDWriteTextLayout, c: D2D1_COLOR_F) {
-        unsafe {
-            self.brush.SetColor(&c);
-            self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, l, self.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-        }
+        unsafe { self.brush.SetColor(&c) };
+        self.draw_layout(x, y, l);
+    }
+    fn draw_layout(&self, x: f32, y: f32, l: &IDWriteTextLayout) {
+        unsafe { self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, l, self.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
     }
     /// Draws a row starting at `x`, as far as it shows between `left` and `right`.
     pub fn line(&self, x: f32, y: f32, l: &Line, c: D2D1_COLOR_F, (left, right): (f32, f32)) {
         // Glyphs may reach a little outside their advance.
         let spare = l.shaper.line_height;
-        for (at, piece) in l.shown(left - x - spare, right - x + spare) {
-            self.layout(x + at, y, piece, c);
+        let mut shown = l.shown(left - x - spare, right - x + spare);
+        let Some((at, first)) = shown.next() else { return };
+        self.layout(x + at, y, first, c);
+        for (at, piece) in shown {
+            self.draw_layout(x + at, y, piece);
         }
     }
     /// The slot is only a hint. Check the exact text and rectangle even
@@ -834,8 +866,8 @@ mod tests {
         let new = g.line(changed.clone()).unwrap();
         new.reuse(&old);
         assert!(new.laid_out() > 0 && new.laid_out() < drawn);
-        for (k, slot) in new.layouts.iter().enumerate() {
-            let Some(Some(l)) = slot.get() else { continue };
+        for (k, slot) in new.cache.iter().enumerate() {
+            let Some(Some(l)) = slot.layout.get() else { continue };
             let (p, q) = (old.pieces[k], new.pieces[k]);
             assert_eq!(old.text[p.start..p.end], new.text[q.start..q.end]);
             assert_eq!(l.as_raw(), old.layout(k).unwrap().as_raw());
@@ -848,6 +880,65 @@ mod tests {
         let zoomed = g.line(changed).unwrap();
         zoomed.reuse(&new);
         assert_eq!(zoomed.laid_out(), 0);
+        assert!(zoomed.cache.iter().all(|entry| entry.advance.get().is_none()));
+    }
+
+    #[test]
+    fn reused_widths_match_a_fresh_line_after_the_prefix_changes_width() {
+        let g = gfx();
+        let mut text = repeat("abc 速度 1234    ");
+        text.pop();
+        let old = g.line(text.clone()).unwrap();
+        let drawn = old.shown(0.0, 8000.0).count();
+        assert!(drawn > 3);
+        text.insert(0, '寬' as u16);
+        let new = g.line(text.clone()).unwrap();
+        let fresh = g.line(text.clone()).unwrap();
+        new.reuse(&old);
+        assert_eq!(new.laid_out(), drawn - 1);
+        assert!(new.cache[0].advance.get().is_none());
+        for (k, entry) in new.cache.iter().enumerate().take(drawn).skip(1) {
+            assert!(entry.advance.get().is_some());
+            assert_eq!(entry.advance.get(), old.cache[k].advance.get());
+        }
+        assert!(old.start(1) < new.start(1));
+        for u in 0..=text.len() {
+            let x = fresh.x_of(u);
+            assert_eq!(new.x_of(u), x);
+            if u < text.len() {
+                assert_eq!(new.cluster(u), fresh.cluster(u));
+            }
+            for px in [x - 1.0, x, x + 1.0] {
+                assert_eq!(new.unit_at(px), fresh.unit_at(px));
+            }
+        }
+        for (from, to) in [(0.0, 1200.0), (5000.0, 6000.0), (9500.0, 12_000.0)] {
+            let xs = |line: &Line| line.shown(from, to).map(|(at, _)| at).collect::<Vec<_>>();
+            assert_eq!(xs(&new), xs(&fresh));
+        }
+    }
+
+    #[test]
+    fn widths_left_of_the_viewport_do_not_need_a_layout_to_be_reused() {
+        let g = gfx();
+        let mut text = repeat("abc 紀錄 1234    ");
+        let old = g.line(text.clone()).unwrap();
+        let left = old.x_of(text.len()) - 1100.0;
+        assert!(old.shown(left, left + 900.0).count() > 0);
+        assert!(old.cache[0].layout.get().is_none());
+        text[300] = '新' as u16;
+        text[1950] = '字' as u16;
+        let new = g.line(text.clone()).unwrap();
+        let fresh = g.line(text).unwrap();
+        new.reuse(&old);
+        assert!(new.cache[0].advance.get().is_some());
+        assert!(new.cache[new.piece(300)].advance.get().is_none());
+        assert!(new.cache[new.piece(1950)].advance.get().is_none());
+        let positions = |line: &Line| line.shown(left, left + 900.0).map(|(x, _)| x).collect::<Vec<_>>();
+        assert_eq!(positions(&new), positions(&fresh));
+        assert_eq!(new.x_of(1950), fresh.x_of(1950));
+        assert_eq!(new.unit_at(left), fresh.unit_at(left));
+        assert!(new.cache[0].layout.get().is_none());
     }
 
     #[test]
@@ -855,13 +946,15 @@ mod tests {
         let g = gfx();
         let text = repeat("abc");
         let old = g.line(text.clone()).unwrap();
-        old.layouts[0].set(None).unwrap();
+        old.cache[0].layout.set(None).unwrap();
+        assert!(old.start(1) > 0.0 && old.cache[0].advance.get().is_some());
         let _ = old.layout(1).unwrap();
         let _ = old.layout(2).unwrap();
         let line = g.line(text[..900].to_vec()).unwrap();
         let first = line.layout(1).unwrap().as_raw();
         line.reuse(&old);
-        assert!(line.layouts[0].get().is_none());
+        assert!(line.cache[0].layout.get().is_none());
+        assert!(line.cache[0].advance.get().is_none());
         assert_eq!(line.layout(1).unwrap().as_raw(), first);
         assert_eq!(line.layout(2).unwrap().as_raw(), old.layout(2).unwrap().as_raw());
     }
@@ -879,7 +972,7 @@ mod tests {
             assert!(!shown.is_empty() && shown[0] > 0.0);
             assert_eq!(line.laid_out(), shown.len());
             assert!(shown.len() <= 2, "{} pieces for 1,000 DIP", shown.len());
-            assert!(line.layouts[0].get().is_none());
+            assert!(line.cache[0].layout.get().is_none());
         }
     }
 }

@@ -241,7 +241,9 @@ impl App {
             let mut room = self.room();
             for p in files {
                 let path = std::path::absolute(&p).unwrap_or(p);
-                if self.holder(&path.to_string_lossy()).is_none() {
+                if let Some(tab) = self.holder(&path.to_string_lossy()) {
+                    self.check_spelling(tab, &path, false);
+                } else {
                     if !room.take(true, &path) {
                         self.refuse_full();
                         break;

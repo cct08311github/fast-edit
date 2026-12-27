@@ -142,6 +142,9 @@ impl App {
         }
         let holder = g.path.as_ref().and_then(|p| self.holder(&p.to_string_lossy()));
         if let (Some(tab), false) = (holder, matches!(content, Content::Kept(_))) {
+            if let Some(path) = &g.path {
+                self.check_spelling(tab, path, g.local_only);
+            }
             self.activate(tab);
             if content == Content::Lost {
                 self.tab_mut().buf.message = "沒有保留關閉時的未存檔修改，顯示的是先前已開啟的頁籤".into();

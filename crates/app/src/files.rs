@@ -489,6 +489,14 @@ impl Probe {
         Self { path: path.to_owned(), local_only }
     }
 
+    /// Both can be opened and are certainly two files. Nothing less counts.
+    pub fn certainly_another(&self, other: &Self) -> bool {
+        matches!(
+            (open_to_ask(&self.path, self.local_only), open_to_ask(&other.path, other.local_only)),
+            (Ok(a), Ok(b)) if identical(&a, &b) == Some(false)
+        )
+    }
+
     /// A known missing file cannot be an alias. Failure to verify a
     /// location or read its attributes is not evidence of a different file.
     pub fn same_file(&self, other: &Self) -> Option<bool> {

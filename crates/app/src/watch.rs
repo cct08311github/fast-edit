@@ -72,6 +72,12 @@ pub fn unwatch(tab: u64) {
     with(|w| w.files.remove(&tab));
     WAKE.notify_all();
 }
+
+#[cfg(test)]
+pub(crate) fn registered(tab: u64, content: u64, path: &std::path::Path) -> bool {
+    with(|w| w.files.get(&tab).is_some_and(|f| content == f.token && f.path == path))
+}
+
 /// The tab now on screen is looked at without waiting for its turn.
 pub fn focus(tab: u64) {
     with(|w| {

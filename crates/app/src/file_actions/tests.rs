@@ -97,6 +97,91 @@ fn saving_a_copy_does_not_split_typing_or_mark_a_revision_saved() {
 }
 
 #[test]
+fn undo_during_an_unconfirmed_save_cannot_make_the_document_look_saved() {
+    use crate::files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    for copy in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let path = named(&mut a, &dir, "original.txt");
+        let target = if copy { dir.0.join("copy.txt") } else { path.clone() };
+        let b = &mut a.tab_mut().buf;
+        let stamp = b.stamp.unwrap();
+        let opening = b.opening;
+        b.wanted = Some(path.clone());
+        b.reloading = true;
+        fail_at(Point::AfterRename, 64, || {
+            a.save(a.id(), copy.then(|| target.clone()), copy);
+            assert!(a.tab().buf.saving);
+            a.push(Cmd::Undo);
+            assert_eq!(bytes(a.tab()), b"initial");
+            assert!(!a.tab().buf.doc.dirty());
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+        });
+        let Ask::Error(msg) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert!(msg.contains("無法確認是否已存檔"));
+        assert_eq!(msg.contains("重新載入已取消"), !copy);
+        let b = &a.tab().buf;
+        assert!(!b.saving && b.saving_to.is_none());
+        assert_eq!(b.path.as_ref(), Some(&path));
+        assert_eq!(b.stamp, Some(stamp));
+        assert_eq!(b.doc.dirty(), !copy);
+        assert_eq!(b.confirm_original, !copy);
+        assert_eq!(b.wanted.is_some(), copy);
+        assert_eq!(b.reloading, copy);
+        assert_eq!(b.opening == opening, copy);
+        assert_eq!(fs::read(&target).unwrap(), b"edited");
+        a.push(Cmd::Redo);
+        assert_eq!(bytes(a.tab()), b"edited");
+        assert!(a.tab().buf.doc.dirty());
+        a.push(Cmd::Undo);
+        assert_eq!(bytes(a.tab()), b"initial");
+        assert_eq!(a.tab().buf.doc.dirty(), !copy);
+        if copy {
+            assert_eq!(fs::read(&path).unwrap(), b"initial");
+        } else {
+            a.save(a.id(), None, false);
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(_))));
+            assert_eq!(fs::read(&path).unwrap(), b"edited");
+        }
+    }
+}
+
+#[test]
+fn unconfirmed_save_as_binds_neither_a_new_nor_a_named_document() {
+    use crate::files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    for has_path in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let original = has_path.then(|| named(&mut a, &dir, "original.txt"));
+        if !has_path {
+            a.push(Cmd::Insert("edited".into(), EditKind::Typing));
+        }
+        let stamp = a.tab().buf.stamp;
+        let target = dir.0.join("new.txt");
+        fail_at(Point::AfterRename, 64, || {
+            a.save(a.id(), Some(target.clone()), false);
+            assert_eq!(a.tab().buf.saving_to.as_ref(), Some(&target));
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+        });
+        let Ask::Error(msg) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert!(msg.contains("無法確認是否已存檔"));
+        let b = &a.tab().buf;
+        assert_eq!(b.path, original);
+        assert_eq!(b.stamp, stamp);
+        assert!(b.saving_to.is_none() && b.doc.dirty() && b.doc.saved_snapshot().is_none());
+        assert_eq!(b.confirm_original, has_path);
+        assert_eq!(bytes(a.tab()), b"edited");
+        assert_eq!(fs::read(&target).unwrap(), b"edited");
+        if let Some(path) = original {
+            assert_eq!(fs::read(path).unwrap(), b"initial");
+        }
+    }
+}
+
+#[test]
 fn failed_write_keeps_the_dispatched_boundary_but_not_a_clean_mark() {
     let _one = posted_alone();
     let dir = Area::new();

@@ -89,6 +89,78 @@ fn a_full_draft_survives_reopening_and_detects_damage() {
 }
 
 #[test]
+fn a_lost_draft_reply_preserves_both_the_published_draft_and_the_previous_receipt() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let old = save(&s, b"first", false).unwrap();
+    s.write_session(&session(old)).unwrap();
+    let dir = s.folder.path.join(FOLDER);
+    let old_path = path(&s, Key::Draft(old.id));
+    let before = fs::read(&old_path).unwrap();
+    let bytes = b"second\xff\r\n\0";
+    for point in [Point::Sync, Point::BeforeRename] {
+        let result = fail_at(point, 112, || save(&s, bytes, false));
+        assert!(result.is_err_and(|e| e.raw_os_error() == Some(112)));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read(&old_path).unwrap(), before);
+    }
+    let expired = save(&s, b"retired", false).unwrap();
+    let source = Source::from_bytes(bytes.to_vec(), Enc::Utf8);
+    let snap = Snapshot::from_source(source.clone(), Enc::Utf8);
+    let mut staged = BatchFiles::default();
+    let result = fail_at(Point::AfterRename, 64, || s.stage_backup(&snap, &source, false, None, &mut staged));
+    assert!(result.is_err_and(|e| e.raw_os_error() == Some(64)));
+    s.clean_except(staged).unwrap();
+    assert!(!path(&s, Key::Draft(expired.id)).try_exists().unwrap());
+    drop(s);
+    let mut s = b.store();
+    let loaded = s.load();
+    assert!(loaded.warning.is_empty());
+    assert_eq!(loaded.session, session(old));
+    assert_eq!(fs::read(&old_path).unwrap(), before);
+    let mut files = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p != &old_path);
+    let new = files.next().unwrap();
+    assert!(files.next().is_none());
+    let Some(Key::Draft(id)) = Key::parse(new.file_name().unwrap().to_str().unwrap()) else { panic!() };
+    let draft = read(&s, id, false).unwrap();
+    assert_eq!(draft.snap.read(0, draft.snap.len(), Access::Block).unwrap(), bytes);
+    assert_ne!(draft.saved.id, old.id);
+    drop(draft);
+    s.clean_backups().unwrap();
+    assert!(!new.try_exists().unwrap());
+    assert_eq!(fs::read(&old_path).unwrap(), before);
+}
+
+#[test]
+fn cleanup_waits_until_the_unacknowledged_generation_has_been_loaded() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let old = save(&s, b"old", false).unwrap();
+    s.write_session(&session(old)).unwrap();
+    let current = save(&s, b"current", false).unwrap();
+    let orphan = save(&s, b"unused", false).unwrap();
+    let paths = [old, current, orphan].map(|r| path(&s, Key::Draft(r.id)));
+    let contents = || paths.each_ref().map(|p| fs::read(p).unwrap());
+    let before = contents();
+    let lost = fail_at(Point::AfterRename, 64, || s.write_session(&session(current)));
+    assert!(lost.is_err_and(|e| e.raw_os_error() == Some(64)));
+    let stale = |e: io::Error| e.to_string().contains("無法核對目前工作階段");
+    assert!(s.clean_backups().is_err_and(stale));
+    let batch = BatchFiles(HashSet::from([Key::Draft(old.id)]));
+    assert!(s.clean_except(batch).is_err_and(stale));
+    assert_eq!(contents(), before);
+    let loaded = s.load();
+    assert!(loaded.warning.is_empty());
+    assert_eq!(loaded.session, session(current));
+    s.clean_backups().unwrap();
+    assert_eq!(fs::read(&paths[0]).unwrap(), before[0]);
+    assert_eq!(fs::read(&paths[1]).unwrap(), before[1]);
+    assert!(!paths[2].try_exists().unwrap());
+}
+
+#[test]
 fn partial_writes_and_name_collisions_never_replace_the_published_draft() {
     let b = Sandbox::new();
     let mut s = b.store();
@@ -219,11 +291,11 @@ fn no_downgrade_when_encryption_is_ignored_or_requested_late() {
     assert!(read(&s, plain.id, true).is_err());
     assert!(s.check_backup(plain, Enc::Utf8, true).is_err());
     let src = Source::from_bytes(b"ordinary".to_vec(), Enc::Utf8);
-    let (base, held) = dir.save_base(&src, false, None).unwrap();
+    let (base, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
     drop(held);
     assert!(dir.open_base(base, true).is_err());
     let draft = save(&s, b"must not be written", true);
-    let copy = dir.save_base(&src, true, Some(base));
+    let copy = dir.save_base(&src, true, Some(base), &mut BatchFiles::default());
     let probed: io::Result<()> = dir
         .publish(Key::Draft(new_id().unwrap()), true, |_, _| panic!("must verify EFS before passing the handle to the writer"));
     IGNORE_ENCRYPTION.set(false);
@@ -243,9 +315,9 @@ fn efs_protects_both_objects_or_refuses_both_writes() {
     let s = b.store();
     let dir = Backups::at(&s, true).unwrap();
     let src = Source::from_bytes(b"protected".to_vec(), Enc::Utf8);
-    let (plain, held) = dir.save_base(&src, false, None).unwrap();
+    let (plain, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
     drop(held);
-    let copy = dir.save_base(&src, true, Some(plain));
+    let copy = dir.save_base(&src, true, Some(plain), &mut BatchFiles::default());
     let draft = save(&s, b"protected", true);
     match (copy, draft) {
         (Err(_), Err(_)) if !available => {
@@ -275,18 +347,59 @@ fn efs_protects_both_objects_or_refuses_both_writes() {
 }
 
 #[test]
+fn an_unconfirmed_base_survives_only_its_own_cleanup_pass() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let mut s = b.store();
+    s.write_session(&Session::default()).unwrap();
+    let mut staged = BatchFiles::default();
+    let src = Source::from_bytes(b"example".to_vec(), Enc::Utf8);
+    let dir = Backups::at(&s, true).unwrap();
+    for point in [Point::Sync, Point::BeforeRename] {
+        let mut attempted = BatchFiles::default();
+        let result = fail_at(point, 112, || dir.save_base(&src, false, None, &mut attempted));
+        assert!(result.is_err_and(|e| e.raw_os_error() == Some(112)));
+        // Keep the attempted name until this batch finishes, never a receipt.
+        assert_eq!(attempted.0.len(), 1);
+        assert!(matches!(attempted.0.iter().next(), Some(Key::Copy(_))));
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
+    }
+    let result = fail_at(Point::AfterRename, 64, || dir.save_base(&src, false, None, &mut staged));
+    assert!(result.is_err_and(|e| e.raw_os_error() == Some(64)));
+    let mut entries = fs::read_dir(&dir.path).unwrap();
+    let p = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    assert!(matches!(Key::parse(p.file_name().unwrap().to_str().unwrap()), Some(Key::Copy(_))));
+    let (expired, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
+    drop(held);
+    drop(dir);
+    let snap = Snapshot::from_source(src.clone(), Enc::Utf8);
+    let other = s.stage_backup(&snap, &src, false, None, &mut staged).unwrap();
+    s.clean_except(staged).unwrap();
+    assert!(!path(&s, Key::Copy(expired.id)).try_exists().unwrap());
+    assert_eq!(read(&s, other.id, false).unwrap().saved, other);
+    let bytes = fs::read(&p).unwrap();
+    assert_eq!(bytes.len(), 7 + HEADER);
+    assert_eq!(&bytes[..7], b"example");
+    s.clean_backups().unwrap();
+    assert!(!p.try_exists().unwrap());
+    assert!(!path(&s, Key::Draft(other.id)).try_exists().unwrap());
+    assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 0);
+}
+
+#[test]
 fn a_replaced_base_is_never_trusted_for_reuse() {
     let b = Sandbox::new();
     let s = b.store();
     let dir = Backups::at(&s, true).unwrap();
     let src = Source::from_bytes(b"test bytes".to_vec(), Enc::Utf8);
-    let (base, held) = dir.save_base(&src, false, None).unwrap();
+    let (base, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
     drop(held);
     let p = path(&s, Key::Copy(base.id));
     let moved = b.0.join("moved");
     fs::rename(&p, &moved).unwrap();
     fs::copy(&moved, &p).unwrap(); // Valid footer and data, different identity.
-    let (fresh, _) = dir.save_base(&src, false, Some(base)).unwrap();
+    let (fresh, _) = dir.save_base(&src, false, Some(base), &mut BatchFiles::default()).unwrap();
     assert_ne!(base.id, fresh.id);
     let old_name = p.with_extension("base.part");
     fs::rename(&p, &old_name).unwrap();

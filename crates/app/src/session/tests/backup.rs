@@ -494,6 +494,114 @@ fn same_length_conversions_keep_the_previous_draft_but_never_reuse_its_bytes() {
 }
 
 #[test]
+fn a_lost_save_reply_preserves_the_undone_document_across_exit_and_restore() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    let path = d.0.join("original.txt");
+    fs::write(&path, b"before").unwrap();
+    a.open_file(path.clone());
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!(bytes(&a), b"before");
+    insert(&mut a, "change ");
+    fail_at(Point::AfterRename, 64, || {
+        a.save(a.id(), None, false);
+        assert!(a.tab().buf.saving);
+        a.push(Cmd::Undo);
+        assert_eq!(bytes(&a), b"before");
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+    });
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(msg) if msg.contains("無法確認是否已存檔")));
+    assert_eq!(fs::read(&path).unwrap(), b"change before");
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.confirm_original);
+    a.quit_asked();
+    assert!(!a.may_quit() && a.journal.writing);
+    finish(&mut a);
+    assert!(a.tab().buf.protected() && a.may_quit());
+    watch::unwatch(a.id());
+    drop(a);
+    let mut a = start(&d);
+    // Only the completion callback of the original-file check registers
+    // this recovered revision. An interim confirmation flag is not enough.
+    run_posted(&mut a, |a| {
+        let b = &a.tab().buf;
+        !b.restoring && b.protected() && watch::registered(a.id(), b.token, &path)
+    });
+    assert!(!a.tab().buf.message.contains("正在核對"));
+    assert_eq!(bytes(&a), b"before");
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.protected() && a.tab().buf.confirm_original);
+    a.save(a.id(), None, false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == path));
+    assert_eq!(fs::read(&path).unwrap(), b"change before");
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn a_checkpoint_with_one_lost_reply_protects_its_other_tabs_and_collects_retired_files() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "first");
+    let first = a.id();
+    a.new_tab();
+    insert(&mut a, "second");
+    let second = a.id();
+    durable(&mut a);
+    let before = a.tabs[0].buf.receipt.unwrap().saved.id;
+    let count = || fs::read_dir(draft_dir(&d)).unwrap().count();
+    assert_eq!(count(), 2);
+    insert(&mut a, " two");
+    durable(&mut a);
+    assert_eq!(count(), 3);
+    a.activate(first);
+    insert(&mut a, " pending");
+    a.activate(second);
+    insert(&mut a, " three");
+    fail_at(Point::AfterRename, 64, || {
+        a.checkpoint(true);
+        assert!(a.journal.writing);
+        run_posted(&mut a, |a| !a.journal.writing);
+    });
+    assert!(a.journal.failed && !a.tabs[0].buf.protected() && a.tabs[0].buf.backup_warning.is_some());
+    assert!(a.tabs[1].buf.protected());
+    let entries = &a.journal.last.as_ref().unwrap().tabs;
+    assert_eq!(entries[0].backup, Some(before));
+    assert_eq!(entries[1].backup, Some(a.tabs[1].buf.receipt.unwrap().saved.id));
+    // Old first, unconfirmed first, and only the last two second-tab drafts.
+    assert_eq!(count(), 4);
+    a.activate(first);
+    assert_eq!(bytes(&a), b"first pending");
+    durable(&mut a);
+    assert!(a.tabs.iter().all(|t| t.buf.protected()));
+    assert_ne!(a.tabs[0].buf.receipt.unwrap().saved.id, before);
+    assert_eq!(count(), 3);
+    // Both receipts are current. A caret-only change writes the session
+    // first. Its lost reply must not retire the superseded first draft.
+    let last = a.journal.last.clone().unwrap();
+    assert_ne!(last.tabs[0].caret, 0);
+    (a.tab_mut().view.caret, a.tab_mut().view.anchor) = (0, 0);
+    fail_at(Point::AfterRename, 64, || {
+        a.checkpoint(true);
+        assert!(a.journal.writing);
+        run_posted(&mut a, |a| !a.journal.writing);
+    });
+    assert!(a.journal.failed);
+    assert_eq!(a.journal.last.as_ref(), Some(&last));
+    assert_eq!(count(), 3);
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert_eq!(bytes(&a), b"first pending");
+    assert_eq!((a.tab().view.caret, a.tab().view.anchor), (0, 0));
+    a.activate(a.tabs[1].id);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert_eq!(bytes(&a), b"second two three");
+}
+
+#[test]
 fn backup_failure_still_asks_and_leaves_the_previous_generation_recoverable() {
     let _one = posted_alone();
     let d = Area::new();

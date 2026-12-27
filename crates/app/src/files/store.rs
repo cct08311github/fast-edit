@@ -2,7 +2,7 @@
 //! may restore, publish or inspect backup references. Other windows skip it.
 pub mod backup;
 
-use super::{delete, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide};
+use super::{delete, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide, PendingFile};
 use fastedit_core::{
     session::{self, Session},
     settings::{self, Settings},
@@ -337,18 +337,13 @@ impl Store {
             .write(true)
             .create_new(true)
             .share_mode(FILE_SHARE_NONE.0);
-        let mut file = super::create(&mut opts, &self.folder.path.join(&tmp), false)?;
-        let result = (|| {
-            check_file(&file, &self.folder.expected.join(&tmp))?;
-            write(&mut file)?;
-            file.sync_all()?;
-            let replace = prepare()?;
-            rename(&file, &self.folder.path.join(name), replace)
-        })();
-        if result.is_err() {
-            let _ = delete(&file);
-        }
-        result
+        let mut pending = PendingFile::created(super::create(&mut opts, &self.folder.path.join(&tmp), false)?);
+        let staged = self.folder.expected.join(&tmp);
+        check_file(&pending.file, &staged)?;
+        write(&mut pending.file)?;
+        pending.sync()?;
+        let replace = prepare()?;
+        pending.rename(&staged, &self.folder.path.join(name), replace)
     }
 }
 
@@ -524,10 +519,17 @@ fn pin_existing(path: &Path, expected: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-fn check_file(file: &File, expected: &Path) -> io::Result<()> {
+pub(super) fn single_name(file: &File) -> io::Result<PathBuf> {
     let info = super::information(file)?;
     let forbidden = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
-    if info.nNumberOfLinks != 1 || info.dwFileAttributes & forbidden.0 != 0 || !same_path(&real_path(file)?, expected) {
+    if info.nNumberOfLinks != 1 || info.dwFileAttributes & forbidden.0 != 0 {
+        return Err(io::Error::other("檔案類型或連結異常，已停止讀寫"));
+    }
+    real_path(file)
+}
+
+fn check_file(file: &File, expected: &Path) -> io::Result<()> {
+    if !same_path(&single_name(file)?, expected) {
         return Err(io::Error::other("私用檔案的位置或連結異常，已停止讀寫"));
     }
     Ok(())

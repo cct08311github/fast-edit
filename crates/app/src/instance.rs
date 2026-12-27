@@ -19,6 +19,8 @@ mod movement;
 #[cfg(windows)]
 pub(crate) use movement::same_saved;
 #[cfg(windows)]
+pub(crate) use network::local_disk_name;
+#[cfg(windows)]
 mod open;
 
 #[cfg(windows)]

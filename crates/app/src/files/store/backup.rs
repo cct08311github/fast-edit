@@ -1,7 +1,7 @@
 //! Immutable drafts and local copies under the session lease. The worker
 //! serializes writing a draft, publishing a session and collecting orphans.
 //! A new draft never overwrites a file needed by either generation.
-use super::{check_file, delete, options, pin, regular, rename, Store};
+use super::{check_file, delete, options, pin, regular, PendingFile, Store};
 use crate::files::{index_threads, is_encrypted, Stamp};
 use fastedit_core::backup::{self, Checksum};
 use fastedit_core::filelist::path_key;
@@ -79,6 +79,11 @@ enum Key {
     Draft(Id),
     Copy(Id),
 }
+
+/// Names used by this checkpoint, including files whose rename reply
+/// may have been lost. They do not authorize restore or future reuse.
+#[derive(Default)]
+pub struct BatchFiles(HashSet<Key>);
 
 impl Key {
     fn id(self) -> Id {
@@ -276,36 +281,33 @@ impl Backups {
         if ask {
             o.attributes(FILE_ATTRIBUTE_ENCRYPTED.0);
         }
-        let mut f = regular(o.open(self.path.join(&tmp))?)?;
-        let result = (|| {
-            check_file(&f, &self.expected.join(&tmp))?;
-            // Set disposition on this handle (not FILE_FLAG_DELETE_ON_CLOSE).
-            // A killed writer leaves no partial content. Only a complete,
-            // flushed file may survive the gap before the no-replace rename.
-            delete(&f)?;
-            let actual = observed_efs(&f.metadata()?);
-            require_encryption(encrypted, actual)?;
-            let result = write(&mut f, actual)?;
-            f.sync_all()?;
-            let keep = FILE_DISPOSITION_INFO { DeleteFile: false };
-            // SAFETY: the structure and exclusive handle outlive this call.
-            unsafe {
-                SetFileInformationByHandle(
-                    HANDLE(f.as_raw_handle()),
-                    FileDispositionInfo,
-                    std::ptr::from_ref(&keep).cast(),
-                    std::mem::size_of_val(&keep) as u32,
-                )?;
-            }
-            check_file(&f, &self.expected.join(&tmp))?;
-            require_encryption(actual, observed_efs(&f.metadata()?))?;
-            rename(&f, &self.path.join(name), false)?;
-            Ok(result)
-        })();
-        if result.is_err() {
-            let _ = delete(&f);
+        let mut pending = PendingFile::created(regular(o.open(self.path.join(&tmp))?)?);
+        let staged = self.expected.join(&tmp);
+        let f = &mut pending.file;
+        check_file(f, &staged)?;
+        // Set disposition on this handle (not FILE_FLAG_DELETE_ON_CLOSE).
+        // A killed writer leaves no partial content. Only a complete,
+        // flushed file may survive the gap before the no-replace rename.
+        delete(f)?;
+        let actual = observed_efs(&f.metadata()?);
+        require_encryption(encrypted, actual)?;
+        let result = write(f, actual)?;
+        pending.sync()?;
+        let f = &pending.file;
+        let keep = FILE_DISPOSITION_INFO { DeleteFile: false };
+        // SAFETY: the structure and exclusive handle outlive this call.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(f.as_raw_handle()),
+                FileDispositionInfo,
+                std::ptr::from_ref(&keep).cast(),
+                std::mem::size_of_val(&keep) as u32,
+            )?;
         }
-        result
+        check_file(f, &staged)?;
+        require_encryption(actual, observed_efs(&f.metadata()?))?;
+        pending.rename(&staged, &self.path.join(name), false)?;
+        Ok(result)
     }
 
     fn open_base(&self, base: Base, encrypted: bool) -> io::Result<(Base, File)> {
@@ -341,7 +343,7 @@ impl Backups {
         Ok(Some(src))
     }
 
-    fn save_base(&self, src: &Source, encrypted: bool, reuse: Option<Base>) -> io::Result<(Base, File)> {
+    fn save_base(&self, src: &Source, encrypted: bool, reuse: Option<Base>, batch: &mut BatchFiles) -> io::Result<(Base, File)> {
         let len = src.len();
         if len > MAX_BASE {
             return Err(io::Error::other("本機副本超過 1 TiB，無法備份"));
@@ -350,11 +352,13 @@ impl Backups {
         // changed or insufficiently protected copy must be rebuilt.
         if let Some(b) = reuse.filter(|b| b.len == len && b.stamp.is_some()) {
             if let Ok(opened) = self.open_base(b, encrypted) {
+                batch.0.insert(Key::Copy(b.id));
                 return Ok(opened);
             }
         }
         let id = new_id()?;
         let key = Key::Copy(id);
+        batch.0.insert(key);
         let base = self.publish(key, encrypted, |file, actual| {
             file.set_len(len + HEADER as u64)?;
             let mut out = Synced { file, pending: 0 };
@@ -416,17 +420,25 @@ impl Backups {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn write_backup(&self, snap: &Snapshot, source: &Source, encrypted: bool, reuse: Option<Base>) -> io::Result<Saved> {
+        self.stage_backup(snap, source, encrypted, reuse, &mut BatchFiles::default())
+    }
+
+    pub fn stage_backup(
+        &self, snap: &Snapshot, source: &Source, encrypted: bool, reuse: Option<Base>, batch: &mut BatchFiles,
+    ) -> io::Result<Saved> {
         let dir = Backups::at(self, true)?;
         let encrypted =
             encrypted || reuse.and_then(|b| b.stamp).is_some_and(|s| s.encrypted) || observed_efs(&dir.folder.metadata()?);
         let large = snap.len() > SMALL_FILE;
         // Keep the base open without write/delete sharing through publication.
-        let copy = large.then(|| dir.save_base(source, encrypted, reuse)).transpose()?;
+        let copy = large.then(|| dir.save_base(source, encrypted, reuse, batch)).transpose()?;
         let base = copy.as_ref().map(|(b, _)| *b);
         let encrypted = encrypted || base.and_then(|b| b.stamp).is_some_and(|s| s.encrypted);
         let id = new_id()?;
         let key = Key::Draft(id);
+        batch.0.insert(key);
         dir.publish(key, encrypted, |file, actual| {
             // Directory encryption may have changed since the copy opened.
             if let Some(b) = base {
@@ -545,6 +557,10 @@ impl Store {
     }
 
     pub fn clean_backups(&self) -> io::Result<()> {
+        self.clean_except(BatchFiles::default())
+    }
+
+    pub fn clean_except(&self, batch: BatchFiles) -> io::Result<()> {
         let dir = match Backups::at(self, false) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             result => result?,
@@ -555,7 +571,7 @@ impl Store {
         }
         // Validate every reference before retiring anything, including
         // copies shared by both generations. Never scan large contents here.
-        let mut keep = HashSet::new();
+        let mut keep = batch.0;
         for entry in sessions.iter().flat_map(|s| &s.tabs) {
             let Some(id) = entry.backup else { continue };
             let key = Key::Draft(id);

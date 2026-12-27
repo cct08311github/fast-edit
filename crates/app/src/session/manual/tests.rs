@@ -16,6 +16,23 @@ fn idle(a: &App) -> bool {
 }
 
 #[test]
+fn an_export_with_a_lost_reply_still_opens_and_cannot_be_replaced() {
+    use crate::files::interruption::{fail_at, Point};
+    let d = Area::new();
+    let path = d.0.join("tabs.fes");
+    let s = Session { tabs: vec![d.entry(1)], ..Default::default() };
+    let lost = fail_at(Point::AfterRename, 64, || write(&path, s.clone()));
+    assert!(lost.is_err_and(|e| e.to_string().contains("請先確認")));
+    let saved = fs::read(&path).unwrap();
+    let opened = read(&path).unwrap();
+    assert_eq!(opened.session.tabs.len(), 1);
+    assert_eq!(opened.session.tabs[0].path, s.tabs[0].path);
+    let retry = write(&path, Session { tabs: vec![d.entry(2)], ..Default::default() });
+    assert!(retry.is_err_and(|e| e.to_string().contains("目標已存在")));
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
 fn file_roundtrip_is_separate_from_drafts_and_reopens_only_the_selected_file() {
     let _one = posted_alone();
     let d = Area::new();

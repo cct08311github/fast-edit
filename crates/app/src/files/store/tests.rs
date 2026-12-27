@@ -596,6 +596,45 @@ fn settings_report_the_bad_line_and_keep_external_edits() {
 }
 
 #[test]
+fn a_lost_reply_keeps_the_new_settings_and_both_session_generations() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let mut s = b.store();
+    s.write_session(&session(1)).unwrap();
+    s.write_session(&session(2)).unwrap();
+    s.write_settings(&Settings::default()).unwrap();
+    let next = Settings { font_size: 22, ..Default::default() };
+    let snapshot = || [SLOTS[0], SLOTS[1], SETTINGS].map(|name| fs::read(b.dir().join(name)).unwrap());
+    let before = snapshot();
+    for point in [Point::Sync, Point::BeforeRename] {
+        assert!(fail_at(point, 112, || s.write_session(&session(3))).is_err_and(|e| e.raw_os_error() == Some(112)));
+        assert!(fail_at(point, 112, || s.write_settings(&next)).is_err_and(|e| e.raw_os_error() == Some(112)));
+        assert_eq!(snapshot(), before);
+        assert_eq!(fs::read_dir(b.dir()).unwrap().count(), 4);
+    }
+    let lost = |e: io::Error| e.raw_os_error() == Some(64);
+    assert!(fail_at(Point::AfterRename, 64, || s.write_session(&session(3))).is_err_and(lost));
+    assert!(fail_at(Point::AfterRename, 64, || s.write_settings(&next)).is_err_and(lost));
+    // Never overwrite or collect using the unconfirmed in-memory state.
+    assert!(s.generations().is_err());
+    assert!(s.write_session(&session(4)).is_err());
+    assert!(s.write_settings(&Settings::default()).is_err());
+    assert_eq!(snapshot(), [session(3).encode_generation(3).unwrap(), before[1].clone(), next.encode()]);
+    assert_eq!(fs::read_dir(b.dir()).unwrap().count(), 4);
+    drop(s);
+    let mut s = b.store();
+    let loaded = s.load();
+    assert!(loaded.warning.is_empty());
+    assert_eq!(loaded.session, session(3));
+    assert_eq!(loaded.settings, next);
+    assert_eq!(s.generations().unwrap(), [session(3), session(2)]);
+    s.write_session(&session(4)).unwrap();
+    assert_eq!(s.generations().unwrap(), [session(3), session(4)]);
+    s.write_settings(&Settings::default()).unwrap();
+    assert_eq!(fs::read(b.dir().join(SETTINGS)).unwrap(), Settings::default().encode());
+}
+
+#[test]
 fn errors_before_the_rename_leave_both_generations_untouched() {
     let b = Sandbox::new();
     let mut store = b.store();

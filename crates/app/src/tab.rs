@@ -601,7 +601,7 @@ impl App {
         let protected = buf.stamp.is_some_and(|s| s.encrypted);
         let (snap, id, token) = (buf.doc.snapshot().clone(), buf.doc.revision(), buf.token);
         let name = plain(&path.to_string_lossy());
-        let started = background::spawn(move || {
+        let started = files::write_job(move || {
             // Save As through a second name cannot bypass the check.
             if confirm_alias && own.as_ref().is_some_and(|old| Probe::new(&path, false).same_file(&Probe::new(old, local_only)) != Some(false)) {
                 deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(if protected_name {
@@ -700,7 +700,7 @@ impl App {
     pub(crate) fn save_ended(&mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
         let code = match &r {
-            Err(SaveError::Io(e) | SaveError::NoTemp(e)) => e.raw_os_error(),
+            Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::Unconfirmed(e)) => e.raw_os_error(),
             _ => None,
         };
         (buf.saving, buf.saving_to) = (false, None);
@@ -721,6 +721,14 @@ impl App {
                 self.stop_save(tab, code, format!("{why}\n\n這個頁籤的內容在存檔期間已經換過，請確認檔案的內容。"));
             }
             return self.advance();
+        }
+        // A reload started before a possible switch must not replace the
+        // document even when the save acknowledgement never arrived.
+        let cancel_reload = !copy && matches!(r, Ok(_) | Err(SaveError::Unconfirmed(_)))
+            && buf.reloading && buf.wanted.take().is_some();
+        if cancel_reload {
+            buf.opening += 1;
+            buf.reloading = false;
         }
         match r {
             Ok(_) if copy => {
@@ -746,9 +754,7 @@ impl App {
                 buf.external = None;
                 buf.locked = false;
                 buf.message = "已存檔".into();
-                // What a reload read before this save must not be put back over it.
-                if buf.reloading && buf.wanted.take().is_some() {
-                    buf.opening += 1;
+                if cancel_reload {
                     buf.message = "已存檔；先前要求的重新載入已取消".into();
                 }
                 if buf.doc.dirty() {
@@ -764,6 +770,19 @@ impl App {
             }
             Err(SaveError::Changed) if copy => self.give_up_saving(tab, "複本目標已變更，沒有寫入。".into()),
             Err(SaveError::Changed) => self.changed_target(i, path, Version::Revision(token, id)),
+            Err(e @ SaveError::Unconfirmed(_)) => {
+                // The old saved revision might no longer be on disk,
+                // even if Undo reached it before this reply arrived.
+                if !copy {
+                    buf.doc.unsaved();
+                    buf.confirm_original = buf.path.is_some();
+                }
+                let mut why = save_failed(&path, e);
+                if cancel_reload {
+                    why.push_str("\n先前要求的重新載入已取消。");
+                }
+                self.stop_save(tab, code, why);
+            }
             Err(SaveError::NoTemp(e)) => self.stop_save(tab, code, format!("無法安全存檔，原檔與編輯內容均已保留。請另存新檔。\n\n{e}")),
             Err(SaveError::OpenElsewhere) => self.refuse_save(tab, &path),
             Err(SaveError::MaybeElsewhere) => {
@@ -862,15 +881,19 @@ impl App {
     }
 }
 
-/// For a save whose document is no longer there to ask about.
+/// For an inconclusive save or a document no longer there to ask about.
 fn save_failed(path: &Path, e: SaveError) -> String {
+    let name = plain(&path.to_string_lossy());
     let why = match e {
+        SaveError::Unconfirmed(e) => {
+            return format!("無法確認是否已存檔：{name}\n請先核對目標檔案。資料夾中可能留有暫存檔。\n\n{e}");
+        }
         SaveError::Changed => "這個檔案已被其他程式修改或移除".into(),
         SaveError::NoTemp(e) => format!("無法用安全的方式存檔：{e}"),
         SaveError::OpenElsewhere | SaveError::MaybeElsewhere | SaveError::NoAnswer => "它可能已在另一個頁籤開啟".into(),
         SaveError::Io(e) => e.to_string(),
     };
-    format!("存檔失敗：{}\n\n{why}", plain(&path.to_string_lossy()))
+    format!("存檔失敗：{name}\n\n{why}")
 }
 
 #[cfg(test)]

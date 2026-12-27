@@ -83,7 +83,7 @@ fn the_whole_hash_list_is_copied_independent_of_windows_order() {
 #[cfg(feature = "efs-ci")]
 #[test]
 fn two_accounts_keep_access_after_save() {
-    use crate::files::{save, Stamp};
+    use crate::files::{interruption::{fail_at, Point}, save, SaveError, Stamp};
     use crate::instance::local;
     use fastedit_core::{Enc, Snapshot, Source};
     use std::env;
@@ -117,13 +117,24 @@ fn two_accounts_keep_access_after_save() {
         (stamp, grants)
     };
     let (old, grants) = verify(b"before");
-    let snap = Snapshot::from_source(Source::from_bytes(b"after".to_vec(), Enc::Utf8), Enc::Utf8);
+    let snap = Snapshot::from_source(Source::from_bytes(b"middle".to_vec(), Enc::Utf8), Enc::Utf8);
     let expected = crate::files::FileVersion { stamp: old, digest: Some(crate::memory::sha256(b"before").unwrap()) };
+    let interrupted = fail_at(Point::Sync, 112, || save(&snap, &path, Some(expected), true));
+    assert!(matches!(interrupted, Err(SaveError::Io(e)) if e.raw_os_error() == Some(112)));
+    let (unchanged, previous) = verify(b"before");
+    assert!(old == unchanged && grants == previous);
     let saved = save(&snap, &path, Some(expected), true).ok().expect("editor replacement failed");
-    let (new, now) = verify(b"after");
+    let (new, now) = verify(b"middle");
     assert!(saved.stamp == new && old.identity != new.identity);
-    assert_eq!(saved.digest, Some(crate::memory::sha256(b"after").unwrap()));
+    assert_eq!(saved.digest, Some(crate::memory::sha256(b"middle").unwrap()));
     assert!(grants == now);
+    // The external harness must still be able to read the replacement as
+    // both accounts after a real switch followed by a lost reply.
+    let last = Snapshot::from_source(Source::from_bytes(b"after".to_vec(), Enc::Utf8), Enc::Utf8);
+    let lost = fail_at(Point::AfterRename, 64, || save(&last, &path, Some(saved), true));
+    assert!(matches!(lost, Err(SaveError::Unconfirmed(e)) if e.raw_os_error() == Some(64)));
+    let (last, actual) = verify(b"after");
+    assert!(new.identity != last.identity && grants == actual);
 }
 
 #[test]

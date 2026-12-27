@@ -1,0 +1,225 @@
+//! One-shot faults on the calling test thread. In particular, AfterRename
+//! changes only the reply from a successful Windows rename.
+use super::*;
+use crate::session::tests::Area;
+use std::cell::Cell;
+use std::fs;
+use std::sync::mpsc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Point {
+    AfterBlock,
+    Sync,
+    BeforeRename,
+    AfterRename,
+}
+
+type Fault = (Point, i32, mpsc::Sender<()>);
+
+thread_local! {
+    static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+}
+
+pub(super) fn at(point: Point) -> io::Result<()> {
+    if let Some((wanted, code, hit)) = FAULT.take() {
+        if wanted == point {
+            // If the test already failed, a late writer still gets the
+            // intended error instead of panicking on the closed channel.
+            let _ = hit.send(());
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        FAULT.set(Some((wanted, code, hit)));
+    }
+    Ok(())
+}
+
+fn armed<T>(fault: Fault, write: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            FAULT.set(None);
+        }
+    }
+    let _clear = Clear;
+    assert!(FAULT.replace(Some(fault)).is_none());
+    write()
+}
+
+/// For background writes the caller processes the reply inside the closure.
+/// Dispatching (or even dropping) the job does not count as hitting the fault.
+pub(crate) fn fail_at<T>(point: Point, code: i32, write: impl FnOnce() -> T) -> T {
+    let (hit, seen) = mpsc::channel();
+    let result = armed((point, code, hit), write);
+    assert!(seen.try_recv().is_ok(), "did not reach {point:?}");
+    result
+}
+
+pub(super) fn on_writer(job: impl FnOnce()) -> impl FnOnce() {
+    let fault = FAULT.take();
+    move || match fault {
+        Some(fault) => armed(fault, job),
+        None => job(),
+    }
+}
+
+#[test]
+fn only_a_fault_reached_on_the_writer_counts() {
+    use std::panic::catch_unwind;
+    let unused = catch_unwind(|| fail_at(Point::Sync, 112, || drop(on_writer(|| {}))));
+    assert!(unused.is_err());
+    let interrupted = catch_unwind(|| fail_at(Point::Sync, 112, || panic!("before sync")));
+    assert!(interrupted.is_err());
+    assert!(at(Point::Sync).is_ok());
+    let (send, late) = mpsc::channel();
+    let missed = catch_unwind(|| fail_at(Point::Sync, 112, || {
+        send.send(on_writer(|| {
+            assert!(at(Point::Sync).is_err_and(|e| e.raw_os_error() == Some(112)));
+        })).unwrap();
+    }));
+    assert!(missed.is_err());
+    std::thread::spawn(late.try_recv().unwrap()).join().unwrap();
+    fail_at(Point::Sync, 112, || {
+        let job = on_writer(|| {
+            assert!(at(Point::BeforeRename).is_ok());
+            assert!(at(Point::Sync).is_err_and(|e| e.raw_os_error() == Some(112)));
+            assert!(at(Point::Sync).is_ok());
+        });
+        assert!(at(Point::Sync).is_ok());
+        std::thread::spawn(job).join().unwrap();
+    });
+}
+
+#[test]
+fn interruption_before_the_switch_leaves_the_original_intact_or_the_new_name_unused() {
+    let d = Area::new();
+    let path = d.0.join("original.txt");
+    let new = d.0.join("new.txt");
+    let old = b"original\r\n\xff\0";
+    fs::write(&path, old).unwrap();
+    let before = FileVersion::capture(&path, false).unwrap().unwrap();
+    let mut input = vec![b'x'; 4 << 20];
+    input.extend_from_slice(b"\r\n\0\xff");
+    let snap = Snapshot::from_source(Source::from_bytes(input, Enc::Utf8), Enc::Utf8);
+    for (point, code) in [(Point::AfterBlock, 112), (Point::Sync, 112), (Point::BeforeRename, 64)] {
+        let result = fail_at(point, code, || save(&snap, &path, Some(before), false));
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.raw_os_error() == Some(code)));
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(Stamp::of_path(&path).unwrap(), before.stamp);
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+        let result = fail_at(point, code, || save_new(&snap, &new, false));
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.raw_os_error() == Some(code)));
+        assert!(!new.try_exists().unwrap());
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn a_local_sharing_conflict_rechecks_the_target_before_retrying() {
+    for changed in [false, true] {
+        local_conflict(changed);
+    }
+}
+
+fn local_conflict(changed: bool) {
+    let d = Area::new();
+    let path = d.0.join("locked.txt");
+    fs::write(&path, b"original").unwrap();
+    let lock = Cell::new(Some(OpenOptions::new().read(true).share_mode(0).open(&path).unwrap()));
+    let temp = d.0.join("writing");
+    let mut pending = PendingFile::new(&temp, false).unwrap();
+    pending.file.write_all(b"complete").unwrap();
+    let staged = real_path(&pending.file).unwrap();
+    let checks = Cell::new(0);
+    let result = pending.publish(&staged, &path, true, |_| {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 {
+            drop(lock.take());
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            if changed {
+                return Err(SaveError::Changed);
+            }
+        }
+        Ok(())
+    });
+    if changed {
+        assert!(matches!(result, Err(SaveError::Changed)));
+        assert_eq!(checks.get(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    } else {
+        assert!(result.is_ok() && checks.get() >= 2);
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+    }
+    assert!(!temp.try_exists().unwrap());
+}
+
+#[test]
+fn an_uncertain_staging_name_prevents_both_cleanup_and_retry() {
+    for staged in [r"\Device\Mup\host\share\writing", r"\Device\Unknown\writing", r"\Device\HarddiskVolume3\other"] {
+        // The synthetic name is only the recorded observation. No share is accessed.
+        for locked in [false, true] {
+            unconfirmed(Path::new(staged), locked);
+        }
+    }
+}
+
+fn unconfirmed(staged: &Path, locked: bool) {
+    let d = Area::new();
+    let path = d.0.join("occupied.txt");
+    let temp = d.0.join("writing");
+    fs::write(&path, b"original").unwrap();
+    let mut pending = PendingFile::new(&temp, false).unwrap();
+    pending.file.write_all(b"complete").unwrap();
+    let lock = locked.then(|| OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
+    let checks = Cell::new(0);
+    let result = pending.publish(staged, &path, locked, |_| {
+        checks.set(checks.get() + 1);
+        Ok(())
+    });
+    drop(lock);
+    assert!(matches!(result, Err(SaveError::Unconfirmed(_))));
+    assert_eq!(checks.get(), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(fs::read(&temp).unwrap(), b"complete");
+}
+
+/// Use the existing loopback share fixture. Here both observations really
+/// match, but that is insufficient to authorize cleanup on a share.
+pub(super) fn locked_share(target: &Path) {
+    let temp = target.with_extension("staged");
+    let lock = OpenOptions::new().read(true).share_mode(0).open(target).unwrap();
+    let mut pending = PendingFile::new(&temp, false).unwrap();
+    pending.file.write_all(b"complete").unwrap();
+    pending.sync().unwrap();
+    let staged = store::single_name(&pending.file).unwrap();
+    assert!(!crate::instance::local_disk_name(&staged));
+    assert!(pending.rename(&staged, target, true).is_err());
+    assert_eq!(store::single_name(&pending.file).unwrap(), staged);
+    assert!(!pending.cleanup);
+    // Both handles still belong to the test, and the destination remains locked.
+    delete(&pending.file).unwrap();
+    drop(pending);
+    drop(lock);
+    assert_eq!(fs::read(target).unwrap(), b"x");
+}
+
+#[test]
+fn a_lost_rename_reply_never_deletes_or_retries_the_published_document() {
+    let input = b"new version\r\n\0\xff";
+    let snap = Snapshot::from_source(Source::from_bytes(input.to_vec(), Enc::Utf8), Enc::Utf8);
+    // Cover every retryable local lock error as well as a lost connection.
+    for code in [64, 5, 32, 33] {
+        let d = Area::new();
+        let path = d.0.join("original.txt");
+        let new = d.0.join("new.txt");
+        fs::write(&path, b"initial").unwrap();
+        let before = FileVersion::capture(&path, false).unwrap().unwrap();
+        let result = fail_at(Point::AfterRename, code, || save(&snap, &path, Some(before), false));
+        assert!(matches!(result, Err(SaveError::Unconfirmed(e)) if e.raw_os_error() == Some(code)));
+        assert_eq!(fs::read(&path).unwrap(), input);
+        assert_ne!(Stamp::of_path(&path).unwrap().id, before.stamp.id);
+        let result = fail_at(Point::AfterRename, code, || save_new(&snap, &new, false));
+        assert!(matches!(result, Err(SaveError::Unconfirmed(e)) if e.raw_os_error() == Some(code)));
+        assert_eq!(fs::read(&new).unwrap(), input);
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+    }
+}

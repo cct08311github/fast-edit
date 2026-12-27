@@ -425,6 +425,9 @@ pub enum SaveError {
     NoAnswer,
     /// A safe replacement is impossible. Keep both the original and the edits.
     NoTemp(io::Error),
+    /// Publication may have reached the destination. Do not retry or
+    /// assume either version is on disk until the user checks it.
+    Unconfirmed(io::Error),
     Io(io::Error),
 }
 impl From<io::Error> for SaveError {
@@ -648,6 +651,8 @@ fn write_all(s: &Snapshot, f: &mut File) -> io::Result<Option<[u8; 32]>> {
         let end = (at + (4 << 20)).min(s.len());
         s.read_into(at, end, &mut buf)?;
         f.write_all(&buf)?;
+        #[cfg(test)]
+        interruption::at(interruption::Point::AfterBlock)?;
         if hash.as_mut().is_some_and(|h| h.update(&buf).is_err()) {
             hash = None;
         }
@@ -719,37 +724,67 @@ fn copy_streams(original: &File, from: &Path, to: &Path) -> io::Result<()> {
 /// publish a file merely because it currently has the expected name.
 struct PendingFile {
     file: File,
-    published: bool,
+    cleanup: bool,
 }
 
 impl Drop for PendingFile {
     fn drop(&mut self) {
-        if !self.published {
+        if self.cleanup {
             let _ = delete(&self.file);
         }
     }
 }
 
 impl PendingFile {
+    fn created(file: File) -> Self {
+        Self { file, cleanup: true }
+    }
+
     fn new(path: &Path, encrypted: bool) -> io::Result<Self> {
         let mut o = OpenOptions::new();
         o.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | WRITE_DAC | DELETE).0).create_new(true).write(true).share_mode(0);
         let file = create(&mut o, path, encrypted)?;
-        Ok(Self { file, published: false })
+        Ok(Self::created(file))
     }
 
-    fn publish(mut self, path: &Path, replace: bool, check: impl Fn(&File) -> Result<(), SaveError>) -> Result<Stamp, SaveError> {
-        self.file.sync_all()?;
+    fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        interruption::at(interruption::Point::Sync)?;
+        self.file.sync_all()
+    }
+
+    /// An error is not proof the rename did not happen. Keep the handle
+    /// open. Never reopen a name to decide what may be removed.
+    fn rename(&mut self, staged: &Path, path: &Path, replace: bool) -> io::Result<()> {
+        if !self.cleanup {
+            return Err(io::Error::other("無法確認暫存檔狀態"));
+        }
+        #[cfg(test)]
+        interruption::at(interruption::Point::BeforeRename)?;
+        self.cleanup = false;
+        let result = store::rename(&self.file, path, replace);
+        #[cfg(test)]
+        let result = result.and_then(|()| interruption::at(interruption::Point::AfterRename));
+        // On a share or unrecognized device even a collision or a sharing
+        // error is inconclusive. No automatic retry or deletion there.
+        if result.is_err() && crate::instance::local_disk_name(staged) {
+            self.cleanup = store::single_name(&self.file).is_ok_and(|now| now.as_os_str() == staged.as_os_str());
+        }
+        result
+    }
+
+    fn publish(mut self, staged: &Path, path: &Path, replace: bool, check: impl Fn(&File) -> Result<(), SaveError>) -> Result<Stamp, SaveError> {
+        self.sync()?;
         let stamp = Stamp::of(&self.file)?;
         for attempt in 0..10 {
             check(&self.file)?;
-            match store::rename(&self.file, path, replace) {
+            match self.rename(staged, path, replace) {
                 Ok(()) => {
-                    self.published = true;
                     // A disconnected share after the switch cannot turn a
                     // successful replacement into an apparent failed save.
                     return Ok(stamp);
                 }
+                Err(e) if !self.cleanup => return Err(SaveError::Unconfirmed(e)),
                 Err(e) if !replace && matches!(e.kind(), io::ErrorKind::AlreadyExists) => {
                     return Err(SaveError::Io(std::io::Error::other("目標已存在，請換一個名稱")));
                 }
@@ -763,13 +798,14 @@ impl PendingFile {
     }
 }
 
-pub(crate) fn outside_private(f: &File) -> io::Result<()> {
+pub(crate) fn outside_private(f: &File) -> io::Result<PathBuf> {
     let state = private_path(&local_app_data()?, store::FOLDER)?;
     let root = state.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if real_path(f)?.ancestors().skip(1).any(|parent| same_path(parent, root)) {
+    let resolved = real_path(f)?;
+    if resolved.ancestors().skip(1).any(|parent| same_path(parent, root)) {
         return Err(io::Error::other("這是編輯器的私用資料夾，請改存到其他位置"));
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// A new name never grants permission to replace an existing file, even
@@ -911,7 +947,7 @@ fn save_to(
         return Err(SaveError::Io(std::io::Error::other("目標檔案沒有加密，請另存至新檔案以保留加密保護")));
     }
     let f = &mut pending.file;
-    outside_private(f)?;
+    let staged = outside_private(f)?;
     if let Some(rights) = &rights {
         rights.copy_to(f).map_err(SaveError::NoTemp)?;
     }
@@ -945,11 +981,22 @@ fn save_to(
     }
     let stamp = if let Some(pin) = local {
         pin.prepare_rename()?;
-        pending.publish(path, opened.is_some(), |file| unchanged(Some(pin), file))
+        pending.publish(&staged, path, opened.is_some(), |file| unchanged(Some(pin), file))
     } else {
-        pending.publish(path, opened.is_some(), |file| unchanged(None, file))
+        pending.publish(&staged, path, opened.is_some(), |file| unchanged(None, file))
     }?;
     Ok(FileVersion { stamp, digest })
+}
+
+#[cfg(test)]
+pub(crate) mod interruption;
+
+/// Dispatch a save or a checkpoint, carrying a one-shot test fault only
+/// into the selected writer, never into another worker or window.
+pub(crate) fn write_job(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    #[cfg(test)]
+    let job = interruption::on_writer(job);
+    background::spawn(job)
 }
 
 #[cfg(test)]
@@ -1571,7 +1618,8 @@ pub(crate) mod tests {
         let temp = d.join("pending");
         let mut pending = PendingFile::new(&temp, false).unwrap();
         pending.file.write_all(b"mine").unwrap();
-        assert!(pending.publish(&name, false, |_| {
+        let staged = real_path(&pending.file).unwrap();
+        assert!(pending.publish(&staged, &name, false, |_| {
             std::fs::write(&name, b"theirs")?;
             Ok(())
         }).is_err());
@@ -1748,14 +1796,18 @@ pub(crate) mod tests {
             let _ = writeln!(io::stderr(), "SKIPPED a_mapped_drive_and_its_share_are_one_file: no FASTEDIT_TEST_SHARE and FASTEDIT_TEST_DRIVE");
             return;
         };
-        let name = format!("same-{}.txt", std::process::id());
+        assert!(share.strip_prefix(r"\\localhost\fastedit-test-").is_some_and(|id|
+            id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+        ));
+        let name = format!("same-{:032x}.txt", u128::from_be_bytes(new_id().unwrap()));
         let (mapped, direct) = (Path::new(&drive).join(&name), Path::new(&share).join(&name));
-        std::fs::write(&mapped, "x").unwrap();
+        File::create_new(&direct).unwrap().write_all(b"x").unwrap();
         assert_eq!(same_file(&mapped, &direct), Some(true));
         assert!(!fixed_drive(&mapped));
         assert!(!fixed_drive(&direct));
         let was = Stamp::of_path(&mapped).unwrap();
         assert_eq!(open_elsewhere(&direct, &[(was, Probe::new(&mapped, false))], vec![]), Elsewhere::Yes);
-        let _ = std::fs::remove_file(&mapped);
+        interruption::locked_share(&direct);
+        std::fs::remove_file(&direct).unwrap();
     }
 }

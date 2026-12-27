@@ -151,6 +151,16 @@ fn direct_device(name: &str) -> bool {
     matches!(device(name), Root::Local) && name.matches('\\').count() == 2
 }
 
+/// Only for NT names obtained from an open file, never a drive mapping.
+#[cfg(any(windows, test))]
+pub(crate) fn local_disk_name(path: &std::path::Path) -> bool {
+    // A file name can contain unpaired UTF-16 units. Only the device
+    // prefix is ASCII. Compare the actual full names separately as OsStr.
+    let raw = path.as_os_str().as_encoded_bytes();
+    let Some(end) = (0..raw.len()).filter(|&i| raw[i] == b'\\').nth(2) else { return false };
+    std::str::from_utf8(&raw[..end]).is_ok_and(direct_device)
+}
+
 fn device(target: &str) -> Root {
     let lower = target.to_ascii_lowercase();
     if let Some(path) = target.strip_prefix(r"\??\") {
@@ -217,6 +227,22 @@ mod tests {
         assert_eq!(drives.remote(r"\\host.example.test\share").as_deref(), Some("host.example.test"));
         for path in [r"\\.\C:\file", r"\\?\GLOBALROOT\Device\folder", r"\\host", r"\\\share", r"\\host@SSL\share", r"C:file", ""] {
             assert_eq!(drives.resolve(path, |_| unreachable!()).as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn a_resolved_disk_name_cannot_be_a_share_or_a_drive_letter() {
+        use std::path::Path;
+        assert!(local_disk_name(Path::new(r"\Device\HarddiskVolume8\a.tmp")));
+        for name in [r"X:\a.tmp", r"\Device\Mup\host\share\a.tmp", r"\Device\HarddiskVolume8x\a.tmp"] {
+            assert!(!local_disk_name(Path::new(name)));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let odd = std::ffi::OsString::from_wide(&[0xd800]);
+            assert!(local_disk_name(&Path::new(r"\Device\HarddiskVolume8").join(&odd).join("a.tmp")));
+            assert!(!local_disk_name(&Path::new(r"\Device\Mup").join(&odd).join("a.tmp")));
         }
     }
 

@@ -1,7 +1,7 @@
 //! A backup belongs to one immutable revision of one tab. A prepared
 //! file is not a receipt until the referencing session has been synced.
 use super::*;
-use crate::files::{self, store::backup::Saved};
+use crate::files::{self, store::backup::{BatchFiles, Saved}};
 use crate::tab::{Buffer, Version};
 use fastedit_core::SMALL_FILE;
 
@@ -127,7 +127,7 @@ impl Batch {
     /// Serialize immutable snapshots on the store thread, before changing
     /// the session. An inaccessible volume or EFS failure in one tab must
     /// not stop the others from receiving their backups.
-    fn write(&mut self, store: &Store, report: &mut Report) {
+    fn write(&mut self, store: &Store, report: &mut Report, files: &mut BatchFiles) {
         let mut omit = Vec::new();
         for w in std::mem::take(&mut self.work) {
             let encrypted = w.encrypted;
@@ -135,7 +135,7 @@ impl Batch {
                 // A receipt alone cannot prove that the file still exists.
                 match store.check_backup(previous, w.snap.enc, encrypted) {
                     Ok(()) => Ok(previous),
-                    Err(_) => store.write_backup(&w.snap, &w.source, encrypted, None),
+                    Err(_) => store.stage_backup(&w.snap, &w.source, encrypted, None, files),
                 }
             } else {
                 // A new revision can still refer to an older base. Do
@@ -147,7 +147,7 @@ impl Batch {
                     }
                     Some(base)
                 });
-                store.write_backup(&w.snap, &w.source, encrypted, reuse)
+                store.stage_backup(&w.snap, &w.source, encrypted, reuse, files)
             };
             match saved {
                 Ok(saved) => {
@@ -353,14 +353,15 @@ impl App {
         self.journal.purge_recent = false;
         self.journal.purge_backups = false;
         self.journal.schedule = Schedule::default();
-        let started = background::spawn(move || {
+        let started = files::write_job(move || {
             let (mut recorded, mut configured) = (!session, !prefs);
             let mut report = Report::default();
             batch.probe(&mut report);
             let result = (|| {
                 let mut s = store.lock().map_err(|_| io::Error::other("工作階段寫入中斷"))?;
+                let mut staged = BatchFiles::default();
                 let write = if session {
-                    batch.write(&s, &mut report);
+                    batch.write(&s, &mut report, &mut staged);
                     s.write_checked(&batch.record, &batch.unverified)
                 } else {
                     Ok(())
@@ -377,7 +378,8 @@ impl App {
                     s.forget_old_drafts()?;
                     s.clean_backups()?;
                 } else if session {
-                    if let Err(e) = s.clean_backups() {
+                    // One failed draft must not disable collection for other tabs.
+                    if let Err(e) = s.clean_except(staged) {
                         report.cleanup = Some(format!("已保留舊備份，暫停清理（{e}）"));
                     }
                 }

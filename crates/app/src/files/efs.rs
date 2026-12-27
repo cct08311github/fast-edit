@@ -162,7 +162,7 @@ impl Grants {
             return Err(refused());
         }
         shield.require(&file).map_err(|_| io::Error::other("無法核對 EFS 暫存檔的建立權限"))?;
-        let pending = PendingFile { file, published: false };
+        let pending = PendingFile::created(file);
         self.verify(from, to)?;
         Ok(pending)
     }

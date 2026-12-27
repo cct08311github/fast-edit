@@ -187,7 +187,13 @@ impl Receiver for Listener {
                     }
                 });
                 match recv.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(inv) => inv.answer(&query.files),
+                    Ok(mut inv) => {
+                        // What a separate window has open cannot be seen from here.
+                        if crate::files::store::separate_running() {
+                            inv.uncertain();
+                        }
+                        inv.answer(&query.files)
+                    }
                     Err(_) => Code::BUSY.into(),
                 }
             }
@@ -522,6 +528,46 @@ mod tests {
             assert!(matches!(app.modals.front().map(|m| &m.ask), Some(crate::app::Ask::Requested(..))));
             assert!(app.requests.is_empty() && app.tabs.len() == 1 && app.tab().buf.is_blank());
         }
+    }
+
+    #[test]
+    fn a_path_through_a_junction_is_opened_where_it_leads() {
+        let _one = posted_alone();
+        let dir = std::env::current_dir().unwrap().join(format!("through-{}", crate::files::unique()));
+        let (real, link) = (dir.join("real"), dir.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("file.txt"), b"sample").unwrap();
+        crate::files::tests::junction(&link, &real);
+        let mut a = App::new(Default::default(), 96.0).unwrap();
+        let files = vec![opened(link.join("file.txt").to_str().unwrap())];
+        assert_eq!(Listener.take(Action::Open(Open { files, temporary: false })).code, Code::TAKEN);
+        run_posted(&mut a, |a| !a.requests.is_empty());
+        assert!(!a.open_requests(None));
+        assert!(a.modals.is_empty());
+        run_posted(&mut a, |a| a.tab().buf.state == crate::tab::State::Ready && a.tab().buf.path.is_some());
+        assert_eq!(a.tab().buf.path.as_deref(), Some(real.join("file.txt").as_path()));
+        assert!(a.tab().buf.local_only);
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_told_is_asked_about_not_refused() {
+        let _one = posted_alone();
+        // A letter with no device behind it, as far as this machine has one.
+        let letter = (b'D'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|l| std::fs::metadata(format!(r"{l}:\")).is_err())
+            .expect("a free drive letter");
+        let mut a = App::new(Default::default(), 96.0).unwrap();
+        let files = vec![opened(&format!(r"{letter}:\file.txt"))];
+        assert_eq!(Listener.take(Action::Open(Open { files, temporary: false })).code, Code::TAKEN);
+        run_posted(&mut a, |a| !a.requests.is_empty());
+        assert!(!a.open_requests(None));
+        let crate::app::Ask::Requested(_, text) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert!(text.contains("無法判斷磁碟的種類") && text.contains("file.txt"));
+        assert!(a.tab().buf.is_blank());
     }
 
     #[test]

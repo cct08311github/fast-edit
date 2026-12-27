@@ -10,6 +10,12 @@ publish = false
 bench = ["fastedit-core/bench", "windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_WindowsProgramming"]
 # Extra test harness only. Requires a disposable Windows CI fixture.
 efs-ci = []
+# Lets a test move the program's state elsewhere. Never part of a released program.
+test-hooks = []
+
+[[test]]
+name = "session_race"
+required-features = ["test-hooks"]
 
 [dependencies]
 fastedit-core = { path = "../core" }

@@ -16,7 +16,7 @@ use fastedit_core::tabs::ASK_ABOVE;
 use fastedit_core::{Document, Enc, Snapshot, Source, SMALL_FILE};
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 #[cfg(not(test))]
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,7 @@ impl App {
             None => self.holder_by_key(&key),
         };
         if let Some(tab) = found {
+            self.check_spelling(tab, &path, destination.local_only);
             // Selecting a dormant tab can initiate a read. Do not use a
             // less restricted session entry to service a local-only request.
             if let Some(i) = self.at(tab).filter(|&i| destination.local_only && self.needs_local_check(i)) {
@@ -147,6 +148,35 @@ impl App {
         // let such a request hide a later retry in the same batch.
         if let Some(held) = batch.filter(|_| self.id() == tab && self.tab().buf.wanted.is_some()) {
             held.insert(key, tab);
+        }
+    }
+
+    /// Tabs are told apart by spelling without regard to case. A folder set to
+    /// regard it can hold two files of one such name: say so, rather than show
+    /// the other one in silence. Only one of them can be open.
+    pub(crate) fn check_spelling(&mut self, tab: u64, path: &Path, local_only: bool) {
+        let Some(i) = self.at(tab) else { return };
+        let b = &self.tabs[i].buf;
+        let key = path_key(&path.to_string_lossy());
+        let Some(held) = b.held_paths().find(|p| path_key(&p.to_string_lossy()) == key) else { return };
+        if held.as_os_str() == path.as_os_str() {
+            return;
+        }
+        let held = Probe::new(held, b.parked.is_some() || b.local_only_for(held));
+        self.tell_if_another(tab, held, path.to_owned(), local_only);
+    }
+
+    fn tell_if_another(&mut self, tab: u64, held: Probe, path: PathBuf, local_only: bool) {
+        let started = background::open_job(&path.clone(), tab, move || {
+            if Probe::new(&path, local_only).certainly_another(&held) {
+                deliver(tab, Version::Any, move |a, _| {
+                    let why = "無法同時開啟只有大小寫不同的檔案；請先關閉已開啟的那一個";
+                    a.open_failed(plain(&path.to_string_lossy()), why.into(), None);
+                });
+            }
+        });
+        if let Err(e) = started {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Open, e.raw_os_error());
         }
     }
 

@@ -6,6 +6,7 @@ use crate::files::store::{Loaded, Store};
 use crate::files::Stamp;
 use crate::memory::Parked;
 use crate::tab::{State, Tab};
+use crate::watch;
 use crate::window::post;
 use fastedit_core::filelist::path_key;
 use fastedit_core::session::{clamp_x, Entry, FileState, Session};
@@ -15,6 +16,7 @@ use fastedit_core::{Document, Enc, Snapshot, Source};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +49,10 @@ pub struct Journal {
     store: Option<Arc<Mutex<Store>>>,
     loading: Option<u64>,
     initial: Vec<PathBuf>,
+    /// Files of the command line that were opened before the session was read.
+    early: Vec<PathBuf>,
+    /// Ends the wait for the session, which is then done without.
+    give_up: Arc<AtomicBool>,
     before_load: Settings,
     recent_changed: bool,
     purge_recent: bool,
@@ -58,6 +64,10 @@ pub struct Journal {
     settings: Option<Settings>,
     checked: Option<Instant>,
     failed: bool,
+    /// Another process still has the session. Nothing of it is touched meanwhile.
+    waiting: bool,
+    /// This run could not get the session: nothing typed is backed up.
+    unprotected: bool,
     /// The session and the preferences are held back separately: a broken
     /// preferences file must not slow down the backups.
     retry: Retry,
@@ -76,6 +86,29 @@ impl Journal {
     pub(crate) fn starting(&self) -> bool {
         self.loading.is_some()
     }
+
+    pub(crate) fn stop_waiting(&self) {
+        self.give_up.store(true, Ordering::Relaxed);
+    }
+
+    /// Stays on the status line whatever else is said.
+    pub(crate) fn notice(&self) -> Option<&'static str> {
+        if self.waiting {
+            Some("正在等候工作階段")
+        } else {
+            self.unprotected.then_some("⚠ 這次執行沒有備份")
+        }
+    }
+}
+
+/// Another process may hold the session for a moment, as a move notice
+/// that found no window does.
+const LOCK_WAIT: Duration = Duration::from_secs(15);
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LOCK_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(LOCK_WAIT) };
 }
 
 fn spelling(path: &Path) -> io::Result<String> {
@@ -165,8 +198,36 @@ impl App {
         let token = self.id();
         self.journal.before_load = self.settings();
         self.journal.loading = Some(token);
+        self.journal.give_up = Default::default();
+        let give_up = self.journal.give_up.clone();
+        #[cfg(not(test))]
+        let wait = LOCK_WAIT;
+        #[cfg(test)]
+        let wait = TEST_LOCK_WAIT.get();
         let started = background::spawn(move || {
-            let r = base.map_or_else(Store::acquire, Store::at).map(|mut store| {
+            let until = Instant::now() + wait;
+            let mut refused = 0;
+            let leased = loop {
+                match base.clone().map_or_else(Store::acquire, Store::at) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until && !give_up.load(Ordering::Relaxed) => {
+                        refused += 1;
+                        if refused == 1 {
+                            post(move |a| a.journal.waiting = a.journal.loading == Some(token));
+                        } else if refused == 2 {
+                            // Held for more than a moment: the files asked for
+                            // need not wait for it.
+                            post(move |a| {
+                                if a.journal.loading == Some(token) {
+                                    a.open_early();
+                                }
+                            });
+                        }
+                        std::thread::sleep(LOCK_RETRY);
+                    }
+                    other => break other,
+                }
+            };
+            let r = leased.map(|mut store| {
                 let mut contents = store.load();
                 if contents.warning.is_empty() && !cfg!(feature = "bench") {
                     // An open base can only be retired after the last
@@ -190,16 +251,35 @@ impl App {
 
     fn got_session(&mut self, result: io::Result<(Store, Loaded)>) {
         self.journal.loading = None;
+        self.journal.waiting = false;
         let pristine = self.pristine();
         self.install_session(result);
+        self.journal.unprotected = !cfg!(feature = "bench") && self.journal.store.is_none();
         let files = std::mem::take(&mut self.journal.initial);
+        self.open_launch_files(files, pristine);
+        if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() {
+            self.shown();
+        }
+        self.advance();
+    }
+
+    fn open_early(&mut self) {
+        let files = std::mem::take(&mut self.journal.initial);
+        self.journal.early = files.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect();
+        let pristine = self.pristine();
+        self.open_launch_files(files, pristine);
+    }
+
+    fn open_launch_files(&mut self, files: Vec<PathBuf>, pristine: bool) {
         if !pristine && files.len() <= fastedit_core::tabs::ASK_ABOVE {
             // A late command line must not end composition or steal the
             // cursor from someone who has already started typing.
             let mut room = self.room();
             for p in files {
                 let path = std::path::absolute(&p).unwrap_or(p);
-                if self.holder(&path.to_string_lossy()).is_none() {
+                if let Some(tab) = self.holder(&path.to_string_lossy()) {
+                    self.check_spelling(tab, &path, false);
+                } else {
                     if !room.take(true, &path) {
                         self.refuse_full();
                         break;
@@ -211,10 +291,6 @@ impl App {
         } else {
             self.open_files(files);
         }
-        if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() {
-            self.shown();
-        }
-        self.advance();
     }
 
     fn install_session(&mut self, result: io::Result<(Store, Loaded)>) {
@@ -322,6 +398,22 @@ impl App {
             .collect()
     }
 
+    /// A tab that shows this path and holds nothing of the person's.
+    fn untouched(&self, key: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| {
+            let b = &t.buf;
+            b.held_paths().any(|p| path_key(&p.to_string_lossy()) == key)
+                && !b.doc.dirty()
+                && !b.doc.has_history()
+                && !t.view.pending_edits()
+                && !b.saving
+                && b.changing.is_none()
+                && b.after.is_none()
+                && b.fixed.is_none()
+                && !self.being_asked(t.id)
+        })
+    }
+
     fn merge_tabs(&mut self, s: &Session) {
         if s.tabs.is_empty() {
             return;
@@ -340,8 +432,27 @@ impl App {
         let mut free = 1..=u32::MAX;
         let mut added = Vec::with_capacity(s.tabs.len());
         let mut front = None;
+        let early: HashSet<_> = std::mem::take(&mut self.journal.early).iter().map(|p| path_key(&p.to_string_lossy())).collect();
+        // Tabs that only show a file of the command line, and give way to
+        // what the session has for it.
+        let mut replaced = Vec::new();
+        let (mut marked, mut successor) = (false, None);
         for (i, e) in s.tabs.iter().enumerate() {
-            let duplicate = e.path.as_ref().is_some_and(|p| !known.insert(path_key(p)));
+            let mut duplicate = e.path.as_ref().is_some_and(|p| !known.insert(path_key(p)));
+            let untouched = e.path.as_ref().filter(|_| duplicate).map(|p| path_key(p)).filter(|key| early.contains(key));
+            let mut in_front = false;
+            if let Some(n) = untouched.and_then(|key| self.untouched(&key)) {
+                let id = self.tabs[n].id;
+                if e.backup.is_some() && !replaced.contains(&id) {
+                    // Its draft takes this place, as it would have at startup.
+                    replaced.push(id);
+                    in_front = id == current;
+                    duplicate = false;
+                } else if self.tabs[n].mark == Default::default() {
+                    self.tabs[n].mark = e.mark;
+                    marked = true;
+                }
+            }
             if duplicate && e.backup.is_none() {
                 continue;
             }
@@ -359,10 +470,22 @@ impl App {
             if i == s.active {
                 front = Some(tab.id);
             }
+            if in_front {
+                successor = Some(tab.id);
+            }
             added.push(tab);
         }
-        if added.is_empty() {
+        if added.is_empty() && !marked {
             return;
+        }
+        for id in replaced {
+            if let Some(n) = self.at(id) {
+                let t = self.tabs.remove(n);
+                watch::unwatch(t.id);
+                self.recent.remove(t.id);
+                t.view.find_cancel.store(true, Ordering::Relaxed);
+                t.buf.close();
+            }
         }
         if pristine {
             self.recent.remove(current);
@@ -373,8 +496,9 @@ impl App {
         }
         self.tabs.extend(added);
         self.tabs.sort_by_key(|t| !t.mark.pinned);
-        self.active = self.at(if pristine { front.unwrap_or(self.tabs[0].id) } else { current }).unwrap_or(0);
-        if pristine {
+        let keep = successor.unwrap_or(current);
+        self.active = self.at(if pristine { front.unwrap_or(self.tabs[0].id) } else { keep }).unwrap_or(0);
+        if pristine || successor.is_some() {
             self.recent.used(self.id());
         }
     }

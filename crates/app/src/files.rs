@@ -299,6 +299,10 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
 }
 
 fn local_app_data() -> io::Result<PathBuf> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(base) = std::env::var_os("FASTEDIT_TEST_APPDATA") {
+        return Ok(base.into());
+    }
     unsafe {
         let p = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)?;
         let s = p.to_string();
@@ -315,7 +319,7 @@ fn data_dir() -> io::Result<PathBuf> {
 
 /// Where a handle really is, after every link on the way has been followed. An NT device
 /// path: only for comparing with another result of this, never to open or to show.
-fn real_path(f: &File) -> io::Result<PathBuf> {
+pub(crate) fn real_path(f: &File) -> io::Result<PathBuf> {
     let mut b = vec![0; 32 * 1024];
     // Not a drive letter name: a volume may have none, or one the mount manager does not know.
     // FILE_NAME_NORMALIZED is zero, so long names are still what comes back.
@@ -489,6 +493,14 @@ impl Probe {
         Self { path: path.to_owned(), local_only }
     }
 
+    /// Both can be opened and are certainly two files. Nothing less counts.
+    pub fn certainly_another(&self, other: &Self) -> bool {
+        matches!(
+            (open_to_ask(&self.path, self.local_only), open_to_ask(&other.path, other.local_only)),
+            (Ok(a), Ok(b)) if identical(&a, &b) == Some(false)
+        )
+    }
+
     /// A known missing file cannot be an alias. Failure to verify a
     /// location or read its attributes is not evidence of a different file.
     pub fn same_file(&self, other: &Self) -> Option<bool> {
@@ -581,9 +593,9 @@ impl From<Stamp> for FileVersion {
 
 /// Compare the immutable saved revision with the same open handle that
 /// will be checked at publication. Used for moves and digestless saves.
-pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, cancel: Option<&AtomicBool>) -> io::Result<bool> {
+pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result<bool> {
     const BLOCK: usize = 256 << 10;
-    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || until.is_some_and(|t| Instant::now() >= t);
     if cancelled() || saved.len() != stamp.len || Stamp::of(file)? != stamp {
         return Ok(false);
     }
@@ -887,7 +899,7 @@ pub fn save_checked(
     accept_owner: bool,
 ) -> Result<FileVersion, SaveError> {
     if local_only {
-        let mut pin = crate::instance::local::pin_parent(path)?;
+        let mut pin = crate::instance::local::pin_for_save(path)?;
         save_to(s, pin.path().to_owned(), expect, saved, Publish::Replace { accept_owner }, protection, Some(&mut pin))
     } else {
         save_to(s, disk_path(path)?, expect, saved, Publish::Replace { accept_owner }, protection, None)
@@ -977,7 +989,7 @@ fn save_to(
                 regular(options.open(path)?)?
             };
             let same = match saved {
-                Some(snapshot) => matches_snapshot(&f, version.stamp, snapshot, None)?,
+                Some(snapshot) => matches_snapshot(&f, version.stamp, snapshot, None, None)?,
                 None => version.matches(&f, None)?,
             };
             if !same {

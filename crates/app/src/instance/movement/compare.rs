@@ -9,6 +9,7 @@ use fastedit_core::{Snapshot, SMALL_FILE};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
     let b = &mut t.buf;
@@ -21,7 +22,7 @@ pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
     let Some(saved) = b.doc.saved_snapshot().filter(|s| s.len() == expected.len).cloned() else { return };
     let (id, token, cancel) = (t.id, b.token, b.cancel.clone());
     let job = background::scan_job(&path.clone(), id, saved.len() > SMALL_FILE, move || {
-        let verified = same(&saved, &path, expected, &cancel).unwrap_or_else(|e| {
+        let verified = same(&saved, &path, expected, &cancel, None).unwrap_or_else(|e| {
             if !cancel.load(Ordering::Relaxed) {
                 crate::diagnostics::failure(crate::diagnostics::Stage::FileAction, e.raw_os_error());
             }
@@ -44,11 +45,11 @@ pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
     }
 }
 
-pub(crate) fn same(saved: &Snapshot, path: &Path, expected: Stamp, cancel: &AtomicBool) -> io::Result<bool> {
+pub(crate) fn same(saved: &Snapshot, path: &Path, expected: Stamp, cancel: &AtomicBool, until: Option<Instant>) -> io::Result<bool> {
     if cancel.load(Ordering::Relaxed) || saved.len() != expected.len {
         return Ok(false);
     }
     let file = local::open(path, true)?;
-    Ok(crate::files::matches_snapshot(&file, expected, saved, Some(cancel))?
+    Ok(crate::files::matches_snapshot(&file, expected, saved, Some(cancel), until)?
         && Stamp::of(&local::open(path, false)?)? == expected)
 }

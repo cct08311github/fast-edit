@@ -4,6 +4,7 @@ mod location;
 mod move_commit;
 mod redirect;
 mod network;
+mod resolve;
 mod status;
 
 #[cfg(test)]

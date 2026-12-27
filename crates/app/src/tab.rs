@@ -818,7 +818,7 @@ impl App {
             let r = if let Some(expected) = expect {
                 files::save_checked(&snap, &path, Some(expected), saved.as_ref(), &protection, same && local_only, accept_owner)
             } else if same && local_only {
-                crate::instance::local::pin_parent(&path)
+                crate::instance::local::pin_for_save(&path)
                     .map_err(SaveError::from)
                     .and_then(|pin| files::save_new_local(&snap, pin, &protection))
             } else {

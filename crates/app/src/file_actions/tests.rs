@@ -797,3 +797,106 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     assert!(a.modals.is_empty());
     watch::unwatch(a.id());
 }
+
+fn opened_and_edited(a: &mut App, path: &Path) {
+    a.open_file(path.to_path_buf());
+    run_posted(a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready && a.tab().buf.path.is_some());
+    a.push(Cmd::Insert("edit ".into(), EditKind::Typing));
+}
+
+#[test]
+fn save_all_reads_a_waiting_draft_back_before_saving_it() {
+    let _one = posted_alone();
+    for damaged in [false, true] {
+        let dir = Area::new();
+        let (first, second) = (dir.0.join("one.txt"), dir.0.join("two.txt"));
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let mut a = app();
+        a.begin_session(Some(dir.0.clone()));
+        run_posted(&mut a, |a| !a.journal.starting());
+        opened_and_edited(&mut a, &first);
+        opened_and_edited(&mut a, &second);
+        a.quit_asked();
+        run_posted(&mut a, |a| a.quit);
+        assert!(a.may_quit());
+        drop(a);
+
+        let mut a = app();
+        a.begin_session(Some(dir.0.clone()));
+        let settled = |a: &App| !a.journal.starting() && !a.tab().buf.restoring && !a.tab().buf.comparing && !a.tab().buf.message.contains("正在核對");
+        run_posted(&mut a, settled);
+        assert!(a.tabs.len() == 2 && a.tabs[0].buf.dormant_draft());
+        if damaged {
+            let drafts = dir.0.join("FastEdit").join(crate::files::store::FOLDER).join("backups");
+            for entry in fs::read_dir(drafts).unwrap() {
+                fs::write(entry.unwrap().path(), b"broken").unwrap();
+            }
+        }
+        a.save_all();
+        run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving));
+        assert_eq!(fs::read(&second).unwrap(), b"edit second");
+        assert_eq!(fs::read(&first).unwrap(), if damaged { &b"first"[..] } else { b"edit first" });
+        let told = a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("仍需處理 1 份")));
+        assert_eq!(told, damaged);
+    }
+}
+
+#[test]
+fn closing_during_save_all_drops_the_batch_and_asks_again() {
+    let _one = posted_alone();
+    for whole in [true, false] {
+        let dir = Area::new();
+        let mut a = app();
+        let first = named(&mut a, &dir, "one.txt");
+        let second = named(&mut a, &dir, "two.txt");
+        a.save_all();
+        assert!(a.saves.is_some() && a.tabs[0].buf.saving);
+        if whole {
+            a.quit_asked();
+        } else {
+            a.close_tab(a.tabs[1].id);
+        }
+        assert!(a.saves.is_none());
+        run_posted(&mut a, |a| a.tabs.iter().all(|t| !t.buf.saving) && !a.modals.is_empty());
+        assert!(a.saves.is_none() && !a.quit);
+        assert!(a.modals.iter().any(|m| matches!(m.ask, Ask::Dirty(_))));
+        assert_eq!(fs::read(&first).unwrap(), b"edited");
+        assert_eq!(fs::read(&second).unwrap(), b"initial");
+    }
+}
+
+#[test]
+fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
+    use std::io::Write;
+    let _one = posted_alone();
+    let dir = Area::new();
+    let (old, new) = (dir.0.join("large.txt"), dir.0.join("renamed.txt"));
+    // Too large to be held in memory, so pages are read from the file as needed.
+    let block = b"abcdefg\n".repeat(128 * 1024);
+    let blocks = fastedit_core::SMALL_FILE / block.len() as u64 + 2;
+    let mut file = fs::File::create(&old).unwrap();
+    for _ in 0..blocks {
+        file.write_all(&block).unwrap();
+    }
+    drop(file);
+    let len = blocks * block.len() as u64;
+    let mut a = app();
+    a.open_file(old.clone());
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.can_manage_file());
+    assert!(!a.tab().buf.source.in_memory());
+    a.change_file(Some(new.clone()));
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&new));
+    // A page from the middle, which the cache does not keep after counting lines.
+    let middle = len / 2;
+    let page = a.tab().buf.doc.snapshot().read(middle, middle + 8, Access::Block).unwrap();
+    assert_eq!(page, b"abcdefg\n");
+    a.push(Cmd::Insert("edit ".into(), EditKind::Typing));
+    a.save(a.id(), None, false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
+    assert!(!old.exists());
+    assert_eq!(fs::metadata(&new).unwrap().len(), len + 5);
+    watch::unwatch(a.id());
+}

@@ -47,6 +47,26 @@ impl Drives {
         None
     }
 
+    /// A local path with SUBST replaced by the folder it names, as `X:\…`.
+    pub(super) fn actual(&mut self, path: &str) -> Option<String> {
+        if self.remote(path).is_some() {
+            return None;
+        }
+        let Root::Drive(mut letter, mut tail) = path_root(&path.replace('/', r"\")) else { return None };
+        for step in 0..self.0.len() {
+            match self.0[usize::from(letter - b'A')].as_ref()? {
+                Root::Drive(next, sub) => {
+                    tail.insert_str(0, sub);
+                    letter = *next;
+                }
+                Root::Local if step == 0 && !path.starts_with('\\') => return Some(path.to_owned()),
+                Root::Local => return Some(format!("{}:{tail}", char::from(letter))),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// For an unattended move, pin the direct local device instead of
     /// resolving a possibly reassigned drive letter for each component.
     #[cfg(windows)]
@@ -58,11 +78,16 @@ impl Drives {
         query(letter).filter(|s| direct_device(s))
     }
 
-    #[cfg(all(windows, test))]
+    #[cfg(test)]
     pub(super) fn simulated(letter: u8, target: &str) -> Self {
         let mut drives = Self::default();
-        drives.0[usize::from(letter - b'A')] = Some(device(target));
+        drives.set(letter, target);
         drives
+    }
+
+    #[cfg(test)]
+    pub(super) fn set(&mut self, letter: u8, target: &str) {
+        self.0[usize::from(letter - b'A')] = Some(device(target));
     }
 
     fn resolve(&mut self, path: &str, mut lookup: impl FnMut(u8) -> Option<String>) -> Option<String> {
@@ -85,12 +110,24 @@ impl Drives {
 
 #[cfg(windows)]
 fn query(letter: u8) -> Option<String> {
+    target_of(&format!("{}:", char::from(letter)))
+}
+
+/// A drive letter that names the same device as this volume.
+#[cfg(windows)]
+pub(super) fn volume_letter(volume: &str) -> Option<u8> {
+    let device = target_of(volume)?;
+    (b'A'..=b'Z').find(|&letter| query(letter).as_ref() == Some(&device))
+}
+
+#[cfg(windows)]
+fn target_of(name: &str) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 
-    let name = [letter as u16, b':' as u16, 0];
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let mut buffer = vec![0u16; 32_768];
-    // SAFETY: name is a live, terminated drive designator and the binding
+    // SAFETY: name is a live, terminated device name and the binding
     // passes the size of this writable slice in UTF-16 code units.
     let n = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut buffer)) } as usize;
     current(buffer.get(..n)?)

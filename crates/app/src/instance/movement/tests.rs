@@ -296,6 +296,29 @@ fn saves_and_new_owners_are_checked_again_after_the_disk_answer() {
 }
 
 #[test]
+fn a_move_with_changed_content_keeps_saying_so() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let (old, new) = (dir.0.join("before"), dir.0.join("after"));
+    fs::write(&old, b"base").unwrap();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    opened(&mut a, &old);
+    fs::rename(&old, &new).unwrap();
+    fs::write(&new, b"longer text").unwrap();
+    counts(run(&mut a, request(&old, &new)), 1, 0);
+    assert_eq!(a.tab().buf.external, Some("檔案已被其他程式修改"));
+    assert!(a.tab().buf.confirm_original && !a.tab().buf.doc.dirty());
+    // A move that changes nothing has nothing to report.
+    a.tab_mut().buf.external = Some("檔案已被移除或改名");
+    let again = dir.0.join("again");
+    fs::rename(&new, &again).unwrap();
+    a.tab_mut().buf.stamp = Some(Stamp::of_path(&again).unwrap());
+    counts(run(&mut a, request(&new, &again)), 1, 0);
+    assert_eq!(a.tab().buf.external, None);
+    watch::unwatch(a.id());
+}
+
+#[test]
 fn a_cross_volume_save_waits_for_the_saved_revision_not_the_dirty_text() {
     let _one = posted_alone();
     for (mismatch, typing) in [(false, false), (true, false), (false, true)] {
@@ -370,8 +393,8 @@ fn block_comparison_checks_the_last_byte_and_refuses_cancellation() {
     for same in [true, false] {
         let source = Source::from_bytes(original.clone(), Enc::Utf8);
         let snap = Snapshot::from_source(source, Enc::Utf8);
-        assert_eq!(compare::same(&snap, &file, stamp, &AtomicBool::new(false)).unwrap(), same);
-        assert!(!compare::same(&snap, &file, stamp, &AtomicBool::new(true)).unwrap());
+        assert_eq!(compare::same(&snap, &file, stamp, &AtomicBool::new(false), None).unwrap(), same);
+        assert!(!compare::same(&snap, &file, stamp, &AtomicBool::new(true), None).unwrap());
         *original.last_mut().unwrap() = 0;
     }
 }

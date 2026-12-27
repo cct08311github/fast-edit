@@ -115,10 +115,11 @@ fn reports_only_implemented_actions_and_no_window_is_needed() {
     );
     let answer = reply(br#"{"version":1,"request_id":"q1","action":"status","files":[{"path":"C:\\synthetic\\a"},{"path":"\\\\offline\\share\\b"}]}"#, "q1");
     assert_eq!(answer.code, Code::TAKEN);
-    assert_eq!(
-        answer.result["states"],
-        serde_json::json!(["closed", "closed"])
-    );
+    // "closed" is only certain on a profile without a saved session.
+    let state = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join(r"FastEdit\state");
+    let saved = ["session.0", "session.1"].iter().any(|name| state.join(name).exists());
+    let expected = if saved { "unknown" } else { "closed" };
+    assert_eq!(answer.result["states"], serde_json::json!([expected, expected]));
 }
 
 #[test]

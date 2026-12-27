@@ -110,12 +110,22 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
 
 /// Code 0 is only ever given in time: after the deadline this program ends,
 /// and the caller must not have been told that a window took the request.
-fn settle<R: FnOnce(&Answer)>(ready: &mpsc::Receiver<(Option<Start>, Answer, R)>, until: Instant) -> Result<Option<Start>, i32> {
+/// A caller that does not read must not hold this thread, so the answer is
+/// written by another, which is left behind if it does not finish.
+fn settle<R: FnOnce(&Answer) + Send + 'static>(ready: &mpsc::Receiver<(Option<Start>, Answer, R)>, until: Instant) -> Result<Option<Start>, i32> {
     let (start, answer, reply) = ready.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| 2)?;
-    if answer.code == Code::TAKEN && Instant::now() >= until {
-        return Err(2);
-    }
-    reply(&answer);
+    let taken = answer.code == Code::TAKEN;
+    let (done, written) = mpsc::sync_channel(1);
+    background::spawn(move || {
+        if !taken || Instant::now() < until {
+            reply(&answer);
+            let _ = done.send(());
+        }
+    })
+    .map_err(|_| 2)?;
+    // A refusal may still be given just after the deadline.
+    let wait = until.saturating_duration_since(Instant::now());
+    written.recv_timeout(if taken { wait } else { wait.max(Duration::from_secs(1)) }).map_err(|_| 2)?;
     Ok(start)
 }
 
@@ -130,7 +140,7 @@ fn input() -> Result<Option<Start>, i32> {
             let _ = done.send(code);
         }
         Incoming::Mine(action, reply) => {
-            let (start, answer) = cold(action);
+            let (start, answer) = cold(action, until);
             let _ = tx.send((start, answer, move |answer: &Answer| reply.send(answer)));
         }
     })
@@ -140,7 +150,7 @@ fn input() -> Result<Option<Start>, i32> {
     settle(&rx, until).map_err(|code| ended.try_recv().unwrap_or(code))
 }
 
-fn cold(action: Action) -> (Option<Start>, Answer) {
+fn cold(action: Action, until: Instant) -> (Option<Start>, Answer) {
     match action {
         // No instance was available to ask. Never open a window or read
         // session files just to answer a status query.
@@ -153,7 +163,7 @@ fn cold(action: Action) -> (Option<Start>, Answer) {
         }
         Action::Moved(request) => (None, super::movement::cold(request)),
         Action::Open(_) | Action::Show {} => {
-            let pending = match Pending::checked(action) {
+            let pending = match Pending::checked(action, until) {
                 Ok(pending) => pending,
                 Err(code) => return (None, code.into()),
             };
@@ -200,10 +210,14 @@ pub(crate) fn launch() -> Option<Start> {
         if !s.primary() {
             // Without the marker `status` could miss this window. Nothing
             // else depends on it, so the window opens all the same.
-            s._separate = files::store::mark_separate().ok();
+            s._separate = separate_mark(files::store::mark_separate());
         }
         s
     })
+}
+
+fn separate_mark(mark: io::Result<std::fs::File>) -> Option<std::fs::File> {
+    mark.map_err(|e| crate::diagnostics::failure(crate::diagnostics::Stage::Start, e.raw_os_error())).ok()
 }
 
 fn chosen(args: Vec<std::ffi::OsString>) -> Option<Start> {
@@ -232,6 +246,10 @@ mod race;
 mod tests {
     use super::*;
 
+    fn cold_now(action: Action) -> (Option<Start>, Answer) {
+        cold(action, Instant::now() + Duration::from_secs(30))
+    }
+
     #[test]
     fn a_cold_request_is_checked_before_election_and_losing_does_not_post() {
         use super::super::listener::Permit;
@@ -239,7 +257,7 @@ mod tests {
         let _pipe = race::PIPE.lock().unwrap();
         let _one = window::posted_alone();
         Permit::assert_empty();
-        let (owner, answer) = cold(Action::Show {});
+        let (owner, answer) = cold_now(Action::Show {});
         assert_eq!(answer.code, Code::TAKEN);
         let owner = owner.unwrap();
         assert!(owner.primary());
@@ -250,11 +268,11 @@ mod tests {
         // Even with the pipe occupied, refuse an invalid path before
         // attempting to serve. Rejections must release their reservations.
         for _ in 0..64 {
-            let (start, answer) = cold(open("relative.txt"));
+            let (start, answer) = cold_now(open("relative.txt"));
             assert!(start.is_none());
             assert_eq!(answer.code, Code::PATH);
         }
-        let (start, answer) = cold(open(r"C:\FastEdit-test\sample.txt"));
+        let (start, answer) = cold_now(open(r"C:\FastEdit-test\sample.txt"));
         assert!(start.is_none());
         assert_eq!(answer.code, Code::BUSY);
         let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
@@ -264,7 +282,7 @@ mod tests {
         assert!(app.front_requested && app.requests.is_empty());
         Permit::assert_empty();
         drop(owner);
-        let (start, answer) = cold(open(r"C:\FastEdit-test\sample.txt"));
+        let (start, answer) = cold_now(open(r"C:\FastEdit-test\sample.txt"));
         assert_eq!(answer.code, Code::TAKEN);
         assert!(start.as_ref().is_some_and(Start::primary));
         app.front_requested = false;
@@ -308,6 +326,26 @@ mod tests {
         assert_eq!(run(Code::TAKEN, soon), (Ok(()), Some(Code::TAKEN)));
         assert_eq!(run(Code::TAKEN, Instant::now()), (Err(2), None));
         assert_eq!(run(Code::BUSY, Instant::now()), (Ok(()), Some(Code::BUSY)));
+    }
+
+    #[test]
+    fn a_caller_that_does_not_read_is_not_waited_for_past_the_deadline() {
+        for code in [Code::TAKEN, Code::BUSY] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (release, held) = mpsc::channel::<()>();
+            tx.send((None, code.into(), move |_: &Answer| { let _ = held.recv(); })).unwrap();
+            let from = Instant::now();
+            assert_eq!(settle(&rx, from + Duration::from_millis(300)).map(|_| ()), Err(2));
+            assert!(from.elapsed() < Duration::from_secs(10));
+            drop(release);
+        }
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_marked_is_recorded() {
+        crate::diagnostics::SEEN.take();
+        assert!(separate_mark(Err(io::ErrorKind::PermissionDenied.into())).is_none());
+        assert_eq!(crate::diagnostics::SEEN.take(), [crate::diagnostics::Stage::Start]);
     }
 
     #[test]

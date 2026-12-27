@@ -245,7 +245,8 @@ fn apply(a: &mut App, checked: Vec<Checked>) -> Answer {
         b.local_only = true;
         // What is on screen stays out of date until reloaded. The watcher
         // starts from the new version, so it cannot say so itself.
-        b.external = new.changed.then_some("檔案已被其他程式修改");
+        b.stale |= new.changed;
+        b.external = b.stale.then_some(crate::watch::CHANGED);
         b.confirm_original |= new.changed;
         b.message = "已更新移動後的路徑".into();
         if b.parked.is_none() && !crate::watch::watch(t.id, b.token, path.clone(), new.stamp, true) {

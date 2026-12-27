@@ -224,6 +224,7 @@ impl App {
                 t.buf.locked = o.readonly;
                 t.buf.message.clear();
                 t.buf.external = None;
+                t.buf.stale = false;
                 if !watch::watch(t.id, t.buf.token, o.path, o.stamp, t.buf.local_only) {
                     t.buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
                 }

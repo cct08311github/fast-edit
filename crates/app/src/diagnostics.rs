@@ -5,6 +5,10 @@ use std::panic::Location;
 
 #[cfg(windows)]
 mod platform;
+// What this thread has reported, for the tests that only need to know that.
+#[cfg(test)]
+thread_local!(pub static SEEN: std::cell::RefCell<Vec<Stage>> = const { std::cell::RefCell::new(Vec::new()) });
+
 #[cfg(windows)]
 pub use platform::{failure, finish, install_native, missed, panic_report};
 
@@ -59,6 +63,7 @@ fn unit(path: &str) -> &'static str {
         Some("draw.rs") => "draw",
         Some("open.rs") => "open",
         Some("movement.rs") => "movement",
+        Some("launch.rs") => "launch",
         Some("compare.rs") => "compare",
         _ => "other",
     }

@@ -125,6 +125,9 @@ pub struct Buffer {
     pub start: u64,
     pub crlf: bool,
     pub external: Option<&'static str>,
+    /// The content shown is older than the file, which the watcher cannot tell
+    /// once it has started over from the newer version. Kept until reread.
+    pub stale: bool,
     /// The file was marked read-only when opened.
     pub locked: bool,
     pub read_only: bool,
@@ -311,6 +314,7 @@ impl Tab {
             start: 0,
             crlf: true,
             external: None,
+            stale: false,
             locked: false,
             read_only: false,
             changing_attribute: false,
@@ -398,6 +402,7 @@ impl Tab {
         b.local_only = false;
         b.start = 0;
         b.external = None;
+        b.stale = false;
         b.locked = false;
         b.read_only = false;
         b.changing_attribute = false;
@@ -587,6 +592,9 @@ impl App {
         let b = &mut self.tabs[i].buf;
         b.comparing = false;
         b.confirm_original = !verified;
+        if verified && std::mem::take(&mut b.stale) {
+            b.external = None;
+        }
         b.message = if verified {
             "已更新路徑，移動後的檔案內容相同".into()
         } else {
@@ -950,6 +958,7 @@ impl App {
                     buf.receipt = None;
                 }
                 buf.external = None;
+                buf.stale = false;
                 buf.locked = false;
                 buf.message = "已存檔".into();
                 if cancel_reload {

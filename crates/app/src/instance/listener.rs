@@ -97,6 +97,10 @@ impl Drop for Permit {
     }
 }
 
+/// Looking at the paths of a request from the pipe ends within this, inside the
+/// time its sender waits.
+const CHECK: Duration = Duration::from_secs(4);
+
 /// Validate and reserve space before a cold start takes ownership of
 /// the pipe. The same checks apply to a window that is already running.
 pub(super) enum Pending {
@@ -115,13 +119,13 @@ impl Drop for Posted {
 }
 
 impl Pending {
-    pub(super) fn checked(action: Action) -> Result<Self, Code> {
+    pub(super) fn checked(action: Action, until: Instant) -> Result<Self, Code> {
         match action {
             Action::Show {} => Permit::take(0, 0).map(Self::Show).ok_or(Code::BUSY),
             Action::Open(open) => {
                 let names = open.files.iter().fold(0usize, |n, p| n.saturating_add(p.file.path.len()));
                 let slot = Permit::take(open.files.len(), names).ok_or(Code::BUSY)?;
-                Batch::checked(open, slot).map(Self::Open)
+                Batch::checked(open, slot, until).map(Self::Open)
             }
             _ => Err(Code::ACTION),
         }
@@ -166,7 +170,9 @@ impl Receiver for Listener {
 
     fn take(&self, action: Action) -> Answer {
         match action {
-            Action::Show {} | Action::Open(_) => Pending::checked(action).map_or_else(Answer::from, Pending::enqueue),
+            Action::Show {} | Action::Open(_) => {
+                Pending::checked(action, Instant::now() + CHECK).map_or_else(Answer::from, Pending::enqueue)
+            }
             Action::Moved(request) => {
                 // Unlike open/show, this requires the UI's answer. If it
                 // closes after this check, live() returns BUSY on disconnect.
@@ -243,6 +249,16 @@ mod tests {
 
     fn opened(path: &str) -> Place {
         Place { file: FileRef::new(path), line: Some(1), column: None, page: None }
+    }
+
+    #[test]
+    fn nothing_is_taken_once_the_time_to_check_it_has_passed() {
+        let _pipe = crate::window::posted_alone();
+        let open = Action::Open(fast_protocol::Open {
+            files: vec![fast_protocol::Place { file: fast_protocol::FileRef::new(r"C:\FastEdit-test\late.txt"), line: None, column: None, page: None }],
+            temporary: false,
+        });
+        assert_eq!(Pending::checked(open, Instant::now()).err(), Some(Code::BUSY));
     }
 
     #[test]
@@ -425,7 +441,7 @@ mod tests {
         };
 
         // Discarded without running, as on a startup error.
-        let abandoned = Pending::checked(open()).ok().unwrap().delivery().unwrap();
+        let abandoned = Pending::checked(open(), Instant::now() + CHECK).ok().unwrap().delivery().unwrap();
         assert_eq!(Permit::counts().3, 1);
         drop(abandoned);
         Permit::assert_empty();
@@ -447,7 +463,7 @@ mod tests {
         Permit::assert_empty();
 
         // Already validated when the user quits, not yet accepted.
-        let late = Pending::checked(open()).ok().unwrap();
+        let late = Pending::checked(open(), Instant::now() + CHECK).ok().unwrap();
         assert!(quit(&mut app));
         assert_eq!(late.enqueue().code, Code::BUSY);
         assert_eq!(Listener.take(open()).code, Code::BUSY);
@@ -490,7 +506,7 @@ mod tests {
         }
         let open = Action::Open(Open { files: vec![opened(r"C:\FastEdit-test\early.txt")], temporary: true });
         assert_eq!(Listener.take(open).code, Code::TAKEN);
-        let late = Pending::checked(Action::Show {}).ok().unwrap().delivery().unwrap();
+        let late = Pending::checked(Action::Show {}, Instant::now() + CHECK).ok().unwrap().delivery().unwrap();
         assert_eq!(Permit::counts().3, 2);
         crate::window::failed_startup();
         assert_eq!(Permit::counts(), (1, 0, 0, 1));

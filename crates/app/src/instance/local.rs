@@ -7,6 +7,7 @@ use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::time::Instant;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::*;
 
@@ -234,7 +235,8 @@ fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, direc
 }
 
 /// Looks at each part of a direct local path without following it.
-pub(super) fn walk(path: &str, drives: &mut Drives) -> Walk {
+/// Gives up at `until`, between parts: one open that hangs cannot be cut short.
+pub(super) fn walk(path: &str, drives: &mut Drives, until: Instant) -> Walk {
     let (Some(device), Some(below)) = (drives.local_device(path), path.get(3..)) else {
         return Walk::Unsure("無法確認磁碟位置");
     };
@@ -247,6 +249,9 @@ pub(super) fn walk(path: &str, drives: &mut Drives) -> Walk {
     let mut end = 2;
     let mut parts = below.split('\\').peekable();
     while let Some(part) = parts.next() {
+        if Instant::now() >= until {
+            return Walk::Unsure("檢查路徑逾時");
+        }
         current.push_str(part);
         end += 1 + part.len();
         let list = if parts.peek().is_some() { FILE_LIST_DIRECTORY } else { FILE_ACCESS_RIGHTS(0) };
@@ -276,6 +281,16 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::{Read, Write};
+
+    fn soon() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(30)
+    }
+
+    #[test]
+    fn a_walk_that_is_out_of_time_tells_nothing() {
+        let late = walk(r"C:\Windows", &mut Drives::default(), Instant::now());
+        assert!(matches!(late, Walk::Unsure(_)));
+    }
 
     #[test]
     fn rejects_nonlocal_ambiguous_and_deep_paths_before_opening() {
@@ -354,15 +369,15 @@ mod tests {
         // A junction is read, not followed, and the open itself still refuses it.
         let through = link.join("範例.txt");
         let through = through.to_str().unwrap();
-        match walk(through, &mut Drives::default()) {
+        match walk(through, &mut Drives::default(), soon()) {
             Walk::Link { end, target } => {
                 assert_eq!(&through[..end], link.to_str().unwrap());
                 assert!(target.trim_end_matches('\\').ends_with("existing"), "{target}");
             }
             _ => panic!("the junction was not seen"),
         }
-        assert!(matches!(walk(path.to_str().unwrap(), &mut Drives::default()), Walk::Direct));
-        let found = super::super::resolve::resolve(through, &mut Drives::default(), walk, super::super::network::volume_letter);
+        assert!(matches!(walk(path.to_str().unwrap(), &mut Drives::default(), soon()), Walk::Direct));
+        let found = super::super::resolve::resolve(through, &mut Drives::default(), |p, d| walk(p, d, soon()), super::super::network::volume_letter);
         assert_eq!(found, super::super::resolve::Resolved::Local(path.to_str().unwrap().into()));
         assert!(pin(&link.join("範例.txt")).is_err());
         for read in [false, true] {

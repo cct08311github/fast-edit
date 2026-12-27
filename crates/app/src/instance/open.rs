@@ -86,12 +86,16 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(super) fn checked(open: Open, mut slot: Permit) -> Result<Self, Code> {
+    /// `Code::BUSY` once `until` has passed: by then the sender has been, or is
+    /// about to be, told that nothing was taken.
+    pub(super) fn checked(open: Open, mut slot: Permit, until: Instant) -> Result<Self, Code> {
         let mut drives = Drives::default();
         let mut servers = BTreeSet::new();
         let mut unsure = Vec::new();
         let mut pending = VecDeque::with_capacity(open.files.len());
+        let in_time = || if Instant::now() < until { Ok(()) } else { Err(Code::BUSY) };
         for place in open.files {
+            in_time()?;
             let name = &place.file.path;
             let mut path = files::disk_path(Path::new(name)).map_err(|_| Code::PATH)?;
             if path.as_os_str() != Path::new(name).as_os_str() {
@@ -117,7 +121,7 @@ impl Batch {
                     servers.insert(host.clone());
                 }
                 // This runs on the pipe's thread, never the window's.
-                None => match resolve(name, &mut drives, local::walk, network::volume_letter) {
+                None => match resolve(name, &mut drives, |path, drives| local::walk(path, drives, until), network::volume_letter) {
                     Resolved::Local(actual) => {
                         local_only = true;
                         if actual != *name {
@@ -144,6 +148,7 @@ impl Batch {
             let destination = Destination { temporary: open.temporary, local_only, at };
             pending.push_back(Wanted { path, mapped, seen, destination });
         }
+        in_time()?;
         let questions = questions(pending.len(), servers, unsure);
         Ok(Self { pending, questions, _slot: slot })
     }

@@ -128,6 +128,8 @@ impl App {
         t.replace_bytes(Document::new(Snapshot::from_source(file.source.clone(), file.enc)), file.source.clone());
         t.buf.wanted = None;
         t.buf.parked = None;
+        t.buf.external = None;
+        t.buf.stale = false;
         t.buf.locked = file.readonly;
         t.buf.message.clear();
         self.start_scan(i, file);

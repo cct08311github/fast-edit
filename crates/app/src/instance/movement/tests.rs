@@ -308,12 +308,22 @@ fn a_move_with_changed_content_keeps_saying_so() {
     counts(run(&mut a, request(&old, &new)), 1, 0);
     assert_eq!(a.tab().buf.external, Some("檔案已被其他程式修改"));
     assert!(a.tab().buf.confirm_original && !a.tab().buf.doc.dirty());
-    // A move that changes nothing has nothing to report.
+    // A later move that changes nothing does not make what is shown current.
     a.tab_mut().buf.external = Some("檔案已被移除或改名");
     let again = dir.0.join("again");
     fs::rename(&new, &again).unwrap();
     a.tab_mut().buf.stamp = Some(Stamp::of_path(&again).unwrap());
     counts(run(&mut a, request(&new, &again)), 1, 0);
+    assert_eq!(a.tab().buf.external, Some("檔案已被其他程式修改"));
+    // Reading it again does, and such a move then has nothing to report.
+    a.open(a.id(), again.clone(), true);
+    window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!((a.tab().buf.external, a.tab().buf.stale), (None, false));
+    a.tab_mut().buf.external = Some("檔案已被移除或改名");
+    let last = dir.0.join("last");
+    fs::rename(&again, &last).unwrap();
+    a.tab_mut().buf.stamp = Some(Stamp::of_path(&last).unwrap());
+    counts(run(&mut a, request(&again, &last)), 1, 0);
     assert_eq!(a.tab().buf.external, None);
     watch::unwatch(a.id());
 }

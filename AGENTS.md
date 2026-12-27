@@ -2,7 +2,7 @@
 
 Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只改這裡，不要在 `CLAUDE.md` 另外寫規則。
 
-> **這是公開儲存庫。** 程式、提交、PR、測試輸出與文件任何人都看得到。不可出現公司名稱、個人資料、使用者電腦的細節、內部路徑，也不可寫出其他私人儲存庫的內容或未修正的安全問題。
+> **這是公開儲存庫。** 程式、提交、PR、測試輸出與文件任何人都看得到。不可出現公司名稱、個人資料、使用者電腦的細節或內部路徑，也不可寫出未修正的安全問題。
 
 Windows 原生的高速文字編輯器，適合大型記錄檔、SQL 與程式碼。Rust：`crates/core` 是編輯核心（禁用 `unsafe`，可在 Linux 測試），`crates/app` 是 Win32 與 Direct2D 視窗，`crates/ui` 是畫面元件。
 
@@ -36,12 +36,13 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 
 **接手**
 
-1. `git fetch origin`，切到上面寫的工作分支。分支裡還沒有 `AGENTS.md` 時，先合併 `origin/main`。
-2. 讀工作分支上的 `docs/HANDOFF.md`。它和 `main` 上的不同時，以工作分支為準。
-3. 看最上面的「接力棒」：
+1. 先執行一次 `git config core.hooksPath .githooks`，推送前會檢查有沒有私人內容；被擋下時改掉那個提交，不可用 `--no-verify` 跳過。
+2. `git fetch origin`，切到上面寫的工作分支。分支裡還沒有 `AGENTS.md` 時，先合併 `origin/main`。
+3. 讀工作分支上的 `docs/HANDOFF.md`。它和 `main` 上的不同時，以工作分支為準。
+4. 看最上面的「接力棒」：
    - 「可接手」：把它改成「進行中」，寫上自己（Claude 或 Codex）與日期時間，單獨提交並立刻推送。推送被拒絕，代表對方先接了，停下來重讀。
    - 「進行中」而且不是自己：不要在這個分支提交。請使用者確認對方已停下，才可以接手。
-4. 跑一次測試，確認起點和交接文件寫的一樣；不一樣就先查原因，並寫進文件。
+5. 跑一次測試，確認起點和交接文件寫的一樣；不一樣就先查原因，並寫進文件。
 
 **進行中**
 
@@ -81,6 +82,6 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 
 ## 全家桶
 
-公開的有 fast-pdf（PDF，C#）、fast-files（檔案管理，C#）、fast-edit（文字編輯，Rust）、fast-common（共用部分，Rust 與 C#）。其他工具在使用者的私人儲存庫，公開的地方不寫它們的內容。
+八個儲存庫都是公開的：fast-pdf（PDF，C#）、fast-files（檔案管理，C#）、fast-edit（文字編輯，Rust）、fast-common（共用部分，Rust 與 C#）、fast-remote（遠端桌面，C#）、fast-notes（筆記，Rust）、fast-hub（啟動中心與安裝程式，Rust）、fast-vault（密碼保險箱，Rust）。
 
-整體設計與本工具的完整計畫也在私人儲存庫。有權限時先讀，位置問使用者；沒有時，依本儲存庫的文件進行。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。
+整體設計與各工具的完整計畫在 fast-hub 的 `docs/suite.md` 與 `docs/plans/`。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。

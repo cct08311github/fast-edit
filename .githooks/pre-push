@@ -1,0 +1,21 @@
+#!/bin/sh
+# Stops private things before they reach GitHub. What it checks and how to allow something:
+# https://github.com/cct08311github/fast-common/blob/78becbee051b572f8a034571b0f521caa43a6596/public-check/README.md
+# Git calls this with two arguments; GitHub Actions calls it with "github".
+set -eu
+commit=78becbee051b572f8a034571b0f521caa43a6596
+sha256=8cb79fcb83d8ed85238c3f99f83ba5ad11447edae22293c1864ca374c16175e9
+
+[ $# = 1 ] || set -- pre-push
+python=$(command -v python3 || command -v python) || { echo "public-check: needs Python 3" >&2; exit 1; }
+check="$(git rev-parse --git-common-dir)/public-check-$commit.py"
+matches() {
+  "$python" -c 'import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2])' "$check" "$sha256" 2>/dev/null
+}
+if ! matches; then
+  curl -fsSL --retry 2 --max-time 60 -o "$check" \
+    "https://raw.githubusercontent.com/cct08311github/fast-common/$commit/public-check/check.py" ||
+    { echo "public-check: cannot download the check, nothing was pushed" >&2; exit 1; }
+  matches || { rm -f "$check"; echo "public-check: the check is not the expected file, nothing was pushed" >&2; exit 1; }
+fi
+exec "$python" "$check" "$@"

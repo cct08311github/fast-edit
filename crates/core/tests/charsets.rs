@@ -400,6 +400,30 @@ fn gb18030_four_byte_sequences_match_the_decoder_in_every_phase() {
 }
 
 #[test]
+fn a_gb18030_code_cut_off_by_the_end_reads_the_same_byte_by_byte_and_whole() {
+    // The codec's own reading of a whole stream folds such a tail into one
+    // error, digit and all. Here the digit stays, as before any other byte.
+    for (tail, shown, bad) in [
+        (&[0x81, b'0'][..], "\u{fffd}0", &[1][..]),
+        (&[0x81, b'0', 0x81][..], "\u{fffd}0\u{fffd}", &[1, 3]),
+    ] {
+        let raw = [b"a".as_slice(), tail].concat();
+        matches_text(Enc::Gb18030, &raw, &format!("a{shown}"));
+        let mut walked = Vec::new();
+        let mut at = 0;
+        while at < raw.len() {
+            let n = Enc::Gb18030.char_len(&raw[at..]).0;
+            walked.extend(Enc::Gb18030.decode(&raw[at..at + n]).text);
+            at += n;
+        }
+        assert_eq!(walked, Enc::Gb18030.decode(&raw).text);
+        let (r, out) = run(&snapshot(Enc::Gb18030, raw), to(Enc::Utf8));
+        assert_eq!(r.samples.iter().map(|p| p.offset).collect::<Vec<_>>(), bad);
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
 fn a_bad_sequence_hides_no_ascii_but_the_second_byte_of_a_two_byte_code() {
     // Below the trail range, a line end included, ASCII always stands.
     for (enc, lead) in [(Enc::Big5, 0x81), (Enc::Gb18030, 0xFF), (Enc::ShiftJis, 0x81), (Enc::EucKr, 0x81)] {

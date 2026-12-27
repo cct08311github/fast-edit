@@ -1,5 +1,6 @@
 //! One source for benchmark process counters. Failed samples cannot count as zero use.
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -42,6 +43,57 @@ pub fn copy_detail(bytes: Option<u64>, layout_ms: Option<f64>, (a, b): (u64, u64
     note
 }
 
+/// Keep each attempt, including a lost target before a software retry.
+/// Format only when the enclosing message sets a new maximum.
+pub struct Submission {
+    pub target: &'static str,
+    pub released: Duration,
+    pub trimmed: Duration,
+    pub elapsed: Duration,
+    pub error: Option<i32>,
+}
+
+thread_local! {
+    static ATTEMPTS: std::cell::RefCell<Vec<Submission>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MATCHED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+impl Submission {
+    pub fn record(self) {
+        ATTEMPTS.with(|v| v.borrow_mut().push(self));
+    }
+    pub fn clear() {
+        ATTEMPTS.with(|v| v.borrow_mut().clear());
+        MATCHED.set(None);
+    }
+    pub fn matched(shown: Instant) {
+        if ATTEMPTS.with(|v| v.borrow().last().is_some_and(|s| s.error.is_none())) {
+            MATCHED.set(Some(shown));
+        }
+    }
+    pub fn take_matched() -> Option<Instant> {
+        MATCHED.take()
+    }
+    pub fn describe(note: &mut String) {
+        ATTEMPTS.with(|v| {
+            for attempt in v.borrow().iter() {
+                attempt.append_to(note);
+            }
+        });
+    }
+    fn append_to(&self, note: &mut String) {
+        use std::fmt::Write;
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let _ = write!(note, "，{}目標釋放畫布 {:.1}、清理標籤 {:.1}、EndDraw {:.1} 毫秒",
+            self.target, ms(self.released), ms(self.trimmed), ms(self.elapsed));
+        if let Some(code) = self.error {
+            let _ = write!(note, "（失敗 {code:#010X}）");
+        } else {
+            note.push_str("（成功）");
+        }
+    }
+}
+
 /// Sizes in MiB. Faults include soft faults on every thread of the process.
 pub struct Usage {
     pub working: f64,
@@ -79,6 +131,42 @@ pub fn own_usage() -> Result<Usage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_software_retry_keeps_the_first_submission_and_its_error() {
+        let mut note = String::new();
+        let failed = Submission {
+            target: "顯示卡",
+            released: Duration::from_micros(200),
+            trimmed: Duration::from_millis(1),
+            elapsed: Duration::from_micros(65_500),
+            error: Some(-1),
+        };
+        Submission::clear();
+        let retry = Submission { target: "軟體", elapsed: Duration::ZERO, error: None, ..failed };
+        failed.record();
+        let shown = Instant::now();
+        Submission::matched(shown);
+        assert!(Submission::take_matched().is_none());
+        retry.record();
+        assert!(Submission::take_matched().is_none());
+        Submission::matched(shown);
+        assert_eq!(Submission::take_matched(), Some(shown));
+        assert!(Submission::take_matched().is_none());
+        Submission::describe(&mut note);
+        assert_eq!(note, concat!(
+            "，顯示卡目標釋放畫布 0.2、清理標籤 1.0、EndDraw 65.5 毫秒（失敗 0xFFFFFFFF）",
+            "，軟體目標釋放畫布 0.2、清理標籤 1.0、EndDraw 0.0 毫秒（成功）"
+        ));
+        Submission::matched(shown);
+        Submission::clear();
+        assert!(Submission::take_matched().is_none());
+        note.clear();
+        Submission::describe(&mut note);
+        assert!(note.is_empty());
+        Submission::matched(shown);
+        assert!(Submission::take_matched().is_none());
+    }
 
     #[test]
     fn syncs_are_reported_even_without_a_progress_paint() {

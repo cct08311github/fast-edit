@@ -1153,7 +1153,7 @@ pub mod trace {
     use std::time::Instant;
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    use crate::process_usage::{own_usage, Usage};
+    use crate::process_usage::{own_usage, Submission, Usage};
     thread_local! {
         static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
         static LABELS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
@@ -1206,6 +1206,7 @@ pub mod trace {
 
     pub fn start() -> Sample {
         STEPS.with(|s| s.borrow_mut().clear());
+        Submission::clear();
         COPY.with(|copy| copy.set(None));
         LONGEST_LABEL.with(|max| max.set(None));
         now()
@@ -1249,6 +1250,7 @@ pub mod trace {
         let mut detail = format!("訊息 {msg:#x}：{steps} 其餘 {rest:.1}，畫面執行緒處理器時間 {cpu}，{memory}，完成掃描的常駐檔案 {scanned:.1} MiB");
         let layout = LONGEST_LABEL.with(Cell::get).map(|d| d.as_secs_f64() * 1e3);
         detail.push_str(&crate::process_usage::copy_detail(COPY.with(Cell::get), layout, was.syncs, is.syncs));
+        Submission::describe(&mut detail);
         detail
     }
 }
@@ -1274,6 +1276,10 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if outer && !matches!(m, WM_SYSCOMMAND | WM_NCLBUTTONDOWN | WM_COMMAND | WM_CONTEXTMENU) {
             let ms = t.elapsed().as_secs_f32() * 1e3;
             with(|a| {
+                // Only credit the matching frame inside its own timed message.
+                if let Some(shown) = crate::process_usage::Submission::take_matched() {
+                    a.stats.shown = Some(shown);
+                }
                 if ms > a.stats.stall {
                     a.stats.stall = ms;
                     a.stats.stall_at = trace::report(m, t, was);

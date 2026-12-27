@@ -3,7 +3,7 @@ use crate::app::App;
 use crate::boot;
 use crate::edit::{Cmd, Move};
 use crate::files::{self, wide};
-use crate::key_timing::{KeyFrames, KEYS};
+use crate::key_timing::{upper_p99, KeyFrames, KEYS};
 use crate::modules;
 use crate::process_usage::{own_usage, usage};
 use crate::tab::State;
@@ -209,7 +209,7 @@ pub struct Stats {
 pub fn frame(a: &mut App, now: Instant, visible: bool) {
     if a.stats.want.is_some_and(|f| f(a, visible)) {
         a.stats.want = None;
-        a.stats.shown = Some(now);
+        crate::process_usage::Submission::matched(now);
     }
     if let Some(sample) = &mut a.stats.typing {
         let t = &a.tabs[a.active];
@@ -232,7 +232,8 @@ impl Report {
     fn check(&mut self, name: &str, value: f64, unit: &str, limit: f64) {
         let ok = value <= limit;
         self.bad += !ok as usize;
-        self.line(&format!("{}  {name}：{value:.1} {unit}（目標 {limit} 以內）", if ok { "達標" } else { "未達" }));
+        let shown = crate::key_timing::display_value(value, limit);
+        self.line(&format!("{}  {name}：{shown} {unit}（目標 {limit} 以內）", if ok { "達標" } else { "未達" }));
     }
     fn fact(&mut self, name: &str, ok: bool) {
         self.bad += !ok as usize;
@@ -273,6 +274,13 @@ fn located(a: &App, visible: bool) -> bool {
 
 /// Milliseconds from starting an action to the first complete frame that shows it.
 fn timed(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App, bool) -> bool) -> Result<f64, String> {
+    measure_action(act, ready).map(|(drawing, _)| drawing)
+}
+
+/// The original action-to-frame measurement, and the same interval
+/// including time in the window queue. Both use the same complete frame.
+fn measure_action(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App, bool) -> bool) -> Result<(f64, f64), String> {
+    let sent = Instant::now();
     let t = call(move |a| {
         let t = Instant::now();
         a.stats.shown = None;
@@ -282,7 +290,7 @@ fn timed(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App, bool) -> b
     });
     wait("畫面", LIMIT, |a| a.stats.shown.is_some())?;
     let s = call(|a| a.stats.shown.unwrap());
-    Ok((s - t).as_secs_f64() * 1e3)
+    crate::key_timing::action_ms(sent, t, s).ok_or("指令與畫面時間不符".into())
 }
 fn open(p: &Path) -> Result<f64, String> {
     let p = p.to_owned();
@@ -694,19 +702,27 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             {
                 return None;
             }
-            crate::window::trace::take_pieces();
             Some((t.id, t.buf.token, doc.revision(), at, doc.snapshot().len()))
         }).ok_or("大視窗輸入前檔案或游標位置不符")?;
         let mut expected = String::new();
         let mut typing = vec![];
+        let mut elapsed = vec![];
         for i in 0..200 {
             let c = ["a", "中", " ", "z"][i % 4];
             expected.push_str(c);
-            typing.push(timed(move |a| a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing)), located)?);
+            let (drawing, total) = measure_action(move |a| {
+                if i == 0 {
+                    take_stall(a);
+                    crate::window::trace::take_pieces();
+                }
+                a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing));
+            }, located)?;
+            typing.push(drawing);
+            elapsed.push(total);
         }
         let end = start + expected.len() as u64;
         let keys = typing.len() as u64;
-        let (snap, [fresh, reused]) = call(move |a| {
+        let (snap, [fresh, reused], (pause, detail)) = call(move |a| {
             let t = a.tab();
             let doc = &t.buf.doc;
             if (t.id, t.buf.token) != (id, token) || doc.revision().checked_sub(revision) != Some(keys)
@@ -714,20 +730,28 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             {
                 return None;
             }
-            Some((doc.snapshot().clone(), crate::window::trace::take_pieces()))
+            Some((doc.snapshot().clone(), crate::window::trace::take_pieces(), take_stall(a)))
         }).ok_or("大視窗逐鍵輸入未完成")?;
         verify_typed(&snap, start, len, expected.as_bytes())?;
+        if detail.is_empty() || pause <= 0.0 {
+            return Err("大視窗打字期間畫面訊息計時不完整".into());
+        }
         r.line(&format!("    200 鍵內容核對相同，長列分段排版（UTF-16 單位）：新建 {fresh}，重用 {reused}"));
+        elapsed.sort_by(f64::total_cmp);
+        r.check("大視窗送出至畫面完成（200 鍵，99%）", upper_p99(&elapsed), "毫秒", 16.0);
+        r.check("大視窗送出至畫面完成最長時間", elapsed[elapsed.len() - 1], "毫秒", 50.0);
+        r.check("大視窗打字期間單一訊息最長停頓", pause, "毫秒", 50.0);
+        r.line(&format!("參考  最長停頓的細節：{detail}"));
         for (what, mut v) in [("捲動", scroll), ("打字", typing)] {
             v.sort_by(f64::total_cmp);
             r.line(&format!(
                 "    {what}畫面時間：中位數 {:.1}，99% {:.1}，最長 {:.1} 毫秒",
                 v[v.len() / 2],
-                v[v.len() * 99 / 100],
+                upper_p99(&v),
                 v[v.len() - 1]
             ));
             if what == "打字" {
-                r.check("大視窗打字畫面時間（200 鍵，99%）", v[v.len() * 99 / 100], "毫秒", 16.0);
+                r.check("大視窗打字畫面時間（200 鍵，99%）", upper_p99(&v), "毫秒", 16.0);
             }
             r.check(&format!("大視窗{what}最長停頓"), v[v.len() - 1], "毫秒", 50.0);
         }
@@ -987,8 +1011,8 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
     }
     keys.sort_by(f64::total_cmp);
     frames.sort_by(f64::total_cmp);
-    r.check(&format!("{place}輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", frames.len()), frames[frames.len() * 99 / 100], "毫秒", 16.0);
-    r.check(&format!("{place}逐鍵反應時間（送出至畫面完成，1,000 鍵，99%）"), keys[keys.len() * 99 / 100], "毫秒", 16.0);
+    r.check(&format!("{place}輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", frames.len()), upper_p99(&frames), "毫秒", 16.0);
+    r.check(&format!("{place}逐鍵反應時間（送出至畫面完成，1,000 鍵，99%）"), upper_p99(&keys), "毫秒", 16.0);
     r.check(&format!("{place}逐鍵最長停頓（送出至畫面完成）"), keys[keys.len() - 1], "毫秒", 50.0);
     r.line(&format!("參考  逐鍵反應時間中位數 {:.1} 毫秒", keys[keys.len() / 2]));
     r.check("輸入期間畫面最長停頓", pause, "毫秒", 50.0);

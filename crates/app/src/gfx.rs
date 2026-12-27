@@ -181,10 +181,34 @@ impl Gfx {
                     labels: RefCell::new(&mut self.labels), used: Cell::new(0),
                 };
                 draw(&canvas);
+                #[cfg(feature = "bench")]
+                let start = Instant::now();
                 let used = canvas.used.get();
                 drop(canvas);
+                #[cfg(feature = "bench")]
+                let released = Instant::now();
                 self.labels.truncate(used);
-                if t.EndDraw(None, None).is_ok() {
+                #[cfg(feature = "bench")]
+                let trimmed = Instant::now();
+                let end = t.EndDraw(None, None);
+                #[cfg(feature = "bench")]
+                {
+                    let finished = Instant::now();
+                    let kind = if self.on_card { self.card.kind } else { self.base };
+                    let target = match kind {
+                        D2D1_RENDER_TARGET_TYPE_HARDWARE => "顯示卡",
+                        D2D1_RENDER_TARGET_TYPE_SOFTWARE => "軟體",
+                        _ => "預設",
+                    };
+                    crate::process_usage::Submission {
+                        target,
+                        released: released - start,
+                        trimmed: trimmed - released,
+                        elapsed: finished - trimmed,
+                        error: end.as_ref().err().map(|e| e.code().0),
+                    }.record();
+                }
+                if end.is_ok() {
                     return true;
                 }
                 if !self.on_card {

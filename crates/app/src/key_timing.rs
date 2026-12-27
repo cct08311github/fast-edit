@@ -4,6 +4,30 @@ use std::time::Instant;
 
 pub const KEYS: usize = 1000;
 
+/// Use the existing upper rank, including when exactly 99% is an
+/// integer number of keys: rank 199 of 200 and 991 of 1,000.
+pub fn upper_p99(sorted: &[f64]) -> f64 {
+    assert!(!sorted.is_empty());
+    sorted[sorted.len() * 99 / 100]
+}
+
+/// A value failing the unrounded check must not look like a pass.
+pub fn display_value(value: f64, limit: f64) -> String {
+    let rounded = format!("{value:.1}");
+    if rounded.parse::<f64>().is_ok_and(|n| (n <= limit) == (value <= limit)) {
+        return rounded;
+    }
+    value.to_string()
+}
+
+/// A single action with a known complete frame. A stale timestamp
+/// must not turn into a zero-latency sample.
+pub fn action_ms(sent: Instant, handled: Instant, shown: Instant) -> Option<(f64, f64)> {
+    handled.checked_duration_since(sent)?;
+    let drawing = shown.checked_duration_since(handled)?;
+    Some((drawing.as_secs_f64() * 1e3, (shown - sent).as_secs_f64() * 1e3))
+}
+
 /// One-based line and zero-based byte offset in the repeated UTF-8 test
 /// block. Compute both independently of the application's line index.
 pub fn middle(block: &str, len: u64) -> Option<(u64, u64)> {
@@ -70,6 +94,41 @@ impl KeyFrames {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn rounding_cannot_hide_a_missed_deadline() {
+        assert_eq!(display_value(16.0, 16.0), "16.0");
+        assert_eq!(display_value(16.000001, 16.0), "16.000001");
+        assert_eq!(display_value(50.02, 50.0), "50.02");
+        assert_eq!(display_value(16.21, 16.0), "16.2");
+        assert_eq!(display_value(1.25, 1.2), "1.25");
+        assert_eq!(display_value(16.25, 16.2), "16.25");
+        assert_eq!(display_value(1.18, 1.19), "1.18");
+    }
+
+    #[test]
+    #[should_panic(expected = "!sorted.is_empty()")]
+    fn an_empty_sample_has_no_percentile() {
+        upper_p99(&[]);
+    }
+
+    #[test]
+    fn the_second_slowest_of_two_hundred_keys_still_counts() {
+        for (n, rank) in [(200, 199), (KEYS, 991)] {
+            let times: Vec<_> = (1..=n).map(|i| i as f64).collect();
+            assert_eq!(upper_p99(&times), rank as f64);
+        }
+    }
+
+    #[test]
+    fn delayed_dispatch_is_visible_even_when_drawing_is_fast() {
+        let sent = Instant::now();
+        let handled = sent + Duration::from_millis(18);
+        let shown = handled + Duration::from_millis(4);
+        assert_eq!(action_ms(sent, handled, shown), Some((4.0, 22.0)));
+        assert_eq!(action_ms(handled, sent, shown), None);
+        assert_eq!(action_ms(sent, shown, handled), None);
+    }
 
     #[test]
     fn middle_counts_complete_blocks_and_partial_lines_in_bytes() {

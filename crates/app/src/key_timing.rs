@@ -1,5 +1,6 @@
 //! The benchmark posts one edit per key to a fresh document. Record the
 //! revision on each complete frame, so coalescing cannot hide delayed keys.
+use std::cell::Cell;
 use std::time::Instant;
 
 pub const KEYS: usize = 1000;
@@ -45,6 +46,55 @@ pub fn middle(block: &str, len: u64) -> Option<(u64, u64)> {
 /// The text row must be visible, regardless of the blink phase of the caret.
 pub fn in_view(caret: Option<(f32, f32)>, left: f32, right: f32, top: f32, body: f32, line: f32) -> bool {
     caret.is_some_and(|(x, y)| x >= left && x < right && y >= top && line > 0.0 && y + line <= top + body)
+}
+
+/// Layout work between the first key and the final complete frame.
+#[derive(Clone, Copy, Default)]
+pub struct Layouts {
+    pub units: [u64; 2],
+    pub trims: usize,
+    pub slowest: std::time::Duration,
+    pub rows: usize,
+    pub slots: usize,
+}
+
+impl Layouts {
+    pub fn trim_report(&self) -> String {
+        if self.trims == 0 {
+            return "打字期間未整理排版快取".into();
+        }
+        format!(
+            "打字期間整理排版快取 {} 次，最久 {:.3} 毫秒，該次移出 {} 列、{} 個已使用的排版快取項目（時間含項目計數）",
+            self.trims, self.slowest.as_secs_f64() * 1e3, self.rows, self.slots
+        )
+    }
+}
+
+thread_local! {
+    static LAYOUTS: Cell<Layouts> = Cell::default();
+}
+
+pub fn record_piece(units: usize, reused: bool) {
+    LAYOUTS.with(|counts| {
+        let mut n = counts.get();
+        n.units[usize::from(reused)] += units as u64;
+        counts.set(n);
+    });
+}
+
+pub fn record_trim(elapsed: std::time::Duration, rows: usize, slots: usize) {
+    LAYOUTS.with(|counts| {
+        let mut n = counts.get();
+        n.trims += 1;
+        if n.trims == 1 || elapsed > n.slowest {
+            (n.slowest, n.rows, n.slots) = (elapsed, rows, slots);
+        }
+        counts.set(n);
+    });
+}
+
+pub fn take_layouts() -> Layouts {
+    LAYOUTS.with(Cell::take)
 }
 
 pub struct KeyFrames {
@@ -94,6 +144,27 @@ impl KeyFrames {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn layouts_keep_the_first_slowest_trim_even_below_clock_resolution() {
+        take_layouts();
+        record_piece(10, false);
+        record_piece(20, true);
+        record_trim(Duration::ZERO, 3, 5);
+        let stats = LAYOUTS.with(Cell::get);
+        assert_eq!((stats.trims, stats.slowest, stats.rows, stats.slots), (1, Duration::ZERO, 3, 5));
+        assert!(stats.trim_report().contains("1 次，最久 0.000 毫秒，該次移出 3 列、5 個"));
+        record_trim(Duration::from_millis(2), 1, 2);
+        record_trim(Duration::from_millis(2), 2, 4);
+        record_trim(Duration::from_millis(1), 7, 9);
+        let stats = take_layouts();
+        assert_eq!((stats.trims, stats.slowest, stats.rows, stats.slots), (4, Duration::from_millis(2), 1, 2));
+        assert!(stats.trim_report().contains("4 次，最久 2.000 毫秒，該次移出 1 列、2 個"));
+        assert_eq!(stats.units, [10, 20]);
+        let cleared = take_layouts();
+        assert_eq!(cleared.trim_report(), "打字期間未整理排版快取");
+        assert_eq!((cleared.units, cleared.trims, cleared.rows, cleared.slots), ([0, 0], 0, 0, 0));
+    }
 
     #[test]
     fn rounding_cannot_hide_a_missed_deadline() {

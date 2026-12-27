@@ -119,6 +119,70 @@ fn compare_edit(a: &mut crate::app::App, cmd: crate::edit::Cmd, partial: bool) {
 }
 
 #[test]
+fn long_row_anchor_changes_match_a_fresh_frame_and_hit_tests() {
+    let size = (336, 68);
+    let hwnd = test_window(size.0 as i32, size.1 as i32);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    readable_target(&mut g, size);
+    for (dpi, font) in [(96.0, 13.0), (120.0, 15.0), (144.0, 19.0)] {
+        g.set_font_size(font).unwrap();
+        let paint = |g: &mut Gfx, line: &Line, scroll: f32| {
+            let right = size.0 as f32 * 96.0 / dpi;
+            assert!(g.frame(size, dpi, |c| {
+                c.clear(rgb(0xFFFFFF));
+                c.line(-scroll, 4.0, line, rgb(0x101010), (0.0, right));
+            }));
+            read_pixels(g)
+        };
+        for anchor in [1, 48] {
+            let mut text: Vec<_> = "ab字89".encode_utf16().cycle().take(2048).collect();
+            text[anchor] = b' ' as u16;
+            let old = g.line(text.clone()).unwrap();
+            assert_eq!(old.pieces[0].end, anchor);
+            let near = old.start(2) - 90.25;
+            let end = old.x_of(text.len()) - 170.0;
+            for x in [near, end] {
+                paint(&mut g, &old, x);
+            }
+            let mut inserted = text.clone();
+            inserted.insert(0, '中' as u16);
+            inserted.pop();
+            inserted[2046] = b'Q' as u16;
+            let mut removed = text.clone();
+            removed.remove(anchor);
+            text[anchor] = b'!' as u16;
+            for (edit, changed) in [("insert", inserted), ("delete", removed), ("overwrite", text)] {
+                let reused = g.line(changed.clone()).unwrap();
+                let fresh = g.line(changed).unwrap();
+                reused.reuse(&old);
+                if edit == "insert" {
+                    // The space moves out of the anchor window at 48. In
+                    // this repeating fixture piece 2 still matches exactly.
+                    assert_eq!(reused.cache[1].layout.get().is_some(), anchor == 1);
+                    assert!(reused.cache[2].layout.get().is_some());
+                    assert!(reused.cache.last().unwrap().layout.get().is_none());
+                }
+                for x in [0.0, near, end] {
+                    let actual = paint(&mut g, &reused, x);
+                    let expected = paint(&mut g, &fresh, x);
+                    assert!(actual == expected, "{edit}, dpi={dpi}, anchor={anchor}, scroll={x}");
+                }
+                for k in 1..fresh.pieces.len() {
+                    let x = fresh.start(k);
+                    assert_eq!(reused.start(k), x);
+                    for point in [x - 1.0, x, x + 1.0] {
+                        assert_eq!(reused.unit_at(point), fresh.unit_at(point));
+                    }
+                }
+            }
+        }
+    }
+    drop(g);
+    // SAFETY: this thread owns the hidden window and its target has been dropped.
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
 fn one_edited_row_matches_full_pixels_and_caret_even_at_fractional_line_heights() {
     use crate::{app::App, edit::Cmd};
     use fastedit_core::EditKind;

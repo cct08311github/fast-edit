@@ -59,7 +59,7 @@ mod switching;
 mod tab;
 #[cfg(windows)]
 mod tabs;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod text;
 #[cfg(windows)]
 mod view;

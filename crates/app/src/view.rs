@@ -215,7 +215,7 @@ impl View {
         self.texts.insert(bytes, (self.frame, text.clone()));
     }
 
-    fn retain_texts(&mut self, keep: impl Fn(u64, &Text) -> bool) {
+    fn retain_texts(&mut self, mut keep: impl FnMut(u64, &Text) -> bool) {
         self.texts.retain(|_, (frame, row)| {
             if keep(*frame, row) { return true }
             self.units -= row.dec.text.len();
@@ -229,7 +229,17 @@ impl View {
     }
 
     fn trim(&mut self, oldest: u64) {
-        self.retain_texts(|frame, _| frame >= oldest);
+        #[cfg(any(test, feature = "bench"))]
+        let (start, rows, mut slots) = (std::time::Instant::now(), self.texts.len(), 0);
+        self.retain_texts(|frame, _row| {
+            #[cfg(any(test, feature = "bench"))]
+            if frame < oldest {
+                slots += _row.line.laid_out();
+            }
+            frame >= oldest
+        });
+        #[cfg(any(test, feature = "bench"))]
+        crate::key_timing::record_trim(start.elapsed(), rows - self.texts.len(), slots);
         self.trimmed = Some(self.frame);
     }
 
@@ -409,6 +419,38 @@ mod tests {
     use super::*;
     use crate::app::App;
     use fastedit_core::{Document, Source};
+
+    #[test]
+    fn trim_reports_only_removed_rows_and_initialized_slots() {
+        use crate::key_timing::take_layouts;
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let bytes = format!("{}\n{}\ncc\nkeep", "a".repeat(800), "b".repeat(800)).into_bytes();
+        let source = Source::from_bytes(bytes, Enc::Utf8);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let mut p = app.here();
+        p.view.frame = 1;
+        let first = p.row(0).unwrap();
+        first.text.line.cluster(0);
+        first.text.line.cluster(400);
+        first.text.line.cluster(720);
+        assert_eq!(first.text.line.laid_out(), 3);
+        let second = p.row(first.next.unwrap()).unwrap();
+        assert_eq!(second.text.line.laid_out(), 0);
+        let short = p.row(second.next.unwrap()).unwrap();
+        assert_eq!(short.text.line.laid_out(), 1);
+        p.view.frame = 2;
+        let kept = p.row(short.next.unwrap()).unwrap();
+        assert_eq!(kept.text.line.laid_out(), 1);
+        take_layouts();
+        p.view.trim(2);
+        let stats = take_layouts();
+        assert_eq!((stats.trims, stats.rows, stats.slots), (1, 3, 4));
+        assert_eq!((p.view.texts.len(), p.view.units), (1, 4));
+        assert!(Rc::ptr_eq(&p.row(kept.start).unwrap().text, &kept.text));
+        p.view.trim(2);
+        let stats = take_layouts();
+        assert_eq!((stats.trims, stats.rows, stats.slots), (1, 0, 0));
+    }
 
     #[test]
     fn cached_text_is_limited_by_length() {

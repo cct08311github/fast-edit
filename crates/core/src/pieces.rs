@@ -22,6 +22,12 @@ const TAB: u16 = 9;
 fn plain(c: u16) -> bool {
     matches!(c, 0x20..=0x7E | 0x4E00..=0x9FFF)
 }
+
+/// Every unit can be displayed as-is and measured independently.
+pub fn is_simple(text: &[u16]) -> bool {
+    text.iter().all(|&c| plain(c))
+}
+
 /// Never part of a cluster with a neighbour. Includes the marks shown for control characters.
 fn safe(c: u16) -> bool {
     plain(c) || matches!(c, 0x2400..=0x2421 | 0x2424)
@@ -35,7 +41,7 @@ fn rtl(c: u16) -> bool {
 pub fn split(t: &[u16]) -> Vec<Piece> {
     let mut out = vec![];
     let mut start = 0;
-    let piece = |a: usize, b: usize| Piece { start: a, end: b, simple: t[a..b].iter().all(|&c| plain(c)) };
+    let piece = |a: usize, b: usize| Piece { start: a, end: b, simple: is_simple(&t[a..b]) };
     if t.len() > WHOLE && !t.iter().any(|&c| rtl(c)) {
         let last_tab = t.iter().rposition(|&c| c == TAB);
         let mut i = TARGET;
@@ -60,14 +66,15 @@ pub fn split(t: &[u16]) -> Vec<Piece> {
 /// boundaries. Starting at a nearby, content-dependent cut lets the same
 /// layouts survive that shift. The cut is only a hint, never a match test.
 pub fn for_display(t: &[u16]) -> Vec<Piece> {
-    if t.len() <= WHOLE || !t.iter().all(|&c| plain(c)) {
+    if t.len() <= WHOLE || !is_simple(t) {
         return split(t);
     }
     // A short prefix limits reshaping on each key. Choose a stable cut
     // even in unspaced text. No other unit can be part of a cluster here.
-    const SPAN: usize = 160;
-    const { assert!(WHOLE + 1 >= 56 + 8 && TARGET >= SPAN); }
-    let first = (8..=56).min_by_key(|&i| &t[i..i + 8]).unwrap();
+    const SPAN: usize = 150;
+    const LAST: usize = 48;
+    const { assert!(WHOLE + 1 >= LAST + 8 && TARGET >= SPAN); }
+    let first = (1..=LAST).min_by_key(|&i| &t[i..i + 8]).unwrap();
     let mut out = Vec::with_capacity(1 + (t.len() - first).div_ceil(SPAN));
     out.push(Piece { start: 0, end: first, simple: true });
     for start in (first..t.len()).step_by(SPAN) {
@@ -126,6 +133,30 @@ mod tests {
             assert_eq!(next.last().unwrap().end, moved.len());
             assert!(next.iter().all(|p| p.simple && p.start < p.end && p.end - p.start <= TARGET));
             assert!(next.windows(2).all(|p| p[0].end == p[1].start));
+        }
+    }
+
+    #[test]
+    fn a_moving_anchor_keeps_the_first_and_last_units() {
+        for anchor in [1, 48] {
+            let mut text = vec![b'x' as u16; 2048];
+            text[anchor] = b' ' as u16;
+            let original = for_display(&text);
+            assert_eq!(original[0].end, anchor);
+            for prefix in [" ", "字", " a", "ab  "] {
+                let added = units(prefix);
+                let moved: Vec<_> = added.iter().chain(&text[..text.len() - added.len()]).copied().collect();
+                let parts = for_display(&moved);
+                if anchor == 1 && prefix == "字" {
+                    assert_eq!(parts[0].end, 2);
+                    assert_eq!(parts.len(), original.len());
+                    for (old, new) in original.iter().zip(&parts).skip(1) {
+                        assert_eq!((new.start, new.end), (old.start + 1, (old.end + 1).min(moved.len())));
+                    }
+                }
+                assert!(parts.iter().all(|p| p.simple && p.start < p.end && p.end - p.start <= TARGET));
+                assert_eq!(parts.iter().flat_map(|p| p.start..p.end).collect::<Vec<_>>(), (0..moved.len()).collect::<Vec<_>>());
+            }
         }
     }
 

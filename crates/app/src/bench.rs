@@ -3,7 +3,7 @@ use crate::app::App;
 use crate::boot;
 use crate::edit::{Cmd, Move};
 use crate::files::{self, wide};
-use crate::key_timing::{upper_p99, KeyFrames, KEYS};
+use crate::key_timing::{take_layouts, upper_p99, KeyFrames, KEYS};
 use crate::modules;
 use crate::process_usage::{own_usage, usage};
 use crate::tab::State;
@@ -715,7 +715,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             let (drawing, total) = measure_action(move |a| {
                 if i == 0 {
                     take_stall(a);
-                    crate::window::trace::take_pieces();
+                    take_layouts();
                 }
                 a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing));
             }, located)?;
@@ -724,7 +724,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
         }
         let end = start + expected.len() as u64;
         let keys = typing.len() as u64;
-        let (snap, [fresh, reused], (pause, detail), kept, partial, frames) = call(move |a| {
+        let (snap, layouts, (pause, detail), kept, partial, frames) = call(move |a| {
             let t = a.tab();
             let doc = &t.buf.doc;
             if (t.id, t.buf.token) != (id, token) || doc.revision().checked_sub(revision) != Some(keys)
@@ -733,7 +733,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
                 return None;
             }
             Some((
-                doc.snapshot().clone(), crate::window::trace::take_pieces(), take_stall(a),
+                doc.snapshot().clone(), take_layouts(), take_stall(a),
                 a.body_reuses - before, a.row_repaints - rows, a.stats.complete - paints,
             ))
         }).ok_or("大視窗逐鍵輸入未完成")?;
@@ -741,7 +741,9 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
         if detail.is_empty() || pause <= 0.0 {
             return Err("大視窗打字期間畫面訊息計時不完整".into());
         }
+        let [fresh, reused] = layouts.units;
         r.line(&format!("    200 鍵內容核對相同，長列分段排版（UTF-16 單位）：新建 {fresh}，重用 {reused}"));
+        r.line(&format!("參考  {}", layouts.trim_report()));
         r.line(&format!("參考  打字全程完整畫面 {frames} 次，沿用正文次數 {kept}"));
         r.line(&format!("參考  打字局部重畫正文次數 {partial}"));
         if frames.saturating_sub(kept) < keys {

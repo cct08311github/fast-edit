@@ -1,5 +1,7 @@
 //! What characters and numbers look like on screen.
 
+use fastedit_core::pieces;
+
 /// Characters that are invisible, or that make text read differently from what it is,
 /// are shown as a visible mark.
 fn stand_in(c: u16) -> u16 {
@@ -33,7 +35,10 @@ fn mark(text: &mut [u16], title: bool) {
 
 pub fn shown(text: &[u16]) -> Vec<u16> {
     let mut t = text.to_vec();
-    mark(&mut t, false);
+    // Long printable rows need no per-unit replacement or writes.
+    if text.len() <= pieces::WHOLE || !pieces::is_simple(text) {
+        mark(&mut t, false);
+    }
     t
 }
 
@@ -102,6 +107,33 @@ pub fn size(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_rows_match_marking_for_every_unit_and_supplementary_tags() {
+        let mut raw = vec![b'a' as u16; pieces::WHOLE + 1];
+        for c in 0..=u16::MAX {
+            raw[pieces::WHOLE] = c;
+            let mut expected = raw.clone();
+            mark(&mut expected, false);
+            assert_eq!(shown(&raw), expected, "last unit {c:x}");
+        }
+        for suffix in ["字", "\u{202e}", "葛\u{e0100}", "\u{e0001}", "\u{e007f}", "\u{2066}\t\0"] {
+            raw.truncate(pieces::WHOLE - 1);
+            raw.extend(suffix.encode_utf16());
+            raw.push(b'z' as u16);
+            let mut expected = raw.clone();
+            mark(&mut expected, false);
+            assert_eq!(shown(&raw), expected);
+        }
+    }
+
+    #[test]
+    fn large_file_status_and_word_classes() {
+        assert_eq!(commas(2 << 30), "2,147,483,648");
+        assert_eq!(size(2 << 30), "2.00 GB");
+        assert_eq!(size(513 << 20), "513.0 MB");
+        assert_eq!(" 1,字".encode_utf16().map(class).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
 
     #[test]
     fn only_assigned_tags_are_replaced_and_supplementary_selectors_survive() {

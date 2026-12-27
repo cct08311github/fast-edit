@@ -515,7 +515,7 @@ impl Line {
             if let Some(layout) = layout {
                 let _ = here.layout.set(Some(layout.clone()));
                 #[cfg(feature = "bench")]
-                crate::window::trace::piece(p.end - p.start, true);
+                crate::key_timing::record_piece(p.end - p.start, true);
             }
         }
     }
@@ -524,7 +524,7 @@ impl Line {
         let p = self.pieces[k];
         self.cache[k].layout.get_or_init(|| {
             #[cfg(feature = "bench")]
-            crate::window::trace::piece(p.end - p.start, false);
+            crate::key_timing::record_piece(p.end - p.start, false);
             self.shaper.layout(&self.text[p.start..p.end]).ok()
         }).as_ref()
     }
@@ -610,7 +610,7 @@ impl Line {
             .filter_map(move |k| Some((self.start(k), self.layout(k)?)))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench"))]
     pub(crate) fn laid_out(&self) -> usize {
         self.cache.iter().filter(|entry| entry.layout.get().is_some()).count()
     }

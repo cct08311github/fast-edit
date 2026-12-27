@@ -188,6 +188,75 @@ fn trimming_the_last_group_keeps_the_current_snapshot_and_starts_a_new_group() {
 }
 
 #[test]
+fn completing_the_current_revision_still_breaks_typing_and_deletions() {
+    let mut d = doc(b"");
+    append(&mut d, b"ab", EditKind::Typing);
+    d.saved(d.revision());
+    append(&mut d, b"cd", EditKind::Typing);
+    assert_eq!(d.undo(4), Some(2));
+    assert!(!d.dirty());
+    assert_eq!(contents(&d), b"ab");
+    assert_eq!(d.redo(2), Some(4));
+    assert!(d.dirty());
+    assert_eq!(contents(&d), b"abcd");
+
+    // Backspace at the end, then Delete at a fixed position.
+    for (start, before, between, saved) in [(3, 4, 3, b"abc"), (2, 2, 2, b"abd")] {
+        let mut d = doc(b"abcd");
+        d.edit(start, start + 1, b"", before, EditKind::Deleting);
+        d.saved(d.revision());
+        d.edit(2, 3, b"", between, EditKind::Deleting);
+        assert!(d.dirty());
+        assert_eq!(contents(&d), b"ab");
+        assert_eq!(d.undo(2), Some(between));
+        assert!(!d.dirty());
+        assert_eq!(contents(&d), saved);
+        assert_eq!(d.undo(between), Some(before));
+        assert!(d.dirty());
+        assert_eq!(contents(&d), b"abcd");
+        assert_eq!(d.redo(before), Some(between));
+        assert!(!d.dirty());
+        assert_eq!(contents(&d), saved);
+        assert_eq!(d.redo(between), Some(2));
+        assert!(d.dirty());
+        assert_eq!(contents(&d), b"ab");
+    }
+}
+
+#[test]
+fn save_completion_does_not_split_newer_typing_or_deletions() {
+    for kind in [EditKind::Typing, EditKind::Deleting] {
+        let mut d = doc(b"abcd");
+        let change = |d: &mut Document| match kind {
+            EditKind::Typing => append(d, "文".as_bytes(), kind),
+            EditKind::Deleting => {
+                let n = d.snapshot().len();
+                d.edit(n - 1, n, b"", n, kind);
+            }
+            _ => unreachable!(),
+        };
+        change(&mut d);
+        let written = d.snapshot().clone();
+        let id = d.revision();
+        d.break_group(); // the write was dispatched
+        change(&mut d);
+        d.saved(id);
+        assert!(d.dirty());
+        change(&mut d);
+        assert!(d.saved_snapshot().unwrap().same_as(&written));
+        let edited = contents(&d);
+        assert_eq!(d.undo(edited.len() as u64), Some(written.len()));
+        assert!(!d.dirty() && d.snapshot().same_as(&written));
+        assert_eq!(d.redo(written.len()), Some(edited.len() as u64));
+        assert!(d.dirty());
+        assert_eq!(contents(&d), edited);
+        assert_eq!(d.undo(edited.len() as u64), Some(written.len()));
+        assert_eq!(d.undo(written.len()), Some(4));
+        assert_eq!(contents(&d), b"abcd");
+    }
+}
+
+#[test]
 fn one_budget_covers_a_hundred_documents_and_redo_only_tabs() {
     let mut tabs: Vec<_> = (0..100).map(|_| doc(b"")).collect();
     for (i, tab) in tabs.iter_mut().enumerate() {

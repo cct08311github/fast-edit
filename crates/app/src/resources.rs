@@ -42,6 +42,25 @@ fn a_save_that_cannot_start_keeps_the_content_and_ends_the_round() {
 }
 
 #[test]
+fn failing_to_dispatch_a_save_does_not_break_typing() {
+    use crate::edit::Cmd;
+    let dir = crate::session::tests::Area::new();
+    let path = dir.0.join("unwritten.txt");
+    let mut a = app();
+    a.push(Cmd::Insert("abc".into(), EditKind::Typing));
+    starved(|| a.save(a.id(), Some(path.clone()), false));
+    assert!(!a.tab().buf.saving && !path.exists());
+    assert!(error(&mut a).contains("仍在編輯器中"));
+    a.push(Cmd::Insert("def".into(), EditKind::Typing));
+    assert_eq!(a.tab().buf.doc.snapshot().len(), 6);
+    a.push(Cmd::Undo);
+    assert!(!a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().is_empty());
+    a.push(Cmd::Redo);
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 6, crate::view::UI).unwrap(), b"abcdef");
+}
+
+#[test]
 fn a_file_that_cannot_start_opening_leaves_no_tab() {
     let mut a = typed();
     let first = a.id();

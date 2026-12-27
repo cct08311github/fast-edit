@@ -661,6 +661,10 @@ impl App {
             (buf.saving, buf.saving_to) = (false, None);
             buf.message.clear();
             self.stop_save(tab, e.raw_os_error(), format!("無法開始存檔：{name}\n您的內容仍在編輯器中。\n\n{e}"));
+        } else if !copy {
+            // The selected revision must survive the next keystroke
+            // even if the background result has not reached us yet.
+            self.tabs[i].buf.doc.break_group();
         }
     }
 

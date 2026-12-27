@@ -243,9 +243,13 @@ impl Document {
 
     /// The revision `id` was written to disk. The pieces stay valid because an
     /// editable document only refers to memory or to a private copy, never to the target.
+    /// Break the group when dispatching an asynchronous save. Its reply
+    /// must not split a later run of typing at an arbitrary character.
     pub fn saved(&mut self, id: u64) {
         self.saved_id = id;
-        self.group = None;
+        if id == self.id {
+            self.break_group();
+        }
     }
 }
 

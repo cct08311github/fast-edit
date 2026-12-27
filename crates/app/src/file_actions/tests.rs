@@ -33,6 +33,102 @@ fn bytes(t: &Tab) -> Vec<u8> {
 }
 
 #[test]
+fn background_save_keeps_its_exact_undo_boundary() {
+    let _one = posted_alone();
+    for save_as in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let original = named(&mut a, &dir, "original.txt");
+        let path = if save_as { dir.0.join("new.txt") } else { original.clone() };
+        let insert = |a: &mut App, text: &str| a.push(Cmd::Insert(text.into(), EditKind::Typing));
+        insert(&mut a, "甲");
+        insert(&mut a, "乙");
+        let id = a.tab().buf.doc.revision();
+        a.save(a.id(), save_as.then(|| path.clone()), false);
+        assert!(a.tab().buf.saving);
+        // No window dispatches the reply before run_posted. The test
+        // controls the order even when the actual write is very fast.
+        insert(&mut a, "丙");
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        insert(&mut a, "丁");
+        assert!(a.modals.is_empty() && a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+        assert_eq!(bytes(a.tab()), "甲乙丙丁edited".as_bytes());
+        let disk = fs::read(&path).unwrap();
+        assert_eq!(disk, "甲乙edited".as_bytes());
+        let saved = a.tab().buf.doc.saved_snapshot().unwrap();
+        assert_eq!(saved.read(0, saved.len(), Access::Block).unwrap(), disk);
+        a.push(Cmd::Undo);
+        assert_eq!(bytes(a.tab()), disk);
+        assert_eq!(a.tab().buf.doc.revision(), id);
+        assert_eq!((a.tab().view.caret, a.tab().view.anchor), (6, 6));
+        assert!(!a.tab().buf.doc.dirty());
+        a.push(Cmd::Redo);
+        assert_eq!(bytes(a.tab()), "甲乙丙丁edited".as_bytes());
+        assert_eq!((a.tab().view.caret, a.tab().view.anchor), (12, 12));
+        assert!(a.tab().buf.doc.dirty());
+        assert_eq!(fs::read(path).unwrap(), disk);
+        if save_as {
+            assert_eq!(fs::read(original).unwrap(), b"initial");
+        }
+        watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn saving_a_copy_does_not_split_typing_or_mark_a_revision_saved() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let path = dir.0.join("copy.txt");
+    a.push(Cmd::Insert("one".into(), EditKind::Typing));
+    a.save(a.id(), Some(path.clone()), true);
+    assert!(a.tab().buf.saving);
+    a.push(Cmd::Insert("two".into(), EditKind::Typing));
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    a.push(Cmd::Insert("three".into(), EditKind::Typing));
+    assert_eq!(fs::read(path).unwrap(), b"one");
+    assert!(a.modals.is_empty() && a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
+    assert_eq!(bytes(a.tab()), b"onetwothree");
+    a.push(Cmd::Undo);
+    assert!(bytes(a.tab()).is_empty() && !a.tab().buf.doc.dirty());
+    a.push(Cmd::Redo);
+    assert_eq!(bytes(a.tab()), b"onetwothree");
+}
+
+#[test]
+fn failed_write_keeps_the_dispatched_boundary_but_not_a_clean_mark() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let path = named(&mut a, &dir, "locked.txt");
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    a.push(Cmd::Insert("a".into(), EditKind::Typing));
+    assert!(a.modals.is_empty());
+    a.save(a.id(), None, false);
+    assert!(a.tab().buf.saving);
+    a.push(Cmd::Insert("b".into(), EditKind::Typing));
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    drop(lock);
+    let error = a.modals.pop_front().unwrap();
+    assert_eq!(error.tab, a.id());
+    assert!(matches!(error.ask, Ask::Error(message) if !message.is_empty()));
+    assert!(a.modals.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"initial");
+    assert_eq!(bytes(a.tab()), b"abedited");
+    assert!(a.tab().buf.doc.dirty());
+    a.push(Cmd::Insert("c".into(), EditKind::Typing));
+    assert_eq!(bytes(a.tab()), b"abcedited");
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(a.tab()), b"aedited");
+    assert!(a.tab().buf.doc.dirty());
+    a.push(Cmd::Redo);
+    assert_eq!(bytes(a.tab()), b"abcedited");
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(fs::read(path).unwrap(), b"initial");
+}
+
+#[test]
 fn save_all_continues_after_a_blocked_file_and_leaves_only_the_failure_dirty() {
     let _one = posted_alone();
     let dir = Area::new();

@@ -25,6 +25,17 @@ const BYTES: usize = 8 << 20;
 static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, files: 0, bytes: 0 });
 
 impl Permit {
+    #[cfg(test)]
+    fn counts() -> (usize, usize, usize) {
+        let used = USED.lock().unwrap();
+        (used.jobs, used.files, used.bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_empty() {
+        assert_eq!(Self::counts(), (0, 0, 0));
+    }
+
     fn take(files: usize, bytes: usize) -> Option<Self> {
         let mut used = USED.lock().ok()?;
         if used.jobs >= 64 || files > 12_000 - used.files || bytes > BYTES - used.bytes {
@@ -58,6 +69,38 @@ impl Drop for Permit {
     }
 }
 
+/// Validate and reserve space before a cold start takes ownership of
+/// the pipe. The same checks apply to a window that is already running.
+pub(super) enum Pending {
+    Show(Permit),
+    Open(Batch),
+}
+
+impl Pending {
+    pub(super) fn checked(action: Action) -> Result<Self, Code> {
+        match action {
+            Action::Show {} => Permit::take(0, 0).map(Self::Show).ok_or(Code::BUSY),
+            Action::Open(open) => {
+                let names = open.files.iter().fold(0usize, |n, p| n.saturating_add(p.file.path.len()));
+                let slot = Permit::take(open.files.len(), names).ok_or(Code::BUSY)?;
+                Batch::checked(open, slot).map(Self::Open)
+            }
+            _ => Err(Code::ACTION),
+        }
+    }
+
+    pub(super) fn enqueue(self) -> Answer {
+        post(move |a| {
+            a.front_requested = true;
+            match self {
+                Self::Show(slot) => drop(slot),
+                Self::Open(batch) => a.requests.push_back(batch),
+            }
+        });
+        Code::TAKEN.into()
+    }
+}
+
 impl Receiver for Listener {
     fn offers(&self, action: &str) -> bool {
         ACTIONS.contains(&action)
@@ -65,27 +108,7 @@ impl Receiver for Listener {
 
     fn take(&self, action: Action) -> Answer {
         match action {
-            Action::Show {} => {
-                let Some(slot) = Permit::take(0, 0) else { return Code::BUSY.into() };
-                post(move |a| {
-                    drop(slot);
-                    a.front_requested = true;
-                });
-                Code::TAKEN.into()
-            }
-            Action::Open(open) => {
-                let names = open.files.iter().map(|p| p.file.path.len()).sum();
-                let Some(slot) = Permit::take(open.files.len(), names) else { return Code::BUSY.into() };
-                let batch = match Batch::checked(open, slot) {
-                    Ok(batch) => batch,
-                    Err(code) => return code.into(),
-                };
-                post(move |a| {
-                    a.front_requested = true;
-                    a.requests.push_back(batch);
-                });
-                Code::TAKEN.into()
-            }
+            Action::Show {} | Action::Open(_) => Pending::checked(action).map_or_else(Answer::from, Pending::enqueue),
             Action::Moved(request) => super::movement::live(request),
             Action::Status(query) => {
                 let Some(slot) = Permit::take(0, 0) else { return Code::BUSY.into() };
@@ -161,6 +184,19 @@ mod tests {
         assert!(app.modals.is_empty() && app.requests.is_empty());
         assert!(app.tabs[0].buf.doc.dirty() && app.tabs[1].buf.wanted.is_some());
         assert!(app.recent_files.files.is_empty());
+    }
+
+    #[test]
+    fn an_expired_status_callback_releases_its_slot_without_opening_anything() {
+        let _one = posted_alone();
+        Permit::assert_empty();
+        let mut app = App::new(Default::default(), 96.0).unwrap();
+        let query = Files { files: vec![FileRef::new(r"C:\FastEdit-test\unknown")] };
+        assert_eq!(Listener.take(Action::Status(query)).code, Code::BUSY);
+        assert_eq!(Permit::counts(), (1, 0, 0));
+        run_posted(&mut app, |_| Permit::counts().0 == 0);
+        Permit::assert_empty();
+        assert!(app.tab().buf.is_blank() && app.requests.is_empty() && !app.front_requested && app.modals.is_empty());
     }
 
     #[test]
@@ -241,6 +277,9 @@ mod tests {
     #[test]
     fn the_queue_is_bounded_even_before_the_window_is_ready() {
         let _one = posted_alone();
+        let files = vec![opened(&"a".repeat(BYTES / 2)), opened(&"b".repeat(BYTES / 2 + 1))];
+        assert_eq!(Listener.take(Action::Open(Open { files, temporary: true })).code, Code::BUSY);
+        Permit::assert_empty();
         let mut last = Permit::take(1, BYTES - 1).unwrap();
         assert_eq!(last.reserve(2), Err(Code::BUSY));
         assert!(last.reserve(1).is_ok());

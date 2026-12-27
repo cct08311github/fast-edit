@@ -1,6 +1,6 @@
 //! Exactly one primary window. Only the winner owns the session and the
 //! server. If a request might have been delivered it is never sent again.
-use super::{status, Listener, ACTIONS};
+use super::{listener::Pending, status, Listener, ACTIONS};
 use crate::{background, files, window};
 use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Incoming, Open, Place, Program, Receiver, Request, Server};
 use std::io::{self, Write};
@@ -110,13 +110,16 @@ fn cold(action: Action) -> (Option<Start>, Answer) {
         Action::Status(query) => (None, status::Inventory::default().answer(&query.files)),
         Action::Moved(request) => (None, super::movement::cold(request)),
         Action::Open(_) | Action::Show {} => {
-            let listener = Arc::new(Listener);
-            let Ok(server) = Server::start(EDITOR, listener.clone()) else {
+            let pending = match Pending::checked(action) {
+                Ok(pending) => pending,
+                Err(code) => return (None, code.into()),
+            };
+            let Ok(server) = Server::start(EDITOR, Arc::new(Listener)) else {
                 // Another start won the race. The shared API has already
                 // consumed the id. Do not create a second owner or resend.
                 return (None, Code::BUSY.into());
             };
-            let answer = listener.take(action);
+            let answer = pending.enqueue();
             let start = (answer.code == Code::TAKEN).then_some(Start { server: Some(server), ..Start::default() });
             (start, answer)
         }
@@ -172,6 +175,48 @@ mod race;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cold_request_is_checked_before_election_and_losing_does_not_post() {
+        use super::super::listener::Permit;
+
+        let _pipe = race::PIPE.lock().unwrap();
+        let _one = window::posted_alone();
+        Permit::assert_empty();
+        let (owner, answer) = cold(Action::Show {});
+        assert_eq!(answer.code, Code::TAKEN);
+        let owner = owner.unwrap();
+        assert!(owner.primary());
+        let open = |name| Action::Open(Open {
+            files: vec![Place { file: FileRef::new(name), line: None, column: None, page: None }],
+            temporary: true,
+        });
+        // Even with the pipe occupied, refuse an invalid path before
+        // attempting to serve. Rejections must release their reservations.
+        for _ in 0..64 {
+            let (start, answer) = cold(open("relative.txt"));
+            assert!(start.is_none());
+            assert_eq!(answer.code, Code::PATH);
+        }
+        let (start, answer) = cold(open(r"C:\FastEdit-test\sample.txt"));
+        assert!(start.is_none());
+        assert_eq!(answer.code, Code::BUSY);
+        let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        window::post(move |_| tx.send(()).unwrap());
+        window::run_posted(&mut app, |_| rx.try_recv().is_ok());
+        assert!(app.front_requested && app.requests.is_empty());
+        Permit::assert_empty();
+        drop(owner);
+        let (start, answer) = cold(open(r"C:\FastEdit-test\sample.txt"));
+        assert_eq!(answer.code, Code::TAKEN);
+        assert!(start.as_ref().is_some_and(Start::primary));
+        app.front_requested = false;
+        window::run_posted(&mut app, |a| !a.requests.is_empty());
+        assert!(app.front_requested && app.requests.len() == 1);
+        drop(app);
+        Permit::assert_empty();
+    }
 
     #[test]
     fn forwarding_resolves_in_the_callers_directory_and_never_repairs_device_names() {

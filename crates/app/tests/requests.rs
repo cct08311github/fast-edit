@@ -2,7 +2,7 @@
 #![cfg(all(windows, not(feature = "bench")))]
 use fast_protocol::{Answer, Code};
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 fn invoke(arg: &str, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
@@ -16,26 +16,64 @@ fn invoke(arg: &str, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
         let mut pipe = child.stdin.take().unwrap();
         std::thread::spawn(move || pipe.write_all(&data))
     });
+    let reader = read_output(&mut child);
+    let status = wait_for_exit(&mut child);
+    let wrote = writer.map(|thread| thread.join());
+    let output = reader.join();
+    let code = exit_code(status);
+    if let Some(wrote) = wrote {
+        wrote.unwrap().unwrap();
+    }
+    (code, output.unwrap())
+}
+
+fn read_output(child: &mut Child) -> std::thread::JoinHandle<Vec<u8>> {
     let pipe = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut output = Vec::new();
         pipe.take(fast_protocol::MOST as u64 + 1).read_to_end(&mut output).unwrap();
         output
-    });
+    })
+}
+
+fn wait_for_exit(child: &mut Child) -> Option<ExitStatus> {
     let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
         if start.elapsed() > Duration::from_secs(15) {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("request did not end within the protocol deadline");
+            return None;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    if let Some(writer) = writer {
-        writer.join().unwrap().unwrap();
-    }
-    let code = child.wait().unwrap().code().unwrap();
-    (code, reader.join().unwrap())
+}
+
+fn exit_code(status: Option<ExitStatus>) -> i32 {
+    status.expect("request did not end within the protocol deadline").code().expect("missing exit code")
+}
+
+#[test]
+fn a_caller_that_keeps_stdin_open_cannot_block_startup_indefinitely() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fastedit"))
+        .arg("--request")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep our end of the pipe out of Child::wait, which closes stdin.
+    let mut input = child.stdin.take().unwrap();
+    let reader = read_output(&mut child);
+    let wrote = input.write_all(b"{");
+    let status = wait_for_exit(&mut child);
+    drop(input);
+    let output = reader.join();
+    assert_eq!(exit_code(status), 2);
+    wrote.unwrap();
+    let output = output.unwrap();
+    assert!(output.is_empty(), "unexpected reply length {}", output.len());
 }
 
 fn reply(input: &[u8], id: &str) -> Answer {

@@ -649,6 +649,8 @@ impl App {
         if !t.is(version) {
             return self.give_up_saving(tab, "核對時文件已變更，請重新儲存。".into());
         }
+        // What was agreed to was the file as it then was.
+        t.buf.owner_consent = None;
         let original = t.buf.path.clone();
         let local = t.buf.local_only;
         t.buf.saving = true;
@@ -845,6 +847,7 @@ impl App {
             } else {
                 files::save_new(&snap, &path, &protection)
             };
+            let replaced = approved && matches!(r, Err(SaveError::Changed));
             let r = match r {
                 Err(SaveError::Changed) if approved => Err(SaveError::Io(std::io::Error::other("確認後目標已變更，請重新儲存或另存新檔"))),
                 // Only an approved target has to be remembered for the retry.
@@ -852,7 +855,12 @@ impl App {
                 other => other,
             };
             // Whatever the tab holds by now, its save is over.
-            deliver(tab, Version::Any, move |a, i| a.save_ended(i, r, path, copy, id, token));
+            deliver(tab, Version::Any, move |a, i| {
+                if replaced {
+                    a.tabs[i].buf.owner_consent = None;
+                }
+                a.save_ended(i, r, path, copy, id, token)
+            });
         });
         if let Err(e) = started {
             let buf = &mut self.tabs[i].buf;

@@ -412,6 +412,32 @@ fn taking_over_a_file_is_asked_once_for_its_tab_and_path() {
 }
 
 #[test]
+fn a_file_found_replaced_has_to_be_agreed_to_again() {
+    let (mut a, _, _) = two();
+    let path: PathBuf = "a.txt".into();
+    a.tabs[0].buf.owner_consent = Some(path.clone());
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.save_ended(0, Err(SaveError::Changed), path, false, id, token);
+    assert!(a.tabs[0].buf.owner_consent.is_none());
+}
+
+#[test]
+fn an_approved_target_found_replaced_has_to_be_agreed_to_again() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let (mut a, first, _) = two();
+    let path = area.0.join("replaced.txt");
+    std::fs::write(&path, "newer").unwrap();
+    a.tabs[0].buf.path = Some(path.clone());
+    a.tabs[0].buf.owner_consent = Some(path.clone());
+    let version = Version::Revision(a.tabs[0].buf.token, a.tabs[0].buf.doc.revision());
+    let request = Replacement { path: path.clone(), target: Some(STAMP.into()), original: Some(path), version };
+    a.replace_named_file(first, request);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    assert!(a.tabs[0].buf.owner_consent.is_none());
+}
+
+#[test]
 fn refusing_or_a_late_answer_takes_over_nothing() {
     let area = crate::session::tests::Area::new();
     let (mut a, first, path) = owned_by_another(&area);

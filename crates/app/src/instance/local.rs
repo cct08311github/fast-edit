@@ -87,9 +87,10 @@ pub(crate) fn pin(path: &Path) -> io::Result<Pinned> {
     acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ)
 }
 
-/// Keep a comparison reader stable. Its final path check needs only attributes.
+/// A comparison reader locks nobody out: it detects a change by checking the
+/// identity, size and time before and after.
 pub(super) fn open(path: &Path, read: bool) -> io::Result<File> {
-    leaf(path, read, FILE_SHARE_READ)
+    leaf(path, read, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 }
 
 /// Watchers and reloads must not stop another program from updating the file.
@@ -234,8 +235,10 @@ mod tests {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"sample");
-        assert!(OpenOptions::new().write(true).open(&path).is_err());
-        assert!(fs::rename(&path, dir.join("other")).is_err());
+        // Other programs go on writing and renaming while it is compared.
+        OpenOptions::new().write(true).open(&path)?;
+        fs::rename(&path, dir.join("other"))?;
+        fs::rename(dir.join("other"), &path)?;
         drop(file);
 
         let link = area.join("link");

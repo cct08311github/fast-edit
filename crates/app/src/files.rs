@@ -581,9 +581,9 @@ impl From<Stamp> for FileVersion {
 
 /// Compare the immutable saved revision with the same open handle that
 /// will be checked at publication. Used for moves and digestless saves.
-pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, cancel: Option<&AtomicBool>) -> io::Result<bool> {
+pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result<bool> {
     const BLOCK: usize = 256 << 10;
-    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || until.is_some_and(|t| Instant::now() >= t);
     if cancelled() || saved.len() != stamp.len || Stamp::of(file)? != stamp {
         return Ok(false);
     }
@@ -977,7 +977,7 @@ fn save_to(
                 regular(options.open(path)?)?
             };
             let same = match saved {
-                Some(snapshot) => matches_snapshot(&f, version.stamp, snapshot, None)?,
+                Some(snapshot) => matches_snapshot(&f, version.stamp, snapshot, None, None)?,
                 None => version.matches(&f, None)?,
             };
             if !same {

@@ -1556,6 +1556,9 @@ fn panic_text(at: &str, logged: bool) -> String {
     format!("程式發生錯誤，必須關閉。按下「確定」後程式會關閉，下次開啟會還原最近一次備份。尚未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}")
 }
 
+/// The main window's, by which a parent finds the window of its child.
+pub(crate) const CLASS: &str = "FastEditMain";
+
 pub fn run(mut startup: crate::instance::Start) {
     #[cfg(feature = "bench")]
     crate::boot::mark(crate::boot::At::Ready);
@@ -1578,7 +1581,8 @@ pub fn run(mut startup: crate::instance::Start) {
 fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("FastEditMain");
+        let name = crate::files::wide(CLASS);
+        let class = PCWSTR(name.as_ptr());
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,

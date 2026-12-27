@@ -130,7 +130,8 @@ impl App {
     /// or typing into the new window cannot acknowledge the original request.
     pub(crate) fn window_loaded(&mut self, i: usize) {
         let t = &self.tabs[i];
-        if self.window_request.as_ref().is_none_or(|r| r.tab != t.id) {
+        // Line counts arrive after the scan; this is called again then.
+        if self.window_request.as_ref().is_none_or(|r| r.tab != t.id) || t.buf.doc.snapshot().newlines().is_none() {
             return;
         }
         let Some(request) = self.window_request.take() else { return };

@@ -237,6 +237,7 @@ impl App {
                 }
                 None => background::release(f),
             }
+            a.count_lines();
             // A round may have been waiting for just this.
             a.advance();
         });
@@ -292,11 +293,13 @@ impl App {
             self.rescue_typing(self.active);
         }
         self.trim_undo();
+        self.count_lines();
     }
     pub fn pump(&mut self) {
         if !self.tab().view.queue.is_empty() {
             self.here().pump();
             self.trim_undo();
+            self.count_lines();
         }
     }
     pub fn ask(&mut self, tab: u64, ask: Ask) {

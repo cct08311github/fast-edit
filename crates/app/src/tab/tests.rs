@@ -333,3 +333,78 @@ fn what_a_dropped_result_carries_is_let_go_away_from_the_screen() {
         assert_ne!(on, std::thread::current().id());
     }
 }
+
+/// A big file on screen after an edit where no page was cached, so that its line
+/// numbers are unknown.
+fn uncounted(a: &mut App, name: &str) -> std::path::PathBuf {
+    use fastedit_core::source::{open_shared, PAGE};
+    let path = std::env::temp_dir().join(format!("fastedit-lines-{}-{name}", std::process::id()));
+    let bytes = b"0123456789 line\n".repeat(40 * PAGE / 16);
+    std::fs::write(&path, &bytes).unwrap();
+    let source = Source::from_file(&path, open_shared(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+    assert!(source.build_index(Enc::Utf8, 2, &Default::default(), &|_| {}));
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    let at = 20 * PAGE as u64 + 7;
+    a.tab_mut().buf.doc.edit(at, at, b"\n", 0, EditKind::Single);
+    assert_eq!(a.tab().buf.doc.snapshot().newlines(), None);
+    path
+}
+fn total() -> Option<u64> {
+    Some(40 * fastedit_core::source::PAGE as u64 / 16 + 1)
+}
+fn lines(a: &App) -> Option<u64> {
+    a.tab().buf.doc.snapshot().newlines()
+}
+
+#[test]
+fn unknown_line_numbers_are_counted_in_the_background_and_a_jump_waits_for_them() {
+    let _one = crate::window::posted_alone();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let path = uncounted(&mut a, "jump");
+    let revision = a.tab().buf.doc.revision();
+    a.push(Cmd::GotoLine(3));
+    assert!(!a.tab().view.queue.is_empty());
+    crate::window::run_posted(&mut a, |a| lines(a).is_some());
+    assert_eq!((lines(&a), a.tab().buf.doc.revision()), (total(), revision));
+    a.pump();
+    assert_eq!((a.tab().view.caret, a.tab().view.queue.len()), (32, 0));
+    drop(a);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn counting_waits_for_a_conversion_and_is_redone_after_an_edit_or_a_failed_read() {
+    use crate::tab::Counting;
+    let _one = crate::window::posted_alone();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let path = uncounted(&mut a, "again");
+    let original = std::fs::read(&path).unwrap();
+
+    // While something else holds this snapshot, nothing starts.
+    a.tab_mut().buf.saving = true;
+    a.count_lines();
+    assert!(matches!(a.tab().buf.counting, Counting::Idle));
+    a.tab_mut().buf.saving = false;
+
+    // Overtaken by an edit: that answer is dropped and another asked for.
+    a.count_lines();
+    a.tab_mut().buf.doc.edit(0, 0, b"\n", 0, EditKind::Single);
+    crate::window::run_posted(&mut a, |a| lines(a).is_some());
+    assert_eq!(lines(&a), total().map(|n| n + 1));
+    assert!(a.tab_mut().buf.doc.undo(0).is_some());
+
+    // A file that cannot be read is left for the timer, not asked for in a loop.
+    a.tab().buf.source.drop_pages();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(1).unwrap();
+    assert_eq!(lines(&a), None);
+    a.count_lines();
+    crate::window::run_posted(&mut a, |a| matches!(a.tab().buf.counting, Counting::Failed));
+    a.count_lines();
+    assert!(matches!(a.tab().buf.counting, Counting::Failed));
+    std::fs::write(&path, original).unwrap();
+    a.recount_lines();
+    crate::window::run_posted(&mut a, |a| lines(a).is_some());
+    assert_eq!(lines(&a), total());
+    drop(a);
+    let _ = std::fs::remove_file(path);
+}

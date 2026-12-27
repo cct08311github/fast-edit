@@ -257,9 +257,11 @@ impl Pane<'_> {
             Cmd::GotoLine(n) => {
                 let Some(total) = self.snap().newlines() else {
                     self.buf.message = "行號計算中…".into();
-                    return if self.buf.state == State::Loading { None } else { Some(()) };
+                    // Stays queued while the count is on its way.
+                    return if self.buf.state == State::Loading || self.buf.lines_pending() { None } else { Some(()) };
                 };
                 let to = self.snap().line_start((n.max(&1) - 1).min(total), UI)?;
+                self.buf.message.clear();
                 self.go(to, false);
             }
             Cmd::Click { row, x, extend } => {

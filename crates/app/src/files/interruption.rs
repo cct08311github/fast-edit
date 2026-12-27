@@ -157,18 +157,27 @@ fn an_uncertain_staging_name_prevents_both_cleanup_and_retry() {
     for staged in [r"\Device\Mup\host\share\writing", r"\Device\Unknown\writing", r"\Device\HarddiskVolume3\other"] {
         // The synthetic name is only the recorded observation. No share is accessed.
         for locked in [false, true] {
-            unconfirmed(Path::new(staged), locked);
+            unconfirmed(Some(Path::new(staged)), locked);
         }
+    }
+    // Even a case-only difference from the actual name is inconclusive.
+    for locked in [false, true] {
+        unconfirmed(None, locked);
     }
 }
 
-fn unconfirmed(staged: &Path, locked: bool) {
+fn unconfirmed(staged: Option<&Path>, locked: bool) {
     let d = Area::new();
     let path = d.0.join("occupied.txt");
     let temp = d.0.join("writing");
     fs::write(&path, b"original").unwrap();
     let mut pending = PendingFile::new(&temp, false).unwrap();
     pending.file.write_all(b"complete").unwrap();
+    let observed = store::single_name(&pending.file).unwrap();
+    let alternate = observed.with_file_name("WRITING");
+    assert!(same_path(&observed, &alternate));
+    assert_ne!(observed.as_os_str(), alternate.as_os_str());
+    let staged = staged.unwrap_or(&alternate);
     let lock = locked.then(|| OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
     let checks = Cell::new(0);
     let result = pending.publish(staged, &path, locked, |_| {

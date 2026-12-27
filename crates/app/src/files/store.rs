@@ -338,8 +338,7 @@ impl Store {
             .create_new(true)
             .share_mode(FILE_SHARE_NONE.0);
         let mut pending = PendingFile::created(super::create(&mut opts, &self.folder.path.join(&tmp), false)?);
-        let staged = self.folder.expected.join(&tmp);
-        check_file(&pending.file, &staged)?;
+        let staged = check_file(&pending.file, &self.folder.expected.join(&tmp))?;
         write(&mut pending.file)?;
         pending.sync()?;
         let replace = prepare()?;
@@ -453,7 +452,7 @@ fn crash_at(base: &Path, at: &str) -> io::Result<()> {
         .share_mode(FILE_SHARE_NONE.0)
         .open(root.join(name))?;
     let saved = check_file(&file, &expected)
-        .and_then(|()| writeln!(file, "FastEdit {}\n{at}", env!("CARGO_PKG_VERSION")))
+        .and_then(|_| writeln!(file, "FastEdit {}\n{at}", env!("CARGO_PKG_VERSION")))
         .and_then(|()| file.sync_all());
     if saved.is_err() {
         let _ = delete(&file);
@@ -528,11 +527,15 @@ pub(super) fn single_name(file: &File) -> io::Result<PathBuf> {
     real_path(file)
 }
 
-fn check_file(file: &File, expected: &Path) -> io::Result<()> {
-    if !same_path(&single_name(file)?, expected) {
+// Return the exact spelling observed on this handle. The pinned folder
+// may differ in case from the expected name, but cleanup after an error
+// requires an exact match with the original observation.
+fn check_file(file: &File, expected: &Path) -> io::Result<PathBuf> {
+    let observed = single_name(file)?;
+    if !same_path(&observed, expected) {
         return Err(io::Error::other("私用檔案的位置或連結異常，已停止讀寫"));
     }
-    Ok(())
+    Ok(observed)
 }
 
 // Keep the source exclusively open until the single rename. The destination

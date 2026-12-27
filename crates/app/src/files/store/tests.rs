@@ -597,9 +597,17 @@ fn settings_report_the_bad_line_and_keep_external_edits() {
 
 #[test]
 fn a_lost_reply_keeps_the_new_settings_and_both_session_generations() {
+    lost_reply(false);
+    lost_reply(true);
+}
+
+fn lost_reply(alternate: bool) {
     use crate::files::interruption::{fail_at, Point};
     let b = Sandbox::new();
     let mut s = b.store();
+    if alternate {
+        alternate_case(&mut s.folder.expected);
+    }
     s.write_session(&session(1)).unwrap();
     s.write_session(&session(2)).unwrap();
     s.write_settings(&Settings::default()).unwrap();
@@ -632,6 +640,30 @@ fn a_lost_reply_keeps_the_new_settings_and_both_session_generations() {
     assert_eq!(s.generations().unwrap(), [session(3), session(4)]);
     s.write_settings(&Settings::default()).unwrap();
     assert_eq!(fs::read(b.dir().join(SETTINGS)).unwrap(), Settings::default().encode());
+}
+
+// Only adjust the comparison value, never the path used to open a file.
+pub(super) fn alternate_case(path: &mut PathBuf) {
+    let original = path.clone();
+    path.set_file_name(original.file_name().unwrap().to_ascii_uppercase());
+    assert!(same_path(path, &original));
+    assert_ne!(path.as_os_str(), original.as_os_str());
+}
+
+#[test]
+fn a_collision_cleans_only_the_observed_temporary_name() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    s.write_settings(&Settings::default()).unwrap();
+    let before = fs::read(b.dir().join(SETTINGS)).unwrap();
+    // A pinned directory can have a different spelling from the expected one.
+    alternate_case(&mut s.folder.expected);
+    let collision = s.publish(SETTINGS, |file| file.write_all(b"other"), || Ok(false));
+    assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(b.dir().join(SETTINGS)).unwrap(), before);
+    let mut names: Vec<_> = fs::read_dir(b.dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, [LOCK, SETTINGS]);
 }
 
 #[test]

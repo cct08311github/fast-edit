@@ -282,9 +282,8 @@ impl Backups {
             o.attributes(FILE_ATTRIBUTE_ENCRYPTED.0);
         }
         let mut pending = PendingFile::created(regular(o.open(self.path.join(&tmp))?)?);
-        let staged = self.expected.join(&tmp);
         let f = &mut pending.file;
-        check_file(f, &staged)?;
+        let staged = check_file(f, &self.expected.join(&tmp))?;
         // Set disposition on this handle (not FILE_FLAG_DELETE_ON_CLOSE).
         // A killed writer leaves no partial content. Only a complete,
         // flushed file may survive the gap before the no-replace rename.

@@ -31,6 +31,12 @@ fn path(s: &Store, k: Key) -> PathBuf {
     s.folder.path.join(FOLDER).join(k.name())
 }
 
+fn assert_only_file(expected: &Path) {
+    let mut files = fs::read_dir(expected.parent().unwrap()).unwrap();
+    assert_eq!(files.next().unwrap().unwrap().path(), expected);
+    assert!(files.next().is_none());
+}
+
 fn session(saved: Saved) -> Session {
     let tab = Entry { enc: Some(Enc::Utf8), backup: Some(saved.id), ..Entry::default() };
     Session { tabs: vec![tab], ..Session::default() }
@@ -90,9 +96,17 @@ fn a_full_draft_survives_reopening_and_detects_damage() {
 
 #[test]
 fn a_lost_draft_reply_preserves_both_the_published_draft_and_the_previous_receipt() {
+    lost_draft_reply(false);
+    lost_draft_reply(true);
+}
+
+fn lost_draft_reply(alternate: bool) {
     use crate::files::interruption::{fail_at, Point};
     let b = Sandbox::new();
     let mut s = b.store();
+    if alternate {
+        crate::files::store::tests::alternate_case(&mut s.folder.expected);
+    }
     let old = save(&s, b"first", false).unwrap();
     s.write_session(&session(old)).unwrap();
     let dir = s.folder.path.join(FOLDER);
@@ -102,7 +116,7 @@ fn a_lost_draft_reply_preserves_both_the_published_draft_and_the_previous_receip
     for point in [Point::Sync, Point::BeforeRename] {
         let result = fail_at(point, 112, || save(&s, bytes, false));
         assert!(result.is_err_and(|e| e.raw_os_error() == Some(112)));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_only_file(&old_path);
         assert_eq!(fs::read(&old_path).unwrap(), before);
     }
     let expired = save(&s, b"retired", false).unwrap();
@@ -111,6 +125,8 @@ fn a_lost_draft_reply_preserves_both_the_published_draft_and_the_previous_receip
     let mut staged = BatchFiles::default();
     let result = fail_at(Point::AfterRename, 64, || s.stage_backup(&snap, &source, false, None, &mut staged));
     assert!(result.is_err_and(|e| e.raw_os_error() == Some(64)));
+    assert_eq!(staged.0.len(), 1);
+    let attempted = *staged.0.iter().next().unwrap();
     s.clean_except(staged).unwrap();
     assert!(!path(&s, Key::Draft(expired.id)).try_exists().unwrap());
     drop(s);
@@ -123,12 +139,14 @@ fn a_lost_draft_reply_preserves_both_the_published_draft_and_the_previous_receip
     let new = files.next().unwrap();
     assert!(files.next().is_none());
     let Some(Key::Draft(id)) = Key::parse(new.file_name().unwrap().to_str().unwrap()) else { panic!() };
+    assert!(Key::Draft(id) == attempted);
     let draft = read(&s, id, false).unwrap();
     assert_eq!(draft.snap.read(0, draft.snap.len(), Access::Block).unwrap(), bytes);
     assert_ne!(draft.saved.id, old.id);
     drop(draft);
     s.clean_backups().unwrap();
     assert!(!new.try_exists().unwrap());
+    assert_only_file(&old_path);
     assert_eq!(fs::read(&old_path).unwrap(), before);
 }
 
@@ -175,6 +193,13 @@ fn partial_writes_and_name_collisions_never_replace_the_published_draft() {
     });
     assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::StorageFull));
     assert!(dir.publish(Key::Draft(old.id), false, |file, _| file.write_all(b"collision")).is_err());
+    assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    let mut alternate = Backups::at(&s, false).unwrap();
+    crate::files::store::tests::alternate_case(&mut alternate.expected);
+    let collision = alternate.publish(Key::Draft(old.id), false, |file, _| file.write_all(b"other"));
+    assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_only_file(&old_path);
+    assert_eq!(fs::read(&old_path).unwrap(), before);
     let src = b.0.join("truncated");
     let file = File::create_new(&src).unwrap();
     file.set_len(17).unwrap();
@@ -369,7 +394,9 @@ fn an_unconfirmed_base_survives_only_its_own_cleanup_pass() {
     let mut entries = fs::read_dir(&dir.path).unwrap();
     let p = entries.next().unwrap().unwrap().path();
     assert!(entries.next().is_none());
-    assert!(matches!(Key::parse(p.file_name().unwrap().to_str().unwrap()), Some(Key::Copy(_))));
+    let attempted = Key::parse(p.file_name().unwrap().to_str().unwrap()).unwrap();
+    assert!(matches!(attempted, Key::Copy(_)));
+    assert!(staged.0 == HashSet::from([attempted]));
     let (expired, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
     drop(held);
     drop(dir);

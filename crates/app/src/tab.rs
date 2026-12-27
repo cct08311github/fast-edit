@@ -79,6 +79,12 @@ pub struct Buffer {
     pub restoring: bool,
     pub receipt: Option<crate::session::Receipt>,
     pub backup_warning: Option<String>,
+    /// A draft whose session record may or may not have been published.
+    pub unconfirmed: Option<crate::session::Receipt>,
+    /// Set while a look at the original for its encryption has not returned.
+    pub probing: Arc<AtomicBool>,
+    /// The draft of this dormant tab could not be read the last time.
+    pub unrestorable: Option<String>,
     pub confirm_original: bool,
     pub local_only: bool,
     /// A move across volumes waits for a byte comparison before Save.
@@ -272,6 +278,9 @@ impl Tab {
             restoring: false,
             receipt: None,
             backup_warning: None,
+            unconfirmed: None,
+            probing: Default::default(),
+            unrestorable: None,
             confirm_original: false,
             local_only: false,
             comparing: false,
@@ -362,6 +371,8 @@ impl Tab {
             (b.saving, b.saving_to) = (false, None);
         }
         b.receipt = None;
+        b.unconfirmed = None;
+        b.unrestorable = None;
         let old = (std::mem::replace(&mut b.doc, doc), std::mem::replace(&mut b.source, source));
         // Freeing a large document takes a while, which the screen must not notice.
         // Without a thread, it is freed here and now.

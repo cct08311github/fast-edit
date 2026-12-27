@@ -4,6 +4,7 @@ use super::{open::Batch, status::{known_name, Inventory}, ACTIONS};
 use crate::app::App;
 use crate::window::post;
 use fast_protocol::{Action, Answer, Code, Receiver};
+use fastedit_core::session::MAX_TABS;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,7 +66,7 @@ impl Permit {
 
     fn take(files: usize, bytes: usize) -> Option<Self> {
         let mut used = USED.lock().ok()?;
-        if used.closed || used.jobs >= 64 || files > 12_000 - used.files || bytes > BYTES - used.bytes {
+        if used.closed || used.jobs >= 64 || files > MAX_TABS - used.files || bytes > BYTES - used.bytes {
             return None;
         }
         used.jobs += 1;
@@ -591,7 +592,7 @@ mod tests {
         assert!(last.reserve(1).is_ok());
         assert_eq!(last.reserve(1), Err(Code::BUSY));
         drop(last);
-        let full = Permit::take(12_000, 8 << 20).unwrap();
+        let full = Permit::take(MAX_TABS, 8 << 20).unwrap();
         assert!(Permit::take(1, 0).is_none());
         assert!(Permit::take(0, 1).is_none());
         drop(full);

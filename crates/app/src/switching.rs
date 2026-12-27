@@ -127,6 +127,9 @@ impl App {
     }
 
     pub fn new_tab(&mut self) {
+        if !self.room().take(true, std::path::Path::new("")) {
+            return self.refuse_full();
+        }
         let tab = self.add_tab();
         self.activate(tab);
     }

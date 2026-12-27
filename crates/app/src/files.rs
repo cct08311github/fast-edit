@@ -334,12 +334,14 @@ fn private_path(base: &Path, kind: &str) -> io::Result<PathBuf> {
 fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
-/// Deletes the file behind this handle, whatever its path leads to by now.
+/// Deletes the file behind this handle, whatever its path leads to by now. It
+/// is the handle's disposition (not FILE_FLAG_DELETE_ON_CLOSE): set while a
+/// temporary file is written, a killed writer leaves no partial content behind.
 pub(crate) fn delete(f: &File) -> io::Result<()> {
     disposition(f, true)
 }
 /// Takes back `delete` while the handle is still open.
-fn spare(f: &File) -> io::Result<()> {
+pub(crate) fn spare(f: &File) -> io::Result<()> {
     disposition(f, false)
 }
 fn disposition(f: &File, delete: bool) -> io::Result<()> {

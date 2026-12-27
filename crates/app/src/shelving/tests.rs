@@ -332,3 +332,24 @@ fn clearing_the_lists_forgets_the_content_too() {
     a.not_brought_back(0, g.path.as_ref().unwrap(), back, &std::io::ErrorKind::TimedOut.into());
     assert!(a.closed.is_empty() && a.recent_files.files.is_empty() && a.recent_shown.is_empty());
 }
+
+#[test]
+fn reopening_aligns_positions_when_the_bytes_changed_behind_the_same_stamp() {
+    let _one = crate::window::posted_alone();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target")
+        .join(format!("fe-align-{}.txt", crate::files::unique()));
+    std::fs::write(&path, "abcdef\n").unwrap();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.open_file(path.clone());
+    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    (a.tab_mut().view.caret, a.tab_mut().view.anchor) = (1, 1);
+    a.close_tab(a.id());
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, "中文\n").unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    a.reopen();
+    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!((a.tab().view.caret, a.tab().view.anchor), (0, 0));
+    crate::watch::unwatch(a.id());
+    let _ = std::fs::remove_file(path);
+}

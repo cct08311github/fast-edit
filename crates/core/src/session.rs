@@ -12,6 +12,9 @@ use std::io;
 
 pub const MAX_BYTES: usize = 8 << 20;
 pub const MAX_TABS: usize = 4096;
+/// Kept free by every way of opening a file: typing that has to be rescued into
+/// a tab of its own adds one without asking.
+pub const SPARE_TABS: usize = 64;
 const MAX_PATH_UNITS: usize = 32767;
 const MAX_OFFSET: u64 = i64::MAX as u64;
 // Above this point f32 cannot represent consecutive pixels.
@@ -19,6 +22,19 @@ const MAX_X: f32 = 16_777_216.0;
 const MAGIC: &[u8; 8] = b"FEDIT-S\x01";
 const HEADER: usize = MAGIC.len() + 4 + 8 + 3 * 4;
 const CRC: usize = 4;
+// Fixed fields and extension flags, a full stamp, both backup IDs and a digest.
+const ENTRY_MAX: usize = 40 + 52 + 16 + 16 + 32;
+
+/// Whether this many tabs, with this much text in their names, are sure to fit
+/// in one record. Every way of opening a tab asks before adding it.
+pub fn fits(tabs: usize, path_bytes: usize) -> bool {
+    tabs <= MAX_TABS && path_bytes <= MAX_BYTES && HEADER + CRC + path_bytes + tabs * ENTRY_MAX <= MAX_BYTES
+}
+
+/// A horizontal scroll position that can be recorded.
+pub fn clamp_x(x: f32) -> f32 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, MAX_X) }
+}
 
 // The order on disk is independent of menu order and enum discriminants.
 // Shared by the session and backup formats. Keep IDs 0 through 5 unchanged.
@@ -158,7 +174,9 @@ fn component(name: &str) -> bool {
     !matches!(number, Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
 }
 
-fn valid_path(path: &str) -> bool {
+/// Whether a name can be written into a record: every condition the record puts
+/// on a single path. What passes is always a file on a disk or a share.
+pub fn recordable(path: &str) -> bool {
     if path.len() > 3 * MAX_PATH_UNITS || path.encode_utf16().count() > MAX_PATH_UNITS {
         return false;
     }
@@ -246,7 +264,7 @@ impl Session {
             // Flags, encoding, colour, untitled number, offsets, x and path length.
             size += 3 + 4 + 3 * 8 + 4 + 4;
             if let Some(path) = &entry.path {
-                if !valid_path(path) || !files.insert(path_key(path)) {
+                if !recordable(path) || !files.insert(path_key(path)) {
                     return Err(invalid());
                 }
                 size += path.len();
@@ -258,7 +276,7 @@ impl Session {
         // An open tab may of course also be a recently opened file.
         files.clear();
         for path in &self.recent {
-            if !valid_path(path) || !files.insert(path_key(path)) {
+            if !recordable(path) || !files.insert(path_key(path)) {
                 return Err(invalid());
             }
             size += 4 + path.len();
@@ -548,6 +566,55 @@ mod tests {
             let mut body = bytes[..bytes.len() - CRC].to_vec();
             body[at..at + value.len()].copy_from_slice(value);
             assert!(Session::decode(&reseal(body)).is_err(), "field at {at}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+
+    #[test]
+    fn a_recordable_name_is_exactly_one_the_record_takes() {
+        let long = format!(r"C:\{}", "a".repeat(256));
+        for (path, fits) in [
+            (r"C:\dir\file.txt", true),
+            (r"\\server\share\file", true),
+            (r"\\?\C:\dir\file", true),
+            (r"\\?\C:\dir\ends.", false),
+            (r"\\?\C:\dir\ends ", false),
+            (r"C:\dir\aux.txt", false),
+            (r"C:\dir\file:stream", false),
+            (r"\\server\pipe\name", false),
+            (r"C:\", false),
+            (r"relative\file", false),
+            (long.as_str(), false),
+        ] {
+            assert_eq!(recordable(path), fits, "{path}");
+            let entry = Entry { path: Some(path.into()), ..Entry::default() };
+            assert_eq!(Session { tabs: vec![entry], ..Session::default() }.encode().is_ok(), fits, "{path}");
+            assert_eq!(Session { recent: vec![path.into()], ..Session::default() }.encode().is_ok(), fits, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_room_estimate_covers_the_largest_entry_and_the_offset_is_recordable() {
+        let path = r"C:\a".to_string();
+        let entry = Entry {
+            path: Some(path.clone()),
+            stamp: Some(FileState { identity: Some((1, [1; 16])), ..FileState::default() }),
+            backup: Some([1; 16]),
+            previous_backup: Some([2; 16]),
+            digest: Some([3; 32]),
+            x: clamp_x(f32::INFINITY),
+            ..Entry::default()
+        };
+        let size = Session { tabs: vec![entry], ..Session::default() }.encode().unwrap().len();
+        assert_eq!(size, HEADER + CRC + path.len() + ENTRY_MAX);
+        assert!(fits(MAX_TABS, 0) && !fits(MAX_TABS + 1, 0));
+        assert!(!fits(1, MAX_BYTES) && !fits(1, usize::MAX));
+        for (given, kept) in [(f32::NAN, 0.0), (-1.0, 0.0), (7.5, 7.5), (1e30, MAX_X)] {
+            assert_eq!(clamp_x(given), kept);
         }
     }
 }

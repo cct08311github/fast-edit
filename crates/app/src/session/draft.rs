@@ -34,6 +34,9 @@ impl App {
             // A placeholder may be the only reference to a person's changes.
             if let Some(tab) = self.tabs.iter().find(|t| t.buf.dormant_draft()) {
                 let id = tab.id;
+                if let Some(why) = tab.buf.unrestorable.clone() {
+                    return self.ask(id, Ask::Unrestorable { why, disabling: true });
+                }
                 self.activate(id);
                 self.ask(id, Ask::error(crate::diagnostics::Stage::Backup, None, "仍有尚未還原的修改。請先確認這些頁籤的內容，再關閉備份。已保留備份。".into()));
                 return;
@@ -44,6 +47,18 @@ impl App {
         self.checkpoint(true);
     }
 
+    /// The person gives up a draft that cannot be read. One that has been
+    /// read since the question was put stays.
+    pub fn drop_unrestorable(&mut self, tab: u64, disabling: bool) {
+        if !self.at(tab).is_some_and(|i| self.tabs[i].buf.dormant_draft()) {
+            return;
+        }
+        self.remove_tabs(&[tab], self.id());
+        if disabling {
+            self.set_backup(false);
+        }
+    }
+
     pub(crate) fn resume_draft(&mut self, id: Id) {
         let Some(store) = self.journal.store.clone() else { return };
         let t = self.tab_mut();
@@ -52,6 +67,7 @@ impl App {
             return;
         }
         b.restoring = true;
+        b.unrestorable = None;
         b.opening += 1;
         b.message = "正在還原未儲存的修改…".into();
         let version = Version::Opening(b.opening);
@@ -93,9 +109,11 @@ impl App {
             Err(e) => {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Restore, e.raw_os_error());
                 t.buf.message = format!("無法還原備份，沒有覆蓋檔案。按 F5 重試（{e}）");
+                t.buf.unrestorable = Some(e.to_string());
                 let tab = t.id;
                 if self.round.as_ref().is_some_and(|r| !r.plan.is_quit() && r.plan.covers(tab)) {
                     self.call_off();
+                    self.ask(tab, Ask::Unrestorable { why: e.to_string(), disabling: false });
                 }
                 return self.rescue_typing(i);
             }

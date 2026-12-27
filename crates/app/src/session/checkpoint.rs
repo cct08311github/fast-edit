@@ -2,8 +2,10 @@
 //! file is not a receipt until the referencing session has been synced.
 use super::*;
 use crate::files::{self, store::backup::{BatchFiles, Saved}};
+use fastedit_core::session::recordable;
 use crate::tab::{Buffer, Version};
 use fastedit_core::SMALL_FILE;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Receipt {
@@ -25,6 +27,15 @@ impl Buffer {
                         && (!self.backup_stamp().is_some_and(|s| s.encrypted) || r.saved.encrypted)
                 }))
     }
+}
+
+/// What is left to do for a sign-out once the write under way has ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ending {
+    /// That write began earlier: make another one.
+    Again,
+    /// Ask about whatever it did not protect.
+    Ask,
 }
 
 #[derive(Default)]
@@ -67,6 +78,11 @@ struct Work {
     local_only: bool,
     stamp: Option<Stamp>,
     encrypted: bool,
+    /// Seen without encryption when it was opened.
+    opened_plain: bool,
+    /// The look at the original did not say whether it is encrypted now.
+    unknown: bool,
+    probing: Arc<AtomicBool>,
     protection: Arc<crate::protection::Protection>,
     current: bool,
     snap: Snapshot,
@@ -81,6 +97,7 @@ struct Batch {
     record: Session,
     work: Vec<Work>,
     unverified: HashSet<[u8; 16]>,
+    unrecorded: Vec<(u64, &'static str)>,
 }
 
 #[derive(Default)]
@@ -89,6 +106,17 @@ struct Report {
     encrypted: Vec<(u64, u64, Stamp)>,
     failed: Vec<(u64, u64, String)>,
     cleanup: Option<String>,
+    unsure: bool,
+    left: Option<(usize, PathBuf)>,
+}
+
+/// Held by the one look at an original that has not come back yet.
+struct Probing(Arc<AtomicBool>);
+
+impl Drop for Probing {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Batch {
@@ -103,10 +131,18 @@ impl Batch {
             }
             let Some(path) = w.original.clone() else { continue };
             w.encrypted = true;
+            w.unknown = true;
+            // An unreachable share must not collect one job per checkpoint.
+            if w.probing.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let pending = Probing(w.probing.clone());
             let send = send.clone();
             let (stamp, local_only) = (w.stamp, w.local_only);
             let _ = background::open_job(&path.clone(), w.tab, move || {
-                let _ = send.send((i, files::must_encrypt(stamp, Some(&path), local_only)));
+                let found = files::must_encrypt(stamp, Some(&path), local_only);
+                drop(pending);
+                let _ = send.send((i, found));
             });
         }
         drop(send);
@@ -114,6 +150,7 @@ impl Batch {
         while let Ok((i, encrypted)) = receive.recv_timeout(wait.saturating_sub(start.elapsed())) {
             let w = &mut self.work[i];
             w.encrypted = encrypted.as_ref().copied().unwrap_or(true);
+            w.unknown = encrypted.is_err();
             // A live EFS observation follows the content, even after a
             // disconnect. Encryption inherited by the backup directory
             // alone says nothing about the original.
@@ -154,7 +191,7 @@ impl Batch {
             if w.current && (!encrypted || w.previous.is_some_and(|r| r.saved.encrypted)) {
                 continue;
             }
-            let saved = if let Some(previous) = w.previous.filter(|r| r.revision == w.revision).map(|r| r.saved) {
+            let mut saved = if let Some(previous) = w.previous.filter(|r| r.revision == w.revision).map(|r| r.saved) {
                 // A receipt alone cannot prove that the file still exists.
                 match store.check_backup(previous, w.snap.enc, encrypted) {
                     Ok(()) => Ok(previous),
@@ -172,6 +209,14 @@ impl Batch {
                 });
                 store.stage_backup(&w.snap, &w.source, encrypted, reuse, files)
             };
+            // Only a guess asked for encryption, and this computer or disk
+            // cannot provide it: a plain draft is better than none.
+            if w.unknown && w.opened_plain && !required && saved.as_ref().is_err_and(|e| store.cannot_encrypt(e)) {
+                if let Some(guard) = w.protection.checkpoint()? {
+                    plain.push(guard);
+                    saved = store.stage_backup(&w.snap, &w.source, false, None, files);
+                }
+            }
             match saved {
                 Ok(saved) => {
                     let entry = &mut self.record.tabs[w.index];
@@ -231,6 +276,13 @@ impl App {
         let mut record = Session::default();
         let mut work = vec![];
         let mut unverified = HashSet::new();
+        let mut unrecorded = vec![];
+        // Numbers for drafts that lose their name here, unlike any in use.
+        let mut taken: HashSet<u32> = self.tabs.iter()
+            .filter(|t| t.file().is_none() && t.buf.fixed.is_none())
+            .map(|t| t.buf.untitled)
+            .collect();
+        let mut free = 1..=u32::MAX;
         let check_receipts = self.round.as_ref().is_some_and(|r| r.plan.is_quit());
         let published: std::collections::HashMap<_, _> = self.journal.last.iter()
             .flat_map(|s| &s.tabs)
@@ -247,8 +299,35 @@ impl App {
             // The bytes typed in an empty tab while open is pending do
             // not belong to the file we have not yet seen.
             let separate = draft && b.path.is_none() && b.wanted.is_some();
-            let mut entry = if separate { None } else { tab.session_entry()? };
-            if draft {
+            // A name the record cannot hold exactly would point it elsewhere,
+            // or have the whole record refused. It costs this tab its name, nobody else.
+            let unspeakable = tab.file().is_some_and(|p| !p.to_str().is_some_and(recordable));
+            let mut entry = if separate || unspeakable { None } else { tab.session_entry()? };
+            if unspeakable {
+                unrecorded.push((tab.id, if draft && !separate {
+                    "檔名無法寫進工作階段，備份不含路徑，還原後會是未命名文件"
+                } else {
+                    "檔名無法寫進工作階段，這個檔案不會列入工作階段"
+                }));
+            }
+            let old = match b.parked {
+                Some(Parked::Draft(id)) => Some(id),
+                _ => b.receipt.map(|r| r.saved.id),
+            }.and_then(|id| published.get(&id).copied());
+            if draft && b.parked.is_some() && !b.dormant_draft() {
+                // Nothing has been read, so there is nothing to draft. Keep
+                // what was published last for this tab.
+                let path = b.path.as_ref().and_then(|p| p.to_str());
+                let last = self.journal.last.iter().flat_map(|s| &s.tabs);
+                let kept = old.or_else(|| last.into_iter().find(|e| path.is_some() && e.path.as_deref() == path));
+                if let Some(kept) = kept {
+                    unverified.extend(kept.backup);
+                    entry = Some(Entry { mark: tab.mark, ..kept.clone() });
+                }
+                if !b.protected() {
+                    unrecorded.push((tab.id, "內容尚未讀取，工作階段沿用上一次的紀錄"));
+                }
+            } else if draft {
                 let e = entry.get_or_insert_with(Entry::default);
                 // A clean revision only needs a draft if another revision
                 // may already be on disk. Require confirmation after restart.
@@ -259,18 +338,21 @@ impl App {
                 e.stamp = stamp.map(Into::into);
                 e.enc = Some(b.doc.snapshot().enc);
                 e.crlf = b.crlf;
-                (e.top, e.caret, e.anchor, e.x) = (tab.view.top, tab.view.caret, tab.view.anchor, tab.view.x);
-                let old = match b.parked {
-                    Some(Parked::Draft(id)) => Some(id),
-                    _ => b.receipt.map(|r| r.saved.id),
-                }.and_then(|id| published.get(&id).copied());
+                (e.top, e.caret, e.anchor, e.x) = (tab.view.top, tab.view.caret, tab.view.anchor, clamp_x(tab.view.x));
+                if unspeakable && !separate {
+                    (e.path, e.digest, e.confirm_original, e.local_only) = (None, None, false, false);
+                    if b.path.is_some() || b.wanted.is_some() {
+                        e.untitled = free.find(|n| taken.insert(*n)).unwrap_or(1);
+                    }
+                }
                 e.previous_backup = old.and_then(|e| e.previous_backup);
                 match b.parked {
                     Some(Parked::Draft(id)) => {
                         unverified.insert(id);
                         e.backup = Some(id);
                     }
-                    Some(_) => return Err(io::Error::other("尚未讀取的內容不能當作空白草稿")),
+                    // Handled above.
+                    Some(_) => {}
                     None => {
                         // Even a reusable plain receipt may need upgrading
                         // after a save discovers EFS on the destination.
@@ -280,7 +362,7 @@ impl App {
                         }
                         let fallback = match old {
                             Some(old) => Some(old.clone()),
-                            None if separate => None,
+                            None if separate || unspeakable => None,
                             None => tab.session_entry()?,
                         };
                         work.push(Work {
@@ -292,13 +374,21 @@ impl App {
                             local_only: b.local_only,
                             stamp,
                             encrypted: stamp.is_some_and(|s| s.encrypted),
+                            opened_plain: b.stamp.is_some_and(|s| !s.encrypted),
+                            unknown: false,
+                            probing: b.probing.clone(),
                             protection: b.protection.clone(),
                             current,
                             snap: b.doc.snapshot().clone(),
                             source: b.source.clone(),
                             // A conversion or its undo can swap bases at the same length.
                             // Keep the old receipt as fallback but never splice it into new bytes.
-                            previous: b.receipt.filter(|r| r.source == b.source.id()),
+                            // An unanswered publication left a draft to verify
+                            // and use again rather than write once more.
+                            previous: b.unconfirmed
+                                .filter(|r| r.revision == b.doc.revision())
+                                .or(b.receipt)
+                                .filter(|r| r.source == b.source.id()),
                             verify_base: check_receipts,
                             fallback,
                         });
@@ -311,16 +401,18 @@ impl App {
                 }
                 record.tabs.push(e);
             }
-            if separate {
+            if separate && !unspeakable {
                 if let Some(pending) = tab.session_entry()? {
                     record.tabs.push(pending);
                 }
             }
         }
         if self.recent_files.on {
-            record.recent = self.recent_files.files.iter().map(|p| spelling(p)).collect::<io::Result<_>>()?;
+            record.recent = self.recent_files.files.iter()
+                .filter_map(|p| p.to_str().filter(|p| recordable(p)).map(String::from))
+                .collect();
         }
-        Ok(Batch { record, work, unverified })
+        Ok(Batch { record, work, unverified, unrecorded })
     }
 
     /// Called from the quit round before any dirty question. An interrupted
@@ -356,7 +448,7 @@ impl App {
         let now = Instant::now();
         if !exiting {
             let due = self.backup_due(now);
-            if self.journal.failed && self.journal.checked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(5)) {
+            if self.journal.retry.blocked(now) {
                 return false;
             }
             if !due
@@ -376,13 +468,15 @@ impl App {
                 return false;
             }
         };
+        self.say_unrecorded(&batch.unrecorded);
         let settings = self.settings();
-        let prefs = self.journal.settings != Some(settings);
+        let prefs = self.journal.settings != Some(settings) && (exiting || !self.journal.prefs_retry.blocked(now));
         let recent = self.journal.purge_recent;
         let purge = self.journal.purge_backups;
         let session = purge || recent || batch.work.iter().any(|w| !w.current) || self.journal.last.as_ref() != Some(&batch.record);
         if !session && !prefs {
             self.journal.failed = false;
+            self.journal.retry.succeeded();
             return true;
         }
         self.journal.writing = true;
@@ -391,6 +485,7 @@ impl App {
         self.journal.schedule = Schedule::default();
         let started = files::write_job(move || {
             let (mut recorded, mut configured) = (!session, !prefs);
+            let mut config_error = None;
             let mut report = Report::default();
             batch.probe(&mut report);
             let result = (|| {
@@ -402,16 +497,26 @@ impl App {
                     Ok(())
                 };
                 recorded = write.is_ok();
-                let config = if prefs { s.write_settings(&settings) } else { Ok(()) };
-                configured = config.is_ok();
-                write?;
+                if prefs {
+                    config_error = s.write_settings(&settings).err();
+                    configured = config_error.is_none();
+                }
+                if let Err(e) = write {
+                    report.unsure = s.unsure();
+                    // Nothing refers to what was just created. Without
+                    // this, every retry would leave another full draft.
+                    if !report.unsure {
+                        s.discard(staged);
+                    }
+                    return Err(e);
+                }
                 if recent {
                     s.forget_old_recent()?;
                 }
-                config?;
                 if purge {
                     s.forget_old_drafts()?;
                     s.clean_backups()?;
+                    report.left = Some(s.left_backups()?);
                 } else if session {
                     // One failed draft must not disable collection for other tabs.
                     if let Err(e) = s.clean_except(staged) {
@@ -436,9 +541,18 @@ impl App {
                 }
                 if recorded {
                     a.accept_batch(batch.record, &mut report);
+                } else if report.unsure {
+                    for (id, token, receipt) in report.receipts.drain(..) {
+                        if let Some(i) = a.at(id).filter(|&i| a.tabs[i].is(Version::Content(token))) {
+                            a.tabs[i].buf.unconfirmed = Some(receipt);
+                        }
+                    }
                 }
                 if configured {
                     a.journal.settings = Some(settings);
+                    if prefs {
+                        a.journal.prefs_retry.succeeded();
+                    }
                 }
                 if let Some(why) = report.cleanup {
                     a.kept = Some(why);
@@ -451,8 +565,20 @@ impl App {
                 match result {
                     Ok(()) => {
                         a.journal.failed = !report.failed.is_empty();
+                        // One tab's failure is retried at the shortest
+                        // interval: the others are being backed up.
+                        a.journal.retry.succeeded();
+                        if a.journal.failed {
+                            a.journal.retry.failed(Instant::now());
+                        }
                         if purge {
-                            a.kept = Some("已停用備份並清理未使用的檔案，關閉時會詢問未儲存的修改".into());
+                            a.kept = Some(match report.left.take() {
+                                Some((n, folder)) if n > 0 => format!(
+                                    "已停用備份。仍有 {n} 份待檢查的舊備份沒有刪除，位置：{}",
+                                    folder.display()
+                                ),
+                                _ => "已停用備份並清理未使用的檔案，關閉時會詢問未儲存的修改".into(),
+                            });
                         }
                     }
                     Err(e) => {
@@ -461,6 +587,10 @@ impl App {
                         a.session_error(e);
                     }
                 }
+                if let Some(e) = config_error {
+                    a.settings_error(e);
+                }
+                a.writing_ended();
                 a.advance();
             });
         });
@@ -469,8 +599,51 @@ impl App {
             self.journal.purge_recent |= recent;
             self.journal.purge_backups |= purge;
             self.session_error(e);
+            self.writing_ended();
         }
         false
+    }
+
+    /// Say once, for each tab, why the record does not have it as it is.
+    fn say_unrecorded(&mut self, now: &[(u64, &'static str)]) {
+        for &(id, why) in now {
+            if !self.journal.unrecorded.contains(&id) {
+                if let Some(i) = self.at(id) {
+                    self.kept = Some(format!("「{}」{why}", self.tabs[i].name()));
+                    self.tabs[i].buf.message = why.into();
+                }
+            }
+        }
+        self.journal.unrecorded = now.iter().map(|&(id, _)| id).collect();
+    }
+
+    /// Make a checkpoint for a sign-out, then ask about what it could not
+    /// protect. A successful one never closes the window.
+    pub(crate) fn checkpoint_for_sign_out(&mut self) {
+        if self.journal.writing {
+            self.journal.ending = Some(Ending::Again);
+            return;
+        }
+        self.checkpoint(true);
+        if self.journal.writing {
+            self.journal.ending = Some(Ending::Ask);
+        } else {
+            self.ask_unprotected();
+        }
+    }
+
+    fn writing_ended(&mut self) {
+        match self.journal.ending.take() {
+            Some(Ending::Again) => self.checkpoint_for_sign_out(),
+            Some(Ending::Ask) => self.ask_unprotected(),
+            None => {}
+        }
+    }
+
+    fn ask_unprotected(&mut self) {
+        if self.tabs.iter().any(|t| t.buf.doc.dirty() && !t.buf.protected()) {
+            self.in_background(|a| a.quit_asked());
+        }
     }
 
     fn accept_batch(&mut self, session: Session, report: &mut Report) {
@@ -478,6 +651,7 @@ impl App {
             if let Some(i) = self.at(id).filter(|&i| self.tabs[i].is(Version::Content(token))) {
                 let b = &mut self.tabs[i].buf;
                 b.receipt = Some(receipt);
+                b.unconfirmed = None;
                 b.backup_warning = None;
             }
         }

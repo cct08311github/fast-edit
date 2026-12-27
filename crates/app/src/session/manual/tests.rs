@@ -4,6 +4,7 @@ use crate::session::tests::Area;
 use crate::watch;
 use crate::window::{posted_alone, run_posted};
 use fastedit_core::{Access, EditKind};
+use fastedit_core::session::SPARE_TABS;
 use std::fs;
 use windows::Win32::Foundation::HWND;
 
@@ -258,7 +259,7 @@ fn large_batches_and_thread_failures_leave_the_original_tab_intact() {
 #[test]
 fn imported_tabs_must_leave_room_for_a_checkpoint() {
     let mut a = app();
-    let many = Session { tabs: vec![Entry::default(); MAX_TABS], ..Default::default() };
+    let many = Session { tabs: vec![Entry::default(); MAX_TABS - SPARE_TABS], ..Default::default() };
     assert!(a.check_room(&many).is_ok());
     a.push(Cmd::Insert("draft".into(), EditKind::Typing));
     assert!(a.check_room(&many).is_err());

@@ -3,7 +3,7 @@
 use super::*;
 use crate::files::{self, SaveError};
 use crate::instance;
-use fastedit_core::session::{fits, MAX_BYTES, MAX_TABS};
+use fastedit_core::session::{fits, MAX_BYTES, MAX_TABS, SPARE_TABS};
 use std::collections::VecDeque;
 use std::io::Read;
 
@@ -233,7 +233,7 @@ impl App {
 
     /// What the open tabs and the recent list already take of a record.
     pub(crate) fn room(&self) -> Room {
-        let mut tabs = self.tabs.len() - usize::from(self.pristine());
+        let mut tabs = self.tabs.len() - usize::from(self.pristine()) + SPARE_TABS;
         let mut bytes = 0;
         for t in &self.tabs {
             let b = &t.buf;
@@ -250,7 +250,7 @@ impl App {
 
     /// Said once, however many were turned away.
     pub(crate) fn refuse_full(&mut self) {
-        let why = format!("最多同時開啟 {MAX_TABS} 個檔案（檔案路徑很長時會更少），多出的沒有開啟");
+        let why = format!("最多同時開啟 {} 個檔案（檔案路徑很長時會更少），多出的沒有開啟", MAX_TABS - SPARE_TABS);
         if !self.modals.iter().any(|m| matches!(&m.ask, Ask::Error(said) if *said == why)) {
             self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Open, None, why));
         }

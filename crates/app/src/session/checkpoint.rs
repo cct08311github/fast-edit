@@ -2,6 +2,7 @@
 //! file is not a receipt until the referencing session has been synced.
 use super::*;
 use crate::files::{self, store::backup::{BatchFiles, Saved}};
+use fastedit_core::session::recordable;
 use crate::tab::{Buffer, Version};
 use fastedit_core::SMALL_FILE;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -298,15 +299,15 @@ impl App {
             // The bytes typed in an empty tab while open is pending do
             // not belong to the file we have not yet seen.
             let separate = draft && b.path.is_none() && b.wanted.is_some();
-            // A name that cannot be written down exactly would point the
-            // record elsewhere. It costs this tab its name, nobody else.
-            let unspeakable = tab.file().is_some_and(|p| p.to_str().is_none());
+            // A name the record cannot hold exactly would point it elsewhere,
+            // or have the whole record refused. It costs this tab its name, nobody else.
+            let unspeakable = tab.file().is_some_and(|p| !p.to_str().is_some_and(recordable));
             let mut entry = if separate || unspeakable { None } else { tab.session_entry()? };
             if unspeakable {
                 unrecorded.push((tab.id, if draft && !separate {
-                    "檔名無法無損轉成文字，備份不含路徑，還原後會是未命名文件"
+                    "檔名無法寫進工作階段，備份不含路徑，還原後會是未命名文件"
                 } else {
-                    "檔名無法無損轉成文字，這個檔案不會列入工作階段"
+                    "檔名無法寫進工作階段，這個檔案不會列入工作階段"
                 }));
             }
             let old = match b.parked {
@@ -407,7 +408,9 @@ impl App {
             }
         }
         if self.recent_files.on {
-            record.recent = self.recent_files.files.iter().filter_map(|p| spelling(p).ok()).collect();
+            record.recent = self.recent_files.files.iter()
+                .filter_map(|p| p.to_str().filter(|p| recordable(p)).map(String::from))
+                .collect();
         }
         Ok(Batch { record, work, unverified, unrecorded })
     }

@@ -1725,17 +1725,39 @@ fn signing_out_during_a_write_makes_another_one() {
 
 #[test]
 fn a_full_session_takes_no_more_files() {
-    use fastedit_core::session::MAX_TABS;
+    use fastedit_core::session::{MAX_TABS, SPARE_TABS};
     let _one = posted_alone();
     let d = Area::new();
     let mut a = app();
     insert(&mut a, "x");
-    while a.tabs.len() < MAX_TABS - 1 {
+    while a.tabs.len() < MAX_TABS - SPARE_TABS - 1 {
         a.add_tab();
     }
     a.open_now((0..3).map(|n| PathBuf::from(d.entry(n).path.unwrap())).collect());
     a.new_tab();
-    assert_eq!(a.tabs.len(), MAX_TABS);
+    assert_eq!(a.tabs.len(), MAX_TABS - SPARE_TABS);
     let said = a.modals.iter().filter(|m| matches!(&m.ask, Ask::Error(t) if t.contains("最多同時開啟"))).count();
     assert_eq!(said, 1);
+}
+
+#[test]
+fn a_name_the_record_cannot_hold_costs_only_that_tab_its_name() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let odd = PathBuf::from(r"\\?\C:\fe-none\ends.");
+    let mut a = start(&d);
+    a.tab_mut().buf.path = Some(odd.clone());
+    insert(&mut a, "odd");
+    a.recent_files.files.push(odd);
+    a.new_tab();
+    insert(&mut a, "plain");
+    durable(&mut a);
+    let record = a.journal.last.as_ref().unwrap();
+    assert!(record.recent.is_empty());
+    assert!(record.tabs.len() == 2 && record.tabs.iter().all(|e| e.path.is_none() && e.backup.is_some()));
+    assert!(a.tabs.iter().all(|t| t.buf.protected()));
+    // The record's rule is never looser than the one for opening a file.
+    for path in [r"C:\dir\file", r"\\server\share\file", r"\\?\C:\dir\file", r"\\?\UNC\server\share\file"] {
+        assert!(fastedit_core::session::recordable(path) && files::disk_path(Path::new(path)).is_ok(), "{path}");
+    }
 }

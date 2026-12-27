@@ -13,6 +13,10 @@ use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 
 const PAGE: u64 = fastedit_core::source::PAGE as u64;
 
+pub(crate) fn copy_status(percent: u64) -> String {
+    format!("正在建立本機副本 {percent}%")
+}
+
 impl App {
     /// Returns the caret rectangle in pixels, for the input method window.
     pub fn paint(&mut self) -> Option<(i32, i32, i32)> {
@@ -151,8 +155,9 @@ impl App {
             }
             c.rect(0.0, h - STATUS_H, w, STATUS_H, rgb(COLOR.bar));
             c.text(&left, PAD, h - STATUS_H, w - 380.0, STATUS_H, ink);
+            mark("狀態列左");
             c.text(&right, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
-            mark("狀態列");
+            mark("狀態列右");
             strip.draw(c, tabs, active, focused);
             strip.draw_tip(c);
             mark("頁籤");
@@ -188,7 +193,14 @@ impl App {
 
 impl Pane<'_> {
     fn status(&self, kept: Option<&str>, closing: bool) -> (String, String) {
-        let pct = || self.buf.progress.load(Ordering::Relaxed) * 100 / self.buf.source.len().max(1);
+        let pct = || {
+            let bytes = self.buf.progress.load(Ordering::Relaxed);
+            #[cfg(feature = "bench")]
+            if self.buf.state == State::Copying {
+                crate::window::trace::copy_progress(bytes);
+            }
+            bytes * 100 / self.buf.source.len().max(1)
+        };
         let mut left: Vec<String> = vec![];
         if closing {
             left.push("存檔完成後會關閉".into());
@@ -198,7 +210,7 @@ impl Pane<'_> {
         }
         match self.buf.state {
             State::Loading if self.buf.source.len() > 1 << 20 => left.push(format!("背景載入 {}%", pct())),
-            State::Copying => left.push(format!("正在建立本機副本 {}%", pct())),
+            State::Copying => left.push(copy_status(pct())),
             State::ReadOnly => left.push("大型檔案，唯讀檢視".into()),
             State::Incomplete => left.push("檔案未核對，按 F5 重新載入".into()),
             _ => {}

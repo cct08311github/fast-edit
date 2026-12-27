@@ -226,28 +226,39 @@ pub fn target(
     }
 }
 
+/// The status line and the background render target must use the same format.
+pub(crate) fn ui_format(dw: &IDWriteFactory) -> Result<IDWriteTextFormat> {
+    // SAFETY: the factory is live and both strings are static and nul-terminated.
+    unsafe {
+        let ui = dw.CreateTextFormat(
+            w!("Microsoft JhengHei UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 12.0, w!("zh-TW"),
+        )?;
+        ui.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        ui.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        Ok(ui)
+    }
+}
+
+pub(crate) fn body_format(dw: &IDWriteFactory, font_size: f32) -> Result<IDWriteTextFormat> {
+    // SAFETY: same lifetime requirements as ui_format.
+    unsafe {
+        dw.CreateTextFormat(
+            w!("Consolas"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, font_size, w!("zh-TW"),
+        )
+    }
+}
+
 /// The text formats for a font size, with the widths that go with them.
 fn fonts(dw: IDWriteFactory, font_size: f32) -> Result<(Shaper, IDWriteTextFormat)> {
     unsafe {
-        let format = |name, size| {
-            dw.CreateTextFormat(
-                name,
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("zh-TW"),
-            )
-        };
-        let text = format(w!("Consolas"), font_size)?;
+        let text = body_format(&dw, font_size)?;
         text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         // One fixed height, so rows with Chinese do not jump.
         let line_height = (font_size * 1.4).round();
         text.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, line_height * 0.78)?;
-        let ui = format(w!("Microsoft JhengHei UI"), 12.0)?;
-        ui.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        ui.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let ui = ui_format(&dw)?;
         #[cfg(feature = "bench")]
         crate::boot::mark(crate::boot::At::Formats);
         let mut shaper = Shaper { dw, text, line_height, char_width: 8.0, widths: Default::default() };
@@ -533,7 +544,11 @@ impl Canvas<'_> {
 
     pub fn text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, c: D2D1_COLOR_F) {
         if s.is_empty() || w <= 0.0 || h <= 0.0 { return }
+        #[cfg(feature = "bench")]
+        let started = Instant::now();
         let layout = self.label(s, (w, h));
+        #[cfg(feature = "bench")]
+        crate::window::trace::layout_time(started);
         // SAFETY: all resources are live for this frame. Preserve DrawText's
         // natural measurements and clipping, also on a software redraw.
         unsafe {

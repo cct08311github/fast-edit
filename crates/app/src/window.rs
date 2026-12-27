@@ -1157,6 +1157,14 @@ pub mod trace {
     thread_local! {
         static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
         static LABELS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+        static COPY: Cell<Option<u64>> = const { Cell::new(None) };
+        static LONGEST_LABEL: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
+    }
+    pub fn copy_progress(bytes: u64) {
+        COPY.with(|copy| if copy.get().is_none() { copy.set(Some(bytes)) });
+    }
+    pub fn layout_time(start: Instant) {
+        LONGEST_LABEL.with(|max| max.set(max.get().max(Some(start.elapsed()))));
     }
     /// None is the direct DrawText fallback, outside the layout cache.
     pub fn label(reused: Option<bool>) {
@@ -1182,10 +1190,13 @@ pub mod trace {
         cpu: Option<u64>,
         memory: Option<Usage>,
         scanned: u64,
+        syncs: (u64, u64),
     }
 
     pub fn start() -> Sample {
         STEPS.with(|s| s.borrow_mut().clear());
+        COPY.with(|copy| copy.set(None));
+        LONGEST_LABEL.with(|max| max.set(None));
         now()
     }
     fn now() -> Sample {
@@ -1197,6 +1208,7 @@ pub mod trace {
             cpu: thread.ok().map(|_| ticks(k) + ticks(u)),
             memory: own_usage().ok(),
             scanned: SCANNED.load(Ordering::Relaxed),
+            syncs: crate::process_usage::syncs(),
         }
     }
     pub fn report(msg: u32, from: Instant, was: Sample) -> String {
@@ -1223,7 +1235,10 @@ pub mod trace {
             None => "程序記憶體未知".to_string(),
         };
         let scanned = is.scanned.wrapping_sub(was.scanned) as f64 / 1048576.0;
-        format!("訊息 {msg:#x}：{steps} 其餘 {rest:.1}，畫面執行緒處理器時間 {cpu}，{memory}，完成掃描的常駐檔案 {scanned:.1} MiB")
+        let mut detail = format!("訊息 {msg:#x}：{steps} 其餘 {rest:.1}，畫面執行緒處理器時間 {cpu}，{memory}，完成掃描的常駐檔案 {scanned:.1} MiB");
+        let layout = LONGEST_LABEL.with(Cell::get).map(|d| d.as_secs_f64() * 1e3);
+        detail.push_str(&crate::process_usage::copy_detail(COPY.with(Cell::get), layout, was.syncs, is.syncs));
+        detail
     }
 }
 #[cfg(not(feature = "bench"))]

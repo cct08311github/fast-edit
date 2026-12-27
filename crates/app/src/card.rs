@@ -5,7 +5,7 @@ use crate::gfx::{self, rgb};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use fastedit_core::theme::LIGHT as COLOR;
-use windows::core::{w, Result};
+use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::*;
@@ -196,28 +196,36 @@ fn prepare(hwnd: HWND, kind: D2D1_RENDER_TARGET_TYPE, size: (u32, u32), dpi: f32
     Ok(Set { factory, target, brush })
 }
 
+const MIN_WIDTH: f32 = 200.0;
+const LEFT: f32 = 4.0;
+
 /// Draws off screen what a first frame draws, so that the driver's parts, its shaders
 /// and the glyphs are ready. Nothing is shown in the window.
 fn warm_up(t: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, font_size: f32) -> Result<()> {
     unsafe {
-        let off = t.CreateCompatibleRenderTarget(None, None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
+        let mut area = t.GetSize();
+        area.width = area.width.max(MIN_WIDTH);
+        area.height = area.height.max(crate::view::STATUS_H);
+        let off = t.CreateCompatibleRenderTarget(Some(&area), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
         let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let text: Vec<u16> = "0123456789 ABCDEFG abcdefg []{}=/:.,_- 交易處理完成，第行字".encode_utf16().collect();
-        let layout = |font, size| -> Result<IDWriteTextLayout> {
-            let (weight, style) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL);
-            let f = dw.CreateTextFormat(font, None, weight, style, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-TW"))?;
-            dw.CreateTextLayout(&text, &f, 1.0e6, size * 2.0)
-        };
-        let rows = [layout(w!("Consolas"), font_size)?, layout(w!("Microsoft JhengHei UI"), 12.0)?];
+        let body = gfx::body_format(&dw, font_size)?;
+        let ui = gfx::ui_format(&dw)?;
+        let rows = [dw.CreateTextLayout(&text, &body, 1.0e6, font_size * 2.0)?, dw.CreateTextLayout(&text, &ui, 1.0e6, 24.0)?];
+        // Prepare the first clipped progress label before a large copy competes
+        // for disk access. Keep it at the top even on a small render target.
+        let progress: Vec<u16> = crate::draw::copy_status(0).encode_utf16().collect();
+        let status = dw.CreateTextLayout(&progress, &ui, area.width - LEFT, crate::view::STATUS_H)?;
         off.BeginDraw();
         off.Clear(Some(&rgb(COLOR.page)));
         brush.SetColor(&rgb(COLOR.selection));
         off.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: 200.0, bottom: 20.0 }, brush);
         brush.SetColor(&rgb(COLOR.ink));
         for (i, row) in rows.iter().enumerate() {
-            let at = Vector2 { X: 4.0, Y: i as f32 * font_size * 2.0 };
+            let at = Vector2 { X: LEFT, Y: i as f32 * font_size * 2.0 };
             off.DrawTextLayout(at, row, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
+        off.DrawTextLayout(Vector2 { X: LEFT, Y: 0.0 }, &status, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         off.EndDraw(None, None)
     }
 }
@@ -243,6 +251,33 @@ mod tests {
     }
     fn draw(g: &mut Gfx, size: (u32, u32)) {
         assert!(g.frame(size, 96.0, |c| c.clear(rgb(0xFFFFFF))));
+    }
+
+    #[test]
+    fn a_tiny_target_still_prepares_the_copy_label() {
+        let hwnd = test_window(32, 16);
+        let set = prepare(hwnd, D2D1_RENDER_TARGET_TYPE_SOFTWARE, (32, 16), 144.0, 15.0).unwrap();
+        let pixels = unsafe { set.target.GetPixelSize() };
+        assert_eq!((pixels.width, pixels.height), (32, 16));
+        drop(set);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn progress_fits_the_warmed_area_in_the_status_font() {
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
+        let ui = gfx::ui_format(&dw).unwrap();
+        for percent in [0, 3, 99, 100] {
+            let label = crate::draw::copy_status(percent);
+            assert_eq!(label, format!("正在建立本機副本 {percent}%"));
+            let text: Vec<u16> = label.encode_utf16().collect();
+            let layout = unsafe { dw.CreateTextLayout(&text, &ui, MIN_WIDTH - LEFT, crate::view::STATUS_H) }.unwrap();
+            let mut m = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut m) }.unwrap();
+            assert_eq!(m.lineCount, 1);
+            assert!(m.width > 0.0 && m.width <= MIN_WIDTH - LEFT);
+            assert!(m.height > 0.0 && m.height <= crate::view::STATUS_H);
+        }
     }
 
     #[test]

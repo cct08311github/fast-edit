@@ -110,6 +110,8 @@ impl Write for Output {
     fn flush(&mut self) -> io::Result<()> {
         if let Storage::Disk { file, pending, .. } = &mut self.storage {
             if *pending != 0 {
+                #[cfg(feature = "bench")]
+                let _sync = crate::process_usage::DiskSync::begin();
                 file.sync_data()?;
                 *pending = 0;
             }

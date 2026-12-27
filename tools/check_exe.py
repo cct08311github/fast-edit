@@ -18,6 +18,8 @@ NETWORK = (
 )
 # Three letters turn up by chance: the full file name anywhere, the bare name only
 # as a whole string. Strings in the program may run into each other.
+# Limit: a bare "mpr" with a letter, digit or underscore right before or after it,
+# or with no NUL after it, is not seen.
 MPR = [
     rb"mpr\.dll",
     rb"m\0p\0r\0\.\0d\0l\0l\0",
@@ -88,7 +90,12 @@ def check(b):
     # CET shadow stack: an extended flag, kept in the debug directory (type 20).
     rva, length = u32(opt + 112 + 8 * 6), u32(opt + 112 + 8 * 6 + 4)
     entries = range(at(rva), at(rva) + length, 28) if rva else []
-    cet = any(u32(o + 12) == 20 and u32(u32(o + 24)) & 1 for o in entries)
+    # Its data must be there: a pointer into the file, to four bytes or more.
+    cet = any(
+        u32(o + 12) == 20 and u32(o + 24) and u32(o + 16) >= 4 and u32(o + 24) + u32(o + 16) <= len(b)
+        and u32(u32(o + 24)) & 1
+        for o in entries
+    )
     print("ok     " if cet else "MISSING", "CET shadow stack")
     bad += [] if cet else ["CETCOMPAT"]
     # The toolchain that built it.

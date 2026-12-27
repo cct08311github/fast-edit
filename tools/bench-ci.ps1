@@ -5,6 +5,8 @@ $dir = (Resolve-Path out).Path
 $exe = (Resolve-Path exe/fastedit.exe).Path
 $bench = (Resolve-Path exe/fastedit-bench.exe).Path
 choco install notepadplusplus --version=8.9.9.1 -y --no-progress | Select-Object -Last 3
+# 3010: installed, and Windows asks for a restart.
+if ($LASTEXITCODE -notin 0, 3010) { throw "Notepad++ install failed: $LASTEXITCODE" }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 # Keep the desktop, other programs and the taskbar out of public artifacts.
 function Shot($name, [IntPtr]$handle) {

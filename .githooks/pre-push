@@ -1,10 +1,10 @@
 #!/bin/sh
 # Stops private things before they reach GitHub. What it checks and how to allow something:
-# https://github.com/cct08311github/fast-common/blob/1ae59f58a77c51e2c809e1eb4966b81c0f6253ef/public-check/README.md
+# https://github.com/cct08311github/fast-common/blob/78becbee051b572f8a034571b0f521caa43a6596/public-check/README.md
 # Git calls this with two arguments; GitHub Actions calls it with "github".
 set -eu
-commit=1ae59f58a77c51e2c809e1eb4966b81c0f6253ef
-sha256=4524d4127a67c54c2d051391e081cb3322448fd7e0cca64ee271358602935aea
+commit=78becbee051b572f8a034571b0f521caa43a6596
+sha256=8cb79fcb83d8ed85238c3f99f83ba5ad11447edae22293c1864ca374c16175e9
 
 [ $# = 1 ] || set -- pre-push
 python=$(command -v python3 || command -v python) || { echo "public-check: needs Python 3" >&2; exit 1; }

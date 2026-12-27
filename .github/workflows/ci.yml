@@ -16,6 +16,8 @@ jobs:
         with: { persist-credentials: false }
       - run: cargo test --locked --release -p fastedit-core
         env: { FASTEDIT_EDITS: 300000, FASTEDIT_ROUNDS: 20000 }
+      # Once with debug assertions and overflow checks.
+      - run: cargo test --locked -p fastedit-core --test engine
       - run: cargo test --locked --release -p fast-ui
 
   supply-chain:

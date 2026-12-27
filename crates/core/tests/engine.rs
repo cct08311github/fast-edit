@@ -75,6 +75,7 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
     for i in 0..edits {
         if i == 50 {
             assert!(src.build_index(enc, 3, &no(), &|_| {}));
+            assert_eq!(all(doc.snapshot()), m);
             resolve(&mut doc);
         }
         let len = m.len() as u64 / u;
@@ -94,6 +95,8 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
         doc.edit(a, b, &text, a, EditKind::Single);
         m.splice(a as usize..b as usize, text);
         if i % 5000 < 20 && i % 5000 > 0 && i > 50 {
+            // Before counting, which the content must not depend on.
+            assert_eq!(all(doc.snapshot()), m);
             resolve(&mut doc);
             check(doc.snapshot(), &m, &mut r);
         }
@@ -110,6 +113,7 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
             history.clear();
         }
     }
+    assert_eq!(all(doc.snapshot()), m);
     resolve(&mut doc);
     check(doc.snapshot(), &m, &mut r);
     let _ = std::fs::remove_file(path);
@@ -436,22 +440,30 @@ fn undo_and_redo_do_not_read_the_file() {
     let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
     let at = (20 * PAGE + 7) as u64;
     doc.edit(at, at, b"x", at, EditKind::Single);
-    doc.edit(2 * at - 7, 2 * at - 7, b"x", at, EditKind::Single);
+    let other = (30 * PAGE + 7) as u64;
+    doc.edit(other, other, b"x", at, EditKind::Single);
+    assert_eq!(doc.snapshot().len(), m.len() as u64 + 2);
     assert!(src.build_index(Enc::Utf8, 2, &no(), &|_| {}));
     src.drop_pages();
-    assert!(doc.undo(0).is_some());
-    assert_eq!((doc.snapshot().newlines(), src.cached_bytes()), (None, 0));
-    assert!(doc.redo(0).is_some());
-    assert_eq!((doc.snapshot().newlines(), src.cached_bytes()), (None, 0));
+    for _ in 0..2 {
+        assert!(doc.undo(0).is_some());
+        assert_eq!((doc.snapshot().newlines(), src.cached_bytes()), (None, 0));
+    }
+    assert!(!doc.dirty());
+    for _ in 0..2 {
+        assert!(doc.redo(0).is_some());
+        assert_eq!((doc.snapshot().newlines(), src.cached_bytes()), (None, 0));
+    }
     let _ = std::fs::remove_file(path);
 }
 
-#[cfg(not(debug_assertions))]
+/// A debug build stops at the mistake; a release build ignores it.
 #[test]
-fn a_range_that_cannot_be_does_nothing_in_a_release_build() {
+fn a_range_that_cannot_be_changes_nothing() {
     let mut doc = Document::new(Snapshot::from_source(Source::from_bytes(b"abc".to_vec(), Enc::Utf8), Enc::Utf8));
     for (start, end) in [(2, 1), (0, 4), (4, 4), (u64::MAX, u64::MAX)] {
-        doc.edit(start, end, b"x", 0, EditKind::Single);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.edit(start, end, b"x", 0, EditKind::Single)));
+        assert_eq!(stopped.is_err(), cfg!(debug_assertions));
         assert_eq!((all(doc.snapshot()), doc.dirty(), doc.has_history()), (b"abc".to_vec(), false, false));
     }
 }

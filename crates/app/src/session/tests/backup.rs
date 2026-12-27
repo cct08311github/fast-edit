@@ -518,6 +518,186 @@ fn backup_failure_still_asks_and_leaves_the_previous_generation_recoverable() {
     assert_eq!(bytes(&a), b"one");
 }
 
+enum ExitCase {
+    LostDraft,
+    Verified,
+    StillChecking,
+    LostWhileChecking,
+    MetadataBlocked,
+}
+
+#[test]
+fn a_late_save_cannot_clear_a_failed_exit_backup_of_newer_edits() {
+    let _one = posted_alone();
+    use ExitCase::*;
+    for case in [LostDraft, Verified, StillChecking, LostWhileChecking, MetadataBlocked] {
+        quit_after_delayed_save(case);
+    }
+}
+
+fn quit_after_delayed_save(case: ExitCase) {
+    let d = Area::new();
+    let mut a = start(&d);
+    let path = d.0.join("saved.txt");
+    insert(&mut a, "first");
+    // Complete the disk write but hold its reply until quit verifies
+    // the newer draft. Exercise both success and failed replacement.
+    let b = &mut a.tab_mut().buf;
+    let (revision, content) = (b.doc.revision(), b.token);
+    let saved = files::save_new(b.doc.snapshot(), &path, false).ok().unwrap();
+    b.saving = true;
+    b.saving_to = Some(path.clone());
+    b.doc.break_group();
+    insert(&mut a, " second");
+    durable(&mut a);
+    let old = a.tab().buf.receipt.unwrap().saved.id;
+    assert!(a.tab().buf.protected());
+    let block = || {
+        // The first durable checkpoint created slot 0. write_checked
+        // opens both slots before selecting either for replacement.
+        let slot = d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SLOTS[0]);
+        fs::OpenOptions::new().read(true).share_mode(0).open(slot).unwrap()
+    };
+    let lost = matches!(case, ExitCase::LostDraft | ExitCase::LostWhileChecking);
+    let draft_lock = lost.then(|| {
+        let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(draft).unwrap();
+        block()
+    });
+    a.quit_asked();
+    let checking = matches!(case, ExitCase::StillChecking | ExitCase::LostWhileChecking);
+    if !checking {
+        run_posted(&mut a, |a| !a.journal.writing);
+        assert!(a.closing_after_save());
+        assert_eq!(a.journal.failed, lost);
+        assert_eq!(a.tab().buf.backup_warning.is_some(), lost);
+        assert_eq!(a.tab().buf.protected(), !lost);
+    }
+    assert_eq!(a.journal.writing, checking);
+    // Hold the lock before the reply and through the final checkpoint
+    // that may_quit starts after the window has accepted the reply.
+    let metadata_lock = matches!(case, ExitCase::MetadataBlocked).then(block);
+    a.save_ended(a.active, Ok(saved), path.clone(), false, revision, content);
+    if checking {
+        assert!(!a.may_quit() && a.journal.writing);
+        run_posted(&mut a, |a| !a.journal.writing);
+    }
+    drop(draft_lock);
+    assert_eq!(a.journal.failed, lost);
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.message.contains("仍有未儲存的修改"));
+    assert_eq!(a.tab().buf.backup_warning.is_some(), lost);
+    assert_eq!(a.tab().buf.protected(), !lost);
+    assert_eq!(bytes(&a), b"first second");
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    if lost {
+        assert!(!a.may_quit());
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Dirty(After::Close)));
+        a.call_off();
+        a.quit_asked();
+    } else {
+        // The bytes were verified, but the path and digest still need
+        // publishing before the process can leave.
+        assert!(a.modals.is_empty() && a.quit);
+        assert!(!a.journal.writing);
+        assert!(!a.may_quit() && a.journal.writing);
+        if let Some(lock) = metadata_lock {
+            run_posted(&mut a, |a| !a.journal.writing);
+            assert!(a.journal.failed && !a.tab().buf.protected());
+            assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::SessionError(_)));
+            assert!(!a.may_quit());
+            assert_eq!(bytes(&a), b"first second");
+            drop(lock);
+            a.carry_on();
+            assert!(!a.quit && a.leaving.is_none() && a.round.is_none());
+            a.quit_asked();
+        }
+    }
+    finish(&mut a);
+    assert!(a.tab().buf.protected() && a.may_quit());
+    assert_eq!(a.tab().buf.receipt.unwrap().saved.id != old, lost);
+    watch::unwatch(a.id());
+    drop(a);
+    restored_draft(&d, &path, b"first second", b"first");
+}
+
+fn restored_draft(d: &Area, path: &Path, current: &[u8], disk: &[u8]) {
+    let mut a = start(d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.message.contains("正在核對"));
+    assert_eq!(bytes(&a), current);
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.protected());
+    assert_eq!(a.tab().buf.path.as_deref(), Some(path));
+    assert_eq!(a.tab().buf.digest, Some(crate::memory::sha256(disk).unwrap()));
+    assert!(!a.tab().buf.confirm_original);
+    assert_eq!(fs::read(path).unwrap(), disk);
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn saving_the_current_revision_cannot_revalidate_a_failed_receipt_on_undo() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "draft");
+    durable(&mut a);
+    assert!(a.tab().buf.protected());
+    a.tab_mut().buf.backup_warning = Some("備份未能確認".into());
+    a.tab_mut().buf.doc.break_group();
+    insert(&mut a, " saved");
+    let path = d.0.join("latest.txt");
+    a.save(a.id(), Some(path.clone()), false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(!a.tab().buf.doc.dirty() && a.tab().buf.backup_warning.is_none());
+    assert_eq!(a.tab().buf.message, "已存檔");
+    assert!(a.tab().buf.receipt.is_none());
+    assert_eq!(fs::read(path).unwrap(), b"draft saved");
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(&a), b"draft");
+    assert!(a.tab().buf.doc.dirty() && !a.tab().buf.protected());
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn undo_can_trust_a_valid_receipt_only_while_the_session_references_it() {
+    let _one = posted_alone();
+    for retire in [false, true] {
+        undo_after_save(retire);
+    }
+}
+
+fn undo_after_save(retire: bool) {
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "old");
+    durable(&mut a);
+    let old = a.tab().buf.receipt.unwrap().saved.id;
+    a.tab_mut().buf.doc.break_group();
+    insert(&mut a, " new");
+    let path = d.0.join("current.txt");
+    a.save(a.id(), Some(path.clone()), false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(!a.tab().buf.doc.dirty());
+    a.push(Cmd::Undo);
+    assert!(a.tab().buf.protected());
+    assert_eq!(bytes(&a), b"old");
+    assert_eq!(a.tab().buf.receipt.unwrap().saved.id, old);
+    if retire {
+        a.push(Cmd::Redo);
+        assert!(!a.tab().buf.doc.dirty());
+        durable(&mut a);
+        assert!(a.tab().buf.receipt.is_none());
+        a.push(Cmd::Undo);
+        assert_eq!(bytes(&a), b"old");
+        assert!(a.tab().buf.doc.dirty() && !a.tab().buf.protected());
+    }
+    a.quit_asked();
+    finish(&mut a);
+    assert!(a.may_quit());
+    assert_eq!(a.tab().buf.receipt.unwrap().saved.id != old, retire);
+    watch::unwatch(a.id());
+    drop(a);
+    restored_draft(&d, &path, b"old", b"old new");
+}
+
 #[test]
 fn temporary_files_never_enter_the_session_recents_backups_or_closed_history() {
     use crate::instance::Destination;

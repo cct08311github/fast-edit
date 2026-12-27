@@ -737,7 +737,12 @@ impl App {
                 buf.stamp = Some(stamp);
                 buf.digest = digest;
                 buf.confirm_original = false;
-                buf.backup_warning = None;
+                // A successful write of an older revision says nothing
+                // about the draft checked during quit. Even on an exact
+                // save, clearing a warning must not revive its receipt on Undo.
+                if !buf.doc.dirty() && buf.backup_warning.take().is_some() {
+                    buf.receipt = None;
+                }
                 buf.external = None;
                 buf.locked = false;
                 buf.message = "已存檔".into();
@@ -745,6 +750,9 @@ impl App {
                 if buf.reloading && buf.wanted.take().is_some() {
                     buf.opening += 1;
                     buf.message = "已存檔；先前要求的重新載入已取消".into();
+                }
+                if buf.doc.dirty() {
+                    buf.message.push_str("，仍有未儲存的修改");
                 }
                 watch::watch(tab, buf.token, path, stamp, buf.local_only);
                 // Typing during the save leaves changes that are not on disk, which

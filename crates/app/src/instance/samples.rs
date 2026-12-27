@@ -47,7 +47,7 @@ fn data(case: &Value) -> Vec<u8> {
 
 #[test]
 fn all_request_samples_match_the_shared_reader_and_round_trip() {
-    for case in samples("requests", 149) {
+    for case in samples("requests", 178) {
         let result = match Request::read(&data(&case), |_| true) {
             Ok(request) => {
                 assert_eq!(Request::read(&request.to_text().unwrap(), |_| true), Ok(request));
@@ -61,7 +61,7 @@ fn all_request_samples_match_the_shared_reader_and_round_trip() {
 
 #[test]
 fn all_answer_samples_match_the_shared_reader_and_round_trip() {
-    for case in samples("answers", 18) {
+    for case in samples("answers", 19) {
         let answer = Answer::read(&data(&case), "q1");
         assert_eq!(case["valid"], answer.is_some(), "{}", case["name"]);
         if let Some(answer) = answer {
@@ -72,7 +72,7 @@ fn all_answer_samples_match_the_shared_reader_and_round_trip() {
 
 #[test]
 fn all_path_samples_match_the_shared_path_rules() {
-    for case in samples("paths", 103) {
+    for case in samples("paths", 114) {
         let path = case["path"].as_str().map(String::from).or_else(|| {
             let units: Vec<_> =
                 case["units"].as_array().unwrap().iter().map(|n| u16::try_from(n.as_u64().unwrap()).unwrap()).collect();

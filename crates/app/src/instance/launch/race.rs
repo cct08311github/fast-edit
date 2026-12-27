@@ -34,8 +34,8 @@ impl Receiver for Inbox {
         action == "open"
     }
 
-    fn take(&self, action: Action) -> Answer {
-        let Action::Open(open) = action else { return Code::ACTION.into() };
+    fn take(&self, request: Request) -> Answer {
+        let Action::Open(open) = request.action else { return Code::ACTION.into() };
         let [place] = open.files.as_slice() else { return Code::MALFORMED.into() };
         let Some(i) = (0..COUNT).find(|&i| place.file.path == name(i)) else { return Code::PATH.into() };
         self.0.lock().unwrap()[i] += 1;
@@ -188,7 +188,7 @@ impl Receiver for Slow {
         action == "status"
     }
 
-    fn take(&self, _: Action) -> Answer {
+    fn take(&self, _: Request) -> Answer {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(4));
         Code::BUSY.into()
@@ -212,4 +212,41 @@ fn status_times_out_after_one_second_without_resending() {
     // Allow scheduling jitter, but reject both the 2 s and 5 s deadlines.
     assert!((Duration::from_millis(900)..Duration::from_millis(1800)).contains(&elapsed), "{elapsed:?}");
     assert_eq!(slow.calls.load(Ordering::Relaxed), 1);
+}
+
+/// Answers every request with one code, and counts them.
+struct Says(Code, AtomicUsize);
+
+impl Receiver for Says {
+    fn offers(&self, _: &str) -> bool {
+        true
+    }
+
+    fn take(&self, _: Request) -> Answer {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.into()
+    }
+}
+
+#[test]
+fn an_answer_of_no_answer_is_not_a_refusal_and_is_not_sent_again() {
+    let _pipe = PIPE.lock().unwrap();
+    let says = Arc::new(Says(Code::NO_ANSWER, 0.into()));
+    let server = Server::start(EDITOR, says.clone()).unwrap();
+    let request = direct(&[name(0).into()]).unwrap();
+    let outcome = elect(&std::env::current_exe().unwrap(), &request, Inbox::new());
+    drop(server);
+    assert!(matches!(outcome, Election::NoAnswer));
+    assert_eq!(says.1.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn actions_of_other_tools_are_not_offered_through_the_pipe() {
+    let _pipe = PIPE.lock().unwrap();
+    let server = Server::start(EDITOR, Arc::new(crate::instance::Listener)).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for (id, action) in [("hide", Action::HideResults {}), ("note", Action::QuickNote {})] {
+        assert_eq!(ask(EDITOR, &exe, &Request { id: id.into(), action }).unwrap().code, Code::ACTION);
+    }
+    drop(server);
 }

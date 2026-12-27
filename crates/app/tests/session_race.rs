@@ -16,19 +16,22 @@ impl Receiver for Nobody {
     fn offers(&self, _: &str) -> bool {
         false
     }
-    fn take(&self, _: Action) -> Answer {
+    fn take(&self, _: Request) -> Answer {
         Code::ACTION.into()
     }
 }
 
-/// Whether the running window has the file among its tabs.
-fn open(path: &Path) -> bool {
+/// Whether the running window has the file among its tabs, or what it answered instead.
+fn open(path: &Path) -> Result<(), String> {
     static ASKED: AtomicU32 = AtomicU32::new(0);
     let id = format!("race-{}", ASKED.fetch_add(1, Ordering::Relaxed));
     let action = Action::Status(Files { files: vec![FileRef::new(path.to_str().unwrap())] });
     let program = Path::new(env!("CARGO_BIN_EXE_fastedit"));
-    ask(Program::FastEdit, program, &Request { id, action })
-        .is_ok_and(|a| a.code == Code::TAKEN && a.result.get("states").is_some_and(|s| s[0] == "open"))
+    match ask(Program::FastEdit, program, &Request { id, action }) {
+        Ok(a) if a.code == Code::TAKEN && a.result.get("states").is_some_and(|s| s[0] == "open") => Ok(()),
+        Ok(a) => Err(format!("code {:?}, states {:?}", a.code, a.result.get("states"))),
+        Err(e) => Err(format!("not sent: {e:?}")),
+    }
 }
 
 /// Only programs started here are ever ended.
@@ -72,7 +75,9 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 #[test]
 fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
     drop(Server::start(Program::FastEdit, Arc::new(Nobody)).expect("close FastEdit before running this test"));
+    // A relative target dir leaves `/` in this path, which the protocol refuses.
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("race-{}", std::process::id()));
+    let base = std::path::absolute(base).unwrap();
     std::fs::create_dir_all(&base).unwrap();
     let lock = base.join(r"FastEdit\state\session.lock");
     let file = base.join("asked.txt");
@@ -96,7 +101,15 @@ fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
     assert_eq!(waiting.running(), 1);
     drop(kept);
     until("a briefly held session was given up", || held(&lock));
-    until("the file asked for was not opened", || open(&file));
+    let mut last;
+    let end = Instant::now() + Duration::from_secs(12);
+    while {
+        last = open(&file);
+        last.is_err()
+    } {
+        assert!(Instant::now() < end, "the file asked for was not opened: {last:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     drop(waiting);
 
     until("the lock was not released", || exclusive(&lock).is_ok());

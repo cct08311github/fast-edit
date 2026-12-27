@@ -3,6 +3,8 @@
 mod location;
 mod move_commit;
 mod redirect;
+#[cfg(any(windows, test))]
+mod replay;
 mod network;
 mod resolve;
 mod status;
@@ -28,6 +30,8 @@ mod open;
 pub(crate) use launch::{launch, Start};
 #[cfg(windows)]
 pub(crate) use listener::Listener;
+#[cfg(all(windows, test))]
+pub(crate) use listener::request;
 #[cfg(windows)]
 pub(crate) use open::{session_questions, Batch, Destination};
 

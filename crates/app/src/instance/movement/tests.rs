@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::Ask;
 use crate::edit::Cmd;
-use crate::instance::Listener;
+use crate::instance::{request as numbered, Listener};
 use crate::session::tests::Area;
 use crate::watch;
 use crate::window::{posted_alone, run_posted};
@@ -38,9 +38,18 @@ fn plan(a: &App, req: &Moved) -> Vec<Checked> {
 }
 
 fn run(a: &mut App, req: Moved) -> Answer {
-    let worker = std::thread::spawn(move || Listener.take(Action::Moved(req)));
+    let worker = std::thread::spawn(move || Listener.take(numbered(Action::Moved(req))));
     run_posted(a, |_| worker.is_finished());
     worker.join().unwrap()
+}
+
+#[test]
+fn a_late_answer_from_the_window_is_not_reported_as_nothing_done() {
+    use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    assert_eq!(unanswered(Timeout, true).code, Code::NO_ANSWER);
+    for (why, reached) in [(Timeout, false), (Disconnected, false), (Disconnected, true)] {
+        assert_eq!(unanswered(why, reached).code, Code::BUSY);
+    }
 }
 
 #[test]

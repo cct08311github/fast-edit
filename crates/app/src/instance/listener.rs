@@ -1,9 +1,9 @@
 //! A pipe thread never owns the editor. File and byte limits cover all
 //! queued requests, including those waiting for a confirmation or the IME.
-use super::{open::Batch, status::{known_name, Inventory}, ACTIONS};
+use super::{open::Batch, replay::{self, Replay}, status::{known_name, Inventory}, ACTIONS};
 use crate::app::App;
 use crate::window::post;
-use fast_protocol::{Action, Answer, Code, Receiver};
+use fast_protocol::{Action, Answer, Code, Receiver, Request};
 use fastedit_core::session::MAX_TABS;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
@@ -101,6 +101,16 @@ impl Drop for Permit {
 /// time its sender waits.
 const CHECK: Duration = Duration::from_secs(4);
 
+static SEEN: Replay = Replay::new(replay::KEEP, replay::BYTES);
+
+/// Does what a request asks for once, however often and by whichever way it
+/// arrives. Compared is its content as `to_text` writes it, without the parts
+/// that are the same for one id and without checking it a second time.
+pub(super) fn once(request: Request, until: Instant, act: impl FnOnce(Action) -> Answer) -> Answer {
+    let digest = serde_json::to_vec(&request.action).ok().and_then(|text| crate::memory::sha256(&text).ok());
+    SEEN.run(&request.id, digest, until, || act(request.action))
+}
+
 /// Validate and reserve space before a cold start takes ownership of
 /// the pipe. The same checks apply to a window that is already running.
 pub(super) enum Pending {
@@ -168,19 +178,17 @@ impl Receiver for Listener {
         ACTIONS.contains(&action)
     }
 
-    fn take(&self, action: Action) -> Answer {
-        match action {
-            Action::Show {} | Action::Open(_) => {
-                Pending::checked(action, Instant::now() + CHECK).map_or_else(Answer::from, Pending::enqueue)
-            }
-            Action::Moved(request) => {
-                // Unlike open/show, this requires the UI's answer. If it
-                // closes after this check, live() returns BUSY on disconnect.
-                if USED.lock().is_ok_and(|used| !used.closed) {
-                    super::movement::live(request)
-                } else {
-                    Code::BUSY.into()
-                }
+    fn take(&self, request: Request) -> Answer {
+        match request.action {
+            Action::Show {} | Action::Open(_) | Action::Moved(_) => {
+                let until = Instant::now() + CHECK;
+                once(request, until, |action| match action {
+                    // Unlike open/show, this requires the UI's answer. If it
+                    // closes after this check, live() returns BUSY on disconnect.
+                    Action::Moved(moved) if USED.lock().is_ok_and(|used| !used.closed) => super::movement::live(moved),
+                    Action::Moved(_) => Code::BUSY.into(),
+                    action => Pending::checked(action, until).map_or_else(Answer::from, Pending::enqueue),
+                })
             }
             Action::Status(query) => {
                 let Some(slot) = Permit::take(0, 0) else { return Code::BUSY.into() };
@@ -206,6 +214,12 @@ impl Receiver for Listener {
             _ => Code::ACTION.into(),
         }
     }
+}
+
+/// A request with an id of its own.
+#[cfg(test)]
+pub(crate) fn request(action: Action) -> Request {
+    Request { id: crate::files::unique(), action }
 }
 
 impl App {
@@ -271,7 +285,7 @@ mod tests {
         app.new_tab();
         app.tab_mut().buf.wanted = Some(names[2].into());
         let query = Files { files: names.into_iter().map(FileRef::new).collect() };
-        let thread = std::thread::spawn(move || Listener.take(Action::Status(query)));
+        let thread = std::thread::spawn(move || Listener.take(request(Action::Status(query))));
         // Process the posted call without waiting for the worker to
         // finish serializing its answer.
         run_posted(&mut app, |_| thread.is_finished());
@@ -429,6 +443,7 @@ mod tests {
     fn accepted_requests_hold_the_window_open_and_late_requests_are_refused() {
         let _one = posted_alone();
         Permit::assert_empty();
+        SEEN.clear();
         let mut app = App::new(Default::default(), 96.0).unwrap();
         let open = || Action::Open(Open {
             files: vec![opened(r"C:\FastEdit-test\pending.txt")],
@@ -447,7 +462,7 @@ mod tests {
         Permit::assert_empty();
 
         // Pending in the global queue, then in the window's own queue.
-        assert_eq!(Listener.take(open()).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(open())).code, Code::TAKEN);
         assert!(!quit(&mut app));
         assert!(!app.quit && app.leaving.is_none());
         run_posted(&mut app, |a| !a.requests.is_empty());
@@ -456,7 +471,7 @@ mod tests {
         assert!(!quit(&mut app));
         assert!(!app.quit && app.requests.len() == 1);
         drop(app.requests.pop_front());
-        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
         run_posted(&mut app, |a| a.front_requested);
         assert!(!quit(&mut app));
         app.front_requested = false;
@@ -466,21 +481,47 @@ mod tests {
         let late = Pending::checked(open(), Instant::now() + CHECK).ok().unwrap();
         assert!(quit(&mut app));
         assert_eq!(late.enqueue().code, Code::BUSY);
-        assert_eq!(Listener.take(open()).code, Code::BUSY);
-        assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+        assert_eq!(Listener.take(request(open())).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
         let status = Action::Status(Files { files: vec![FileRef::new(r"C:\FastEdit-test\sample")] });
-        assert_eq!(Listener.take(status).code, Code::BUSY);
+        assert_eq!(Listener.take(request(status)).code, Code::BUSY);
         let moved = fast_protocol::Moved {
             from: FileRef::new(r"C:\FastEdit-test\old"),
             to: FileRef::new(r"C:\FastEdit-test\new"),
         };
-        assert_eq!(Listener.take(Action::Moved(moved)).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Moved(moved))).code, Code::BUSY);
+        let refused = request(Action::Show {});
+        assert_eq!(Listener.take(refused.clone()).code, Code::BUSY);
         Permit::assert_empty();
         Listener::reopen();
         app.carry_on();
-        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        // Refused while closing, so the same request is taken afterwards.
+        assert_eq!(Listener.take(refused).code, Code::TAKEN);
+        run_posted(&mut app, |a| a.front_requested);
+        app.front_requested = false;
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
         run_posted(&mut app, |a| a.front_requested);
         assert!(!app.quit && app.requests.is_empty() && app.tab().buf.is_blank());
+        Permit::assert_empty();
+    }
+
+    #[test]
+    fn a_request_that_comes_again_is_not_posted_again() {
+        let _one = posted_alone();
+        Permit::assert_empty();
+        let mut app = App::new(Default::default(), 96.0).unwrap();
+        let first = request(Action::Open(Open { files: vec![opened(r"C:\FastEdit-test\again.txt")], temporary: true }));
+        for _ in 0..2 {
+            assert_eq!(Listener.take(first.clone()).code, Code::TAKEN);
+        }
+        let mut other = first.clone();
+        other.action = Action::Show {};
+        assert_eq!(Listener.take(other).code, Code::MALFORMED);
+        let (tx, rx) = mpsc::channel();
+        post(move |_| tx.send(()).unwrap());
+        run_posted(&mut app, |_| rx.try_recv().is_ok());
+        assert_eq!(app.requests.len(), 1);
+        drop(app);
         Permit::assert_empty();
     }
 
@@ -505,7 +546,7 @@ mod tests {
             return;
         }
         let open = Action::Open(Open { files: vec![opened(r"C:\FastEdit-test\early.txt")], temporary: true });
-        assert_eq!(Listener.take(open).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(open)).code, Code::TAKEN);
         let late = Pending::checked(Action::Show {}, Instant::now() + CHECK).ok().unwrap().delivery().unwrap();
         assert_eq!(Permit::counts().3, 2);
         crate::window::failed_startup();
@@ -521,7 +562,7 @@ mod tests {
         Permit::assert_empty();
         let mut app = App::new(Default::default(), 96.0).unwrap();
         let query = Files { files: vec![FileRef::new(r"C:\FastEdit-test\unknown")] };
-        assert_eq!(Listener.take(Action::Status(query)).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Status(query))).code, Code::BUSY);
         assert_eq!(Permit::counts(), (1, 0, 0, 0));
         run_posted(&mut app, |_| Permit::counts().0 == 0);
         Permit::assert_empty();
@@ -533,7 +574,7 @@ mod tests {
         let _one = posted_alone();
         for files in [vec![opened(r"C:\item.txt"); 101], vec![opened(r"\\offline\share\item.txt")]] {
             let mut app = App::new(Default::default(), 96.0).unwrap();
-            let answer = Listener.take(Action::Open(Open { files, temporary: true }));
+            let answer = Listener.take(request(Action::Open(Open { files, temporary: true })));
             assert_eq!(answer.code, Code::TAKEN);
             run_posted(&mut app, |a| !a.requests.is_empty());
             assert!(app.front_requested);
@@ -556,7 +597,7 @@ mod tests {
         crate::files::tests::junction(&link, &real);
         let mut a = App::new(Default::default(), 96.0).unwrap();
         let files = vec![opened(link.join("file.txt").to_str().unwrap())];
-        assert_eq!(Listener.take(Action::Open(Open { files, temporary: false })).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         assert!(!a.open_requests(None));
         assert!(a.modals.is_empty());
@@ -578,7 +619,7 @@ mod tests {
             .expect("a free drive letter");
         let mut a = App::new(Default::default(), 96.0).unwrap();
         let files = vec![opened(&format!(r"{letter}:\file.txt"))];
-        assert_eq!(Listener.take(Action::Open(Open { files, temporary: false })).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         assert!(!a.open_requests(None));
         let crate::app::Ask::Requested(_, text) = a.modals.pop_front().unwrap().ask else { panic!() };
@@ -591,7 +632,7 @@ mod tests {
         let _one = posted_alone();
         let mut a = App::new(Default::default(), 96.0).unwrap();
         let files = (0..9).map(|n| opened(&format!(r"\\host{n}\share\file"))).collect();
-        assert_eq!(Listener.take(Action::Open(Open { files, temporary: false })).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         for n in [0, 8] {
             assert!(!a.open_requests(None));
@@ -621,7 +662,7 @@ mod tests {
         let direct = format!(r"{share}\{leaf}");
         let file = format!("{drive}{leaf}");
         let files = vec![opened(&file)];
-        assert_eq!(Listener.take(Action::Open(Open { files, temporary: false })).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
         run_posted(&mut app, |a| !a.requests.is_empty());
         assert!(!app.open_requests(None));
         let crate::app::Ask::Requested(batch, prompt) = app.modals.pop_front().unwrap().ask else { panic!() };
@@ -647,7 +688,7 @@ mod tests {
     fn the_queue_is_bounded_even_before_the_window_is_ready() {
         let _one = posted_alone();
         let files = vec![opened(&"a".repeat(BYTES / 2)), opened(&"b".repeat(BYTES / 2 + 1))];
-        assert_eq!(Listener.take(Action::Open(Open { files, temporary: true })).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: true }))).code, Code::BUSY);
         Permit::assert_empty();
         let mut last = Permit::take(1, BYTES - 1).unwrap();
         assert_eq!(last.reserve(2), Err(Code::BUSY));
@@ -659,7 +700,7 @@ mod tests {
         assert!(Permit::take(0, 1).is_none());
         drop(full);
         let slots: Vec<_> = (0..64).map(|_| Permit::take(0, 0).unwrap()).collect();
-        assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
         drop(slots);
         assert!(Permit::take(1, 1).is_some());
     }

@@ -7,6 +7,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from licences import Problem, choose, data, data_notices, licence_dir, linked_packages, notices, render
 
 ALLOWED = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Unlicense"]
+# Scratch folders stay inside the project.
+WORK = Path(__file__).resolve().parent.parent / ".work"
+
+
+def scratch():
+    WORK.mkdir(exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=WORK)
 
 
 class Licences(unittest.TestCase):
@@ -28,6 +35,25 @@ class Licences(unittest.TestCase):
     def test_missing_program_cannot_give_an_empty_list(self):
         with self.assertRaises(Problem):
             linked_packages({"packages": [], "resolve": {"nodes": []}, "workspace_members": []})
+
+    def test_only_what_ends_up_in_the_program_is_listed(self):
+        def package(name, kind="lib"):
+            return {"id": name, "name": name, "targets": [{"kind": [kind]}]}
+
+        def node(name, *deps):
+            return {"id": name, "deps": [{"pkg": p, "dep_kinds": [{"kind": k}]} for p, k in deps]}
+
+        meta = {
+            "workspace_members": ["fastedit"],
+            "packages": [package("fastedit", "bin"), package("linked"), package("tests"), package("builder"),
+                         package("macro", "proc-macro"), package("behind-macro")],
+            "resolve": {"nodes": [
+                node("fastedit", ("linked", None), ("tests", "dev"), ("builder", "build"), ("macro", None)),
+                node("linked"), node("tests"), node("builder"), node("macro", ("behind-macro", None)),
+                node("behind-macro"),
+            ]},
+        }
+        self.assertEqual(sorted(p["name"] for p in linked_packages(meta)), ["linked", "macro"])
 
     def test_only_the_adopted_text_is_taken(self):
         files = {"license-mit": "M\r\n", "LICENSE-APACHE": "A", "COPYRIGHT": "C"}
@@ -51,7 +77,7 @@ class Licences(unittest.TestCase):
         self.assertLess(out.index("- a 1"), out.index("- b 1"))
 
     def test_table_notice_is_required_even_with_a_crate_licence(self):
-        with tempfile.TemporaryDirectory() as d:
+        with scratch() as d:
             folder = Path(d)
             self.assertEqual(data_notices("other", folder), [])
             notice = folder / "src/unicode_tables/LICENSE-UNICODE"
@@ -81,7 +107,7 @@ class Licences(unittest.TestCase):
             licence_dir(dict(p, license="MIT OR Apache-2.0"), folder)
 
     def test_data_licences(self):
-        with tempfile.TemporaryDirectory() as d:
+        with scratch() as d:
             for name, text in [("z.txt", "Z"), ("a.txt", "A"), ("README.md", "no")]:
                 (Path(d) / name).write_text(text, encoding="utf-8")
             self.assertEqual([e[0] for e in data(Path(d))], ["a", "z"])

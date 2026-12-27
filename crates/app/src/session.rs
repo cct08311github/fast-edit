@@ -9,7 +9,7 @@ use crate::tab::{State, Tab};
 use crate::watch;
 use crate::window::post;
 use fastedit_core::filelist::path_key;
-use fastedit_core::session::{clamp_x, Entry, FileState, Session};
+use fastedit_core::session::{clamp_x, fits, Entry, FileState, Session};
 use fastedit_core::settings::Settings;
 use fastedit_core::timing::Retry;
 use fastedit_core::{Document, Enc, Snapshot, Source};
@@ -400,18 +400,66 @@ impl App {
 
     /// A tab that shows this path and holds nothing of the person's.
     fn untouched(&self, key: &str) -> Option<usize> {
-        self.tabs.iter().position(|t| {
-            let b = &t.buf;
-            b.held_paths().any(|p| path_key(&p.to_string_lossy()) == key)
-                && !b.doc.dirty()
-                && !b.doc.has_history()
-                && !t.view.pending_edits()
-                && !b.saving
-                && b.changing.is_none()
-                && b.after.is_none()
-                && b.fixed.is_none()
-                && !self.being_asked(t.id)
-        })
+        self.tabs.iter().position(|t| t.buf.held_paths().any(|p| path_key(&p.to_string_lossy()) == key) && self.holds_nothing(t))
+    }
+
+    fn holds_nothing(&self, t: &Tab) -> bool {
+        let b = &t.buf;
+        !b.doc.dirty()
+            && !b.doc.has_history()
+            && !t.view.pending_edits()
+            && !b.saving
+            && b.changing.is_none()
+            && b.after.is_none()
+            && b.fixed.is_none()
+            && !self.being_asked(t.id)
+    }
+
+    /// Takes away a tab that holds nothing of the person's, without a trace on the shelf.
+    fn discard_untouched(&mut self, id: u64) {
+        let Some(n) = self.at(id) else { return };
+        let t = self.tabs.remove(n);
+        watch::unwatch(t.id);
+        self.recent.remove(t.id);
+        t.view.find_cancel.store(true, Ordering::Relaxed);
+        t.buf.close();
+    }
+
+    /// Files asked for while the session was being read can be more than the record
+    /// holds beside it, and then nothing of it could be written. Those not touched are
+    /// not opened after all, as if they had been asked for after the session was read.
+    /// `asked`: the tabs that were there before the session's.
+    fn make_room(&mut self, asked: &[u64]) {
+        let (mut tabs, mut bytes) = self.room().used();
+        if fits(tabs, bytes) {
+            return;
+        }
+        let current = self.id();
+        // The latest first, and the one on screen last.
+        let mut spare: Vec<u64> = asked.iter().rev().copied()
+            .filter(|&id| self.at(id).is_some_and(|n| {
+                let t = &self.tabs[n];
+                t.buf.held_paths().next().is_some() && self.holds_nothing(t)
+            }))
+            .collect();
+        spare.sort_by_key(|&id| id == current);
+        let mut turned_away = false;
+        for id in spare {
+            if fits(tabs, bytes) {
+                break;
+            }
+            let Some(n) = self.at(id) else { continue };
+            tabs -= 1;
+            bytes -= self.tabs[n].buf.held_paths().map(|p| p.to_string_lossy().len()).max().unwrap_or(0);
+            self.discard_untouched(id);
+            turned_away = true;
+        }
+        if turned_away {
+            // `discard_untouched` shifts the positions; go back to the same tab, if it is left.
+            self.active = self.at(current).unwrap_or(0);
+            self.recent.used(self.id());
+            self.refuse_full();
+        }
     }
 
     fn merge_tabs(&mut self, s: &Session) {
@@ -479,14 +527,9 @@ impl App {
             return;
         }
         for id in replaced {
-            if let Some(n) = self.at(id) {
-                let t = self.tabs.remove(n);
-                watch::unwatch(t.id);
-                self.recent.remove(t.id);
-                t.view.find_cancel.store(true, Ordering::Relaxed);
-                t.buf.close();
-            }
+            self.discard_untouched(id);
         }
+        let asked: Vec<u64> = if pristine { vec![] } else { self.tabs.iter().map(|t| t.id).collect() };
         if pristine {
             self.recent.remove(current);
             self.tabs.clear();
@@ -501,6 +544,7 @@ impl App {
         if pristine || successor.is_some() {
             self.recent.used(self.id());
         }
+        self.make_room(&asked);
     }
 
     fn settings(&self) -> Settings {

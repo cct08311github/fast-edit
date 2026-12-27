@@ -264,6 +264,11 @@ pub(crate) struct Room {
 }
 
 impl Room {
+    /// Tabs, with those kept spare, and bytes of names.
+    pub(super) fn used(&self) -> (usize, usize) {
+        (self.tabs, self.bytes)
+    }
+
     /// Counts one more file in, unless the record could not hold it. `tab`
     /// is false when the file goes into a tab that is already counted.
     pub(crate) fn take(&mut self, tab: bool, path: &Path) -> bool {

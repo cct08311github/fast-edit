@@ -508,3 +508,29 @@ fn another_reason_a_tab_is_not_recorded_is_said_too() {
     a.say_unrecorded(&[(id, "原因乙")]);
     assert_eq!(a.tab().buf.message, "原因乙");
 }
+
+#[test]
+fn files_opened_before_a_full_session_was_read_give_way_to_it() {
+    use fastedit_core::session::{MAX_TABS, SPARE_TABS};
+    let full = MAX_TABS - SPARE_TABS;
+    let entry = |i| Entry { path: Some(format!(r"C:\saved\{i}.txt")), ..Default::default() };
+    let session = Session { tabs: (0..full - 1).map(entry).collect(), ..Default::default() };
+    let mut a = app();
+    a.tab_mut().buf.path = Some(r"C:\early\first.txt".into());
+    let first = a.id();
+    let open = |a: &mut App, path: &str| {
+        let id = a.add_tab();
+        let n = a.at(id).unwrap();
+        a.tabs[n].buf.path = Some(path.into());
+        id
+    };
+    let edited = open(&mut a, r"C:\early\edited.txt");
+    let n = a.at(edited).unwrap();
+    a.tabs[n].buf.doc.edit(0, 0, b"typed", 0, EditKind::Single);
+    let late = open(&mut a, r"C:\early\late.txt");
+    a.merge_tabs(&session);
+    // The session had room for one more, and what was typed has the first claim on it.
+    assert_eq!(a.tabs.len(), full);
+    assert!(a.at(edited).is_some() && a.at(late).is_none() && a.at(first).is_none());
+    assert_eq!(a.modals.len(), 1);
+}

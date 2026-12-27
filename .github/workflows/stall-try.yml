@@ -1,0 +1,31 @@
+# Temporary experiment, to be reverted: does giving way to the screen shorten the stalls?
+name: stall-try
+on:
+  push:
+    branches: [claude/project-thread-0ofbvr]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  try:
+    strategy: { fail-fast: false, matrix: { run: [1, 2, 3] } }
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: cargo build --locked --release -p fastedit --features bench
+      - shell: pwsh
+        env:
+          FE_TRY_SHOWING: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out | Out-Null
+          $dir = (Resolve-Path out).Path
+          $p = Start-Process (Resolve-Path target/release/fastedit.exe).Path "--bench `"$dir`" 1" -PassThru
+          $done = $p.WaitForExit(1800000)
+          if (-not $done) { $p.Kill() }
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          Get-Content -LiteralPath (Join-Path $dir "FastEdit-量測結果-$($p.Id).txt") -Raw -Encoding UTF8
+          if (-not $done -or $p.ExitCode -ne 0) { throw 'the measurement did not finish' }

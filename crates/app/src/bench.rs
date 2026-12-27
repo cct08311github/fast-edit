@@ -351,6 +351,11 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
     r.line(&format!("視窗客戶區：{w}×{h} 像素，縮放 {:.0}%", dpi / 96.0 * 100.0));
     r.line(&format!("測試位置：{}，檔案大小比例 {}", if far { "網路磁碟" } else { "本機磁碟" }, p.scale));
 
+    // Temporary experiment: nothing else is measured.
+    if std::env::var_os("FE_TRY_SHOWING").is_some_and(|v| v == "1") {
+        return tabs::try_showing(r, dir);
+    }
+
     let gb = 1073741824.0 * p.scale;
     let text = log_text();
     let f = |i: usize| dir.join(FILES[i]);

@@ -8,6 +8,10 @@ pub const SHOW_LIMIT: Duration = Duration::from_millis(100);
 
 static SHOWING: AtomicUsize = AtomicUsize::new(0);
 
+/// Temporary experiment: the measuring build can turn the waiting off.
+#[cfg(feature = "bench")]
+pub static TRY_YIELD: AtomicBool = AtomicBool::new(true);
+
 #[cfg(test)]
 thread_local! {
     /// Lets a test hold a load for as long as it needs.
@@ -33,6 +37,10 @@ impl Drop for Showing {
 /// Call before each batch of a load. `waiting` carries the start of one busy
 /// period across batches: the limit is for the period, not for every batch.
 pub(crate) fn let_screen_show(cancel: &AtomicBool, waiting: &mut Option<Instant>) {
+    #[cfg(feature = "bench")]
+    if !TRY_YIELD.load(Ordering::Relaxed) {
+        return;
+    }
     #[cfg(test)]
     let limit = TEST_LIMIT.get();
     #[cfg(not(test))]

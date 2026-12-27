@@ -43,7 +43,7 @@ fn the_crash_box_is_on_top_and_says_what_happens_next() {
         assert_eq!(PANIC_BOX.0 & flag.0, flag.0);
     }
     let text = panic_text("here", true);
-    assert!(text.contains("按下「確定」後程式會關閉") && text.contains("下次開啟會還原最近一次備份") && text.contains("here"));
+    assert!(text.contains("按下「確定」後程式會關閉") && text.contains("若有備份，下次開啟會還原最近一次備份") && text.contains("here"));
 }
 
 #[test]

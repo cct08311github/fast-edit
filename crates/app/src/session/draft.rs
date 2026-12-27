@@ -51,9 +51,12 @@ impl App {
     }
 
     /// The person gives up a draft that cannot be read. One that has been
-    /// read since the question was put stays.
+    /// read since the question was put, or is being tried again, stays.
     pub fn drop_unrestorable(&mut self, tab: u64, disabling: bool) {
-        if !self.at(tab).is_some_and(|i| self.tabs[i].buf.dormant_draft()) {
+        let Some(i) = self.at(tab).filter(|&i| self.tabs[i].buf.dormant_draft()) else { return };
+        let b = &mut self.tabs[i].buf;
+        if b.restoring || b.unrestorable.is_none() {
+            b.message = "正在重試還原，頁籤與備份都保留".into();
             return;
         }
         self.remove_tabs(&[tab], self.id());

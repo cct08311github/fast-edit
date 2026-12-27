@@ -1591,7 +1591,7 @@ pub fn install_panic_report() {
 const PANIC_BOX: MESSAGEBOX_STYLE = MESSAGEBOX_STYLE(MB_ICONERROR.0 | MB_TASKMODAL.0 | MB_SETFOREGROUND.0 | MB_TOPMOST.0);
 fn panic_text(at: &str, logged: bool) -> String {
     let note = if logged { r"診斷日誌位於 %LOCALAPPDATA%\FastEdit\Logs" } else { "未能寫入診斷日誌" };
-    format!("程式發生錯誤，必須關閉。按下「確定」後程式會關閉，下次開啟會還原最近一次備份。尚未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}")
+    format!("程式發生錯誤，必須關閉。按下「確定」後程式會關閉，若有備份，下次開啟會還原最近一次備份。尚未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}")
 }
 
 /// The main window's, by which a parent finds the window of its child.

@@ -1793,6 +1793,33 @@ fn a_draft_that_cannot_be_read_can_be_given_up() {
 }
 
 #[test]
+fn a_draft_being_tried_again_is_not_given_up_by_an_older_answer() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "lost");
+    durable(&mut a);
+    drop(a);
+    let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
+    fs::write(&draft, b"broken").unwrap();
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    let tab = a.id();
+    a.close_tab(tab);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    a.modals.clear();
+    // F5 while the question is still on the screen.
+    a.resume_file();
+    assert!(a.tab().buf.restoring);
+    a.drop_unrestorable(tab, true);
+    assert!(a.at(tab).is_some() && a.tab().buf.dormant_draft() && a.backup_enabled());
+    assert!(a.tab().buf.message.contains("重試"));
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    write_ends(&mut a);
+    assert_eq!(fs::read(&draft).unwrap(), b"broken");
+}
+
+#[test]
 fn signing_out_asks_about_what_the_checkpoint_could_not_protect() {
     let _one = posted_alone();
     let d = Area::new();

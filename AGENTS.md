@@ -6,7 +6,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 Windows 原生的高速文字編輯器，適合大型記錄檔、SQL 與程式碼。Rust：`crates/core` 是編輯核心（禁用 `unsafe`，可在 Linux 測試），`crates/app` 是 Win32 與 Direct2D 視窗，`crates/ui` 是畫面元件。
 
-**主責：** Codex（排在 fast-files 之後）
+**主責：** Codex（2026-12-27 起暫由 Claude 接手，直到使用者說 Codex 回來）
 
 **工作分支：** claude/project-thread-6waowu（草稿 PR 1，目標 main）
 

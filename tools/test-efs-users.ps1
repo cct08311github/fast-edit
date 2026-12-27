@@ -380,8 +380,9 @@ public static class EfsFixture {
     # the right to change it and to replace it in its folder.
     $stage = 'second user rights'
     $program = [IO.Path]::Combine($directory, 'editor-test.exe')
-    [IO.File]::Copy($testProgram, $program)
+    # Set first, so that a copy that fails halfway is removed too.
     $madeProgram = $true
+    [IO.File]::Copy($testProgram, $program)
     foreach ($item in @(@($program, 'ReadAndExecute'), @($sample, 'Modify'), @($directory, 'Modify'))) {
         $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, $item[1], 'Allow')
         $acl = Get-Acl -LiteralPath $item[0]

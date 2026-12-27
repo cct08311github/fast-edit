@@ -56,8 +56,13 @@ class Program(unittest.TestCase):
                     self.assertTrue(problems(program(extra=data))[0])
         self.assertEqual(network(b"mpr\0"), ["mpr"])
 
+    def test_the_full_file_name_is_found_right_after_other_text(self):
+        for code in ["ascii", "utf-16le"]:
+            with self.subTest(code=code):
+                self.assertEqual(network("loadmpr.dll".encode(code)), ["mpr"])
+
     def test_three_letters_inside_a_word_are_not_a_library(self):
-        for data in [b"compress\0", b"ampr.dll", b"mprotect", "compr\0".encode("utf-16le")]:
+        for data in [b"compress\0", b"ampr\0", b"mprotect", "compr\0".encode("utf-16le")]:
             with self.subTest(data=data):
                 self.assertEqual(network(data), [])
 

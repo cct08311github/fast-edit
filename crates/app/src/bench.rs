@@ -655,11 +655,16 @@ fn switch_run(r: &mut Report) -> Result<(), String> {
     r.line(&format!("參考  最長停頓的細節：{during_at}"));
     if !ready {
         match error {
-            Some(e) => {
+            Some(e) if crate::card::no_card(e) => {
                 r.line(&format!("未切換：這台電腦無法建立顯示卡繪圖目標，錯誤 {e:#010X}；繼續用軟體繪圖"));
                 r.unmeasured.extend([AFTER_SWITCH, SWITCHED].map(String::from));
             }
-            None => r.fact("顯示卡背景準備有完成", false),
+            other => {
+                if let Some(e) = other {
+                    r.line(&format!("參考  顯示卡背景準備的錯誤 {e:#010X}"));
+                }
+                r.fact("顯示卡背景準備有完成", false);
+            }
         }
         return Ok(());
     }

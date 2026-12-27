@@ -16,10 +16,13 @@ NETWORK = (
     "ws2_32", "wsock32", "mswsock", "winhttp", "winhttpcom", "wininet", "urlmon", "webio",
     "iphlpapi", "dnsapi", "netapi32",
 )
-# Three letters turn up by chance: only as a file name, or a whole string.
+# Three letters turn up by chance: the full file name anywhere, the bare name only
+# as a whole string. Strings in the program may run into each other.
 MPR = [
-    rb"(?<![a-z0-9_])mpr(?=\.dll|\0)",
-    rb"(?<![a-z0-9_]\0)m\0p\0r\0(?=\.\0d\0l\0l\0|\0\0)",
+    rb"mpr\.dll",
+    rb"m\0p\0r\0\.\0d\0l\0l\0",
+    rb"(?<![a-z0-9_])mpr\0",
+    rb"(?<![a-z0-9_]\0)m\0p\0r\0\0\0",
 ]
 
 

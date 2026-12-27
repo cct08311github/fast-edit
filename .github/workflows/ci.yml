@@ -2,8 +2,7 @@ name: ci
 on:
   pull_request:
   push:
-    # The second one only until its changes are ready for a pull request.
-    branches: [main, claude/project-thread-0ofbvr]
+    branches: [main]
 permissions:
   contents: read
 env:

@@ -516,10 +516,15 @@ impl App {
         self.journal.allow_failed_exit = self.quit && self.journal.failed;
     }
 
-    /// Only the preferences: what is backed up stays as it was.
-    fn settings_error(&mut self, e: io::Error) {
+    /// Only the preferences: what is backed up stays as it was. `held` is backup
+    /// being switched off, which has to wait for them.
+    fn settings_error(&mut self, e: io::Error, held: bool) {
         crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
-        let why = format!("無法儲存設定，未儲存內容的備份不受影響（{e}）");
+        let why = if held {
+            format!("無法儲存設定，停用備份尚未完成：原有的備份仍保留，下次啟動仍會照舊設定備份（{e}）")
+        } else {
+            format!("無法儲存設定，未儲存內容的備份不受影響（{e}）")
+        };
         self.journal.prefs_retry.failed(Instant::now());
         if self.quit {
             self.journal.failed = true;

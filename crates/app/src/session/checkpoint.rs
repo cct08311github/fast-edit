@@ -479,6 +479,11 @@ impl App {
             self.journal.retry.succeeded();
             return true;
         }
+        // Drafts go only once the setting that gives them up is on disk. Until
+        // then the record that names them is left as it is.
+        if purge && !prefs && self.journal.settings != Some(settings) {
+            return false;
+        }
         self.journal.writing = true;
         self.journal.purge_recent = false;
         self.journal.purge_backups = false;
@@ -491,13 +496,20 @@ impl App {
             let result = (|| {
                 let mut s = store.lock().map_err(|_| io::Error::other("工作階段寫入中斷"))?;
                 let mut staged = BatchFiles::default();
+                if purge && prefs {
+                    config_error = s.write_settings(&settings).err();
+                    if config_error.is_some() {
+                        return Ok(());
+                    }
+                    configured = true;
+                }
                 let write = if session {
                     batch.write(&mut s, &mut report, &mut staged)
                 } else {
                     Ok(())
                 };
                 recorded = write.is_ok();
-                if prefs {
+                if prefs && !purge {
                     config_error = s.write_settings(&settings).err();
                     configured = config_error.is_none();
                 }
@@ -562,7 +574,14 @@ impl App {
                         a.tabs[i].buf.backup_warning = Some(reason.clone());
                     }
                 }
+                let held = purge && config_error.is_some();
                 match result {
+                    Ok(()) if held => {
+                        a.journal.purge_recent |= recent;
+                        a.journal.purge_backups = true;
+                        a.journal.failed = true;
+                        a.journal.retry.failed(Instant::now());
+                    }
                     Ok(()) => {
                         a.journal.failed = !report.failed.is_empty();
                         // One tab's failure is retried at the shortest
@@ -588,7 +607,7 @@ impl App {
                     }
                 }
                 if let Some(e) = config_error {
-                    a.settings_error(e);
+                    a.settings_error(e, held);
                 }
                 a.writing_ended();
                 a.advance();

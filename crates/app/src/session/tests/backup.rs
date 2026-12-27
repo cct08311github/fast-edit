@@ -1705,6 +1705,65 @@ fn a_broken_preferences_file_does_not_unprotect_anything() {
 }
 
 #[test]
+fn drafts_stay_until_switching_backup_off_is_on_disk() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "kept");
+    durable(&mut a);
+    let prefs = d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SETTINGS);
+    let good = fs::read(&prefs).unwrap();
+    fs::write(&prefs, b"not settings").unwrap();
+    a.set_backup(false);
+    write_ends(&mut a);
+    // Tried again, it still waits.
+    a.checkpoint(true);
+    write_ends(&mut a);
+    assert_eq!(count(&d), 1);
+    assert!(a.journal.last.as_ref().unwrap().tabs[0].backup.is_some());
+    let said = a.kept.clone().unwrap();
+    assert!(said.contains("尚未完成") && !said.contains("不受影響"), "{said}");
+    // It can be switched back on meanwhile, and off again.
+    assert!(a.can_change_backup());
+    a.set_backup(true);
+    write_ends(&mut a);
+    a.set_backup(false);
+    write_ends(&mut a);
+    assert_eq!(count(&d), 1);
+    // Once the settings can be written, the drafts go.
+    fs::write(&prefs, good).unwrap();
+    a.checkpoint(true);
+    finish(&mut a);
+    assert_eq!(count(&d), 0);
+}
+
+#[test]
+fn leaving_is_possible_when_backup_cannot_be_switched_off() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "kept");
+    durable(&mut a);
+    fs::write(d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SETTINGS), b"not settings").unwrap();
+    a.set_backup(false);
+    write_ends(&mut a);
+    a.modals.clear();
+    a.quit_asked();
+    a.discard_then(a.id(), After::Close);
+    // As the dialog that was just answered.
+    a.modals.clear();
+    assert!(!a.may_quit());
+    write_ends(&mut a);
+    // Asked once, and the answer is enough.
+    let asked = a.modals.iter().filter(|m| matches!(m.ask, Ask::SessionError(_))).count();
+    assert_eq!(asked, 1);
+    a.allow_failed_exit();
+    a.modals.clear();
+    assert!(a.may_quit());
+    assert_eq!(count(&d), 1);
+}
+
+#[test]
 fn a_draft_that_cannot_be_read_can_be_given_up() {
     let _one = posted_alone();
     for disabling in [false, true] {

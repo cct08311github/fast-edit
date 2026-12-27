@@ -23,7 +23,7 @@ impl App {
     }
 
     pub fn can_change_backup(&self) -> bool {
-        self.journal.store.is_some() && !self.journal.writing && !self.journal.purge_backups && !self.quit && self.round.is_none()
+        self.journal.store.is_some() && !self.journal.writing && !self.quit && self.round.is_none()
     }
 
     pub fn set_backup(&mut self, enabled: bool) {
@@ -42,6 +42,9 @@ impl App {
                 return;
             }
             self.journal.purge_backups = true;
+        } else {
+            // Switching it off may still be waiting for the settings.
+            self.journal.purge_backups = false;
         }
         self.journal.backup_off = !enabled;
         self.checkpoint(true);

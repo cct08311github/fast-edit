@@ -21,11 +21,13 @@ fn bytes(a: &App) -> Vec<u8> {
     s.read(0, s.len(), Access::Block).unwrap()
 }
 
+#[track_caller]
 fn finish(a: &mut App) {
     run_posted(a, |a| !a.journal.writing);
     assert!(!a.journal.failed, "{:?}", a.kept);
 }
 
+#[track_caller]
 fn durable(a: &mut App) {
     a.checkpoint(true);
     finish(a);

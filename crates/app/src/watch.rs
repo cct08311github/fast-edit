@@ -188,6 +188,7 @@ mod tests {
     const PATH: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt";
     const GROUP: &str = "volume{00000000-0000-0000-0000-000000000000}";
 
+    #[track_caller]
     fn until(f: impl Fn(&mut Watched) -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
         while !with(&f) {

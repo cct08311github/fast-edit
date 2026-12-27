@@ -250,6 +250,7 @@ fn a_tab_is_not_left_while_it_is_being_saved() {
     assert!(a.unsaved());
     a.tabs[0].buf.saving = false;
     a.tabs[0].buf.doc.unsaved();
+    a.tabs[1].buf.doc.unsaved();
     a.close_tab(first);
     asked(&mut a);
     a.tabs[0].buf.saving = true;
@@ -500,7 +501,9 @@ fn unknown_line_numbers_are_counted_in_the_background_and_a_jump_waits_for_them(
     assert!(!a.tab().view.queue.is_empty());
     crate::window::run_posted(&mut a, |a| lines(a).is_some());
     assert_eq!((lines(&a), a.tab().buf.doc.revision()), (total(), revision));
-    a.pump();
+    // The jump then waits for the line's page. This source tells no window when
+    // it arrives, as a real one does, so ask until it has.
+    crate::window::pump_queued(&mut a);
     assert_eq!((a.tab().view.caret, a.tab().view.queue.len()), (32, 0));
     drop(a);
     let _ = std::fs::remove_file(path);

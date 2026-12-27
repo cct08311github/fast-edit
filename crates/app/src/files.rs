@@ -299,6 +299,10 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
 }
 
 fn local_app_data() -> io::Result<PathBuf> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(base) = std::env::var_os("FASTEDIT_TEST_APPDATA") {
+        return Ok(base.into());
+    }
     unsafe {
         let p = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)?;
         let s = p.to_string();

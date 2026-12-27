@@ -43,6 +43,11 @@ class Program(unittest.TestCase):
     def test_the_cet_bit_is_required(self):
         self.assertEqual(problems(program(cet=0))[0], ["CETCOMPAT"])
 
+    def test_a_build_with_test_hooks_is_refused(self):
+        for code in ["ascii", "utf-16le"]:
+            with self.subTest(code=code):
+                self.assertEqual(problems(program(extra="FASTEDIT_TEST_APPDATA".encode(code)))[0], ["test hooks"])
+
     def test_network_libraries_are_found_with_or_without_extension(self):
         for name in ["ws2_32", "WinHTTP.dll", "dnsapi", "IPHLPAPI", "netapi32", "mpr.dll"]:
             for data in [name.encode() + b"\0", (name + "\0").encode("utf-16le")]:

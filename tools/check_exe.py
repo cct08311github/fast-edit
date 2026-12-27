@@ -68,6 +68,9 @@ def check(b):
     bad += [] if depends == 0x800 else ["DependentLoadFlags"]
     for w in (b"--bench", b"icacls"):
         bad += ["measuring code"] if w in b or w.decode().encode("utf-16le") in b else []
+    # The variable a test build reads to move the program's state.
+    hook = "FASTEDIT_TEST_APPDATA"
+    bad += ["test hooks"] if hook.encode() in b or hook.encode("utf-16le") in b else []
     # Import descriptors, and delay load descriptors: size of one entry, offset of the name.
     static = set(imports(1, 20, 12))
     delayed = set(imports(13, 32, 4))

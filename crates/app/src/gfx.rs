@@ -454,6 +454,7 @@ pub struct Line {
     text: Vec<u16>,
     pieces: Vec<Piece>,
     cache: Vec<PieceCache>,
+    bounded: OnceCell<bool>,
     /// X of the pieces measured so far, then of the end of the last of them.
     starts: RefCell<Vec<f32>>,
 }
@@ -464,7 +465,25 @@ impl Line {
         if pieces.len() == 1 {
             let _ = cache[0].layout.set(Some(shaper.layout(&text).ok()?));
         }
-        Some(Line { shaper, text, pieces, cache, starts: RefCell::new(vec![0.0]) })
+        Some(Line { shaper, text, pieces, cache, bounded: OnceCell::new(), starts: RefCell::new(vec![0.0]) })
+    }
+
+    /// A narrow repaint needs a bound on the ink of every row, including
+    /// neighbours outside the clip. Never shape extra pieces to get one.
+    pub fn stays_near_row(&self) -> bool {
+        *self.bounded.get_or_init(|| {
+            if self.text.is_empty() {
+                return true; // No ink. The caret is checked separately.
+            }
+            if self.pieces.len() != 1 || !self.pieces[0].simple {
+                return false;
+            }
+            let Some(layout) = self.layout(0) else { return false };
+            // SAFETY: the immutable layout has a box exactly one line high.
+            let Ok(m) = (unsafe { layout.GetOverhangMetrics() }) else { return false };
+            let limit = self.shaper.line_height * 0.5;
+            [m.top, m.bottom].iter().all(|d| d.is_finite() && *d <= limit)
+        })
     }
 
     /// Only lend immutable layouts and their simple advances. Each row
@@ -744,6 +763,22 @@ mod tests {
 
     fn gfx() -> Gfx {
         Gfx::new(HWND::default(), 15.0).unwrap()
+    }
+
+    #[test]
+    fn an_oversized_glyph_excludes_even_a_simple_row_from_a_narrow_repaint() {
+        let g = gfx();
+        let line = g.line(vec![b'W' as u16]).unwrap();
+        assert!(line.pieces.len() == 1 && line.pieces[0].simple);
+        let layout = line.layout(0).unwrap();
+        // SAFETY: test-only layout, before its first use or measurement.
+        // One valid character in a box that stays exactly one line high.
+        let m = unsafe {
+            layout.SetFontSize(160.0, DWRITE_TEXT_RANGE { startPosition: 0, length: 1 }).unwrap();
+            layout.GetOverhangMetrics().unwrap()
+        };
+        assert!(m.top.max(m.bottom) > g.line_height * 0.5);
+        assert!(!line.stays_near_row());
     }
     fn repeat(s: &str) -> Vec<u16> {
         s.encode_utf16().cycle().take(2048).collect()

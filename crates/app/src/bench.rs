@@ -695,7 +695,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             }
         };
         timed(click, located)?;
-        let (id, token, revision, start, len, before, paints) = call(|a| {
+        let (id, token, revision, start, len, before, rows, paints) = call(|a| {
             let t = a.tab();
             let doc = &t.buf.doc;
             let at = t.view.caret;
@@ -704,7 +704,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             {
                 return None;
             }
-            Some((t.id, t.buf.token, doc.revision(), at, doc.snapshot().len(), a.body_reuses, a.stats.complete))
+            Some((t.id, t.buf.token, doc.revision(), at, doc.snapshot().len(), a.body_reuses, a.row_repaints, a.stats.complete))
         }).ok_or("大視窗輸入前檔案或游標位置不符")?;
         let mut expected = String::new();
         let mut typing = vec![];
@@ -724,7 +724,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
         }
         let end = start + expected.len() as u64;
         let keys = typing.len() as u64;
-        let (snap, [fresh, reused], (pause, detail), kept, frames) = call(move |a| {
+        let (snap, [fresh, reused], (pause, detail), kept, partial, frames) = call(move |a| {
             let t = a.tab();
             let doc = &t.buf.doc;
             if (t.id, t.buf.token) != (id, token) || doc.revision().checked_sub(revision) != Some(keys)
@@ -732,8 +732,10 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             {
                 return None;
             }
-            let frames = (a.body_reuses - before, a.stats.complete - paints);
-            Some((doc.snapshot().clone(), crate::window::trace::take_pieces(), take_stall(a), frames.0, frames.1))
+            Some((
+                doc.snapshot().clone(), crate::window::trace::take_pieces(), take_stall(a),
+                a.body_reuses - before, a.row_repaints - rows, a.stats.complete - paints,
+            ))
         }).ok_or("大視窗逐鍵輸入未完成")?;
         verify_typed(&snap, start, len, expected.as_bytes())?;
         if detail.is_empty() || pause <= 0.0 {
@@ -741,6 +743,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
         }
         r.line(&format!("    200 鍵內容核對相同，長列分段排版（UTF-16 單位）：新建 {fresh}，重用 {reused}"));
         r.line(&format!("參考  打字全程完整畫面 {frames} 次，沿用正文次數 {kept}"));
+        r.line(&format!("參考  打字局部重畫正文次數 {partial}"));
         if frames.saturating_sub(kept) < keys {
             return Err("大視窗打字重繪次數不足".into());
         }

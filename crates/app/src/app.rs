@@ -136,6 +136,8 @@ pub struct App {
     pub(crate) painted: Option<crate::draw::Body>,
     #[cfg(any(test, feature = "bench"))]
     pub body_reuses: u64,
+    #[cfg(any(test, feature = "bench"))]
+    pub row_repaints: u64,
     #[cfg(feature = "bench")]
     pub stats: crate::bench::Stats,
     born: Instant,
@@ -181,6 +183,8 @@ impl App {
             painted: None,
             #[cfg(any(test, feature = "bench"))]
             body_reuses: 0,
+            #[cfg(any(test, feature = "bench"))]
+            row_repaints: 0,
             #[cfg(feature = "bench")]
             stats: Default::default(),
             born: Instant::now(),

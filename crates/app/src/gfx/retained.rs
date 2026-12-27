@@ -96,6 +96,134 @@ fn read_pixels(g: &Gfx) -> Vec<u32> {
     image
 }
 
+// Sample the very first edited frame. Painting the unchanged view before
+// reading it back could hide a stale row or a doubled caret.
+fn compare_edit(a: &mut crate::app::App, cmd: crate::edit::Cmd, partial: bool) {
+    let (whole, rows) = (a.body_reuses, a.row_repaints);
+    let revision = a.tab().buf.doc.revision();
+    a.here().push(cmd);
+    let at = a.paint();
+    assert!(a.frame_complete && at.is_some());
+    assert_ne!(a.tab().buf.doc.revision(), revision);
+    assert_eq!(a.body_reuses, whole);
+    assert_eq!(a.row_repaints - rows, u64::from(partial), "dpi={}, revision={revision}", a.dpi);
+    let actual = read_pixels(&a.gfx);
+    a.painted = None;
+    assert_eq!(a.paint(), at);
+    assert!(a.frame_complete);
+    assert_eq!((a.body_reuses, a.row_repaints), (whole, rows + u64::from(partial)));
+    let full = read_pixels(&a.gfx);
+    assert_eq!(actual.len(), full.len());
+    let mismatch = actual.iter().zip(full).position(|(x, y)| *x != y);
+    assert_eq!(mismatch.map(|i| (i % a.size.0 as usize, i / a.size.0 as usize)), None, "dpi={}, revision={revision}", a.dpi);
+}
+
+#[test]
+fn one_edited_row_matches_full_pixels_and_caret_even_at_fractional_line_heights() {
+    use crate::{app::App, edit::Cmd};
+    use fastedit_core::EditKind;
+
+    let insert = |s: &str| Cmd::Insert(s.into(), EditKind::Single);
+    for dpi in [96.0, 120.0, 144.0] {
+        let hwnd = test_window(432, 348);
+        let mut a = App::new(hwnd, dpi).unwrap();
+        a.size = (432, 348);
+        readable_target(&mut a.gfx, a.size);
+        let text = (0..16).map(|n| format!("abc{n} 中文 gypq {n} {}\n", "01".repeat(24))).collect::<String>();
+        a.here().push(insert(&text));
+        a.tab_mut().buf.opening = 1;
+        a.focused = true;
+        let locate = |a: &mut App, at| {
+            let v = &mut a.tab_mut().view;
+            (v.top, v.x, v.reveal, v.caret, v.anchor) = (0, 0.0, false, at, at);
+            a.blink = true;
+            assert!(a.paint().is_some() && a.frame_complete);
+        };
+        // At 125% the status edge crosses a device pixel. At 150%
+        // neighbouring baselines alternate by half a device pixel.
+        let partial = dpi != 120.0;
+        let last = a.here().visible() as u64 - 1;
+        for n in [last, 4, 3, 0] {
+            // Inserting the fixture converts its line breaks to the
+            // document's format. Locate by the resulting byte positions.
+            let start = a.tab().buf.doc.snapshot().line_start(n, crate::view::UI).unwrap();
+            locate(&mut a, start + 2);
+            compare_edit(&mut a, insert("中"), partial);
+            compare_edit(&mut a, Cmd::Backspace, partial);
+        }
+        compare_edit(&mut a, Cmd::Undo, false);
+        compare_edit(&mut a, Cmd::Redo, partial);
+        if dpi == 96.0 {
+            // Focus can leave or return between the key and its paint.
+            // A key itself always restarts the blink timer.
+            a.focused = false;
+            compare_edit(&mut a, insert("Q"), true);
+            a.focused = true;
+            compare_edit(&mut a, insert("X"), true);
+            // A new target, a missing cache, horizontal movement, multiple
+            // changed rows, selection and composition require full paint.
+            readable_target(&mut a.gfx, a.size);
+            compare_edit(&mut a, insert("Y"), false);
+            a.tab_mut().view.forget_texts();
+            compare_edit(&mut a, insert("Z"), false);
+            a.tab_mut().view.x = 9.25;
+            compare_edit(&mut a, insert("x"), false);
+            compare_edit(&mut a, insert("y"), true);
+            assert_eq!(a.tab().view.x, 9.25);
+            let at = |a: &App, n| a.tab().buf.doc.snapshot().line_start(n, crate::view::UI).unwrap();
+            let start = at(&a, 1);
+            let caret = at(&a, 4) + 3;
+            let v = &mut a.tab_mut().view;
+            (v.top, v.caret, v.anchor) = (start, caret, caret);
+            assert!(a.paint().is_some() && a.frame_complete);
+            compare_edit(&mut a, insert("z"), true);
+            assert_eq!((a.tab().view.x, a.tab().view.top), (9.25, start));
+            // Move to a different row and type before the next paint.
+            let caret = at(&a, 5) + 3;
+            let v = &mut a.tab_mut().view;
+            (v.caret, v.anchor) = (caret, caret);
+            compare_edit(&mut a, insert("v"), false);
+            // A pair of edits to one line can still change two revisions.
+            a.here().push(insert("a"));
+            compare_edit(&mut a, insert("b"), false);
+            locate(&mut a, 0);
+            compare_edit(&mut a, insert("\n"), false);
+            locate(&mut a, 0);
+            compare_edit(&mut a, insert("A"), true);
+            compare_edit(&mut a, Cmd::Backspace, true);
+            compare_edit(&mut a, Cmd::Delete, false);
+            locate(&mut a, 3);
+            compare_edit(&mut a, insert("\n"), false);
+            a.tab_mut().view.anchor = 1;
+            a.paint();
+            compare_edit(&mut a, insert("ABC"), false);
+            a.tab_mut().view.comp = Some(("文".encode_utf16().collect(), 1));
+            a.paint();
+            a.tab_mut().view.comp = None;
+            compare_edit(&mut a, insert("文"), false);
+            compare_edit(&mut a, insert("e\u{301}🙂"), false);
+            compare_edit(&mut a, insert("K"), false);
+            // A complex neighbour can reach into the edited band.
+            let caret = at(&a, 1) + 2;
+            locate(&mut a, caret);
+            compare_edit(&mut a, insert("N"), false);
+        } else if dpi == 144.0 {
+            locate(&mut a, 0);
+            compare_edit(&mut a, insert(&"abcd".repeat(300)), false);
+            locate(&mut a, 2);
+            compare_edit(&mut a, insert("S"), false);
+            let long = a.here().row(0).unwrap();
+            assert!(long.text.line.pieces.len() > 2);
+            let next = long.next.unwrap();
+            locate(&mut a, next + 2);
+            compare_edit(&mut a, insert("T"), false);
+            assert!(long.text.line.cache.iter().any(|piece| piece.layout.get().is_none()));
+        }
+        drop(a);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}
+
 #[test]
 fn reusing_the_document_matches_a_full_repaint_pixel_for_pixel() {
     use crate::{app::App, edit::Cmd};

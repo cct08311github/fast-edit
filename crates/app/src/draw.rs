@@ -1,9 +1,9 @@
 //! Putting a frame together: the text, the find bar and the status line.
 use crate::app::App;
 use crate::gfx::{self, rgb};
-use crate::tab::{State, Version};
+use crate::tab::State;
 use crate::text::{commas, composed, size};
-use crate::view::{Pane, Row, FIND_H, PAD, STATUS_H, UI};
+use crate::view::{Pane, Row, RowChanges, FIND_H, PAD, STATUS_H, UI};
 use fastedit_core::theme::LIGHT as COLOR;
 use crate::window::trace::mark;
 use std::sync::atomic::Ordering;
@@ -18,8 +18,16 @@ const PAGE: u64 = fastedit_core::source::PAGE as u64;
 /// document rectangle, including line numbers, must also match.
 #[derive(PartialEq)]
 pub(crate) struct Body {
+    page: Page,
+    revision: u64,
+    caret: Option<(f32, f32)>,
+}
+
+#[derive(PartialEq)]
+struct Page {
     tab: u64,
-    version: Version,
+    document: u64,
+    scroll: u64,
     size: (u32, u32),
     dpi: f32,
     gutter: f32,
@@ -27,8 +35,52 @@ pub(crate) struct Body {
     top: f32,
     height: f32,
     line_height: f32,
-    caret: Option<(f32, f32)>,
     numbers: Vec<Option<u64>>,
+}
+
+struct Line {
+    y: f32,
+    number: Option<u64>,
+    row: Row,
+}
+
+struct Band {
+    top: f32,
+    bottom: f32,
+    first: usize,
+    end: usize,
+}
+
+/// Only a single edit in a stationary, plain view can use this path.
+/// Include both the old and new ink and caret, with a row of padding.
+fn repaint_band(old: &Body, new: &Body, changes: &RowChanges, lines: &[Line]) -> Option<Band> {
+    let RowChanges::One(i, prior) = changes else { return None };
+    let page = &new.page;
+    if old.page != *page || old.revision.checked_add(1) != Some(new.revision) {
+        return None;
+    }
+    let y = lines.get(*i)?.y;
+    if [old.caret, new.caret].into_iter().flatten().any(|(_, cy)| cy != y)
+        || !prior.upgrade()?.line.stays_near_row()
+        || !lines.iter().all(|l| l.row.text.line.stays_near_row())
+    {
+        return None;
+    }
+    let scale = page.dpi / 96.0;
+    let lh = page.line_height;
+    if scale < 1.0 || lh < 8.0 {
+        return None;
+    }
+    let top = ((y - lh) * scale).floor() / scale;
+    let bottom = ((y + 2.0 * lh) * scale).ceil() / scale;
+    // The clip can cut through a neighbouring row. Draw beyond both
+    // boundaries to restore all its ink, in the original painting order.
+    Some(Band {
+        top: top.max(page.top),
+        bottom: bottom.min(page.top + page.height),
+        first: i.saturating_sub(3),
+        end: (i + 4).min(lines.len()),
+    })
 }
 
 pub(crate) fn copy_status(percent: u64) -> String {
@@ -64,11 +116,6 @@ impl App {
         let digits = (lines + 1).max(999).to_string().len();
         p.view.gutter = digits as f32 * p.gfx.char_width + 2.0 * PAD;
 
-        struct Line {
-            y: f32,
-            number: Option<u64>,
-            row: Row,
-        }
         let mut out: Vec<Line> = vec![];
         let (mut at, mut y) = (loaded.then_some(p.view.top), y0);
         // A parked tab has no pages. App::resumed clears wanted and
@@ -91,7 +138,7 @@ impl App {
             out.push(Line { y, number, row });
             y += lh;
         }
-        let same_rows = p.view.visible_rows(out.iter_mut().map(|l| (&mut l.row, l.y)));
+        let changes = p.view.visible_rows(out.iter_mut().map(|l| (&mut l.row, l.y)));
         let len = p.snap().len();
         let bottom = at.unwrap_or(len);
         p.view.scroll = (p.view.top, bottom.saturating_sub(p.view.top).max(1), len.max(1));
@@ -141,33 +188,35 @@ impl App {
             && body > 0.0 && w > gutter
             && (y0 * dpi / 96.0).fract() == 0.0 && (STATUS_H * dpi / 96.0).fract() == 0.0;
         let page = plain.then(|| Body {
-            tab: p.tab, version: Version::Revision(p.buf.token, p.buf.doc.revision()), size: p.size,
-            dpi, gutter, tx, top: y0, height: body, line_height: lh,
+            page: Page {
+                tab: p.tab, document: p.buf.token, scroll: p.view.top, size: p.size,
+                dpi, gutter, tx, top: y0, height: body, line_height: lh,
+                numbers: out.iter().map(|l| l.number).collect(),
+            },
+            revision: p.buf.doc.revision(),
             caret: caret.filter(|_| show_caret),
-            numbers: out.iter().map(|l| l.number).collect(),
         }).filter(|_| self.strip.tip_for.is_none());
-        let same = same_rows && page.is_some() && page == self.painted;
+        let same = matches!(changes, RowChanges::Same) && page.is_some() && page == self.painted;
+        let band = self.painted.as_ref().zip(page.as_ref())
+            .and_then(|(old, new)| repaint_band(old, new, &changes, &out));
         #[cfg(any(test, feature = "bench"))]
-        let reused = std::cell::Cell::new(false);
+        let retained = std::cell::Cell::new(false);
         let (strip, tabs, active) = (&self.strip, &self.tabs, self.active);
         mark("排版");
         let ok = self.gfx.frame(self.size, dpi, |c| {
             #[cfg(any(test, feature = "bench"))]
-            reused.set(same && c.retained);
-            if same && c.retained {
-                c.keep_numbers(out.iter().filter(|l| l.number.is_some()).count());
-                mark("沿用正文");
-            } else {
-                c.clear(rgb(COLOR.page));
+            retained.set(c.retained);
+            let numbers = |rows: &[Line]| rows.iter().filter(|l| l.number.is_some()).count();
+            let paint = |rows: &[Line]| {
                 c.rect(0.0, y0, gutter, body, rgb(COLOR.gutter));
-                for l in &out {
+                for l in rows {
                     if let Some(n) = l.number {
                         c.text(&n.to_string(), PAD, l.y, gutter - PAD, lh, rgb(COLOR.faint));
                     }
                 }
                 mark("背景與行號");
                 c.clip(gutter, y0, w - gutter, body, || {
-                    for l in &out {
+                    for l in rows {
                         let r = &l.row;
                         if a < b && a <= r.to && b > r.start && composing.is_none() {
                             let (x1, x2) = (r.x(a.max(r.from)), r.x(b.min(r.to)));
@@ -187,6 +236,20 @@ impl App {
                     }
                 });
                 mark("正文");
+            };
+            if same && c.retained {
+                c.keep_numbers(numbers(&out));
+                mark("沿用正文");
+            } else if let Some(b) = band.as_ref().filter(|_| c.retained) {
+                c.clip(0.0, b.top, w, b.bottom - b.top, || {
+                    c.rect(0.0, 0.0, w, h, rgb(COLOR.page));
+                    c.keep_numbers(numbers(&out[..b.first]));
+                    paint(&out[b.first..b.end]);
+                });
+                c.keep_numbers(numbers(&out));
+            } else {
+                c.clear(rgb(COLOR.page));
+                paint(&out);
             }
             if let Some(t) = &find {
                 c.rect(0.0, top, w, FIND_H, rgb(COLOR.bar));
@@ -213,8 +276,9 @@ impl App {
         self.frame_complete = complete && ok;
         self.painted = page.filter(|_| self.frame_complete);
         #[cfg(any(test, feature = "bench"))]
-        if self.frame_complete && reused.get() {
-            self.body_reuses += 1;
+        if self.frame_complete && retained.get() {
+            self.body_reuses += u64::from(same);
+            self.row_repaints += u64::from(band.is_some());
         }
         if self.frame_complete {
             #[cfg(feature = "bench")]

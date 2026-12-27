@@ -26,6 +26,14 @@ pub struct Text {
     pub dec: Decoded,
     pub line: gfx::Line,
 }
+
+/// Compare immutable text identities without keeping old rows alive.
+pub(crate) enum RowChanges {
+    Same,
+    One(usize, Weak<Text>),
+    Many,
+}
+
 #[derive(Clone)]
 pub struct Row {
     pub start: u64,
@@ -153,30 +161,36 @@ impl View {
         self.previous.shrink_to_fit();
     }
 
-    /// True only for the exact same immutable texts in the same order.
     /// A newly decoded row must be painted even if it reuses some layouts.
-    pub fn visible_rows<'a>(&mut self, rows: impl Iterator<Item = (&'a mut Row, f32)>) -> bool {
-        let mut same = true;
+    pub(crate) fn visible_rows<'a>(&mut self, rows: impl Iterator<Item = (&'a mut Row, f32)>) -> RowChanges {
+        let mut changes = RowChanges::Same;
         self.rows.clear();
         let mut deferred = Vec::new();
         for (i, (row, y)) in rows.enumerate() {
             self.rows.push((row.start, y));
             let hint = Rc::downgrade(&row.text);
             if let Some(last) = self.previous.get_mut(i) {
-                same &= last.ptr_eq(&hint);
+                if !last.ptr_eq(&hint) {
+                    changes = match changes {
+                        RowChanges::Same => RowChanges::One(i, last.clone()),
+                        _ => RowChanges::Many,
+                    };
+                }
                 if let Some(text) = last.upgrade() {
                     row.text.line.reuse(&text.line);
                 }
                 *last = hint;
             } else {
-                same = false;
+                changes = RowChanges::Many;
                 self.previous.push(hint);
             }
             if let Some(bytes) = row.deferred.take() {
                 deferred.push((i, bytes, &mut row.text));
             }
         }
-        same &= self.previous.len() == self.rows.len();
+        if self.previous.len() != self.rows.len() {
+            changes = RowChanges::Many;
+        }
         self.previous.truncate(self.rows.len());
         if !deferred.is_empty() {
             // All hints have been consumed. Even when two tall viewports
@@ -192,7 +206,7 @@ impl View {
                 }
             }
         }
-        same
+        changes
     }
 
     fn cache(&mut self, bytes: Vec<u8>, text: &Rc<Text>) {

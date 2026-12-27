@@ -12,6 +12,10 @@ pub(crate) enum Point {
     Sync,
     BeforeRename,
     AfterRename,
+    /// A session or preferences file renamed, but not the drafts.
+    Published,
+    /// Creating a file that has to be encrypted.
+    Encrypt,
 }
 
 type Fault = (Point, i32, mpsc::Sender<()>);

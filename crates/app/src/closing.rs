@@ -179,7 +179,7 @@ impl App {
         // Windows can cancel logoff before this callback is dispatched.
         // A background backup never confers permission to close the window.
         if self.backup_enabled() {
-            self.checkpoint(true);
+            self.checkpoint_for_sign_out();
         } else if self.tabs.iter().any(|t| t.buf.doc.dirty()) {
             self.in_background(|a| a.quit_asked());
         }
@@ -197,6 +197,7 @@ impl App {
             Ask::Error(_) => return true,
             Ask::SessionError(_) => return self.quit,
             Ask::Conversion(w) if !self.check_warning(tab, w) => return false,
+            Ask::Unrestorable { .. } if !self.at(tab).is_some_and(|i| self.tabs[i].buf.dormant_draft()) => return false,
             Ask::SaveChanged(_) | Ask::Replace(_) | Ask::SaveAs if !self.save_answer_is_current(tab) => return false,
             Ask::Copy if !self.at(tab).is_some_and(|i| self.tabs[i].buf.copy_asked) => return false,
             // About no tab at all.

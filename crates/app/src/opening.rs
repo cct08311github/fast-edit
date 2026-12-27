@@ -5,6 +5,7 @@ use crate::background;
 use crate::edit::Cmd;
 use crate::files::{self, Opened, Probe, Scan};
 use crate::instance::Destination;
+use crate::session::Room;
 use crate::shelving::Back;
 use crate::tab::{State, Tab, Version};
 use crate::text::plain;
@@ -82,8 +83,9 @@ impl App {
             }
             held
         });
+        let mut room = self.room();
         for path in paths {
-            self.request_file(path, Destination::default(), batch.as_mut());
+            self.request_file(path, Destination::default(), batch.as_mut(), &mut room);
         }
     }
 
@@ -107,10 +109,11 @@ impl App {
     }
 
     pub(crate) fn open_requested(&mut self, path: PathBuf, destination: Destination) {
-        self.request_file(path, destination, None);
+        let mut room = self.room();
+        self.request_file(path, destination, None, &mut room);
     }
 
-    fn request_file(&mut self, path: PathBuf, destination: Destination, batch: Option<&mut HashMap<String, u64>>) {
+    fn request_file(&mut self, path: PathBuf, destination: Destination, batch: Option<&mut HashMap<String, u64>>, room: &mut Room) {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
         let key = path_key(&path.to_string_lossy());
@@ -133,6 +136,9 @@ impl App {
             return;
         }
         let made = !self.tab().buf.is_blank();
+        if !room.take(made || self.pristine(), &path) {
+            return self.refuse_full();
+        }
         let tab = if made { self.add_tab() } else { self.id() };
         self.activate(tab);
         self.tab_mut().buf.destination = destination;
@@ -227,6 +233,10 @@ impl App {
                 return;
             }
             let r = files::open_scoped(&path, repaint_later(), local_only);
+            let how = match (how, &r) {
+                (Load::Back(back), Ok(o)) => Load::Back(back.aligned(o)),
+                _ => how,
+            };
             deliver(tab, of, move |a, i| a.open_ended(i, r, path, seen, at, how));
         });
         match queued {

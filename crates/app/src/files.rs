@@ -748,6 +748,27 @@ impl PendingFile {
         Ok(Self::created(file))
     }
 
+    /// Set the disposition on the handle (not FILE_FLAG_DELETE_ON_CLOSE):
+    /// a killed writer then leaves no partial content behind.
+    fn doom(&self) -> io::Result<()> {
+        delete(&self.file)
+    }
+
+    /// Only a complete, flushed file may survive the gap before its rename.
+    fn keep(&self) -> io::Result<()> {
+        let keep = FILE_DISPOSITION_INFO { DeleteFile: false };
+        // SAFETY: the structure and the live handle outlive this call.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(self.file.as_raw_handle()),
+                FileDispositionInfo,
+                std::ptr::from_ref(&keep).cast(),
+                std::mem::size_of_val(&keep) as u32,
+            )?;
+        }
+        Ok(())
+    }
+
     fn sync(&self) -> io::Result<()> {
         #[cfg(test)]
         interruption::at(interruption::Point::Sync)?;

@@ -313,6 +313,14 @@ fn modals(h: HWND) {
                     }),
                 }
             }
+            Ask::Unrestorable { why, disabling } => {
+                let prompt = format!("{}\n\n{}", name.unwrap_or_default(), unrestorable_question(&why));
+                if message(h, &prompt, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK {
+                    answer(|a| a.drop_unrestorable(tab, disabling));
+                } else {
+                    answer(|_| {});
+                }
+            }
             Ask::Dirty(after) => match message(h, &dirty_question(name, note.filter(|_| matches!(after, After::Close))), MB_YESNOCANCEL | MB_ICONWARNING) {
                 IDYES => {
                     answer(|a| a.save_then(tab, after));
@@ -400,6 +408,9 @@ fn resume_after_failed_close(h: HWND) {
 fn dirty_question(name: Option<String>, note: Option<&str>) -> String {
     let note = note.map(|n| format!("\n\n{n}")).unwrap_or_default();
     format!("{}\n\n內容還沒有存檔，要先存檔嗎？{note}", name.unwrap_or_default())
+}
+fn unrestorable_question(why: &str) -> String {
+    format!("無法讀取備份的內容。移除這個頁籤後無法再還原。\n原因：{why}\n（共用違規或加密憑證尚未就緒可能只是暫時的。）\n\n按「確定」移除這個頁籤，按「取消」保留。")
 }
 /// Applies the answer to a question.
 fn answer(f: impl FnOnce(&mut App)) {

@@ -50,6 +50,9 @@ pub enum Ask {
     ManyFiles(Vec<PathBuf>),
     Requested(crate::instance::Batch, String),
     Import(Box<crate::session::Import>, String),
+    /// A dormant tab's draft cannot be read. `disabling` is backup being
+    /// switched off, which goes on once the tab is gone.
+    Unrestorable { why: String, disabling: bool },
 }
 impl Ask {
     /// Keep the detailed message for the user only. Diagnostics receive
@@ -65,7 +68,7 @@ impl Ask {
     }
     /// Part of deciding what happens to a tab's unsaved changes.
     pub fn about_changes(&self) -> bool {
-        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::SaveAs)
+        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::SaveAs | Ask::Unrestorable { .. })
     }
 }
 fn list(failed: &[(String, String)]) -> String {

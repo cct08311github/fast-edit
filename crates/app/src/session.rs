@@ -8,8 +8,9 @@ use crate::memory::Parked;
 use crate::tab::{State, Tab};
 use crate::window::post;
 use fastedit_core::filelist::path_key;
-use fastedit_core::session::{Entry, FileState, Session};
+use fastedit_core::session::{clamp_x, Entry, FileState, Session};
 use fastedit_core::settings::Settings;
+use fastedit_core::timing::Retry;
 use fastedit_core::{Document, Enc, Snapshot, Source};
 use std::collections::HashSet;
 use std::io;
@@ -22,7 +23,7 @@ mod draft;
 mod manual;
 mod restore;
 pub(crate) use checkpoint::Receipt;
-pub(crate) use manual::Import;
+pub(crate) use manual::{Import, Room};
 pub(crate) use restore::position;
 #[cfg(test)]
 mod crash;
@@ -57,6 +58,14 @@ pub struct Journal {
     settings: Option<Settings>,
     checked: Option<Instant>,
     failed: bool,
+    /// The session and the preferences are held back separately: a broken
+    /// preferences file must not slow down the backups.
+    retry: Retry,
+    prefs_retry: Retry,
+    /// Tabs already said to be missing from the record.
+    unrecorded: HashSet<u64>,
+    /// Windows is waiting to sign out for a write to end.
+    ending: Option<checkpoint::Ending>,
     backup_off: bool,
     purge_backups: bool,
     pub(crate) tried_exit: bool,
@@ -101,7 +110,7 @@ impl Tab {
             top: self.view.top.min(limit),
             caret: self.view.caret.min(limit),
             anchor: self.view.anchor.min(limit),
-            x: self.view.x,
+            x: clamp_x(self.view.x),
             crlf: b.crlf,
             mark: self.mark,
             untitled: b.untitled,
@@ -187,9 +196,14 @@ impl App {
         if !pristine && files.len() <= fastedit_core::tabs::ASK_ABOVE {
             // A late command line must not end composition or steal the
             // cursor from someone who has already started typing.
+            let mut room = self.room();
             for p in files {
                 let path = std::path::absolute(&p).unwrap_or(p);
                 if self.holder(&path.to_string_lossy()).is_none() {
+                    if !room.take(true, &path) {
+                        self.refuse_full();
+                        break;
+                    }
                     let id = self.add_tab();
                     self.load(id, path, false, crate::opening::Load::Asked { made: true });
                 }
@@ -216,10 +230,13 @@ impl App {
                 return;
             }
         };
-        let Loaded { session, settings, warning } = loaded;
+        let Loaded { session, settings, warning, notice } = loaded;
         if !warning.is_empty() {
             crate::diagnostics::failure(crate::diagnostics::Stage::Session, None);
-            self.kept = Some(warning);
+        }
+        let said = [warning, notice].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        if !said.is_empty() {
+            self.kept = Some(said);
         }
         if session.tabs.iter().any(|t| t.backup.is_some() && t.enc.is_none()) {
             // Do not overwrite a session containing drafts we could not read.
@@ -250,6 +267,7 @@ impl App {
         }
         self.journal.purge_recent = true;
         self.journal.checked = None;
+        self.journal.retry.asked();
     }
 
     pub fn toggle_recent(&mut self) {
@@ -261,7 +279,7 @@ impl App {
         }
     }
 
-    fn pristine(&self) -> bool {
+    pub(crate) fn pristine(&self) -> bool {
         self.tabs.len() == 1
             && self.tab().buf.is_blank()
             && self.tab().view.comp.is_none()
@@ -374,6 +392,18 @@ impl App {
         self.journal.allow_failed_exit = self.quit && self.journal.failed;
     }
 
+    /// Only the preferences: what is backed up stays as it was.
+    fn settings_error(&mut self, e: io::Error) {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
+        let why = format!("無法儲存設定，未儲存內容的備份不受影響（{e}）");
+        self.journal.prefs_retry.failed(Instant::now());
+        if self.quit {
+            self.journal.failed = true;
+            self.ask(self.id(), Ask::SessionError(why.clone()));
+        }
+        self.kept = Some(why);
+    }
+
     fn session_error(&mut self, e: io::Error) {
         crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
         let why = format!("無法更新工作階段或設定。請檢查可用空間與寫入權限（{e}）");
@@ -382,6 +412,7 @@ impl App {
         }
         self.journal.checked = Some(Instant::now());
         self.journal.failed = true;
+        self.journal.retry.failed(Instant::now());
         for t in &mut self.tabs {
             if t.buf.needs_backup() && !t.buf.dormant_draft() {
                 t.buf.backup_warning = Some(why.clone());

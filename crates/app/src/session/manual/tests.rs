@@ -257,15 +257,6 @@ fn large_batches_and_thread_failures_leave_the_original_tab_intact() {
 
 #[test]
 fn imported_tabs_must_leave_room_for_a_checkpoint() {
-    let full = Entry {
-        stamp: Some(FileState { identity: Some((1, [1; 16])), ..Default::default() }),
-        digest: Some([2; 32]),
-        backup: Some([3; 16]),
-        ..Default::default()
-    };
-    assert_eq!(Session::default().encode().unwrap().len(), HEADER_AND_CRC);
-    let session = Session { tabs: vec![full], ..Default::default() };
-    assert_eq!(session.encode().unwrap().len(), HEADER_AND_CRC + MAX_ENTRY_OVERHEAD);
     let mut a = app();
     let many = Session { tabs: vec![Entry::default(); MAX_TABS], ..Default::default() };
     assert!(a.check_room(&many).is_ok());

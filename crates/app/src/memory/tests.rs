@@ -327,3 +327,53 @@ fn system_digest_covers_the_whole_binary_input() {
     );
     assert_ne!(sha256(b"a\0b").unwrap(), sha256(b"a\0c").unwrap());
 }
+
+#[test]
+fn a_digest_covers_every_block_of_a_large_input() {
+    let bytes: Vec<u8> = (0..(2 << 20) + 5).map(|i: u32| (i % 251) as u8).collect();
+    let expected = [0x00, 0x44, 0x05, 0x5b, 0x55, 0xbf, 0xc0, 0x9c, 0x69, 0x30, 0xac, 0x1b, 0x80, 0x58, 0xf7, 0x4a, 0x52, 0x0b, 0x41, 0x01, 0x93, 0xa8, 0x3b, 0x86, 0x19, 0x91, 0x13, 0x04, 0x32, 0x53, 0x77, 0xa6];
+    assert_eq!(sha256(&bytes).unwrap(), expected);
+    let mut split = Fingerprint::new().unwrap();
+    for part in bytes.chunks((1 << 20) + 1) {
+        split.update(part).unwrap();
+    }
+    assert_eq!(split.finish().unwrap(), expected);
+}
+
+#[test]
+#[allow(clippy::mem_replace_option_with_some, clippy::mem_replace_option_with_none)]
+fn only_a_clean_checked_unused_file_is_reclaimable() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"test");
+    let mut a = f.open();
+    let id = a.id();
+    assert!(a.tabs[0].reclaimable());
+    macro_rules! held {
+        ($field:ident, $value:expr) => {{
+            let was = std::mem::replace(&mut a.tabs[0].buf.$field, $value);
+            assert!(!a.tabs[0].reclaimable(), stringify!($field));
+            a.tabs[0].buf.$field = was;
+        }};
+    }
+    held!(parked, Some(Parked::Session(None)));
+    held!(path, None);
+    held!(stamp, None);
+    held!(fixed, Some("built in"));
+    held!(wanted, Some(f.0.clone()));
+    held!(after, Some(crate::tab::After::Close));
+    held!(saving, true);
+    held!(comparing, true);
+    held!(confirm_original, true);
+    held!(external, Some("changed"));
+    a.tabs[0].view.queue.push_back(Cmd::Delete);
+    assert!(!a.tabs[0].reclaimable());
+    a.tabs[0].view.queue.clear();
+    assert!(a.tabs[0].reclaimable());
+    a.tabs[0].buf.doc.edit(0, 0, b"x", 0, EditKind::Single);
+    assert!(!a.tabs[0].reclaimable());
+    // Saved but edited: clean, yet not the bytes first read.
+    let revision = a.tabs[0].buf.doc.revision();
+    a.tabs[0].buf.doc.saved(revision);
+    assert!(!a.tabs[0].reclaimable());
+    watch::unwatch(id);
+}

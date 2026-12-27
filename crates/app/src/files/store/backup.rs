@@ -8,6 +8,7 @@ use fastedit_core::filelist::path_key;
 use fastedit_core::session::{Entry, Session};
 use fastedit_core::{Enc, Snapshot, Source, SMALL_FILE};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -15,7 +16,10 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_EFS_DISABLED, ERROR_NO_EFS, ERROR_SHARING_VIOLATION, ERROR_VOLUME_NOT_SUPPORT_EFS, HANDLE,
+};
+use windows::Win32::System::SystemServices::FILE_SUPPORTS_ENCRYPTION;
 use windows::Win32::Storage::FileSystem::*;
 use crate::files::new_id;
 
@@ -82,8 +86,25 @@ enum Key {
 
 /// Names used by this checkpoint, including files whose rename reply
 /// may have been lost. They do not authorize restore or future reuse.
+/// The second set holds those this checkpoint created itself.
 #[derive(Default)]
-pub struct BatchFiles(HashSet<Key>);
+pub struct BatchFiles(HashSet<Key>, HashSet<Key>);
+
+/// While a set-aside record cannot be read, only what this run created
+/// after it appeared is known not to be referenced by it.
+#[derive(Default)]
+pub(super) struct Since {
+    fresh: HashSet<Key>,
+    unreadable: HashSet<OsString>,
+}
+
+impl Since {
+    pub(super) fn saw(&mut self, name: OsString) {
+        if self.unreadable.insert(name) {
+            self.fresh.clear();
+        }
+    }
+}
 
 impl Key {
     fn id(self) -> Id {
@@ -275,6 +296,10 @@ impl Backups {
             .create_new(true)
             .share_mode(FILE_SHARE_NONE.0);
         #[cfg(test)]
+        if encrypted {
+            crate::files::interruption::at(crate::files::interruption::Point::Encrypt)?;
+        }
+        #[cfg(test)]
         let ask = encrypted && !crate::files::tests::IGNORE_ENCRYPTION.get();
         #[cfg(not(test))]
         let ask = encrypted;
@@ -284,25 +309,14 @@ impl Backups {
         let mut pending = PendingFile::created(regular(o.open(self.path.join(&tmp))?)?);
         let f = &mut pending.file;
         let staged = check_file(f, &self.expected.join(&tmp))?;
-        // Set disposition on this handle (not FILE_FLAG_DELETE_ON_CLOSE).
-        // A killed writer leaves no partial content. Only a complete,
-        // flushed file may survive the gap before the no-replace rename.
-        delete(f)?;
+        pending.doom()?;
+        let f = &mut pending.file;
         let actual = observed_efs(&f.metadata()?);
         require_encryption(encrypted, actual)?;
         let result = write(f, actual)?;
         pending.sync()?;
+        pending.keep()?;
         let f = &pending.file;
-        let keep = FILE_DISPOSITION_INFO { DeleteFile: false };
-        // SAFETY: the structure and exclusive handle outlive this call.
-        unsafe {
-            SetFileInformationByHandle(
-                HANDLE(f.as_raw_handle()),
-                FileDispositionInfo,
-                std::ptr::from_ref(&keep).cast(),
-                std::mem::size_of_val(&keep) as u32,
-            )?;
-        }
         check_file(f, &staged)?;
         require_encryption(actual, observed_efs(&f.metadata()?))?;
         pending.rename(&staged, &self.path.join(name), false)?;
@@ -357,7 +371,7 @@ impl Backups {
         }
         let id = new_id()?;
         let key = Key::Copy(id);
-        batch.0.insert(key);
+        batch.1.insert(key);
         let base = self.publish(key, encrypted, |file, actual| {
             file.set_len(len + HEADER as u64)?;
             let mut out = Synced { file, pending: 0 };
@@ -380,7 +394,7 @@ impl Backups {
 
     // First retire idle drafts. An open draft may still need its base even
     // if the session has already rotated past it. In that case defer copies.
-    fn collect(&self, keep: &HashSet<Key>) -> io::Result<()> {
+    fn collect(&self, keep: &HashSet<Key>, only: Option<&HashSet<Key>>, mut copies_safe: bool) -> io::Result<()> {
         let mut candidates = Vec::new();
         for (i, entry) in fs::read_dir(&self.path)?.enumerate() {
             if i >= 32_768 {
@@ -388,12 +402,11 @@ impl Backups {
             }
             let Some(name) = entry?.file_name().into_string().ok() else { continue };
             let Some(key) = Key::parse(name.strip_suffix(".part").unwrap_or(&name)) else { continue };
-            if !keep.contains(&key) {
+            if !keep.contains(&key) && only.is_none_or(|own| own.contains(&key)) {
                 candidates.push((key, name));
             }
         }
         candidates.sort_unstable_by_key(|(k, _)| matches!(k, Key::Copy(_)));
-        let mut copies_safe = true;
         for (key, name) in candidates {
             if !copies_safe && matches!(key, Key::Copy(_)) {
                 break;
@@ -437,7 +450,8 @@ impl Store {
         let encrypted = encrypted || base.and_then(|b| b.stamp).is_some_and(|s| s.encrypted);
         let id = new_id()?;
         let key = Key::Draft(id);
-        batch.0.insert(key);
+        batch.1.insert(key);
+        self.since.borrow_mut().fresh.extend(&batch.1);
         dir.publish(key, encrypted, |file, actual| {
             // Directory encryption may have changed since the copy opened.
             if let Some(b) = base {
@@ -571,6 +585,7 @@ impl Store {
         // Validate every reference before retiring anything, including
         // copies shared by both generations. Never scan large contents here.
         let mut keep = batch.0;
+        keep.extend(batch.1);
         for entry in sessions.iter().flat_map(|s| &s.tabs) {
             let Some(id) = entry.backup else { continue };
             let key = Key::Draft(id);
@@ -582,7 +597,79 @@ impl Store {
                 keep.insert(Key::Copy(base.id));
             }
         }
-        dir.collect(&keep)
+        // Set-aside records protect what they name, not everything else.
+        let (mut known, mut copies_safe) = (true, true);
+        for (_, record) in self.archived()? {
+            let Some(record) = record else {
+                known = false;
+                continue;
+            };
+            for id in record.tabs.iter().filter_map(|e| e.backup) {
+                let key = Key::Draft(id);
+                if !keep.insert(key) {
+                    continue;
+                }
+                match dir.open(&key.name(), false).and_then(|mut file| inspect(&mut file, key, false)) {
+                    Ok((saved, _)) => keep.extend(saved.base.map(|b| Key::Copy(b.id))),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    // Which copy it needs cannot be told.
+                    Err(_) => copies_safe = false,
+                }
+            }
+        }
+        let since = self.since.borrow();
+        dir.collect(&keep, (!known).then_some(&since.fresh), copies_safe)
+    }
+
+    /// Remove what a checkpoint created for a record that was definitely
+    /// not published: no generation, old or new, can name these files.
+    /// One that cannot be removed now is left to the next cleanup.
+    pub fn discard(&self, batch: BatchFiles) {
+        let Ok(dir) = Backups::at(self, false) else { return };
+        let mut made: Vec<_> = batch.1.into_iter().collect();
+        made.sort_unstable_by_key(|k| matches!(k, Key::Copy(_)));
+        for key in made {
+            let Ok(mut file) = dir.open(&key.name(), true) else { continue };
+            if inspect(&mut file, key, false).is_ok() {
+                let _ = delete(&file);
+            }
+        }
+    }
+
+    /// How many backups are still there, and where: drafts, or the copies
+    /// alone if there is no draft left.
+    pub fn left_backups(&self) -> io::Result<(usize, PathBuf)> {
+        let path = self.folder.path.join(FOLDER);
+        let entries = match fs::read_dir(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, path)),
+            result => result?,
+        };
+        let (mut drafts, mut copies) = (0, 0);
+        for entry in entries {
+            let name = entry?.file_name();
+            match name.to_str().and_then(|n| Key::parse(n.strip_suffix(".part").unwrap_or(n))) {
+                Some(Key::Draft(_)) => drafts += 1,
+                Some(Key::Copy(_)) => copies += 1,
+                None => {}
+            }
+        }
+        Ok((if drafts > 0 { drafts } else { copies }, path))
+    }
+
+    /// Whether an attempt to encrypt failed because this computer or the
+    /// disk holding the backups cannot, and not for some passing reason.
+    pub fn cannot_encrypt(&self, e: &io::Error) -> bool {
+        const NO_EFS: [u32; 3] = [ERROR_NO_EFS.0, ERROR_VOLUME_NOT_SUPPORT_EFS.0, ERROR_EFS_DISABLED.0];
+        if e.raw_os_error().is_some_and(|code| NO_EFS.contains(&(code as u32))) {
+            return true;
+        }
+        let Ok(dir) = Backups::at(self, true) else { return false };
+        let mut flags = 0;
+        // SAFETY: the handle is live and only the flags result is requested.
+        let asked = unsafe {
+            GetVolumeInformationByHandleW(HANDLE(dir.folder.as_raw_handle()), None, None, None, Some(&mut flags), None)
+        };
+        asked.is_ok() && flags & FILE_SUPPORTS_ENCRYPTION == 0
     }
 }
 

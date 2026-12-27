@@ -39,6 +39,8 @@ mod memory;
 mod mouse;
 #[cfg(windows)]
 mod opening;
+#[cfg(any(test, all(windows, feature = "bench")))]
+mod paint_log;
 #[cfg(any(windows, test))]
 mod protection;
 #[cfg(all(windows, any(test, feature = "bench")))]

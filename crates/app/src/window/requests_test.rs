@@ -38,6 +38,15 @@ impl Drop for Window {
 }
 
 #[test]
+fn the_crash_box_is_on_top_and_says_what_happens_next() {
+    for flag in [MB_TASKMODAL, MB_SETFOREGROUND, MB_TOPMOST] {
+        assert_eq!(PANIC_BOX.0 & flag.0, flag.0);
+    }
+    let text = panic_text("here", true);
+    assert!(text.contains("按下「確定」後程式會關閉") && text.contains("下次開啟會還原最近一次備份") && text.contains("here"));
+}
+
+#[test]
 fn show_restores_the_minimized_window_and_updates_the_editor() {
     // Other tests have background workers that can still post to the global
     // queue after their assertions. Give this window its own queue and timer.

@@ -272,3 +272,16 @@ fn a_built_in_text_is_read_only_and_never_asks_to_be_saved() {
     a.quit_asked();
     assert!(a.quit && a.modals.is_empty());
 }
+
+#[test]
+fn reading_the_same_file_again_keeps_it_read_only_and_another_document_does_not() {
+    let mut a = app();
+    let tab = a.id();
+    a.open_file("kept.txt".into());
+    arrive(&mut a, tab, file("kept.txt", 1), "kept.txt", ASKED);
+    a.tab_mut().buf.read_only = true;
+    arrive(&mut a, tab, file("kept.txt", 1), "kept.txt", Load::Here);
+    assert!(a.tab().buf.read_only);
+    arrive(&mut a, tab, file("other.txt", 2), "other.txt", Load::Here);
+    assert!(!a.tab().buf.read_only);
+}

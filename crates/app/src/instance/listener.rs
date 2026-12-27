@@ -187,7 +187,13 @@ impl Receiver for Listener {
                     }
                 });
                 match recv.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(inv) => inv.answer(&query.files),
+                    Ok(mut inv) => {
+                        // What a separate window has open cannot be seen from here.
+                        if crate::files::store::separate_running() {
+                            inv.uncertain();
+                        }
+                        inv.answer(&query.files)
+                    }
                     Err(_) => Code::BUSY.into(),
                 }
             }

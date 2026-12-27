@@ -58,6 +58,10 @@ pub struct Journal {
     settings: Option<Settings>,
     checked: Option<Instant>,
     failed: bool,
+    /// Another process still has the session. Nothing of it is touched meanwhile.
+    waiting: bool,
+    /// This run could not get the session: nothing typed is backed up.
+    unprotected: bool,
     /// The session and the preferences are held back separately: a broken
     /// preferences file must not slow down the backups.
     retry: Retry,
@@ -76,6 +80,25 @@ impl Journal {
     pub(crate) fn starting(&self) -> bool {
         self.loading.is_some()
     }
+
+    /// Stays on the status line whatever else is said.
+    pub(crate) fn notice(&self) -> Option<&'static str> {
+        if self.waiting {
+            Some("正在等候工作階段")
+        } else {
+            self.unprotected.then_some("⚠ 這次執行沒有備份")
+        }
+    }
+}
+
+/// Another process may hold the session for a moment, as a move notice
+/// that found no window does.
+const LOCK_WAIT: Duration = Duration::from_secs(15);
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LOCK_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(LOCK_WAIT) };
 }
 
 fn spelling(path: &Path) -> io::Result<String> {
@@ -165,8 +188,25 @@ impl App {
         let token = self.id();
         self.journal.before_load = self.settings();
         self.journal.loading = Some(token);
+        #[cfg(not(test))]
+        let wait = LOCK_WAIT;
+        #[cfg(test)]
+        let wait = TEST_LOCK_WAIT.get();
         let started = background::spawn(move || {
-            let r = base.map_or_else(Store::acquire, Store::at).map(|mut store| {
+            let until = Instant::now() + wait;
+            let mut told = false;
+            let leased = loop {
+                match base.clone().map_or_else(Store::acquire, Store::at) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        if !std::mem::replace(&mut told, true) {
+                            post(move |a| a.journal.waiting = a.journal.loading == Some(token));
+                        }
+                        std::thread::sleep(LOCK_RETRY);
+                    }
+                    other => break other,
+                }
+            };
+            let r = leased.map(|mut store| {
                 let mut contents = store.load();
                 if contents.warning.is_empty() && !cfg!(feature = "bench") {
                     // An open base can only be retired after the last
@@ -190,8 +230,10 @@ impl App {
 
     fn got_session(&mut self, result: io::Result<(Store, Loaded)>) {
         self.journal.loading = None;
+        self.journal.waiting = false;
         let pristine = self.pristine();
         self.install_session(result);
+        self.journal.unprotected = !cfg!(feature = "bench") && self.journal.store.is_none();
         let files = std::mem::take(&mut self.journal.initial);
         if !pristine && files.len() <= fastedit_core::tabs::ASK_ABOVE {
             // A late command line must not end composition or steal the

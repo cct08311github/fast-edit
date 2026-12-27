@@ -6,7 +6,7 @@ use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Incoming, Open, 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
 
@@ -18,6 +18,8 @@ pub(crate) struct Start {
     pub window_request: Option<crate::separate::Request>,
     // Keep the listener alive until after the window is gone.
     server: Option<Server>,
+    // Says, for as long as this lives, that a separate window is running.
+    _separate: Option<std::fs::File>,
 }
 
 impl Start {
@@ -36,14 +38,29 @@ pub(super) enum Election {
 /// The pipe itself decides the winner, including simultaneous cold
 /// starts. Both operations check the caller's elevation in fast-protocol.
 pub(super) fn elect(file: &Path, request: &Request, receiver: Arc<dyn Receiver>) -> Election {
-    match Server::start(EDITOR, receiver) {
-        Ok(server) => Election::Owner(server),
+    contest(|| match Server::start(EDITOR, receiver.clone()) {
+        Ok(server) => Some(Election::Owner(server)),
         Err(_) => match ask(EDITOR, file, request) {
-            Ok(answer) => Election::Answer(answer),
-            Err(Failed::NoAnswer) => Election::NoAnswer,
-            Err(_) => Election::NotSent,
+            Ok(answer) => Some(Election::Answer(answer)),
+            Err(Failed::NoAnswer) => Some(Election::NoAnswer),
+            // The other window has just gone. Nothing was sent.
+            Err(Failed::NotRunning) => None,
+            Err(_) => Some(Election::NotSent),
         },
+    })
+}
+
+/// A vanished pipe is a reason to try for it again, three times at most.
+fn contest(mut attempt: impl FnMut() -> Option<Election>) -> Election {
+    for left in (0..3).rev() {
+        if let Some(outcome) = attempt() {
+            return outcome;
+        }
+        if left > 0 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
+    Election::NotSent
 }
 
 fn direct(paths: &[PathBuf]) -> Option<Request> {
@@ -84,30 +101,49 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
     }
 }
 
+/// Code 0 is only ever given in time: after the deadline this program ends,
+/// and the caller must not have been told that a window took the request.
+fn settle<R: FnOnce(&Answer)>(ready: &mpsc::Receiver<(Option<Start>, Answer, R)>, until: Instant) -> Result<Option<Start>, i32> {
+    let (start, answer, reply) = ready.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| 2)?;
+    if answer.code == Code::TAKEN && Instant::now() >= until {
+        return Err(2);
+    }
+    reply(&answer);
+    Ok(start)
+}
+
 /// The protocol receiver reads only stdin pipes. Keep a caller that
 /// never closes its input or reads stdout from hanging the program.
 fn input() -> Result<Option<Start>, i32> {
+    let until = Instant::now() + Duration::from_secs(14);
     let (tx, rx) = mpsc::sync_channel(1);
-    background::spawn(move || {
-        let result = match fast_protocol::from_input(EDITOR, |name| ACTIONS.contains(&name)) {
-            Incoming::Done(code) => Err(code),
-            Incoming::Mine(action, reply) => {
-                let (start, answer) = cold(action);
-                reply.send(&answer);
-                Ok(start)
-            }
-        };
-        let _ = tx.send(result);
+    let (done, ended) = mpsc::sync_channel(1);
+    background::spawn(move || match fast_protocol::from_input(EDITOR, |name| ACTIONS.contains(&name)) {
+        Incoming::Done(code) => {
+            let _ = done.send(code);
+        }
+        Incoming::Mine(action, reply) => {
+            let (start, answer) = cold(action);
+            let _ = tx.send((start, answer, move |answer: &Answer| reply.send(answer)));
+        }
     })
     .map_err(|_| 2)?;
-    rx.recv_timeout(Duration::from_secs(14)).unwrap_or(Err(2))
+    // Without a request of our own the sender of it is dropped, and the exit
+    // code of the pass-on arrives on the other channel.
+    settle(&rx, until).map_err(|code| ended.try_recv().unwrap_or(code))
 }
 
 fn cold(action: Action) -> (Option<Start>, Answer) {
     match action {
         // No instance was available to ask. Never open a window or read
         // session files just to answer a status query.
-        Action::Status(query) => (None, status::Inventory::default().answer(&query.files)),
+        Action::Status(query) => {
+            let mut inventory = status::Inventory::default();
+            if files::store::may_be_in_use() {
+                inventory.uncertain();
+            }
+            (None, inventory.answer(&query.files))
+        }
         Action::Moved(request) => (None, super::movement::cold(request)),
         Action::Open(_) | Action::Show {} => {
             let pending = match Pending::checked(action) {
@@ -152,6 +188,19 @@ pub(crate) fn launch() -> Option<Start> {
         }
         return input().unwrap_or_else(|code| std::process::exit(code));
     }
+    let start = chosen(args);
+    start.map(|mut s| {
+        if !s.primary() {
+            // Without the marker `status` could miss this window. Nothing
+            // else depends on it, so the window opens all the same.
+            s._separate = files::store::mark_separate().ok();
+        }
+        s
+    })
+}
+
+fn chosen(args: Vec<std::ffi::OsString>) -> Option<Start> {
+    let flag = |name: &str| args.first().is_some_and(|a| a == name);
     let separate = flag("--new-window");
     if separate && args.get(1).is_some_and(|a| a == crate::separate::FROM_TAB) {
         if args.len() != 2 {
@@ -216,6 +265,42 @@ mod tests {
         assert!(app.front_requested && app.requests.len() == 1);
         drop(app);
         Permit::assert_empty();
+    }
+
+    #[test]
+    fn a_vanished_pipe_is_tried_for_again_but_not_forever() {
+        let mut attempts = 0;
+        let mut after = |gone: u32| {
+            let mut left = gone;
+            attempts = 0;
+            let outcome = contest(|| {
+                attempts += 1;
+                match left.checked_sub(1) {
+                    Some(n) => {
+                        left = n;
+                        None
+                    }
+                    None => Some(Election::NoAnswer),
+                }
+            });
+            (matches!(outcome, Election::NoAnswer), attempts)
+        };
+        assert_eq!(after(2), (true, 3));
+        assert_eq!(after(3), (false, 3));
+    }
+
+    #[test]
+    fn nothing_is_reported_as_taken_after_the_deadline() {
+        let run = |code: Code, until| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (said, heard) = mpsc::channel();
+            tx.send((None, code.into(), move |a: &Answer| said.send(a.code).unwrap())).unwrap();
+            (settle(&rx, until).map(|_| ()), heard.try_iter().next())
+        };
+        let soon = Instant::now() + Duration::from_secs(30);
+        assert_eq!(run(Code::TAKEN, soon), (Ok(()), Some(Code::TAKEN)));
+        assert_eq!(run(Code::TAKEN, Instant::now()), (Err(2), None));
+        assert_eq!(run(Code::BUSY, Instant::now()), (Ok(()), Some(Code::BUSY)));
     }
 
     #[test]

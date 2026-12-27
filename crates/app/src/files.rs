@@ -344,9 +344,28 @@ fn same_path(a: &Path, b: &Path) -> bool {
 pub(crate) fn delete(f: &File) -> io::Result<()> {
     disposition(f, true)
 }
-/// Takes back `delete` while the handle is still open.
+/// Takes back `delete` while the handle is still open. A mark that is still
+/// there afterwards is an error: the file would vanish after being published.
 pub(crate) fn spare(f: &File) -> io::Result<()> {
-    disposition(f, false)
+    #[cfg(test)]
+    let take_back = !tests::KEEP_MARK.get();
+    #[cfg(not(test))]
+    let take_back = true;
+    if take_back {
+        disposition(f, false)?;
+    }
+    // A file system that cannot tell is taken at its word, as before.
+    if delete_pending(f) == Some(true) {
+        return Err(io::Error::other("無法取消暫存檔的刪除標記，沒有存檔"));
+    }
+    Ok(())
+}
+fn delete_pending(f: &File) -> Option<bool> {
+    let mut i = FILE_STANDARD_INFO::default();
+    let size = std::mem::size_of_val(&i) as u32;
+    // SAFETY: the file owns its handle and the structure outlives the call.
+    unsafe { GetFileInformationByHandleEx(HANDLE(f.as_raw_handle()), FileStandardInfo, &mut i as *mut _ as _, size) }.ok()?;
+    Some(i.DeletePending)
 }
 fn disposition(f: &File, delete: bool) -> io::Result<()> {
     let i = FILE_DISPOSITION_INFO { DeleteFile: delete };
@@ -1123,6 +1142,26 @@ pub(crate) mod tests {
         /// while the new file was complete but not yet published.
         static WRITABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         pub(super) static IGNORE_ENCRYPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Stands in for a system that leaves the deletion mark in place.
+        pub(super) static KEEP_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_file_still_marked_for_deletion_is_not_passed_on() {
+        let d = folder("still-marked");
+        let path = d.join("pending");
+        let mut o = OpenOptions::new();
+        o.access_mode((FILE_GENERIC_WRITE | DELETE).0).write(true).create(true).truncate(true);
+        let f = o.open(&path).unwrap();
+        delete(&f).unwrap();
+        KEEP_MARK.set(true);
+        let refused = spare(&f);
+        KEEP_MARK.set(false);
+        assert!(refused.is_err());
+        spare(&f).unwrap();
+        drop(f);
+        assert!(path.exists());
+        std::fs::remove_dir_all(d).unwrap();
     }
     pub(super) fn try_writing(path: &Path) {
         if WRITABLE.get().is_some() {

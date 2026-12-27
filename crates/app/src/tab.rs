@@ -110,6 +110,8 @@ pub struct Buffer {
     pub changing_attribute: bool,
     pub message: String,
     pub saving: bool,
+    /// The path for which the person agreed to become the file's owner.
+    owner_consent: Option<PathBuf>,
     /// Where that save is writing to.
     pub saving_to: Option<PathBuf>,
     /// The revision a dispatched save can publish before the reply arrives.
@@ -279,6 +281,7 @@ impl Tab {
             changing_attribute: false,
             message: String::new(),
             saving: false,
+            owner_consent: None,
             saving_to: None,
             publishing: None,
             protection: Arc::default(),
@@ -345,6 +348,7 @@ impl Tab {
         self.replace_bytes(doc, source);
         let b = &mut self.buf;
         b.parked = None;
+        b.owner_consent = None;
         b.digest = None;
         b.guessing = false;
         b.restoring = false;
@@ -511,6 +515,18 @@ impl App {
         self.start_save(tab, Some(request.path), SaveMode::Approved(request.target));
     }
 
+    /// The answer "go on" to `Ask::Owner`.
+    pub(crate) fn accept_owner(&mut self, tab: u64, request: Replacement) {
+        let Some(i) = self.at(tab) else { return };
+        let t = &self.tabs[i];
+        if !t.is(request.version) || t.buf.path != request.original || t.buf.saving || t.buf.state != State::Ready {
+            return self.give_up_saving(tab, "確認時文件或位置已變更，沒有寫入。".into());
+        }
+        self.tabs[i].buf.owner_consent = Some(request.path.clone());
+        let mode = request.target.map_or(SaveMode::Normal, |target| SaveMode::Approved(Some(target)));
+        self.start_save(tab, Some(request.path), mode);
+    }
+
     /// Probe on a worker before the question. A Yes can never mean
     /// "whatever happens to be there by the time the answer is processed".
     fn changed_target(&mut self, i: usize, path: PathBuf, version: Version) {
@@ -659,6 +675,7 @@ impl App {
         let confirm_alias = !same && (!approved && buf.confirm_original || protected_name);
         let local_only = buf.local_only;
         let protection = if copy { Arc::default() } else { buf.protection.clone() };
+        let accept_owner = buf.owner_consent.as_ref() == Some(&path);
         if buf.stamp.is_some_and(|s| s.encrypted) || expect.is_some_and(|v| v.stamp.encrypted) {
             protection.require();
         }
@@ -706,7 +723,7 @@ impl App {
                 protection.require();
             }
             let r = if let Some(expected) = expect {
-                files::save_checked(&snap, &path, Some(expected), saved.as_ref(), &protection, same && local_only)
+                files::save_checked(&snap, &path, Some(expected), saved.as_ref(), &protection, same && local_only, accept_owner)
             } else if same && local_only {
                 crate::instance::local::pin_parent(&path)
                     .map_err(SaveError::from)
@@ -716,6 +733,8 @@ impl App {
             };
             let r = match r {
                 Err(SaveError::Changed) if approved => Err(SaveError::Io(std::io::Error::other("確認後目標已變更，請重新儲存或另存新檔"))),
+                // Only an approved target has to be remembered for the retry.
+                Err(SaveError::Owner(target)) => Err(SaveError::Owner(target.filter(|_| approved))),
                 other => other,
             };
             // Whatever the tab holds by now, its save is over.
@@ -770,7 +789,7 @@ impl App {
         let backup_stamp = buf.backup_stamp();
         buf.end_publication();
         let code = match &r {
-            Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::Unconfirmed(e)) => e.raw_os_error(),
+            Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::Unconfirmed(e, _)) => e.raw_os_error(),
             _ => None,
         };
         (buf.saving, buf.saving_to) = (false, None);
@@ -794,7 +813,7 @@ impl App {
         }
         // A reload started before a possible switch must not replace the
         // document even when the save acknowledgement never arrived.
-        let cancel_reload = !copy && matches!(r, Ok(_) | Err(SaveError::Unconfirmed(_)))
+        let cancel_reload = !copy && matches!(r, Ok(_) | Err(SaveError::Unconfirmed(..)))
             && buf.reloading && buf.wanted.take().is_some();
         if cancel_reload {
             buf.opening += 1;
@@ -807,6 +826,9 @@ impl App {
             }
             Ok(files::FileVersion { stamp, digest }) => {
                 buf.doc.saved(id);
+                if buf.owner_consent.as_ref() != Some(&path) {
+                    buf.owner_consent = None;
+                }
                 buf.local_only &= buf.path.as_ref() == Some(&path);
                 buf.path = Some(path.clone());
                 if !buf.omit_save && !buf.temporary {
@@ -840,7 +862,12 @@ impl App {
             }
             Err(SaveError::Changed) if copy => self.give_up_saving(tab, "複本目標已變更，沒有寫入。".into()),
             Err(SaveError::Changed) => self.changed_target(i, path, Version::Revision(token, id)),
-            Err(e @ SaveError::Unconfirmed(_)) => {
+            Err(SaveError::Owner(target)) => {
+                let version = Version::Revision(buf.token, buf.doc.revision());
+                let original = buf.path.clone();
+                self.ask(tab, Ask::Owner(Box::new(Replacement { path, target, original, version })));
+            }
+            Err(e @ SaveError::Unconfirmed(..)) => {
                 // The old saved revision might no longer be on disk,
                 // even if Undo reached it before this reply arrived.
                 if !copy {
@@ -956,9 +983,10 @@ impl App {
 fn save_failed(path: &Path, e: SaveError) -> String {
     let name = plain(&path.to_string_lossy());
     let why = match e {
-        SaveError::Unconfirmed(e) => {
-            return format!("無法確認是否已存檔：{name}\n請先核對目標檔案。資料夾中可能留有暫存檔。\n\n{e}");
+        SaveError::Unconfirmed(e, left) => {
+            return format!("無法確認是否已存檔：{name}\n請先核對目標檔案。同一資料夾中可能留有暫存檔 {left}。\n\n{e}");
         }
+        SaveError::Owner(_) => "這個檔案屬於其他使用者".into(),
         SaveError::Changed => "這個檔案已被其他程式修改或移除".into(),
         SaveError::NoTemp(e) => format!("無法用安全的方式存檔：{e}"),
         SaveError::OpenElsewhere | SaveError::MaybeElsewhere | SaveError::NoAnswer => "它可能正在開啟，或已由另一個頁籤使用".into(),

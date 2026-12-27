@@ -18,15 +18,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{s, w, BOOL, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::Dialogs::*;
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -335,6 +335,11 @@ fn modals(h: HWND) {
                     answer(|a| a.stay(tab));
                 }
             }
+            Ask::Owner(approval) => {
+                let path = plain(&approval.path.to_string_lossy());
+                let yes = owner_question(h, &path);
+                answer(|a| if yes { a.accept_owner(tab, *approval) } else { a.stay(tab) });
+            }
             Ask::Replace(approval) => {
                 let name = plain(&approval.path.to_string_lossy());
                 let prompt = format!("{name}\n\n這個檔案已存在。要用目前的內容取代它嗎？");
@@ -396,6 +401,44 @@ fn resume_after_failed_close(h: HWND) {
         });
         invalidate(h);
     }
+}
+/// Whether to go on although the file becomes the current user's. "Cancel" is
+/// the default. The task dialog is looked up at run time, so that a program
+/// without the v6 common controls still starts.
+fn owner_question(h: HWND, path: &str) -> bool {
+    const GO: i32 = 100;
+    let text = "這個檔案屬於其他使用者。存檔後，擁有者會變成您，其他存取權限不變。要繼續嗎？";
+    // SAFETY: a system library, found through the activation context.
+    let dialog = unsafe { LoadLibraryW(w!("comctl32.dll")).ok().and_then(|library| GetProcAddress(library, s!("TaskDialogIndirect"))) };
+    if let Some(dialog) = dialog {
+        type Dialog = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
+        // SAFETY: this is the documented signature of TaskDialogIndirect.
+        let dialog: Dialog = unsafe { std::mem::transmute(dialog) };
+        let (content, main) = (wide(text), wide(path));
+        let buttons = [
+            TASKDIALOG_BUTTON { nButtonID: GO, pszButtonText: w!("繼續存檔") },
+            TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: w!("取消") },
+        ];
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: h,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+            pszWindowTitle: w!("FastEdit"),
+            pszMainInstruction: PCWSTR(main.as_ptr()),
+            pszContent: PCWSTR(content.as_ptr()),
+            cButtons: buttons.len() as u32,
+            pButtons: buttons.as_ptr(),
+            nDefaultButton: IDCANCEL.0,
+            ..Default::default()
+        };
+        let mut chosen = 0;
+        // SAFETY: the strings and buttons live until the dialog closes.
+        if unsafe { dialog(&config, &mut chosen, std::ptr::null_mut(), std::ptr::null_mut()) }.is_ok() {
+            return chosen == GO;
+        }
+    }
+    let prompt = format!("{path}\n\n{text}\n按「確定」繼續存檔。");
+    message(h, &prompt, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK
 }
 fn dirty_question(name: Option<String>, note: Option<&str>) -> String {
     let note = note.map(|n| format!("\n\n{n}")).unwrap_or_default();
@@ -1434,9 +1477,7 @@ pub fn tidy_once() {
     }
     // Old copies can wait for another run.
     let _ = background::spawn(|| {
-        if let Some(kept) = crate::files::tidy() {
-            post(move |a| a.kept = Some(format!("先前沒有存成的內容保留在 {}", kept.display())));
-        }
+        crate::files::tidy();
     });
 }
 

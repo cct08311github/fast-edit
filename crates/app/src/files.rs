@@ -15,6 +15,7 @@ use fastedit_core::{Access, Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::io::Read;
+use std::cell::Cell;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -335,8 +336,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 /// Deletes the file behind this handle, whatever its path leads to by now.
 pub(crate) fn delete(f: &File) -> io::Result<()> {
-    let i = FILE_DISPOSITION_INFO { DeleteFile: true };
+    disposition(f, true)
+}
+/// Takes back `delete` while the handle is still open.
+fn spare(f: &File) -> io::Result<()> {
+    disposition(f, false)
+}
+fn disposition(f: &File, delete: bool) -> io::Result<()> {
+    let i = FILE_DISPOSITION_INFO { DeleteFile: delete };
     let size = std::mem::size_of_val(&i) as u32;
+    // SAFETY: the file owns its handle and the structure outlives the call.
     unsafe { SetFileInformationByHandle(HANDLE(f.as_raw_handle()), FileDispositionInfo, &i as *const _ as _, size) }?;
     Ok(())
 }
@@ -358,13 +367,11 @@ fn create_private(base: &Path, kind: &str, name: &str, o: &mut OpenOptions, encr
     )))
 }
 
-/// Removes private copies left by a crash or power loss. Returns where content is kept
-/// that an earlier save could not write.
-pub fn tidy() -> Option<PathBuf> {
-    let base = local_app_data().ok()?;
-    tidy_copies(&base);
-    let kept = store::PrivateFolder::open(&base, "saves", false).ok()?;
-    std::fs::read_dir(&kept.path).ok()?.next().map(|_| kept.path)
+/// Removes private copies left by a crash or power loss.
+pub fn tidy() {
+    if let Ok(base) = local_app_data() {
+        tidy_copies(&base);
+    }
 }
 fn tidy_copies(base: &Path) {
     let Ok(folder) = store::PrivateFolder::open(base, "copies", false) else { return };
@@ -426,9 +433,13 @@ pub enum SaveError {
     NoAnswer,
     /// A safe replacement is impossible. Keep both the original and the edits.
     NoTemp(io::Error),
+    /// The file is someone else's and replacing it makes it the current
+    /// user's: ask first. Nothing was changed. Holds the expected version.
+    Owner(Option<FileVersion>),
     /// Publication may have reached the destination. Do not retry or
-    /// assume either version is on disk until the user checks it.
-    Unconfirmed(io::Error),
+    /// assume either version is on disk until the user checks it. Holds the
+    /// name of the temporary file, which may have been left behind.
+    Unconfirmed(io::Error, String),
     Io(io::Error),
 }
 impl From<io::Error> for SaveError {
@@ -671,7 +682,7 @@ pub fn access_list(p: &Path) -> io::Result<String> {
 
 /// Copy the named streams, including the download zone. A partial
 /// enumeration or a short copy is not evidence that all streams survived.
-fn copy_streams(original: &File, from: &Path, to: &Path) -> io::Result<()> {
+fn copy_streams(original: &File, from: &Path, to: &Path, before: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER};
     let w = wide(from);
     let mut d = WIN32_FIND_STREAM_DATA::default();
@@ -702,6 +713,7 @@ fn copy_streams(original: &File, from: &Path, to: &Path) -> io::Result<()> {
             s
         };
         let mut src = open_shared(Path::new(&of(from)))?;
+        before()?;
         let mut dest = OpenOptions::new().create_new(true).write(true).open(of(to))?;
         let size = u64::try_from(d.StreamSize).map_err(|_| io::ErrorKind::InvalidData)?;
         if io::copy(&mut src, &mut dest)? != size {
@@ -719,6 +731,24 @@ fn copy_streams(original: &File, from: &Path, to: &Path) -> io::Result<()> {
     };
     let _ = unsafe { FindClose(h) };
     result
+}
+
+type Identity = ((u32, u64), Option<(u64, [u8; 16])>);
+fn identity(f: &File) -> Option<Identity> {
+    Stamp::of(f).ok().filter(|s| s.id.1 != 0).map(|s| (s.id, s.identity))
+}
+/// The file a name leads to now, asking for attributes only, which no sharing
+/// mode refuses. `Some(None)`: there is none. `None`: that cannot be told.
+fn holder(p: &Path) -> Option<Option<Identity>> {
+    #[cfg(test)]
+    if interruption::at(interruption::Point::Verify).is_err() {
+        return None;
+    }
+    match open_to_ask(p, false) {
+        Ok(f) => identity(&f).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable) => Some(None),
+        Err(_) => None,
+    }
 }
 
 /// Work on the newly created handle throughout. Never clean up or
@@ -762,14 +792,23 @@ impl PendingFile {
         }
         #[cfg(test)]
         interruption::at(interruption::Point::BeforeRename)?;
+        let shared = !crate::instance::local_disk_name(staged);
+        let before = if shared { holder(path) } else { None };
         self.cleanup = false;
         let result = store::rename(&self.file, path, replace);
         #[cfg(test)]
         let result = result.and_then(|()| interruption::at(interruption::Point::AfterRename));
-        // On a share or unrecognized device even a collision or a sharing
-        // error is inconclusive. No automatic retry or deletion there.
-        if result.is_err() && crate::instance::local_disk_name(staged) {
+        let Err(e) = &result else { return result };
+        if !shared {
             self.cleanup = store::single_name(&self.file).is_ok_and(|now| now.as_os_str() == staged.as_os_str());
+        } else if matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
+            // The server refused. That alone does not say nothing moved, so
+            // ask again what both names lead to. Any other error, or any
+            // answer that is missing, stays unconfirmed.
+            let ours = identity(&self.file);
+            self.cleanup = ours.is_some()
+                && before.is_some_and(|was| was.is_some() == replace && holder(path) == Some(was))
+                && staged.file_name().is_some_and(|name| holder(&path.with_file_name(name)) == Some(ours));
         }
         result
     }
@@ -789,7 +828,10 @@ impl PendingFile {
                     // successful replacement into an apparent failed save.
                     return Ok(stamp);
                 }
-                Err(e) if !self.cleanup => return Err(SaveError::Unconfirmed(e)),
+                Err(e) if !self.cleanup => {
+                    let name = staged.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    return Err(SaveError::Unconfirmed(e, name));
+                }
                 Err(e) if !replace && matches!(e.kind(), io::ErrorKind::AlreadyExists) => {
                     return Err(SaveError::Io(std::io::Error::other("目標已存在，請換一個名稱")));
                 }
@@ -816,21 +858,21 @@ pub(crate) fn outside_private(f: &File) -> io::Result<PathBuf> {
 /// A new name never grants permission to replace an existing file, even
 /// one created after the selection dialog closed.
 pub fn save_new(s: &Snapshot, path: &Path, protection: &Protection) -> Result<FileVersion, SaveError> {
-    save_to(s, disk_path(path)?, None, None, true, protection, None)
+    save_to(s, disk_path(path)?, None, None, Publish::New, protection, None)
 }
 
 pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, protection: &Protection) -> Result<FileVersion, SaveError> {
-    save_to(s, pin.path().to_owned(), None, None, true, protection, Some(&mut pin))
+    save_to(s, pin.path().to_owned(), None, None, Publish::New, protection, Some(&mut pin))
 }
 
 #[cfg(test)]
 pub fn save(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_checked(s, path, expect, None, &Protection::new(keep_encrypted), false)
+    save_checked(s, path, expect, None, &Protection::new(keep_encrypted), false, false)
 }
 
 #[cfg(test)]
 pub fn save_local(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_checked(s, path, expect, None, &Protection::new(keep_encrypted), true)
+    save_checked(s, path, expect, None, &Protection::new(keep_encrypted), true, false)
 }
 
 pub fn save_checked(
@@ -840,13 +882,24 @@ pub fn save_checked(
     saved: Option<&Snapshot>,
     protection: &Protection,
     local_only: bool,
+    accept_owner: bool,
 ) -> Result<FileVersion, SaveError> {
     if local_only {
         let mut pin = crate::instance::local::pin_parent(path)?;
-        save_to(s, pin.path().to_owned(), expect, saved, false, protection, Some(&mut pin))
+        save_to(s, pin.path().to_owned(), expect, saved, Publish::Replace { accept_owner }, protection, Some(&mut pin))
     } else {
-        save_to(s, disk_path(path)?, expect, saved, false, protection, None)
+        save_to(s, disk_path(path)?, expect, saved, Publish::Replace { accept_owner }, protection, None)
     }
+}
+
+/// What a save may do to the name it writes.
+#[derive(Clone, Copy, PartialEq)]
+enum Publish {
+    /// Only create it.
+    New,
+    /// Replace what was expected. `accept_owner`: the person agreed that
+    /// someone else's file becomes theirs.
+    Replace { accept_owner: bool },
 }
 
 /// Complete and verify the whole temporary file beside the target. Only
@@ -856,10 +909,12 @@ fn save_to(
     mut path: PathBuf,
     expect: Option<FileVersion>,
     saved: Option<&Snapshot>,
-    new_only: bool,
+    publish: Publish,
     protection: &Protection,
     local: Option<&mut crate::instance::local::Parent>,
 ) -> Result<FileVersion, SaveError> {
+    let new_only = publish == Publish::New;
+    let accept_owner = publish == Publish::Replace { accept_owner: true };
     let keep_encrypted = protection.required();
     // Never follow links on behalf of a local-only open. Do not inspect
     // the leaf at all when publication will require a new name.
@@ -877,7 +932,17 @@ fn save_to(
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(SaveError::from(e)),
     };
-    let old = if new_only { None } else { current(local.as_deref())? };
+    // While the new file is being written, others may go on using the original,
+    // also through the pinned folders. Only the last check denies them.
+    let old = match local.as_deref() {
+        _ if new_only => None,
+        Some(pin) => match pin.shared() {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        },
+        None => current(None)?,
+    };
     let opened = old.as_ref().map(Stamp::of).transpose()?;
     if expect.is_some_and(|v| Some(v.stamp) != opened) {
         return Err(SaveError::Changed);
@@ -888,7 +953,16 @@ fn save_to(
     let nonce = u128::from_be_bytes(new_id()?);
     let tmp = path.with_file_name(format!("~{nonce:032x}.fastedit-tmp"));
     let rights = old.as_ref().map(access::Descriptor::of).transpose()?;
-    let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File| -> Result<(), SaveError> {
+    // Set once the temporary file goes away by itself when its handle closes.
+    let doomed = Cell::new(false);
+    let keep = |f: &File| -> io::Result<()> {
+        if doomed.get() {
+            spare(f)?;
+            doomed.set(false);
+        }
+        Ok(())
+    };
+    let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File, mine: Option<&access::Descriptor>| -> Result<(), SaveError> {
         // Deny writers during the byte comparison. Hold the handle until
         // the final identity, authorization and metadata checks are over.
         let mut checked = None;
@@ -909,6 +983,20 @@ fn save_to(
             }
             checked = Some(f);
         }
+        if let Some(original) = &rights {
+            let now = current(local)?.ok_or(SaveError::Changed)?;
+            // The original keeps its own owner, whoever owns the new file.
+            original.require(&now)?;
+            let info = information(&now)?;
+            if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0 != 0
+                || Some(Stamp::of(&now)?) != opened
+            {
+                return Err(SaveError::Changed);
+            }
+        }
+        // The long comparison is over. What follows needs the temporary file
+        // by name, and then the rename.
+        keep(pending)?;
         if let Some(g) = &grants {
             // A change in authorization may not change the write time.
             g.verify(path, &tmp)?;
@@ -916,18 +1004,10 @@ fn save_to(
         if information(pending)?.nNumberOfLinks != 1 {
             return Err(SaveError::Io(std::io::Error::other("無法確認暫存檔只有一個名稱")));
         }
-        let Some(original) = &rights else {
-            return Ok(()); // The kernel enforces create-only publication.
-        };
-        let now = current(local)?.ok_or(SaveError::Changed)?;
-        original.require(pending)?;
-        original.require(&now)?;
-        let info = information(&now)?;
-        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0 != 0
-            || Some(Stamp::of(&now)?) != opened
-        {
-            return Err(SaveError::Changed);
+        if let Some(original) = &rights {
+            original.require_as(pending, mine.unwrap_or(original))?;
         }
+        // Without an original, the kernel enforces create-only publication.
         drop(checked);
         Ok(())
     };
@@ -954,12 +1034,20 @@ fn save_to(
     }
     let f = &mut pending.file;
     let staged = outside_private(f)?;
+    let mut mine = None;
     if let Some(rights) = &rights {
-        rights.copy_to(f).map_err(SaveError::NoTemp)?;
+        match rights.copy_to(f, accept_owner).map_err(SaveError::NoTemp)? {
+            access::Owned::Original => {}
+            access::Owned::Mine(owner) => mine = Some(owner),
+            access::Owned::Ask => return Err(SaveError::Owner(expect)),
+        }
     }
+    // A killed writer then leaves nothing behind. Where the file system cannot
+    // do this, the file is only removed by `PendingFile`.
+    doomed.set(delete(f).is_ok());
     let digest = write_all(s, f)?;
     if let (Some(m), Some(original)) = (&meta, &old) {
-        copy_streams(original, path, &tmp)?;
+        copy_streams(original, path, &tmp, &|| keep(f))?;
         let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
         let flags = m.file_attributes() & keep.0;
         let info = FILE_BASIC_INFO {
@@ -979,17 +1067,19 @@ fn save_to(
     if f.metadata()?.len() != s.len() || (encrypted && !is_encrypted(&f.metadata()?)) {
         return Err(SaveError::Io(std::io::Error::other("無法確認新檔的長度或加密狀態，原檔未變更")));
     }
+    #[cfg(test)]
+    tests::try_writing(path);
     drop(old);
     #[cfg(test)]
     if tests::CHANGE_ACCESS.replace(false) {
         let file = OpenOptions::new().access_mode((READ_CONTROL | WRITE_DAC).0).open(path)?;
-        access::Descriptor::private()?.copy_to(&file)?;
+        access::Descriptor::private()?.copy_to(&file, false)?;
     }
     let stamp = if let Some(pin) = local {
         pin.prepare_rename()?;
-        pending.publish(&staged, path, opened.is_some(), protection, |file| unchanged(Some(pin), file))
+        pending.publish(&staged, path, opened.is_some(), protection, |file| unchanged(Some(pin), file, mine.as_ref()))
     } else {
-        pending.publish(&staged, path, opened.is_some(), protection, |file| unchanged(None, file))
+        pending.publish(&staged, path, opened.is_some(), protection, |file| unchanged(None, file, mine.as_ref()))
     }?;
     Ok(FileVersion { stamp, digest })
 }
@@ -1013,13 +1103,23 @@ pub(crate) mod tests {
 
     thread_local! {
         pub(super) static CHANGE_ACCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Stands in for a user who may not give a file to someone else.
+        pub(super) static KEEP_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Armed with `Some`: whether another program could write the original
+        /// while the new file was complete but not yet published.
+        static WRITABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         pub(super) static IGNORE_ENCRYPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub(super) fn try_writing(path: &Path) {
+        if WRITABLE.get().is_some() {
+            WRITABLE.set(Some(OpenOptions::new().write(true).open(path).is_ok()));
+        }
     }
     /// Held by tests that look at or add to the private folders.
     static PRIVATE: Mutex<()> = Mutex::new(());
 
     fn folder(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("fastedit-test-{name}-{}", std::process::id()));
+        let d = crate::session::tests::test_root().join(format!("fastedit-test-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1061,7 +1161,7 @@ pub(crate) mod tests {
         let name = format!("ignored-{}.txt", std::process::id());
         let p = d.join(&name);
         std::fs::write(&p, "old").unwrap();
-        let (copies, saves) = (private("copies", ".tmp"), private("saves", &name));
+        let copies = private("copies", ".tmp");
         IGNORE_ENCRYPTION.set(true);
         let copy = copy_of(b"secret", true);
         let beside = save(&snap(b"secret".to_vec()), &p, None, true);
@@ -1077,7 +1177,6 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"old");
         assert_eq!(files_in(&d), [p]);
         assert_eq!(private("copies", ".tmp"), copies);
-        assert_eq!(private("saves", &name), saves);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1177,10 +1276,8 @@ pub(crate) mod tests {
         let bare_name = format!("bare-{}.txt", std::process::id());
         let bare = d.join(&bare_name);
         std::fs::write(&bare, "bare").unwrap();
-        let before = private("saves", &bare_name);
         let refused = save(&snap(b"secret".to_vec()), &bare, None, true);
         assert!(matches!(refused, Err(SaveError::Io(e)) if e.to_string().contains("目標檔案沒有加密")));
-        assert_eq!(private("saves", &bare_name), before);
         assert_eq!(std::fs::read(&bare).unwrap(), b"bare");
         let safe = d.join("protected-copy.txt");
         save_new(&snap(b"secret".to_vec()), &safe, &Protection::new(true)).ok().unwrap();
@@ -1189,12 +1286,10 @@ pub(crate) mod tests {
 
         // A blocked replacement may not fall back to an in-place write.
         // Only a separately requested, encrypted copy is left behind.
-        let saves = private("saves", &name);
         let hold = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&p).unwrap();
         let failed = save(&snap(b"kept".to_vec()), &p, None, true);
         drop(hold);
         assert!(matches!(failed, Err(SaveError::Io(_))));
-        assert_eq!(private("saves", &name), saves);
         let kept = d.join("kept.txt");
         save_new(&snap(b"kept".to_vec()), &kept, &Protection::new(true)).ok().unwrap();
         assert!(encrypted(&kept));
@@ -1352,15 +1447,15 @@ pub(crate) mod tests {
             assert_eq!(files_in(&behind), [theirs], "{level}");
             let _ = std::fs::remove_dir_all(&b);
         }
-        // The same for the folder that keeps what could not be saved.
-        let b = base("linked-saves");
+        // The same without delete-on-close.
+        let b = base("linked-plain");
         let target = b.join("target");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::create_dir_all(b.join("FastEdit")).unwrap();
-        junction(&b.join("FastEdit").join("saves"), &target);
+        junction(&b.join("FastEdit").join("copies"), &target);
         let mut o = OpenOptions::new();
         o.access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0).write(true).create_new(true);
-        assert!(create_private(&b, "saves", "1-2-3-a.txt", &mut o, false).is_err());
+        assert!(create_private(&b, "copies", "1-2-3-a.txt", &mut o, false).is_err());
         assert!(files_in(&target).is_empty());
         let _ = std::fs::remove_dir_all(&b);
     }
@@ -1460,7 +1555,7 @@ pub(crate) mod tests {
     fn private_folders_are_closed_to_others() {
         let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
         let real = !wine();
-        for kind in ["copies", "saves"] {
+        for kind in ["copies"] {
             let dir = data_dir().unwrap().join(kind);
             std::fs::create_dir_all(&dir).unwrap();
             let file = dir.join(format!("{}-access-test.tmp", unique()));
@@ -1500,6 +1595,7 @@ pub(crate) mod tests {
         let p = d.join("target.txt");
         std::fs::write(&p, text('A')).unwrap();
         let mut seen = [0, 0];
+        let mut left = 0;
         for i in 0..60u64 {
             let mut c = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "files::tests::save_forever", "--test-threads=1"])
@@ -1513,7 +1609,16 @@ pub(crate) mod tests {
             let now = std::fs::read(&p).expect("the file must always exist");
             assert!(now == text('A') || now == text('B'), "round {i}: {} bytes", now.len());
             seen[(now[0] == b'B') as usize] += 1;
+            // A writer killed while writing leaves nothing. Only a complete
+            // file can survive the short gap before the rename.
+            for other in files_in(&d).into_iter().filter(|f| *f != p) {
+                let rest = std::fs::read(&other).unwrap();
+                assert!(rest == text('A') || rest == text('B'), "round {i}: {} bytes left behind", rest.len());
+                std::fs::remove_file(other).unwrap();
+                left += 1;
+            }
         }
+        assert!(left <= 2, "{left} temporary files left behind");
         println!("ended with A, B: {seen:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1581,6 +1686,134 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn icacls(p: &Path, args: &[&str]) -> bool {
+        Command::new("icacls").arg(p).args(args).output().unwrap().status.success()
+    }
+    /// Makes someone else the owner, which takes an elevated test run. CI has one.
+    fn give_away(p: &Path, to: &str) -> bool {
+        let done = !wine() && icacls(p, &["/setowner", to]);
+        if !done {
+            assert!(wine() || std::env::var_os("GITHUB_ACTIONS").is_none(), "cannot change an owner in CI");
+            let _ = writeln!(io::stderr(), "SKIPPED: changing a file's owner needs an elevated run");
+        }
+        done
+    }
+
+    #[test]
+    fn another_owner_is_put_back_where_the_system_allows() {
+        let d = folder("owner-back");
+        let path = d.join("theirs.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let mine = access::owner_of(&path).unwrap();
+        let user = Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let user = String::from_utf8_lossy(&user.stdout);
+        let user = format!("*{}", user.trim().rsplit(',').next().unwrap().trim_matches('"'));
+        // New files belong to the user or to Administrators: take the other one.
+        let other = [user.as_str(), "*S-1-5-32-544"].into_iter().any(|sid| give_away(&path, sid) && access::owner_of(&path).unwrap() != mine);
+        if !other {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no second owner to try");
+            return;
+        }
+        let before = access::sddl(&path).unwrap();
+        save(&snap(b"new".to_vec()), &path, Some(Stamp::of_path(&path).unwrap().into()), false).ok().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(access::sddl(&path).unwrap(), before);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn taking_over_someone_elses_file_needs_consent() {
+        let d = folder("owner-ask");
+        let path = d.join("theirs.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let mine = access::owner_of(&path).unwrap();
+        if !give_away(&path, "*S-1-5-19") {
+            return;
+        }
+        let theirs = access::owner_of(&path).unwrap();
+        let list = access_list(&path).unwrap();
+        let was = Stamp::of_path(&path).unwrap();
+        let attempt = |accept| {
+            save_checked(&snap(b"new".to_vec()), &path, Some(was.into()), None, &Protection::new(false), false, accept)
+        };
+        KEEP_OWNER.set(true);
+        assert!(matches!(attempt(false), Err(SaveError::Owner(Some(v))) if v.stamp == was));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(Stamp::of_path(&path).unwrap(), was);
+        assert_eq!(access::owner_of(&path).unwrap(), theirs);
+        assert_eq!(files_in(&d), std::slice::from_ref(&path));
+        let saved = attempt(true);
+        KEEP_OWNER.set(false);
+        assert!(saved.is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(access::owner_of(&path).unwrap(), mine);
+        assert_eq!(access_list(&path).unwrap(), list);
+        assert_eq!(files_in(&d), std::slice::from_ref(&path));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn owner_rights_rule_out_a_change_of_owner() {
+        let d = folder("owner-rights");
+        let path = d.join("theirs.txt");
+        std::fs::write(&path, b"old").unwrap();
+        if !wine() {
+            assert!(icacls(&path, &["/grant", "*S-1-3-4:F"]));
+        }
+        if !give_away(&path, "*S-1-5-19") {
+            return;
+        }
+        let was = Stamp::of_path(&path).unwrap();
+        KEEP_OWNER.set(true);
+        for accept in [false, true] {
+            let result = save_checked(&snap(b"new".to_vec()), &path, Some(was.into()), None, &Protection::new(false), false, accept);
+            assert!(matches!(result, Err(SaveError::NoTemp(e)) if e.to_string().contains("另存新檔")));
+        }
+        KEEP_OWNER.set(false);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(files_in(&d), std::slice::from_ref(&path));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Moving keeps what a file inherited where it was, which may differ from
+    /// what its new folder gives. A save must change neither way round.
+    #[test]
+    fn a_moved_file_keeps_its_access() {
+        if wine() {
+            return;
+        }
+        for (name, more) in [("moved-from-more", "a"), ("moved-to-more", "b")] {
+            let d = folder(name);
+            let (a, b) = (d.join("a"), d.join("b"));
+            std::fs::create_dir_all(&a).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            assert!(icacls(&d.join(more), &["/grant", "*S-1-5-19:(OI)(CI)R"]));
+            std::fs::write(a.join("f.txt"), b"old").unwrap();
+            let path = b.join("f.txt");
+            std::fs::rename(a.join("f.txt"), &path).unwrap();
+            let before = access::sddl(&path).unwrap();
+            let was = Stamp::of_path(&path).unwrap();
+            assert!(save(&snap(b"new".to_vec()), &path, Some(was.into()), false).is_ok(), "{before}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert_eq!(access::sddl(&path).unwrap(), before);
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_pinned_original_stays_writable_while_the_new_file_is_written() {
+        let d = folder("pinned-shared");
+        let path = d.join("log.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let was = FileVersion::capture(&path, true).unwrap().unwrap();
+        WRITABLE.set(Some(false));
+        let result = save_local(&snap(b"new".to_vec()), &path, Some(was), false);
+        assert_eq!(WRITABLE.replace(None), Some(true));
+        assert!(result.is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn only_files_on_disks_and_shares() {
         for bad in [r"\\.\pipe\x", r"\\localhost\pipe\x", r"\\.\C:", r"\\?\GLOBALROOT\Device\Null", "COM1", "NUL", r"C:\a.txt:hidden"] {
@@ -1591,7 +1824,7 @@ pub(crate) mod tests {
         for good in ["a.txt", r"C:\a b\c.txt", r"\\server\share\x.log", r"\\?\C:\x"] {
             assert!(disk_path(Path::new(good)).is_ok(), "{good}");
         }
-        assert!(open(&std::env::temp_dir(), Arc::new(|| {})).is_err());
+        assert!(open(&crate::session::tests::test_root(), Arc::new(|| {})).is_err());
     }
 
     #[test]

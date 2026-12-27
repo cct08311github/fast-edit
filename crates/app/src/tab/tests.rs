@@ -61,9 +61,14 @@ fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {
 
 #[test]
 fn changing_encoding_never_brings_back_the_source_from_before_a_save() {
-    let (mut a, first, _) = two();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let first = a.id();
+    let source = Source::from_bytes(b"old".to_vec(), Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    a.tab_mut().buf.doc.edit(0, 3, b"first", 0, EditKind::Single);
+    let (id, token) = (a.tab().buf.doc.revision(), a.tab().buf.token);
+    a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token);
     let t = &mut a.tabs[0];
-    t.buf.doc.saved(t.buf.doc.revision());
     t.set_encoding(Enc::Big5);
     assert!(t.buf.doc.has_history() && !t.buf.doc.dirty());
     assert_eq!(content(&a, first), b"first");
@@ -232,10 +237,22 @@ fn a_dialog_answer_applies_to_the_tab_it_was_asked_for() {
 fn a_tab_is_not_left_while_it_is_being_saved() {
     let (mut a, first, other) = two();
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    // Neither tab has changes: only the save under way, or input still
+    // waiting, may count.
+    for t in &mut a.tabs {
+        t.buf.doc.saved(t.buf.doc.revision());
+    }
+    assert!(!a.unsaved());
+    a.tabs[0].view.queue.push_back(Cmd::Insert("x".into(), EditKind::Single));
+    assert!(a.unsaved());
+    a.tabs[0].view.queue.clear();
+    a.tabs[0].buf.saving = true;
+    assert!(a.unsaved());
+    a.tabs[0].buf.saving = false;
+    a.tabs[0].buf.doc.unsaved();
     a.close_tab(first);
     asked(&mut a);
     a.tabs[0].buf.saving = true;
-    assert!(a.unsaved());
     a.discard_then(first, After::Close);
     assert_eq!(content(&a, first), b"first");
     a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token);
@@ -295,10 +312,8 @@ fn alias_probes_keep_dormant_files_local_even_with_a_pending_open() {
 #[test]
 fn saving_over_another_tabs_file_under_another_name_is_refused() {
     let _one = crate::window::posted_alone();
-    let d = std::env::temp_dir().join(format!("fastedit-test-held-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    let (held, link) = (d.join("held.txt"), d.join("link.txt"));
-    let _ = std::fs::remove_file(&link);
+    let area = crate::session::tests::Area::new();
+    let (held, link) = (area.0.join("held.txt"), area.0.join("link.txt"));
     std::fs::write(&held, "theirs").unwrap();
     std::fs::hard_link(&held, &link).unwrap();
     let (mut a, _, other) = two();
@@ -310,7 +325,126 @@ fn saving_over_another_tabs_file_under_another_name_is_refused() {
     assert!(m.tab == other && matches!(m.ask, Ask::Error(t) if t.contains("另一個頁籤")));
     assert_eq!(std::fs::read(&held).unwrap(), b"theirs");
     assert!(a.tabs[1].buf.doc.dirty() && a.tabs[1].buf.path.is_none());
-    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_save_of_a_document_since_replaced_marks_nothing_saved() {
+    let (mut a, first, _) = two();
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token + 1);
+    let b = &a.tabs[0].buf;
+    assert!(b.doc.dirty() && b.path.is_none() && b.stamp.is_none() && b.message.is_empty());
+    assert_eq!(content(&a, first), b"first");
+}
+
+#[test]
+fn a_second_save_waits_for_the_one_under_way() {
+    let (mut a, first, _) = two();
+    let revision = a.tabs[1].buf.doc.revision();
+    a.tabs[1].buf.doc.saved(revision);
+    let b = &mut a.tabs[0].buf;
+    b.path = Some("a.txt".into());
+    b.saving = true;
+    b.saving_to = b.path.clone();
+    // A writer that started anyway would fail and say so.
+    crate::background::FAIL.set(true);
+    a.save(first, None, false);
+    a.save(first, Some("other.txt".into()), false);
+    a.save_all();
+    crate::background::FAIL.set(false);
+    let b = &a.tabs[0].buf;
+    assert!(b.saving && b.saving_to == Some("a.txt".into()) && b.doc.dirty());
+    assert!(a.modals.iter().all(|m| matches!(&m.ask, Ask::Error(t) if t.contains("已儲存 0 份"))));
+}
+
+#[test]
+fn a_save_chosen_at_the_question_that_fails_keeps_the_tab() {
+    let (mut a, first, other) = two();
+    a.close_tab(first);
+    asked(&mut a);
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.tabs[0].buf.after = Some(After::Close);
+    a.save_ended(0, Err(SaveError::Io(std::io::Error::other("full"))), "a.txt".into(), false, id, token);
+    assert!(a.tabs[0].buf.after.is_none() && a.round.is_none());
+    assert!(a.at(first).is_some() && a.tabs[0].buf.doc.dirty());
+    assert_eq!(asked(&mut a).tab, first);
+    untouched(&a, other);
+}
+
+/// The first tab with a file, after a save that found it is someone else's.
+fn owned_by_another(area: &crate::session::tests::Area) -> (App, u64, PathBuf) {
+    let (mut a, first, _) = two();
+    let path = area.0.join("theirs.txt");
+    std::fs::write(&path, "theirs").unwrap();
+    a.tabs[0].buf.path = Some(path.clone());
+    a.tabs[0].buf.stamp = Some(Stamp::of_path(&path).unwrap());
+    a.tabs[0].buf.digest = Some(crate::memory::sha256(b"theirs").unwrap());
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.save_ended(0, Err(SaveError::Owner(None)), path.clone(), false, id, token);
+    (a, first, path)
+}
+fn owner_question(a: &mut App) -> Replacement {
+    let Ask::Owner(request) = asked(a).ask else { panic!("expected the owner question") };
+    *request
+}
+
+#[test]
+fn taking_over_a_file_is_asked_once_for_its_tab_and_path() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let (mut a, first, path) = owned_by_another(&area);
+    assert!(a.being_asked(first) && a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.owner_consent.is_none());
+    let request = owner_question(&mut a);
+    a.accept_owner(first, request);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    assert!(a.modals.is_empty() && !a.tabs[0].buf.doc.dirty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    assert_eq!(a.tabs[0].buf.owner_consent.as_ref(), Some(&path));
+    // Saved under another name, and so no longer agreed to.
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.save_ended(0, Ok(STAMP.into()), area.0.join("new.txt"), false, id, token);
+    assert!(a.tabs[0].buf.owner_consent.is_none());
+    // Nor does another document in the tab inherit it.
+    a.tabs[0].buf.owner_consent = Some(path);
+    a.new_file(first);
+    assert!(a.tabs[0].buf.owner_consent.is_none());
+}
+
+#[test]
+fn refusing_or_a_late_answer_takes_over_nothing() {
+    let area = crate::session::tests::Area::new();
+    let (mut a, first, path) = owned_by_another(&area);
+    let request = owner_question(&mut a);
+    a.tabs[0].buf.after = Some(After::Close);
+    a.stay(first);
+    assert!(a.tabs[0].buf.after.is_none() && a.tabs[0].buf.owner_consent.is_none());
+    a.tabs[0].buf.doc.edit(0, 0, b"more ", 0, EditKind::Single);
+    a.accept_owner(first, request);
+    assert!(a.tabs[0].buf.owner_consent.is_none() && !a.tabs[0].buf.saving);
+    assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("沒有寫入")));
+    assert_eq!(std::fs::read(path).unwrap(), b"theirs");
+}
+
+#[test]
+fn closing_waits_for_the_answer_about_the_owner() {
+    let (mut a, first, _) = two();
+    a.close_tab(first);
+    asked(&mut a);
+    a.tabs[0].buf.after = Some(After::Close);
+    a.tabs[0].buf.saving = true;
+    let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+    a.receive(first, Version::Any, move |a, i| a.save_ended(i, Err(SaveError::Owner(None)), "a.txt".into(), false, id, token));
+    // One question: the round does not ask about the changes again beside it.
+    assert!(matches!(asked(&mut a).ask, Ask::Owner(_)));
+    assert!(a.round.is_some() && a.tabs[0].buf.after.is_some() && !a.tabs[0].buf.saving);
+    a.stay(first);
+    assert!(a.round.is_none() && a.at(first).is_some() && a.tabs[0].buf.doc.dirty());
+}
+
+#[test]
+fn an_uncertain_save_names_the_temporary_file() {
+    let e = SaveError::Unconfirmed(std::io::Error::other("lost"), "~1.fastedit-tmp".into());
+    assert!(save_failed(Path::new("a.txt"), e).contains("~1.fastedit-tmp"));
 }
 
 /// Says on which thread it was dropped.

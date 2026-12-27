@@ -7,7 +7,7 @@ publish = false
 
 [features]
 # Speed measurements. Never part of a released program.
-bench = ["fastedit-core/bench", "windows/Win32_System_Diagnostics_ToolHelp"]
+bench = ["fastedit-core/bench", "windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_WindowsProgramming"]
 # Extra test harness only. Requires a disposable Windows CI fixture.
 efs-ci = []
 

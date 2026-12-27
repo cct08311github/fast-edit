@@ -1210,10 +1210,17 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
 pub mod trace {
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Once, OnceLock};
     use std::time::Instant;
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, GetCurrentThread, GetSystemTimes, GetThreadTimes, SetWaitableTimer,
+        WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+    };
+    use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     use crate::process_usage::{own_usage, Submission, Usage};
+    use crate::stall::{System, Wakes};
     thread_local! {
         static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
         static LABELS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
@@ -1245,8 +1252,77 @@ pub mod trace {
         SCANNED.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// About two seconds of wakes, far longer than the stalls looked for.
+    static WAKES: Wakes<1024> = Wakes::new();
+
+    fn micros(at: Instant) -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        // 0 is for any time before the start, which no wake can cover.
+        let epoch = *EPOCH.get_or_init(Instant::now);
+        at.checked_duration_since(epoch).map_or(0, |d| d.as_micros() as u64 + 1)
+    }
+
+    /// A second thread that only wakes every 2 ms. If it too fell silent during a stall,
+    /// the cause was not the UI thread's own work. Started once; ends with the process.
+    fn witness() {
+        static STARTED: Once = Once::new();
+        STARTED.call_once(|| {
+            // Does not change the system timer resolution.
+            // SAFETY: no security attributes and no name; the handle is checked before use.
+            let timer = unsafe {
+                CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+            };
+            let Ok(timer) = timer else {
+                return WAKES.stop();
+            };
+            // A handle is not Send; only the new thread uses it from here on.
+            let raw = timer.0 as usize;
+            let run = move || {
+                let timer = HANDLE(raw as *mut _);
+                // Relative, in units of 100 ns.
+                let due = -20_000i64;
+                loop {
+                    WAKES.record(micros(Instant::now()));
+                    // SAFETY: the timer stays open while this loop runs, due lives across
+                    // the call, and there is no completion routine or argument.
+                    let set = unsafe { SetWaitableTimer(timer, &due, 0, None, None, false) };
+                    // SAFETY: the same open timer handle.
+                    if set.is_err() || unsafe { WaitForSingleObject(timer, INFINITE) } != WAIT_OBJECT_0 {
+                        break;
+                    }
+                }
+                WAKES.stop();
+                // SAFETY: this thread owns the handle and does not use it again.
+                let _ = unsafe { CloseHandle(timer) };
+            };
+            if std::thread::Builder::new().spawn(run).is_err() {
+                WAKES.stop();
+                // SAFETY: the thread never started, so the handle is still ours alone.
+                let _ = unsafe { CloseHandle(timer) };
+            }
+        });
+    }
+
+    fn ticks(t: FILETIME) -> u64 {
+        (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+    }
+    fn cycles() -> Option<u64> {
+        let mut n = 0;
+        // SAFETY: pseudo handle for this thread and a writable output.
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) }.ok().map(|_| n)
+    }
+    fn system() -> Option<System> {
+        let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
+        // SAFETY: three distinct writable outputs.
+        unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+        // Kernel time already includes idle time.
+        Some((ticks(idle), ticks(kernel) + ticks(user)))
+    }
+
     #[derive(Default)]
     pub struct Sample {
+        cycles: Option<u64>,
+        system: Option<System>,
         cpu: Option<u64>,
         memory: Option<Usage>,
         scanned: u64,
@@ -1254,6 +1330,7 @@ pub mod trace {
     }
 
     pub fn start() -> Sample {
+        witness();
         STEPS.with(|s| s.borrow_mut().clear());
         Submission::clear();
         COPY.with(|copy| copy.set(None));
@@ -1262,10 +1339,11 @@ pub mod trace {
     }
     fn now() -> Sample {
         let [mut a, mut b, mut k, mut u] = [FILETIME::default(); 4];
-        let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
         // SAFETY: pseudo handle for this thread, distinct writable outputs.
         let thread = unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
         Sample {
+            cycles: cycles(),
+            system: system(),
             cpu: thread.ok().map(|_| ticks(k) + ticks(u)),
             memory: own_usage().ok(),
             scanned: SCANNED.load(Ordering::Relaxed),
@@ -1273,6 +1351,8 @@ pub mod trace {
         }
     }
     pub fn report(msg: u32, from: Instant, was: Sample) -> String {
+        // Before the other samples, so that their cost is not counted as a gap.
+        let gap = WAKES.longest_gap(micros(from), micros(Instant::now()));
         let is = now();
         let mut last = from;
         let steps = STEPS.with(|s| {
@@ -1300,6 +1380,8 @@ pub mod trace {
         let layout = LONGEST_LABEL.with(Cell::get).map(|d| d.as_secs_f64() * 1e3);
         detail.push_str(&crate::process_usage::copy_detail(COPY.with(Cell::get), layout, was.syncs, is.syncs));
         Submission::describe(&mut detail);
+        let cycles = was.cycles.zip(is.cycles);
+        detail.push_str(&crate::stall::detail(cycles, was.system.zip(is.system), gap));
         detail
     }
 }

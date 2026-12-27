@@ -53,6 +53,8 @@ mod separate;
 mod session;
 #[cfg(windows)]
 mod shelving;
+#[cfg(any(test, all(windows, feature = "bench")))]
+mod stall;
 #[cfg(windows)]
 mod switching;
 #[cfg(windows)]

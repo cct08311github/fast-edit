@@ -223,26 +223,28 @@ fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, direc
     if reparse && names_another(&file)? {
         return Err(denied("路徑上有連接點或符號連結"));
     }
-    if !reparse || directory {
+    // Asking about it needs no second open: this handle is the file itself.
+    if !reparse || directory || !access.contains(FILE_READ_DATA) {
         return Ok(file);
     }
     // Read through it, and make sure that led to the very same file on a disk here.
-    let _held = hold(name, &file)?;
+    let held = hold(name, &file)?;
     let through = open_as(name, access, share, FILE_FLAGS_AND_ATTRIBUTES(0))?;
-    if files::Stamp::of(&through)?.id != files::Stamp::of(&file)?.id || !local_disk_name(&files::real_path(&through)?) {
+    // Writers are let in, and one may have turned the name into a link meanwhile.
+    if files::Stamp::of(&through)?.id != files::Stamp::of(&file)?.id || !local_disk_name(&files::real_path(&through)?) || names_another(&held)? {
         return Err(denied("無法確認重新導向點指向的是同一個檔案"));
     }
     Ok(through)
 }
 
 /// Holds a redirected file under its name, without following it, so that it can be
-/// neither replaced nor removed while it is opened again by that name. Whoever is
-/// writing or removing it makes this fail.
+/// neither removed nor renamed away while it is opened again by that name. Others
+/// go on writing it. Whoever is removing or renaming it makes this fail.
 fn hold(name: &str, seen: &File) -> io::Result<File> {
     let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
-    let held = open_as(name, access, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT).map_err(|e| {
+    let held = open_as(name, access, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_OPEN_REPARSE_POINT).map_err(|e| {
         // A sharing violation.
-        if e.raw_os_error() == Some(32) { denied("另一個程式正在寫入或刪除這個檔案，無法安全確認重新導向點") } else { e }
+        if e.raw_os_error() == Some(32) { denied("另一個程式正在刪除、改名或獨占這個檔案，無法安全確認重新導向點") } else { e }
     })?;
     if files::Stamp::of(&held)?.id != files::Stamp::of(seen)?.id || names_another(&held)? {
         return Err(denied("重新導向點在開啟時已被換掉"));
@@ -309,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_leaf_cannot_be_exchanged_and_a_busy_or_exchanged_one_is_refused() -> io::Result<()> {
+    fn a_held_leaf_cannot_be_exchanged_and_one_being_removed_or_exchanged_is_refused() -> io::Result<()> {
         let root = area()?;
         let (path, other) = (root.join("file"), root.join("other"));
         File::create_new(&path)?.write_all(b"sample")?;
@@ -318,14 +320,19 @@ mod tests {
         let held = hold(name, &seen)?;
         assert!(fs::rename(&path, &other).is_err());
         assert!(fs::remove_file(&path).is_err());
-        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        // Writers are not held off.
+        OpenOptions::new().write(true).open(&path)?.write_all(b"sample")?;
         // Reading it again, as the check that follows does, is not in the way.
         assert_eq!(fs::read(&path)?, b"sample");
         drop(held);
 
         let writer = OpenOptions::new().write(true).open(&path)?;
-        assert!(hold(name, &seen).is_err());
+        drop(hold(name, &seen)?);
         drop(writer);
+        // As a rename or a removal that is under way holds it.
+        let remover = OpenOptions::new().access_mode(DELETE.0).open(&path)?;
+        assert!(hold(name, &seen).is_err());
+        drop(remover);
         fs::rename(&path, &other)?;
         File::create_new(&path)?;
         assert!(hold(name, &seen).is_err());
@@ -341,6 +348,65 @@ mod tests {
         for name in [r"\\host\share\file", r"\\?\C:\file", r"C:\", r"C:\a\..\b", r"C:\a:stream", "C:/a", "relative", &deep] {
             assert_eq!(open(Path::new(name), false).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
         }
+    }
+
+    /// Makes the file a reparse point of a kind that names nothing else and that
+    /// no driver here answers for. Needs no privilege.
+    fn redirect(path: &Path) -> io::Result<()> {
+        use windows::Win32::System::IO::DeviceIoControl;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        // REPARSE_GUID_DATA_BUFFER: tag (not Microsoft's, no surrogate bit), data
+        // length, reserved, GUID, data.
+        let mut data = Vec::new();
+        data.extend(0x0000_0FE0u32.to_le_bytes());
+        data.extend(4u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend([0x5A; 16]);
+        data.extend([0; 4]);
+        let file = OpenOptions::new().write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+        let mut returned = 0;
+        // SAFETY: the handle is open for writing and the buffers outlive the call.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(file.as_raw_handle()),
+                FSCTL_SET_REPARSE_POINT,
+                Some(data.as_ptr().cast()),
+                data.len() as u32,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        }?;
+        Ok(())
+    }
+
+    #[test]
+    fn watching_a_redirected_file_neither_fails_for_its_writers_nor_holds_them_off() -> io::Result<()> {
+        let root = area()?;
+        let (path, other) = (root.join("file"), root.join("other"));
+        File::create_new(&path)?.write_all(b"sample")?;
+        redirect(&path)?;
+        // No driver follows this tag, so programs write to the point itself.
+        let write = || OpenOptions::new().write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&path);
+        let writer = write()?;
+        let seen = shared(&path, false)?;
+        assert_eq!(files::Stamp::probe(&path, true)?, files::Stamp::of(&seen)?);
+        assert_eq!(seen.metadata()?.len(), 6);
+        drop(writer);
+        // While it is being looked at, others write and rename it.
+        write()?.write_all(b"SAMPLE")?;
+        fs::rename(&path, &other)?;
+        fs::rename(&other, &path)?;
+        // Its bytes cannot be had without the driver, but holding it works
+        // with a writer there.
+        assert!(shared(&path, true).is_err());
+        let writer = write()?;
+        drop(hold(path.to_str().unwrap(), &seen)?);
+        drop(writer);
+        drop(seen);
+        fs::remove_file(path)?;
+        fs::remove_dir(root)
     }
 
     fn area() -> io::Result<std::path::PathBuf> {

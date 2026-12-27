@@ -955,7 +955,7 @@ fn save_to(
     let rights = old.as_ref().map(access::Descriptor::of).transpose()?;
     // Set once the temporary file goes away by itself when its handle closes.
     let doomed = Cell::new(false);
-    let keep = |f: &File| -> io::Result<()> {
+    let persist = |f: &File| -> io::Result<()> {
         if doomed.get() {
             spare(f)?;
             doomed.set(false);
@@ -996,7 +996,7 @@ fn save_to(
         }
         // The long comparison is over. What follows needs the temporary file
         // by name, and then the rename.
-        keep(pending)?;
+        persist(pending)?;
         if let Some(g) = &grants {
             // A change in authorization may not change the write time.
             g.verify(path, &tmp)?;
@@ -1047,7 +1047,7 @@ fn save_to(
     doomed.set(delete(f).is_ok());
     let digest = write_all(s, f)?;
     if let (Some(m), Some(original)) = (&meta, &old) {
-        copy_streams(original, path, &tmp, &|| keep(f))?;
+        copy_streams(original, path, &tmp, &|| persist(f))?;
         let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
         let flags = m.file_attributes() & keep.0;
         let info = FILE_BASIC_INFO {

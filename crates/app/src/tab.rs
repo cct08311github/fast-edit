@@ -86,6 +86,9 @@ pub struct Buffer {
     /// The draft of this dormant tab could not be read the last time.
     pub unrestorable: Option<String>,
     pub confirm_original: bool,
+    /// A restored draft's original is being read back: until that ends, whether a
+    /// save has to ask is not known.
+    pub checking_original: bool,
     pub local_only: bool,
     /// A move across volumes waits for a byte comparison before Save.
     pub comparing: bool,
@@ -282,6 +285,7 @@ impl Tab {
             probing: Default::default(),
             unrestorable: None,
             confirm_original: false,
+            checking_original: false,
             local_only: false,
             comparing: false,
             changing: None,
@@ -363,6 +367,7 @@ impl Tab {
         b.publishing = None;
         b.protection = Arc::default();
         b.comparing = false;
+        b.checking_original = false;
         b.changing = None;
         if let Counting::Running(stop, _) = std::mem::take(&mut b.counting) {
             stop.store(true, Ordering::Relaxed);

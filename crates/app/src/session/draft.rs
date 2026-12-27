@@ -134,12 +134,14 @@ impl App {
             let needs_confirmation = b.confirm_original;
             let local_only = b.local_only;
             b.confirm_original = true;
+            b.checking_original = true;
             b.message = "已還原未儲存的修改，正在核對原檔…".into();
             let (tab, token, stamp, digest, cancel) = (t.id, b.token, b.stamp, b.digest, b.cancel.clone());
             let started = background::scan_job(&path.clone(), tab, false, move || {
                 let changed = original(&path, stamp, digest, &cancel, local_only);
                 deliver(tab, Version::Content(token), move |a, i| {
                     let b = &mut a.tabs[i].buf;
+                    b.checking_original = false;
                     if b.stamp != stamp || b.path.as_ref() != Some(&path) {
                         return;
                     }
@@ -155,6 +157,7 @@ impl App {
                 });
             });
             if started.is_err() {
+                self.tabs[i].buf.checking_original = false;
                 self.tabs[i].buf.message = "已還原未儲存的修改。無法核對原檔，存檔前會再詢問".into();
             }
         }

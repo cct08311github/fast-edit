@@ -173,16 +173,50 @@ pub fn posted_alone() -> std::sync::MutexGuard<'static, ()> {
 }
 /// Runs what has been posted on `a` until `done`, as the window's messages would.
 #[cfg(test)]
+#[track_caller]
 pub fn run_posted(a: &mut App, done: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !done(a) {
-        assert!(Instant::now() < end, "nothing arrived");
+        if Instant::now() >= end {
+            stuck(a);
+        }
         let job = JOBS.lock().unwrap().as_mut().and_then(VecDeque::pop_front);
         match job {
             Some(job) => job(a),
             None => std::thread::sleep(Duration::from_millis(5)),
         }
     }
+}
+/// Runs queued input to its end, as the window does each time a page arrives.
+#[cfg(test)]
+#[track_caller]
+pub fn pump_queued(a: &mut App) {
+    let end = Instant::now() + Duration::from_secs(20);
+    a.pump();
+    while !a.tab().view.queue.is_empty() {
+        if Instant::now() >= end {
+            stuck(a);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        a.pump();
+    }
+}
+/// Says what a wait that ran out was looking at.
+#[cfg(test)]
+#[track_caller]
+pub fn stuck(a: &App) -> ! {
+    let b = &a.tab().buf;
+    panic!(
+        "nothing arrived: state {:?}, message {:?}, saving {}, restoring {}, comparing {}, wanted {:?}, modals {}, save all {}",
+        b.state,
+        b.message,
+        b.saving,
+        b.restoring,
+        b.comparing,
+        b.wanted,
+        a.modals.len(),
+        a.saves.is_some(),
+    )
 }
 /// `None` while the app is busy, which only happens for messages Windows sends us
 /// in the middle of our own calls.

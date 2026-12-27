@@ -843,6 +843,22 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
 }
 
 #[test]
+fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let path = named(&mut a, &dir, "one.txt");
+    a.tab_mut().buf.checking_original = true;
+    a.save_all();
+    assert!(a.saves.is_some() && !a.tab().buf.saving && a.modals.is_empty());
+    // What the worker's answer does.
+    a.tab_mut().buf.checking_original = false;
+    a.advance();
+    run_posted(&mut a, |a| a.saves.is_none() && !a.tab().buf.saving);
+    assert_eq!(fs::read(&path).unwrap(), b"edited");
+}
+
+#[test]
 fn closing_during_save_all_drops_the_batch_and_asks_again() {
     let _one = posted_alone();
     for whole in [true, false] {
@@ -893,6 +909,12 @@ fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
     let page = a.tab().buf.doc.snapshot().read(middle, middle + 8, Access::Block).unwrap();
     assert_eq!(page, b"abcdefg\n");
     a.push(Cmd::Insert("edit ".into(), EditKind::Typing));
+    // The first change to such a file asks for a local copy, and waits for it.
+    assert!(matches!(a.modals.pop_front().map(|m| m.ask), Some(Ask::Copy)));
+    a.make_copy(a.id());
+    run_posted(&mut a, |a| a.tab().buf.state != State::Copying);
+    crate::window::pump_queued(&mut a);
+    assert!(a.tab().buf.state == State::Ready && a.tab().buf.doc.dirty());
     a.save(a.id(), None, false);
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());

@@ -125,8 +125,8 @@ fn lost_draft_reply(alternate: bool) {
     let mut staged = BatchFiles::default();
     let result = fail_at(Point::AfterRename, 64, || s.stage_backup(&snap, &source, false, None, &mut staged));
     assert!(result.is_err_and(|e| e.raw_os_error() == Some(64)));
-    assert_eq!(staged.0.len(), 1);
-    let attempted = *staged.0.iter().next().unwrap();
+    assert_eq!(staged.1.len(), 1);
+    let attempted = *staged.1.iter().next().unwrap();
     s.clean_except(staged).unwrap();
     assert!(!path(&s, Key::Draft(expired.id)).try_exists().unwrap());
     drop(s);
@@ -385,8 +385,8 @@ fn an_unconfirmed_base_survives_only_its_own_cleanup_pass() {
         let result = fail_at(point, 112, || dir.save_base(&src, false, None, &mut attempted));
         assert!(result.is_err_and(|e| e.raw_os_error() == Some(112)));
         // Keep the attempted name until this batch finishes, never a receipt.
-        assert_eq!(attempted.0.len(), 1);
-        assert!(matches!(attempted.0.iter().next(), Some(Key::Copy(_))));
+        assert_eq!(attempted.1.len(), 1);
+        assert!(matches!(attempted.1.iter().next(), Some(Key::Copy(_))));
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
     }
     let result = fail_at(Point::AfterRename, 64, || dir.save_base(&src, false, None, &mut staged));
@@ -396,7 +396,7 @@ fn an_unconfirmed_base_survives_only_its_own_cleanup_pass() {
     assert!(entries.next().is_none());
     let attempted = Key::parse(p.file_name().unwrap().to_str().unwrap()).unwrap();
     assert!(matches!(attempted, Key::Copy(_)));
-    assert!(staged.0 == HashSet::from([attempted]));
+    assert!(staged.1 == HashSet::from([attempted]));
     let (expired, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
     drop(held);
     drop(dir);

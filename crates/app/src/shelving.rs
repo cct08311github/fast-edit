@@ -153,7 +153,7 @@ impl App {
         }
         // An untouched empty tab, alone, gives way.
         let only = &self.tabs[0];
-        let blank = (self.tabs.len() == 1 && only.buf.is_blank() && !only.mark.pinned && only.view.comp.is_none()).then_some(only.id);
+        let blank = (self.tabs.len() == 1 && only.is_unused() && !only.mark.pinned).then_some(only.id);
         let mut tab = Tab::new();
         tab.mark = g.mark;
         let id = tab.id;

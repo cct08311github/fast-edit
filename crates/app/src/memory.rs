@@ -240,7 +240,7 @@ impl App {
         for c in view.queue.drain(..) {
             match c {
                 Cmd::Insert(text, _) => input.push_str(&text),
-                Cmd::Paste(units) => match crate::text::pasted(&units) {
+                Cmd::Paste(units) | Cmd::Pasting(crate::edit::Pasting { units, .. }) => match crate::text::pasted(&units) {
                     Some(text) => input.push_str(&text),
                     None => buf.message = "剪貼簿文字含有不成對的代理字元，沒有貼上".into(),
                 },

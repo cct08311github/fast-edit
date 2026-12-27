@@ -1,6 +1,6 @@
 //! Pasting: small at once, large made ready away from the screen.
 use super::{Cmd, PASTE_NOW, UNPAIRED};
-use crate::app::App;
+use crate::app::{App, Ask};
 use crate::window::{posted_alone, run_posted};
 use fastedit_core::{Access, Enc};
 use std::sync::Arc;
@@ -23,7 +23,7 @@ fn large() -> Vec<u16> {
     "字\n".encode_utf16().cycle().take(PASTE_NOW / 2 + 2).chain([0]).collect()
 }
 fn waiting(a: &App) -> bool {
-    a.tab().buf.message == "正在貼上…"
+    a.tab().buf.message == "正在貼上…（按 Esc 取消）"
 }
 
 #[test]
@@ -57,27 +57,113 @@ fn a_large_paste_is_converted_elsewhere_and_then_applied_in_one_step() {
     assert_eq!(bytes(&a), b"abc");
 }
 
+fn typing(a: &mut App, s: &str) {
+    a.push(Cmd::Insert(s.into(), fastedit_core::EditKind::Typing));
+}
+fn pasted_text() -> String {
+    "字\r\n".repeat((PASTE_NOW / 2 + 2) / 2)
+}
+fn settled(a: &App) -> bool {
+    a.tabs.iter().all(|t| t.view.queue.is_empty())
+}
+
 #[test]
-fn a_large_paste_is_dropped_if_text_selection_encoding_or_composition_changed() {
+fn what_follows_a_large_paste_waits_for_it_and_then_runs_in_order() {
     let _one = posted_alone();
-    let changes: [fn(&mut App); 4] = [
-        |a| a.push(Cmd::Insert("!".into(), fastedit_core::EditKind::Typing)),
-        |a| a.push(Cmd::Select(0, 1)),
-        |a| a.tab_mut().buf.crlf = false,
-        |a| a.tab_mut().view.comp = Some((vec![0x3105], 1)),
-    ];
+    let mut a = app("abc");
+    a.push(Cmd::Select(3, 3));
+    paste(&mut a, large());
+    typing(&mut a, "!");
+    a.push(Cmd::Backspace);
+    typing(&mut a, "?");
+    // None of it has run, and all of it counts as input not yet in the document.
+    assert_eq!(bytes(&a), b"abc");
+    assert!(a.tab().view.pending_edits() && a.unsaved());
+    run_posted(&mut a, settled);
+    assert_eq!(bytes(&a), format!("abc{}?", pasted_text()).as_bytes());
+}
+
+#[test]
+fn a_large_paste_still_goes_in_while_an_input_method_is_composing() {
+    let _one = posted_alone();
+    let mut a = app("");
+    paste(&mut a, large());
+    a.tab_mut().view.comp = Some((vec![0x3105], 1));
+    run_posted(&mut a, settled);
+    assert_eq!(bytes(&a), pasted_text().as_bytes());
+    assert!(a.tab().view.comp.is_some());
+}
+
+#[test]
+fn a_large_paste_is_given_up_when_the_line_ending_or_encoding_changes() {
+    let _one = posted_alone();
+    let changes: [fn(&mut App); 2] = [|a| a.tab_mut().buf.crlf = false, |a| a.tab_mut().set_encoding(Enc::Big5)];
     for change in changes {
-        let mut a = app("abc");
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
         paste(&mut a, large());
+        typing(&mut a, "x");
         change(&mut a);
-        let kept = bytes(&a);
-        run_posted(&mut a, |a| a.tab().buf.message.contains("沒有貼上"));
-        assert_eq!(bytes(&a), kept);
+        run_posted(&mut a, settled);
+        // Only the paste is given up, and that is said where typing cannot clear it.
+        assert_eq!(bytes(&a), b"x");
+        assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(t) if t.contains("沒有貼上"))));
     }
-    // Another encoding with the same revision.
+}
+
+#[test]
+fn replacing_the_document_cancels_the_paste_and_says_so() {
+    let _one = posted_alone();
+    let mut a = app("abc");
+    paste(&mut a, large());
+    let source = fastedit_core::Source::from_bytes(b"new".to_vec(), Enc::Utf8);
+    let doc = fastedit_core::Document::new(fastedit_core::Snapshot::from_source(source.clone(), Enc::Utf8));
+    a.tab_mut().reset(doc, source);
+    assert!(a.tab().view.queue.is_empty());
+    assert!(a.tab().buf.message.contains("貼上已取消"), "{}", a.tab().buf.message);
+    // The result of the cancelled one is let go, and the next paste is unaffected by it.
+    paste(&mut a, large());
+    run_posted(&mut a, settled);
+    assert_eq!(bytes(&a), [pasted_text().as_bytes(), b"new"].concat());
+}
+
+#[test]
+fn a_cancelled_paste_lets_what_follows_run() {
+    let _one = posted_alone();
+    let mut a = app("abc");
+    assert!(!a.cancel_paste());
+    paste(&mut a, large());
+    typing(&mut a, "!");
+    assert!(a.cancel_paste());
+    assert!(a.tab().view.queue.is_empty());
+    assert_eq!(bytes(&a), b"!abc");
+}
+
+#[test]
+fn a_tab_with_a_paste_on_the_way_is_kept_and_receives_it_behind_another() {
+    let _one = posted_alone();
     let mut a = App::new(HWND::default(), 96.0).unwrap();
     paste(&mut a, large());
-    a.tab_mut().set_encoding(Enc::Big5);
-    run_posted(&mut a, |a| a.tab().buf.message.contains("沒有貼上"));
-    assert!(bytes(&a).is_empty());
+    // Still an empty document, but not one to give to another or to close.
+    assert!(a.tab().buf.is_blank() && !a.tab().is_unused());
+    let first = a.id();
+    a.close_tab(first);
+    a.quit_asked();
+    assert!(a.at(first).is_some() && !a.quit);
+    assert!(a.tab().buf.message.contains("仍有輸入尚未完成"), "{}", a.tab().buf.message);
+    a.show_builtin("測試", "text");
+    assert_ne!(a.id(), first);
+    run_posted(&mut a, settled);
+    let i = a.at(first).unwrap();
+    assert_eq!(a.tabs[i].buf.doc.snapshot().len(), pasted_text().len() as u64);
+}
+
+#[test]
+fn a_paste_that_cannot_be_prepared_does_not_hold_the_queue() {
+    let _one = posted_alone();
+    let mut a = app("abc");
+    crate::background::FAIL.set(true);
+    paste(&mut a, large());
+    crate::background::FAIL.set(false);
+    assert!(a.tab().view.queue.is_empty());
+    assert!(a.tab().buf.message.contains("沒有貼上"));
 }

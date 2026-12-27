@@ -136,7 +136,7 @@ impl App {
             }
             return;
         }
-        let made = !self.tab().buf.is_blank();
+        let made = !self.tab().is_unused();
         if !room.take(made || self.pristine(), &path) {
             return self.refuse_full();
         }
@@ -223,7 +223,7 @@ impl App {
         if let Some(tab) = self.tabs.iter().find(|t| t.buf.fixed == Some(name)).map(|t| t.id) {
             return self.activate(tab);
         }
-        let tab = if self.tab().buf.is_blank() { self.id() } else { self.add_tab() };
+        let tab = if self.tab().is_unused() { self.id() } else { self.add_tab() };
         self.activate(tab);
         let Some(i) = self.at(tab) else { return };
         let source = Source::from_bytes(text.as_bytes().to_vec(), Enc::Utf8);
@@ -288,7 +288,7 @@ impl App {
                 let shown = self.active == i;
                 // A background result never takes the screen from someone who is composing.
                 let composing = self.tab().view.comp.is_some();
-                let unused = how.made() && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
+                let unused = how.made() && self.tabs[i].is_unused();
                 if self.tabs[i].buf.parked.is_some() {
                     self.tabs[i].buf.message = "檔案無法重讀，請按 F5 再試一次".into();
                     self.rescue_typing(i);
@@ -356,7 +356,7 @@ impl App {
         let shown = self.active == i;
         // A background result never takes the screen from someone who is composing.
         let composing = self.tab().view.comp.is_some();
-        let unused = how.made() && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
+        let unused = how.made() && self.tabs[i].is_unused();
         let destination = std::mem::take(&mut self.tabs[i].buf.destination);
         if let Some(other) = found {
             self.tabs[i].buf.message.clear();
@@ -383,7 +383,7 @@ impl App {
         }
         let note = unsure.and_then(|t| self.at(t)).map(|n| format!("無法確認是否與「{}」是同一個檔案，已另開頁籤", self.tabs[n].name()));
         let buf = &self.tabs[i].buf;
-        let taken = !buf.is_blank() || self.tabs[i].view.comp.is_some();
+        let taken = !self.tabs[i].is_unused();
         // If the empty tab was typed into meanwhile, what was typed stays where it is.
         let omitted = buf.omit_open == Some(buf.opening);
         let to = if taken { self.add_tab() } else { tab };

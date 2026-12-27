@@ -1152,6 +1152,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 invalidate(h);
                 return Some(0);
             }
+            if vk == VK_ESCAPE && with(|a| a.cancel_paste()) == Some(true) {
+                invalidate(h);
+                return Some(0);
+            }
             // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.
             if !key(h, vk) || (m == WM_SYSKEYDOWN && vk == VK_BACK) {
                 return None;

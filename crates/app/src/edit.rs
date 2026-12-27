@@ -4,13 +4,14 @@ mod unicode;
 #[cfg(test)]
 mod paste;
 
-use crate::app::{deliver, Ask, Modal};
+use crate::app::{deliver, App, Ask, Modal};
 use crate::background;
 use crate::tab::{State, Version};
 use crate::text::{self, class};
 use crate::view::{Pane, UI};
 use fastedit_core::{EditKind, Enc};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -31,14 +32,16 @@ fn encoded(enc: Enc, eol: &str, s: &str) -> Result<Vec<u8>, String> {
     enc.encode(&s).map_err(|ch| format!("{} 沒有「{ch}」這個字", enc.name()))
 }
 
-/// What a paste prepared elsewhere was meant for.
-#[derive(PartialEq)]
-pub struct Target {
-    token: u64,
-    revision: u64,
-    selection: (u64, u64),
+/// A large paste being made ready on another thread. It stays at the head of the
+/// queue, so that what is done next follows it.
+pub struct Pasting {
+    ticket: u64,
+    /// Kept for `App::rescue_typing`.
+    pub(crate) units: Arc<Vec<u16>>,
+    /// What the bytes are converted for.
     enc: Enc,
     eol: &'static str,
+    ready: Option<Result<Vec<u8>, String>>,
 }
 
 /// CF_UNICODETEXT ends at the first NUL. Cutting is destructive, so
@@ -83,8 +86,8 @@ pub enum Cmd {
     Insert(String, EditKind),
     /// Clipboard text as Windows gave it.
     Paste(Arc<Vec<u16>>),
-    /// A large paste, made ready on another thread.
-    Pasted(Target, Result<Vec<u8>, String>),
+    /// What `Paste` turns into while a large text is converted.
+    Pasting(Pasting),
     Backspace,
     Delete,
     Undo,
@@ -101,7 +104,7 @@ pub enum Cmd {
 
 impl Cmd {
     pub(crate) fn changes_text(&self) -> bool {
-        matches!(self, Cmd::Insert(..) | Cmd::Paste(_) | Cmd::Pasted(..) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo)
+        matches!(self, Cmd::Insert(..) | Cmd::Paste(_) | Cmd::Pasting(_) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo)
     }
 }
 
@@ -127,6 +130,34 @@ pub fn editing_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Cmd> {
         _ => return None,
     };
     Some(Cmd::Move(m, shift))
+}
+
+impl App {
+    /// The text of a large paste has been converted. The command it belongs to is gone
+    /// if the paste was cancelled or the document replaced.
+    fn pasted(&mut self, i: usize, ticket: u64, ready: Result<Vec<u8>, String>) {
+        let waiting = self.tabs[i].view.queue.iter_mut().find_map(|c| match c {
+            Cmd::Pasting(p) if p.ticket == ticket => Some(p),
+            _ => None,
+        });
+        match waiting {
+            Some(p) => {
+                p.ready = Some(ready);
+                self.pane(i).pump();
+            }
+            None => background::release(ready),
+        }
+    }
+
+    /// Escape: gives up the paste being made ready, and goes on with what follows it.
+    pub fn cancel_paste(&mut self) -> bool {
+        let t = self.tab_mut();
+        let Some(at) = t.view.queue.iter().position(|c| matches!(c, Cmd::Pasting(_))) else { return false };
+        t.view.queue.remove(at);
+        t.buf.message = "已取消貼上".into();
+        self.pump();
+        true
+    }
 }
 
 impl Pane<'_> {
@@ -248,17 +279,18 @@ impl Pane<'_> {
                     }
                 }
             }
-            Cmd::Pasted(at, ready) => {
+            Cmd::Pasting(p) => {
+                let ready = p.ready.as_ref()?;
                 if !self.may_edit()? {
                     return Some(());
                 }
-                if *at != self.target() || self.view.comp.is_some() {
-                    self.buf.message = "貼上期間內容或選取已改變，沒有貼上".into();
+                if (p.enc, p.eol) != (self.enc(), self.eol()) {
+                    self.not_pasted("貼上期間編碼或換行已改變，沒有貼上".into());
                     return Some(());
                 }
                 match ready {
                     Ok(t) => self.edit(a, b, t, EditKind::Single)?,
-                    Err(why) => self.buf.message = format!("{why}，沒有貼上"),
+                    Err(why) => self.not_pasted(format!("{why}，沒有貼上")),
                 }
             }
             Cmd::Backspace | Cmd::Delete => {
@@ -401,29 +433,38 @@ impl Pane<'_> {
         if self.snap().cr_only() { "\r" } else if self.buf.crlf { "\r\n" } else { "\n" }
     }
 
-    fn target(&self) -> Target {
-        let (token, revision) = (self.buf.token, self.buf.doc.revision());
-        Target { token, revision, selection: self.view.selection(), enc: self.enc(), eol: self.eol() }
-    }
-
-    /// Converts a large paste away from the screen. It comes back as `Cmd::Pasted`.
+    /// Converts a large paste away from the screen, holding the queue until it is back.
     fn prepare_paste(&mut self, units: Arc<Vec<u16>>) {
-        let (at, tab) = (self.target(), self.tab);
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (ticket, tab) = (NEXT.fetch_add(1, Ordering::Relaxed), self.tab);
+        let (enc, eol, text) = (self.enc(), self.eol(), units.clone());
         let started = background::spawn(move || {
-            let ready = match text::pasted(&units) {
-                Some(s) => encoded(at.enc, at.eol, &s),
+            let ready = match text::pasted(&text) {
+                Some(s) => encoded(enc, eol, &s),
                 None => Err("剪貼簿文字含有不成對的代理字元".into()),
             };
-            drop(units);
-            deliver(tab, Version::Any, move |app, i| app.pane(i).push(Cmd::Pasted(at, ready)));
+            drop(text);
+            deliver(tab, Version::Any, move |app, i| app.pasted(i, ticket, ready));
         });
-        self.buf.message = match started {
-            Ok(()) => "正在貼上…".into(),
+        match started {
+            Ok(()) => {
+                self.view.queue.push_front(Cmd::Pasting(Pasting { ticket, units, enc, eol, ready: None }));
+                self.buf.message = "正在貼上…（按 Esc 取消）".into();
+            }
             Err(e) => {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
-                format!("{e}沒有貼上")
+                self.not_pasted(format!("{e}沒有貼上"));
             }
-        };
+        }
+    }
+
+    /// What was typed behind a paste will clear the message as soon as it goes in,
+    /// so then the failure is also said in a way that stays.
+    fn not_pasted(&mut self, why: String) {
+        if !self.view.queue.is_empty() {
+            self.modals.push_back(Modal { tab: self.tab, ask: Ask::Error(why.clone()), background: true });
+        }
+        self.buf.message = why;
     }
 
     /// Puts text on the clipboard; what is cut goes away only after that worked.

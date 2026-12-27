@@ -404,7 +404,15 @@ impl Tab {
         b.fixed = None;
         b.copy_asked = false;
         b.message.clear();
+        if self.view.queue.iter().any(|c| matches!(c, crate::edit::Cmd::Pasting(_))) {
+            b.message = "文件已重新載入或更換，貼上已取消".into();
+        }
         self.view.reset();
+    }
+
+    /// An empty tab that nothing is waiting to go into: it may be given to another document.
+    pub fn is_unused(&self) -> bool {
+        self.buf.is_blank() && !self.view.pending_edits()
     }
 
     /// Reads the same bytes with another encoding. Only for an unedited document.

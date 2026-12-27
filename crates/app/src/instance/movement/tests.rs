@@ -44,6 +44,15 @@ fn run(a: &mut App, req: Moved) -> Answer {
 }
 
 #[test]
+fn a_late_answer_from_the_window_is_not_reported_as_nothing_done() {
+    use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    assert_eq!(unanswered(Timeout, true).code, Code::NO_ANSWER);
+    for (why, reached) in [(Timeout, false), (Disconnected, false), (Disconnected, true)] {
+        assert_eq!(unanswered(why, reached).code, Code::BUSY);
+    }
+}
+
+#[test]
 fn unknown_or_contradictory_identity_and_encryption_downgrades_do_not_pass() {
     let mut req = request(Path::new(r"C:\old"), Path::new(r"C:\new"));
     let s = Stamp { id: (5, 7), identity: Some((5, [7; 16])), len: 3, modified: 4, encrypted: true };

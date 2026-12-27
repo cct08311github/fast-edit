@@ -3,6 +3,8 @@
 mod location;
 mod move_commit;
 mod redirect;
+#[cfg(any(windows, test))]
+mod replay;
 mod network;
 mod resolve;
 mod status;

@@ -12,7 +12,7 @@ use serde_json::Map;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 mod compare;
@@ -279,6 +279,8 @@ pub(super) fn live(request: Moved) -> Answer {
     let guard = Active;
     let until = Instant::now() + WAIT;
     let (tx, rx) = mpsc::sync_channel(1);
+    let reached = Arc::new(AtomicBool::new(false));
+    let theirs = reached.clone();
     window::post(move |a| {
         if Instant::now() >= until || !available(a) {
             return;
@@ -294,6 +296,7 @@ pub(super) fn live(request: Moved) -> Answer {
             let pending = MoveCommit::new(until);
             let ui = pending.clone();
             window::post(move |a| {
+                theirs.store(true, Ordering::SeqCst);
                 if ui.begin() && available(a) {
                     let _ = done.send(apply(a, checked));
                 }
@@ -306,7 +309,17 @@ pub(super) fn live(request: Moved) -> Answer {
             }
         });
     });
-    rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or_else(|_| Code::BUSY.into())
+    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|e| unanswered(e, reached.load(Ordering::SeqCst)))
+}
+
+/// BUSY says that nothing was done. Once the window has the move and the
+/// answer is only late, that is no longer known.
+fn unanswered(why: mpsc::RecvTimeoutError, reached: bool) -> Answer {
+    match why {
+        mpsc::RecvTimeoutError::Timeout if reached => Code::NO_ANSWER.into(),
+        _ => Code::BUSY.into(),
+    }
 }
 
 pub(super) fn cold(request: Moved) -> Answer {

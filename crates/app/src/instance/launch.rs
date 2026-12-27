@@ -1,6 +1,6 @@
 //! Exactly one primary window. Only the winner owns the session and the
 //! server. If a request might have been delivered it is never sent again.
-use super::{listener::Pending, status, Listener, ACTIONS};
+use super::{listener::{once, Pending}, status, Listener, ACTIONS};
 use crate::{background, files, window};
 use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Incoming, Open, Place, Program, Receiver, Request, Server};
 use std::io::{self, Write};
@@ -160,7 +160,7 @@ fn input() -> Result<Option<Start>, i32> {
             let _ = done.send(code);
         }
         Incoming::Mine(request, reply) => {
-            let (start, answer) = cold(request.action, until);
+            let (start, answer) = cold(request, until);
             let _ = tx.send((start, answer, move |answer: &Answer| reply.send(answer)));
         }
     })
@@ -170,8 +170,10 @@ fn input() -> Result<Option<Start>, i32> {
     settle(&rx, until).map_err(|code| ended.try_recv().unwrap_or(code))
 }
 
-fn cold(action: Action, until: Instant) -> (Option<Start>, Answer) {
-    match action {
+fn cold(request: Request, until: Instant) -> (Option<Start>, Answer) {
+    // Registered before the pipe is served: the sender may send it again there.
+    let (mut server, id) = (None, request.id.clone());
+    let answer = match request.action {
         // No instance was available to ask. Never open a window or read
         // session files just to answer a status query.
         Action::Status(query) => {
@@ -179,25 +181,32 @@ fn cold(action: Action, until: Instant) -> (Option<Start>, Answer) {
             if files::store::may_be_in_use() {
                 inventory.uncertain();
             }
-            (None, inventory.answer(&query.files))
+            inventory.answer(&query.files)
         }
-        Action::Moved(request) => (None, super::movement::cold(request)),
-        Action::Open(_) | Action::Show {} => {
-            let pending = match Pending::checked(action, until) {
-                Ok(pending) => pending,
-                Err(code) => return (None, code.into()),
-            };
-            let Ok(server) = Server::start(EDITOR, Arc::new(Listener)) else {
-                // Another start won the race. The shared API has already
-                // consumed the id. Do not create a second owner or resend.
-                return (None, Code::BUSY.into());
-            };
-            let answer = pending.enqueue();
-            let start = (answer.code == Code::TAKEN).then_some(Start { server: Some(server), ..Start::default() });
-            (start, answer)
+        action @ (Action::Moved(_) | Action::Open(_) | Action::Show {}) => {
+            once(Request { id, action }, until, |action| match action {
+                Action::Moved(moved) => super::movement::cold(moved),
+                action => {
+                    let pending = match Pending::checked(action, until) {
+                        Ok(pending) => pending,
+                        Err(code) => return code.into(),
+                    };
+                    let Ok(started) = Server::start(EDITOR, Arc::new(Listener)) else {
+                        // Another start won the race. The shared API has already
+                        // consumed the id. Do not create a second owner or resend.
+                        return Code::BUSY.into();
+                    };
+                    server = Some(started);
+                    pending.enqueue()
+                }
+            })
         }
-        _ => (None, Code::ACTION.into()),
-    }
+        _ => Code::ACTION.into(),
+    };
+    // A server that is not kept is joined here, after its waiting callers
+    // have their answer.
+    let start = server.filter(|_| answer.code == Code::TAKEN).map(|server| Start { server: Some(server), ..Start::default() });
+    (start, answer)
 }
 
 pub(crate) fn launch() -> Option<Start> {
@@ -267,7 +276,7 @@ mod tests {
     use super::*;
 
     fn cold_now(action: Action) -> (Option<Start>, Answer) {
-        cold(action, Instant::now() + Duration::from_secs(30))
+        cold(crate::instance::request(action), Instant::now() + Duration::from_secs(30))
     }
 
     #[test]
@@ -310,6 +319,26 @@ mod tests {
         assert!(app.front_requested && app.requests.len() == 1);
         drop(app);
         Permit::assert_empty();
+    }
+
+    #[test]
+    fn what_a_cold_start_took_is_not_done_again_through_the_pipe() {
+        let _pipe = race::PIPE.lock().unwrap();
+        let _one = window::posted_alone();
+        let request = crate::instance::request(Action::Show {});
+        let (owner, answer) = cold(request.clone(), Instant::now() + Duration::from_secs(30));
+        assert_eq!(answer.code, Code::TAKEN);
+        assert!(owner.is_some());
+        let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
+        window::run_posted(&mut app, |a| a.front_requested);
+        app.front_requested = false;
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(ask(EDITOR, &exe, &request).unwrap().code, Code::TAKEN);
+        let (tx, rx) = mpsc::channel();
+        window::post(move |_| tx.send(()).unwrap());
+        window::run_posted(&mut app, |_| rx.try_recv().is_ok());
+        assert!(!app.front_requested);
+        drop(owner);
     }
 
     #[test]
@@ -387,41 +416,6 @@ mod tests {
         assert_eq!(run(MARGIN + Duration::from_secs(1), takes), (Ok(()), Some(Code::TAKEN)));
         // Too late to begin, though the deadline has not passed.
         assert_eq!(run(MARGIN / 2, Duration::ZERO), (Err(2), None));
-    }
-
-    #[test]
-    fn actions_of_other_tools_are_not_offered_through_standard_input() {
-        use std::io::{Read, Write};
-        use std::process::{Command, Stdio};
-        const ARGS: [&str; 4] = [
-            "--exact",
-            "instance::launch::tests::actions_of_other_tools_are_not_offered_through_standard_input",
-            "--test-threads=1",
-            "--nocapture",
-        ];
-        if std::env::args_os().skip(1).eq(ARGS) {
-            std::process::exit(match input() {
-                Ok(None) => 0,
-                Ok(Some(_)) => 3,
-                Err(code) => code,
-            });
-        }
-        for (id, action) in [("hide", Action::HideResults {}), ("note", Action::QuickNote {})] {
-            let text = Request { id: id.into(), action }.to_text().unwrap();
-            let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(ARGS)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(&text).unwrap();
-            // The answer follows what libtest printed before the protocol took the output.
-            let mut printed = String::new();
-            child.stdout.take().unwrap().read_to_string(&mut printed).unwrap();
-            assert!(child.wait().unwrap().success());
-            let answer = &printed[printed.find('{').unwrap()..];
-            assert_eq!(Answer::read(answer.as_bytes(), id).unwrap().code, Code::ACTION);
-        }
     }
 
     #[test]

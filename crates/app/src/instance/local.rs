@@ -227,11 +227,27 @@ fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, direc
         return Ok(file);
     }
     // Read through it, and make sure that led to the very same file on a disk here.
+    let _held = hold(name, &file)?;
     let through = open_as(name, access, share, FILE_FLAGS_AND_ATTRIBUTES(0))?;
     if files::Stamp::of(&through)?.id != files::Stamp::of(&file)?.id || !local_disk_name(&files::real_path(&through)?) {
         return Err(denied("無法確認重新導向點指向的是同一個檔案"));
     }
     Ok(through)
+}
+
+/// Holds a redirected file under its name, without following it, so that it can be
+/// neither replaced nor removed while it is opened again by that name. Whoever is
+/// writing or removing it makes this fail.
+fn hold(name: &str, seen: &File) -> io::Result<File> {
+    let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
+    let held = open_as(name, access, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT).map_err(|e| {
+        // A sharing violation.
+        if e.raw_os_error() == Some(32) { denied("另一個程式正在寫入或刪除這個檔案，無法安全確認重新導向點") } else { e }
+    })?;
+    if files::Stamp::of(&held)?.id != files::Stamp::of(seen)?.id || names_another(&held)? {
+        return Err(denied("重新導向點在開啟時已被換掉"));
+    }
+    Ok(held)
 }
 
 /// Looks at each part of a direct local path without following it.
@@ -290,6 +306,33 @@ mod tests {
     fn a_walk_that_is_out_of_time_tells_nothing() {
         let late = walk(r"C:\Windows", &mut Drives::default(), Instant::now());
         assert!(matches!(late, Walk::Unsure(_)));
+    }
+
+    #[test]
+    fn a_held_leaf_cannot_be_exchanged_and_a_busy_or_exchanged_one_is_refused() -> io::Result<()> {
+        let root = area()?;
+        let (path, other) = (root.join("file"), root.join("other"));
+        File::create_new(&path)?.write_all(b"sample")?;
+        let name = path.to_str().unwrap();
+        let seen = File::open(&path)?;
+        let held = hold(name, &seen)?;
+        assert!(fs::rename(&path, &other).is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        // Reading it again, as the check that follows does, is not in the way.
+        assert_eq!(fs::read(&path)?, b"sample");
+        drop(held);
+
+        let writer = OpenOptions::new().write(true).open(&path)?;
+        assert!(hold(name, &seen).is_err());
+        drop(writer);
+        fs::rename(&path, &other)?;
+        File::create_new(&path)?;
+        assert!(hold(name, &seen).is_err());
+        drop(seen);
+        fs::remove_file(path)?;
+        fs::remove_file(other)?;
+        fs::remove_dir(root)
     }
 
     #[test]

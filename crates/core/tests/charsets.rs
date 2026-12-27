@@ -301,3 +301,112 @@ fn session_and_backup_ids_are_stable_and_unknown_codes_are_rejected() {
         }
     }
 }
+
+/// Characters, offsets and lengths are those of the decoder reading the whole string.
+fn matches_codec(enc: Enc, codec: &'static rs::Encoding, bytes: &[u8]) {
+    let shown = enc.decode(bytes);
+    let expected = codec.decode_without_bom_handling(bytes).0;
+    assert_eq!(String::from_utf16(&shown.text).unwrap(), expected, "{enc:?} {bytes:02X?}");
+    let mut at = 0;
+    while at < bytes.len() {
+        let (n, _) = enc.char_len(&bytes[at..]);
+        assert_eq!(shown.offsets[shown.unit_at(at)], at as u32, "{enc:?} {bytes:02X?}");
+        assert!(enc.is_boundary(bytes, at + n));
+        at += n;
+    }
+    assert_eq!(at, bytes.len());
+}
+
+const DBCS: [(Enc, &rs::Encoding); 2] = [(Enc::Big5, rs::BIG5), (Enc::Gb18030, rs::GB18030)];
+
+#[test]
+fn all_big5_and_gb18030_pairs_match_whole_string_decoding() {
+    for (enc, codec) in DBCS {
+        let han = enc.encode("中").unwrap();
+        for pair in 0..=u16::MAX {
+            let pair = pair.to_be_bytes();
+            for tail in [&b"!"[..], &han] {
+                matches_codec(enc, codec, &[&han[..], &pair, tail, b"z"].concat());
+            }
+        }
+    }
+}
+
+#[test]
+fn gb18030_four_byte_sequences_match_the_decoder_in_every_phase() {
+    let (enc, codec) = DBCS[1];
+    // Every well-formed shape, assigned or not.
+    for a in 0x81..=0xFEu8 {
+        for b in b'0'..=b'9' {
+            for c in 0x81..=0xFEu8 {
+                for d in b'0'..=b'9' {
+                    let code = [a, b, c, d];
+                    let valid = codec.decode_without_bom_handling_and_without_replacement(&code).is_some();
+                    assert_eq!(enc.char_len(&code), (4, valid), "{code:02X?}");
+                }
+            }
+        }
+    }
+    let han = enc.encode("中").unwrap();
+    let firsts = [0x80, 0x81, 0x84, 0x90, 0xE3, 0xFE, 0xFF];
+    let thirds = [0x00, b'A', b'0', 0x80, 0x81, 0xFE, 0xFF];
+    let fourths = [0x00, b'A', b'0', b'9', 0x80, 0x81, 0xFF];
+    for a in firsts {
+        for c in thirds {
+            for d in fourths {
+                for lead in 0..4 {
+                    let mut bytes = b"abc"[..lead].to_vec();
+                    bytes.extend([a, b'1', c, d]);
+                    bytes.extend([0x81, b'0', 0x81, b'1']);
+                    bytes.extend_from_slice(&han);
+                    bytes.push(b'z');
+                    matches_codec(enc, codec, &bytes);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bad_big5_or_gb18030_sequence_never_hides_ascii() {
+    for (enc, text) in [(Enc::Big5, [0x81, b'@']), (Enc::Gb18030, [0xFF, b'@'])] {
+        let shown = enc.decode(&text);
+        assert_eq!((shown.text, shown.offsets), (vec![0xFFFD, u16::from(b'@')], vec![0, 1, 2]));
+    }
+    assert_eq!(Enc::Gb18030.decode(&[0x80]).text, ['€' as u16]);
+    // Still not a lossless conversion: the encoder writes the euro sign as A2 E3.
+    let s = snapshot(Enc::Gb18030, vec![0x80]);
+    assert_eq!(run(&s, to(Enc::Utf8)).0.irreversible, 1);
+    assert_eq!(run(&s, Target::Newlines(Eol::Lf)).1, [0x80]);
+}
+
+#[test]
+fn utf16_case_folding_leaves_characters_that_only_contain_a_zero_byte() {
+    let cancel = AtomicBool::new(false);
+    // Characters whose other byte is a letter: U+4100, U+5200 and so on, and the
+    // surrogate pairs holding such a byte.
+    let letters = (b'A'..=b'Z').chain(b'a'..=b'z');
+    let mut confusable: Vec<(char, char)> =
+        letters.clone().map(|c| (c, c ^ 0x20)).map(|(a, b)| {
+            let ch = |c: u8| char::from_u32(u32::from(c) << 8).unwrap();
+            (ch(a), ch(b))
+        }).collect();
+    assert_eq!(confusable.len(), 52);
+    // D800 DC41 against D800 DC61: U+10041 and U+10061.
+    confusable.extend(letters.map(|c| {
+        let ch = |c: u8| char::from_u32(0x10000 + u32::from(c)).unwrap();
+        (ch(c), ch(c ^ 0x20))
+    }));
+    for enc in [Enc::Utf16Le, Enc::Utf16Be] {
+        for &(ch, other) in &confusable {
+            let s = snapshot(enc, enc.encode(&format!("x a{other} A{ch}y")).unwrap());
+            let q = Query::new(&format!("a{ch}"), enc, false).unwrap();
+            let want = enc.encode(&format!("x a{other} ")).unwrap().len() as u64;
+            assert_eq!(q.next(&s, 0, &cancel).unwrap(), Some(want), "{enc:?} {ch:?}");
+            assert_eq!(q.count(&s, 1, &cancel).unwrap(), Some(1));
+            // And the character by itself is literal, with no ASCII letter in it.
+            let q = Query::new(&ch.to_string(), enc, false).unwrap();
+            assert_eq!(q.count(&s, 1, &cancel).unwrap(), Some(1), "{enc:?} {ch:?}");
+        }
+    }
+}

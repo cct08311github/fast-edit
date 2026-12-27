@@ -70,10 +70,16 @@ impl Query {
             while i < needle.len() {
                 let n = enc.char_len(&needle[i..]).0;
                 let ch = &needle[i..i + n];
-                let letter = ch.iter().find(|c| c.is_ascii_alphabetic());
-                let single = n == 1 || enc.unit() == 2 && ch.contains(&0);
-                for &c in ch {
-                    if single && Some(&c) == letter {
+                // Where the letter sits, if this character is exactly that letter.
+                // In UTF-16 one zero byte proves nothing: U+5200 has one too.
+                let letter = if enc.unit() == 1 {
+                    (n == 1).then_some(0)
+                } else {
+                    let zero = usize::from(enc == Enc::Utf16Le);
+                    (n == 2 && ch[zero] == 0).then_some(1 - zero)
+                };
+                for (j, &c) in ch.iter().enumerate() {
+                    if Some(j) == letter && c.is_ascii_alphabetic() {
                         p += &format!("[{}{}]", c.to_ascii_lowercase() as char, c.to_ascii_uppercase() as char);
                     } else {
                         p += &format!("\\x{c:02X}");

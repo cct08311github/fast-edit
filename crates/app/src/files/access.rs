@@ -2,13 +2,26 @@
 use super::wide;
 use std::fs::File;
 use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
+use windows::Win32::Storage::FileSystem::{ReOpenFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_OWNER};
+use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub(super) struct Descriptor(PSECURITY_DESCRIPTOR);
+
+/// Whose the new file is once it has the original's access list.
+pub(super) enum Owned {
+    /// The original owner's.
+    Original,
+    /// The current user's, which the person agreed to. Holds what was seen.
+    Mine(Descriptor),
+    /// The current user's, and nobody has been asked yet. Nothing was changed.
+    Ask,
+}
 
 impl Drop for Descriptor {
     fn drop(&mut self) {
@@ -113,8 +126,13 @@ impl Descriptor {
     }
 
     pub(super) fn require(&self, file: &File) -> io::Result<()> {
+        self.require_as(file, self)
+    }
+
+    /// As `require`, with the owner to expect taken from `owner`.
+    pub(super) fn require_as(&self, file: &File, owner: &Self) -> io::Result<()> {
         let actual = Self::of(file)?;
-        self.same_owner(&actual)?;
+        owner.same_owner(&actual)?;
         if self.text()? == actual.text()? {
             Ok(())
         } else {
@@ -122,44 +140,173 @@ impl Descriptor {
         }
     }
 
-    pub(super) fn copy_to(&self, file: &File) -> io::Result<()> {
-        let want = self.text()?;
-        let actual = Self::of(file)?;
-        self.same_owner(&actual)?;
-        if actual.text()? == want {
-            return Ok(());
+    /// Whether an OWNER RIGHTS entry (S-1-3-4) applies, so that another
+    /// owner would get different rights from the same list.
+    fn limits_owner(&self) -> io::Result<bool> {
+        Ok(self.text()?.split('(').any(|ace| {
+            ace.split(';').nth(5).is_some_and(|sid| matches!(sid.trim_end_matches(')'), "OW" | "S-1-3-4"))
+        }))
+    }
+
+    /// Whether the owner is this process's user or its default owner.
+    fn owned_by_me(&self) -> io::Result<bool> {
+        let Some(owner) = self.owner()? else { return Ok(false) };
+        let mut token = HANDLE::default();
+        // SAFETY: the pseudo handle needs no closing; the output is live.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
+        // SAFETY: the handle was just opened and nothing else owns it.
+        let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+        for class in [TokenUser, TokenOwner] {
+            let mut data = [0u64; 32];
+            let mut used = 0;
+            // SAFETY: an aligned buffer of the stated size, larger than
+            // either structure with the longest SID.
+            unsafe {
+                GetTokenInformation(HANDLE(token.as_raw_handle()), class, Some(data.as_mut_ptr().cast()), std::mem::size_of_val(&data) as u32, &mut used)
+            }?;
+            // SAFETY: TOKEN_USER and TOKEN_OWNER both start with a PSID,
+            // which points into `data`.
+            let sid = unsafe { *data.as_ptr().cast::<PSID>() };
+            // SAFETY: both SIDs are alive here.
+            if unsafe { EqualSid(sid, owner) }.is_ok() {
+                return Ok(true);
+            }
         }
-        let protection =
-            if want.starts_with('P') { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+        Ok(false)
+    }
+
+    /// Gives the file this owner, if the system lets the current user.
+    fn give_owner(&self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if super::tests::KEEP_OWNER.get() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // A second handle, so that no ordinary save depends on this right.
+        // SAFETY: the file is open. Asking for no access to data, the new
+        // handle does not conflict with the first one's sharing mode.
+        let handle = unsafe {
+            ReOpenFile(HANDLE(file.as_raw_handle()), WRITE_OWNER.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAGS_AND_ATTRIBUTES(0))
+        }?;
+        // SAFETY: the handle was just opened and nothing else owns it.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        // SAFETY: the handle and the owned descriptor live through the call.
+        unsafe { SetKernelObjectSecurity(HANDLE(handle.as_raw_handle()), OWNER_SECURITY_INFORMATION, self.0) }?;
+        Ok(())
+    }
+
+    fn auto_inherited(&self) -> io::Result<bool> {
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: the descriptor is owned and both outputs are live.
+        unsafe { GetSecurityDescriptorControl(self.0, &mut control, &mut revision) }?;
+        Ok(control & SE_DACL_AUTO_INHERITED.0 != 0)
+    }
+
+    /// Writes this access list as it is, inherited entries included.
+    /// SetSecurityInfo would instead replace those with what the folder
+    /// gives now, which changes the access of a file that was moved.
+    /// SetKernelObjectSecurity stores the descriptor without computing
+    /// inheritance; the auto-inherited mark is kept only when requested
+    /// with SE_DACL_AUTO_INHERIT_REQ (SECURITY_DESCRIPTOR_CONTROL).
+    fn write_list(&self, file: &File) -> io::Result<()> {
         let mut acl = std::ptr::null_mut();
         let (mut present, mut defaulted) = (false.into(), false.into());
-        // SAFETY: the source owns the returned ACL pointer until the
-        // synchronous SetSecurityInfo call finishes. The target is a file.
-        let e = unsafe {
+        let protected = if self.text()?.starts_with('P') { SE_DACL_PROTECTED } else { SECURITY_DESCRIPTOR_CONTROL(0) };
+        let inherited = if self.auto_inherited()? {
+            SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ
+        } else {
+            SECURITY_DESCRIPTOR_CONTROL(0)
+        };
+        let mut built = SECURITY_DESCRIPTOR::default();
+        let built = PSECURITY_DESCRIPTOR(std::ptr::from_mut(&mut built).cast());
+        // SAFETY: `built` and the ACL, which `self` owns, outlive the
+        // synchronous calls. The file is open with WRITE_DAC.
+        unsafe {
             GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted)?;
             if !present.as_bool() || acl.is_null() {
                 return Err(io::Error::other("無法確認原檔的存取權限"));
             }
-            SetSecurityInfo(
-                HANDLE(file.as_raw_handle()),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | protection,
-                None,
-                None,
-                Some(acl),
-                None,
-            )
-        };
-        if e.is_err() {
-            return Err(io::Error::from_raw_os_error(e.0 as i32));
+            InitializeSecurityDescriptor(built, SECURITY_DESCRIPTOR_REVISION)?;
+            SetSecurityDescriptorDacl(built, true, Some(acl), false)?;
+            SetSecurityDescriptorControl(built, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ, protected | inherited)?;
+            SetKernelObjectSecurity(HANDLE(file.as_raw_handle()), DACL_SECURITY_INFORMATION, built)?;
         }
-        self.require(file)
+        Ok(())
     }
+
+    /// Gives a new file the original's owner and access list. A different
+    /// owner stays only if `accept` says the person agreed to it.
+    pub(super) fn copy_to(&self, file: &File, accept: bool) -> io::Result<Owned> {
+        let mut actual = Self::of(file)?;
+        let mut owned = Owned::Original;
+        if self.same_owner(&actual).is_err() {
+            // Whether it worked is read back rather than assumed.
+            let _ = self.give_owner(file);
+            actual = Self::of(file)?;
+            if self.same_owner(&actual).is_err() {
+                if self.limits_owner()? {
+                    return Err(io::Error::other("無法保留檔案擁有者，而且這個檔案限制了擁有者的權限，換擁有者會改變實際權限。請另存新檔"));
+                }
+                if !accept {
+                    return Ok(Owned::Ask);
+                }
+                if !actual.owned_by_me()? {
+                    return Err(io::Error::other("無法確認新檔的擁有者是您。請另存新檔"));
+                }
+                owned = Owned::Mine(Self::of(file)?);
+            }
+        }
+        let same = actual.text()? == self.text()?;
+        if !same {
+            self.write_list(file)?;
+        } else if actual.auto_inherited()? != self.auto_inherited()? {
+            // Only the mark differs, which must not stop a save.
+            let _ = self.write_list(file);
+        }
+        match &owned {
+            Owned::Mine(owner) => self.require_as(file, owner)?,
+            _ => self.require(file)?,
+        }
+        Ok(owned)
+    }
+}
+
+/// Owner and access list of a file, with every flag.
+#[cfg(test)]
+fn described(p: &std::path::Path, what: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().access_mode(windows::Win32::Storage::FileSystem::READ_CONTROL.0).open(p)?;
+    let captured = Descriptor::of(&file)?;
+    let mut t = PWSTR::null();
+    // SAFETY: as in `text`.
+    unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(captured.0, SDDL_REVISION_1, what, &mut t, None)?;
+        let decoded = t.to_string();
+        let _ = LocalFree(Some(HLOCAL(t.0.cast())));
+        Ok(decoded.map_err(|_| io::ErrorKind::InvalidData)?)
+    }
+}
+#[cfg(test)]
+pub(super) fn owner_of(p: &std::path::Path) -> io::Result<String> {
+    described(p, OWNER_SECURITY_INFORMATION)
+}
+#[cfg(test)]
+pub(super) fn sddl(p: &std::path::Path) -> io::Result<String> {
+    described(p, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_rights_entries_are_found_wherever_they_stand() {
+        for with in ["O:SYD:P(A;;FA;;;OW)", "O:SYD:(D;;FA;;;S-1-3-4)(A;;FA;;;SY)", "O:SYD:(A;;FA;;;SY)(A;ID;FR;;;OW)"] {
+            assert!(Descriptor::parse(with).unwrap().limits_owner().unwrap(), "{with}");
+        }
+        for without in ["O:SYD:P(A;;FA;;;SY)(A;;FA;;;CO)", "O:SYD:"] {
+            assert!(!Descriptor::parse(without).unwrap().limits_owner().unwrap(), "{without}");
+        }
+    }
 
     #[test]
     fn identical_owner_rights_entries_do_not_make_a_different_owner_safe() {

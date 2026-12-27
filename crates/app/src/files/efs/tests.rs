@@ -19,6 +19,10 @@ pub(in crate::files) fn check_swapped_file(grants: &Grants, source: &Path, stamp
     drop(grants.acquire(source, &first, id, &second).unwrap());
     drop(grants.acquire(source, &moved, id, &original).unwrap());
     assert!(!first.exists() && !moved.exists());
+    // A check that fails once the file is known to be ours removes it.
+    let shield = Grants::create_empty(source, &first).unwrap();
+    assert!(grants.acquire(source, &first, (id.0 ^ 1, id.1), &shield).is_err());
+    assert!(!first.exists());
 }
 
 /// Add a synthetic extra recipient to one otherwise real Windows query.
@@ -132,9 +136,33 @@ fn two_accounts_keep_access_after_save() {
     // both accounts after a real switch followed by a lost reply.
     let last = Snapshot::from_source(Source::from_bytes(b"after".to_vec(), Enc::Utf8), Enc::Utf8);
     let lost = fail_at(Point::AfterRename, 64, || save(&last, &path, Some(saved), true));
-    assert!(matches!(lost, Err(SaveError::Unconfirmed(e)) if e.raw_os_error() == Some(64)));
+    assert!(matches!(lost, Err(SaveError::Unconfirmed(e, _)) if e.raw_os_error() == Some(64)));
     let (last, actual) = verify(b"after");
     assert!(new.identity != last.identity && grants == actual);
+}
+
+/// Run by the same harness as the second account, which does not own the file.
+#[cfg(feature = "efs-ci")]
+#[test]
+fn second_account_saves_after_consent() {
+    use crate::files::{save_checked, FileVersion, SaveError};
+    use crate::protection::Protection;
+    use fastedit_core::{Enc, Snapshot, Source};
+    use std::path::PathBuf;
+
+    assert!(std::env::var("FASTEDIT_EFS_ISOLATED").is_ok_and(|v| v == "1"));
+    let path = PathBuf::from(std::env::var_os("FASTEDIT_EFS_SECOND").expect("fixture not provided"));
+    assert!(path.is_absolute() && path.file_name().unwrap() == "sample.txt");
+    let grants = Grants::read(&path).unwrap();
+    assert_eq!(grants.users.len(), 2);
+    let expected = FileVersion::capture(&path, false).unwrap().unwrap();
+    let snap = Snapshot::from_source(Source::from_bytes(b"second".to_vec(), Enc::Utf8), Enc::Utf8);
+    let save = |accept| save_checked(&snap, &path, Some(expected), None, &Protection::new(true), false, accept);
+    assert!(matches!(save(false), Err(SaveError::Owner(_))));
+    assert!(Stamp::of_path(&path).unwrap() == expected.stamp);
+    assert!(save(true).is_ok(), "the second account could not save");
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    assert!(Grants::read(&path).unwrap() == grants);
 }
 
 #[test]

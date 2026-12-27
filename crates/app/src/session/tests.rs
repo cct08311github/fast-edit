@@ -10,11 +10,17 @@ use windows::Win32::Foundation::HWND;
 
 mod backup;
 
+/// Where tests put their files: in the project, never the system's temporary folder.
+pub(crate) fn test_root() -> PathBuf {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
 pub(crate) struct Area(pub(crate) PathBuf);
 impl Area {
     pub(crate) fn new() -> Area {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
-        let base = d.join(format!("fe-session-{}", files::unique()));
+        let base = test_root().join(format!("fe-session-{}", files::unique()));
         fs::create_dir(&base).unwrap();
         Area(base)
     }

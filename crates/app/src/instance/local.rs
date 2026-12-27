@@ -51,6 +51,11 @@ impl Parent {
     pub(crate) fn existing(&self) -> io::Result<File> {
         files::regular(checked(&self.path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, false)?)
     }
+
+    /// The same leaf without keeping anyone else from writing it.
+    pub(crate) fn shared(&self) -> io::Result<File> {
+        files::regular(checked(&self.path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, false)?)
+    }
 }
 
 impl Pinned {

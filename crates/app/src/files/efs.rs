@@ -150,19 +150,22 @@ impl Grants {
             .security_qos_flags(SECURITY_IDENTIFICATION.0)
             .open(to)?;
         let file = regular(file)?;
+        // Only the one-use entry proves this is the file just created. From
+        // then on every failure removes it; before that nothing is removed.
+        shield.require(&file).map_err(|_| io::Error::other("無法核對 EFS 暫存檔的建立權限"))?;
+        let pending = PendingFile::created(file);
+        let file = &pending.file;
         let meta = file.metadata()?;
-        let new = long_id(&file).ok_or_else(refused)?;
+        let new = long_id(file).ok_or_else(refused)?;
         if !is_encrypted(&meta)
             || meta.len() != 0
             || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
             || id == new
             || id.0 != new.0
-            || information(&file)?.nNumberOfLinks != 1
+            || information(file)?.nNumberOfLinks != 1
         {
             return Err(refused());
         }
-        shield.require(&file).map_err(|_| io::Error::other("無法核對 EFS 暫存檔的建立權限"))?;
-        let pending = PendingFile::created(file);
         self.verify(from, to)?;
         Ok(pending)
     }

@@ -1,17 +1,45 @@
 //! Commands on the text: moving, selecting, editing and copying, in one view.
 #[cfg(test)]
 mod unicode;
+#[cfg(test)]
+mod paste;
 
 use crate::app::{deliver, Ask, Modal};
 use crate::background;
 use crate::tab::{State, Version};
-use crate::text::class;
+use crate::text::{self, class};
 use crate::view::{Pane, UI};
 use fastedit_core::{EditKind, Enc};
+use std::borrow::Cow;
+use std::sync::Arc;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Clipboard limit; more would need several times this much memory.
 const COPY_MAX: u64 = 100 * 1024 * 1024;
+
+/// Up to this many bytes of clipboard are pasted at once; more is made ready elsewhere.
+const PASTE_NOW: usize = 1 << 20;
+const UNPAIRED: &str = "剪貼簿文字含有不成對的代理字元，沒有貼上";
+
+/// Typed or pasted text as the document's bytes, its line breaks the document's own.
+fn encoded(enc: Enc, eol: &str, s: &str) -> Result<Vec<u8>, String> {
+    let s = if s.contains(['\r', '\n']) {
+        Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol))
+    } else {
+        Cow::Borrowed(s)
+    };
+    enc.encode(&s).map_err(|ch| format!("{} 沒有「{ch}」這個字", enc.name()))
+}
+
+/// What a paste prepared elsewhere was meant for.
+#[derive(PartialEq)]
+pub struct Target {
+    token: u64,
+    revision: u64,
+    selection: (u64, u64),
+    enc: Enc,
+    eol: &'static str,
+}
 
 /// CF_UNICODETEXT ends at the first NUL. Cutting is destructive, so
 /// also reject replacement characters and aliases that cannot round-trip.
@@ -53,6 +81,10 @@ pub enum Move {
 pub enum Cmd {
     Move(Move, bool),
     Insert(String, EditKind),
+    /// Clipboard text as Windows gave it.
+    Paste(Arc<Vec<u16>>),
+    /// A large paste, made ready on another thread.
+    Pasted(Target, Result<Vec<u8>, String>),
     Backspace,
     Delete,
     Undo,
@@ -69,7 +101,7 @@ pub enum Cmd {
 
 impl Cmd {
     pub(crate) fn changes_text(&self) -> bool {
-        matches!(self, Cmd::Insert(..) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo)
+        matches!(self, Cmd::Insert(..) | Cmd::Paste(_) | Cmd::Pasted(..) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo)
     }
 }
 
@@ -198,15 +230,35 @@ impl Pane<'_> {
                 if !self.may_edit()? {
                     return Some(());
                 }
-                let eol = if self.snap().cr_only() { "\r" } else if self.buf.crlf { "\r\n" } else { "\n" };
-                let s = if s.contains(['\r', '\n']) {
-                    s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol)
-                } else {
-                    s.clone()
-                };
-                match self.enc().encode(&s) {
+                match encoded(self.enc(), self.eol(), s) {
                     Ok(t) => self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?,
-                    Err(ch) => self.buf.message = format!("{} 沒有「{ch}」這個字，未輸入", self.enc().name()),
+                    Err(why) => self.buf.message = format!("{why}，未輸入"),
+                }
+            }
+            Cmd::Paste(units) => {
+                if !self.may_edit()? {
+                    return Some(());
+                }
+                if units.len() * 2 > PASTE_NOW {
+                    self.prepare_paste(units.clone());
+                } else {
+                    match text::pasted(units) {
+                        Some(s) => return self.run(&Cmd::Insert(s, EditKind::Single)),
+                        None => self.buf.message = UNPAIRED.into(),
+                    }
+                }
+            }
+            Cmd::Pasted(at, ready) => {
+                if !self.may_edit()? {
+                    return Some(());
+                }
+                if *at != self.target() || self.view.comp.is_some() {
+                    self.buf.message = "貼上期間內容或選取已改變，沒有貼上".into();
+                    return Some(());
+                }
+                match ready {
+                    Ok(t) => self.edit(a, b, t, EditKind::Single)?,
+                    Err(why) => self.buf.message = format!("{why}，沒有貼上"),
                 }
             }
             Cmd::Backspace | Cmd::Delete => {
@@ -343,6 +395,35 @@ impl Pane<'_> {
             }
         }
         Some(())
+    }
+
+    fn eol(&self) -> &'static str {
+        if self.snap().cr_only() { "\r" } else if self.buf.crlf { "\r\n" } else { "\n" }
+    }
+
+    fn target(&self) -> Target {
+        let (token, revision) = (self.buf.token, self.buf.doc.revision());
+        Target { token, revision, selection: self.view.selection(), enc: self.enc(), eol: self.eol() }
+    }
+
+    /// Converts a large paste away from the screen. It comes back as `Cmd::Pasted`.
+    fn prepare_paste(&mut self, units: Arc<Vec<u16>>) {
+        let (at, tab) = (self.target(), self.tab);
+        let started = background::spawn(move || {
+            let ready = match text::pasted(&units) {
+                Some(s) => encoded(at.enc, at.eol, &s),
+                None => Err("剪貼簿文字含有不成對的代理字元".into()),
+            };
+            drop(units);
+            deliver(tab, Version::Any, move |app, i| app.pane(i).push(Cmd::Pasted(at, ready)));
+        });
+        self.buf.message = match started {
+            Ok(()) => "正在貼上…".into(),
+            Err(e) => {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
+                format!("{e}沒有貼上")
+            }
+        };
     }
 
     /// Puts text on the clipboard; what is cut goes away only after that worked.

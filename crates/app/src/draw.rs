@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 
+const ROW_FAILED: &str = "這一列無法顯示";
 const PAGE: u64 = fastedit_core::source::PAGE as u64;
 
 /// The text identities are checked by View::visible_rows without
@@ -264,12 +265,18 @@ impl App {
                             Some((s, layout)) if *s == r.start => c.layout(tx, l.y, layout, ink),
                             _ => c.line(tx, l.y, &r.text.line, ink, (gutter, w)),
                         }
+                        // Not a matter of waiting: the rows below are still shown.
+                        if r.text.line.layout_failed() {
+                            c.rect(gutter, l.y, w - gutter, lh, rgb(COLOR.page));
+                            c.text(ROW_FAILED, gutter + PAD, l.y, w, lh, rgb(COLOR.faint));
+                        }
                     }
                     if let Some(y) = waiting {
                         c.text(wait_text, gutter + PAD, y, w, lh, rgb(COLOR.faint));
                     }
-                    if let (Some((x, y)), true) = (caret, show_caret) {
-                        c.rect(x.max(gutter), y, 1.5, lh, ink);
+                    // Scrolled off to the left, it is not drawn anywhere else.
+                    if let (Some((x, y)), true) = (caret.filter(|c| c.0 >= gutter), show_caret) {
+                        c.rect(x, y, 1.5, lh, ink);
                     }
                 });
                 mark("正文");
@@ -312,6 +319,7 @@ impl App {
             complete = false;
             self.tab_mut().view.forget_failed_texts();
         }
+        self.draw_failures = if ok { 0 } else { self.draw_failures.saturating_add(1) };
         self.frame_complete = complete && ok;
         self.painted = page.filter(|_| self.frame_complete);
         #[cfg(any(test, feature = "bench"))]
@@ -340,7 +348,8 @@ impl App {
             }
         }
         let px = |v: f32| (v * dpi / 96.0) as i32;
-        caret.map(|(x, y)| (px(x), px(y), px(lh)))
+        // The input method's window stays where it can be seen.
+        caret.map(|(x, y)| (px(x.clamp(gutter, w.max(gutter))), px(y), px(lh)))
     }
 }
 

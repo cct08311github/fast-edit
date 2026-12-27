@@ -236,9 +236,15 @@ impl App {
     /// verification. Keep the exact input, without applying cuts or navigation.
     pub fn rescue_typing(&mut self, i: usize) {
         let mut input = String::new();
-        for c in self.tabs[i].view.queue.drain(..) {
-            if let Cmd::Insert(text, _) = c {
-                input.push_str(&text);
+        let Tab { buf, view, .. } = &mut self.tabs[i];
+        for c in view.queue.drain(..) {
+            match c {
+                Cmd::Insert(text, _) => input.push_str(&text),
+                Cmd::Paste(units) => match crate::text::pasted(&units) {
+                    Some(text) => input.push_str(&text),
+                    None => buf.message = "剪貼簿文字含有不成對的代理字元，沒有貼上".into(),
+                },
+                _ => {}
             }
         }
         if input.is_empty() {

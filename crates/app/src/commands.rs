@@ -11,7 +11,7 @@ use crate::text::plain;
 use crate::window::{act, clipboard, find, finish_composition, invalidate, message, pick_files, set_clipboard, show_find, with, zoom};
 use fastedit_core::tabs::{Shift, Which};
 use fastedit_core::tabstrip::menu_text;
-use fastedit_core::{keys, EditKind, Enc};
+use fastedit_core::{keys, Enc};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::mem::size_of;
@@ -252,7 +252,7 @@ pub const COMMANDS: &[Command] = commands! { [
     command(13, "edit.copy", Group::Edit, "複製", |h| act(h, |a| a.push(Cmd::Copy { cut: false }))),
     command(14, "edit.paste", Group::Edit, "貼上", |h| {
         if let Some(t) = clipboard(h) {
-            act(h, |a| a.push(Cmd::Insert(t, EditKind::Single)));
+            act(h, |a| a.push(Cmd::Paste(t.into())));
         }
     }),
     first(command(15, "edit.select_all", Group::Edit, "全選", |h| act(h, |a| a.push(Cmd::SelectAll)))),

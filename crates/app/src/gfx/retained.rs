@@ -26,6 +26,27 @@ fn software_pixels_survive_only_an_uninterrupted_successful_frame() {
         unsafe { c.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) };
     }));
     paint(&mut g, false);
+    drop(g);
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
+fn a_target_without_preservation_draws_every_frame() {
+    let hwnd = test_window(240, 125);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    let size = (240, 125);
+    // Use the same construction as the fallback if retention is refused.
+    g.target = Some(make_target(&g.d2d, hwnd, D2D1_RENDER_TARGET_TYPE_SOFTWARE, size, false).unwrap());
+    for n in 0..4 {
+        if n == 2 {
+            g.resize(size.0, size.1);
+        }
+        assert!(g.frame(size, 96.0, |c| {
+            assert!(!c.retained);
+            c.clear(rgb(0xFFFFFF));
+        }));
+    }
+    drop(g);
     unsafe { DestroyWindow(hwnd) }.unwrap();
 }
 
@@ -46,14 +67,13 @@ fn readable_target(g: &mut Gfx, size: (u32, u32)) {
     // SAFETY: the hidden window outlives the target and its brush.
     let t = unsafe { g.d2d.CreateHwndRenderTarget(&kind, &window) }.unwrap();
     let brush = unsafe { t.CreateSolidColorBrush(&rgb(0), None) }.unwrap();
-    g.target = Some((t, brush));
-    g.buffer = BackBuffer::Empty;
+    g.target = Some(Target { rt: t, brush, buffer: BackBuffer::Empty });
 }
 
 fn read_pixels(g: &Gfx) -> Vec<u32> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::GetPixel;
-    let t = &g.target.as_ref().unwrap().0;
+    let t = &g.target.as_ref().unwrap().rt;
     let copy: ID2D1GdiInteropRenderTarget = t.cast().unwrap();
     // SAFETY: read from the retained buffer only, between BeginDraw
     // and EndDraw. Release the acquired DC without modifying pixels.
@@ -193,6 +213,14 @@ fn reusing_the_document_matches_a_full_repaint_pixel_for_pixel() {
     paint(&mut a, false);
     compare(&mut a);
     a.gfx.resize(a.size.0, a.size.1);
+    paint(&mut a, false);
+    compare(&mut a);
+    // Exercise the card branch with a deterministic, readable stand-in.
+    a.gfx.on_card = true;
+    readable_target(&mut a.gfx, a.size);
+    paint(&mut a, false);
+    compare(&mut a);
+    a.here().push(Cmd::Insert("X".into(), EditKind::Typing));
     paint(&mut a, false);
     compare(&mut a);
     drop(a);

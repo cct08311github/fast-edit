@@ -29,10 +29,9 @@ pub fn idle(quiet: Duration, composing: bool, pending: bool, dragging: bool) -> 
 /// A factory with the target and brush it made.
 pub struct Set {
     pub factory: ID2D1Factory,
-    pub target: ID2D1HwndRenderTarget,
-    pub brush: ID2D1SolidColorBrush,
+    pub target: gfx::Target,
 }
-// SAFETY: all three come from one single-threaded factory. Direct2D adds no locking to
+// SAFETY: the target and its brush come from this single-threaded factory. Direct2D adds no locking to
 // such a factory and what it makes, and leaves it to the program never to use them from
 // two threads at once (D2D1_FACTORY_TYPE); it does not tie them to a thread. The thread
 // that makes a set sends it away whole, keeps no reference and ends, so afterwards only
@@ -190,10 +189,10 @@ impl Card {
 /// Runs on a thread of its own, with a factory of its own.
 fn prepare(hwnd: HWND, kind: D2D1_RENDER_TARGET_TYPE, size: (u32, u32), dpi: f32, font_size: f32) -> Result<Set> {
     let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
-    let (target, brush) = gfx::target(&factory, hwnd, kind, size)?;
-    unsafe { target.SetDpi(dpi, dpi) };
-    warm_up(&target, &brush, font_size)?;
-    Ok(Set { factory, target, brush })
+    let target = gfx::target(&factory, hwnd, kind, size)?;
+    unsafe { target.rt.SetDpi(dpi, dpi) };
+    warm_up(&target.rt, &target.brush, font_size)?;
+    Ok(Set { factory, target })
 }
 
 const MIN_WIDTH: f32 = 200.0;
@@ -257,7 +256,7 @@ mod tests {
     fn a_tiny_target_still_prepares_the_copy_label() {
         let hwnd = test_window(32, 16);
         let set = prepare(hwnd, D2D1_RENDER_TARGET_TYPE_SOFTWARE, (32, 16), 144.0, 15.0).unwrap();
-        let pixels = unsafe { set.target.GetPixelSize() };
+        let pixels = unsafe { set.target.rt.GetPixelSize() };
         assert_eq!((pixels.width, pixels.height), (32, 16));
         drop(set);
         unsafe { DestroyWindow(hwnd) }.unwrap();
@@ -306,10 +305,16 @@ mod tests {
             if !g.card.ready() {
                 continue;
             }
+            let preserves = matches!(&g.card.state, State::Ready(s) if s.target.preserves_pixels());
             assert!(g.switch((300, 150)));
             assert!(g.on_card);
             assert_eq!(g.pixel_size(), Some((300, 150)));
-            draw(&mut g, (300, 150));
+            for retained in [false, preserves] {
+                assert!(g.frame((300, 150), 96.0, |c| {
+                    assert_eq!(c.retained, retained);
+                    c.clear(rgb(0xFFFFFF));
+                }));
+            }
             assert!(g.on_card);
             moved = true;
             break;

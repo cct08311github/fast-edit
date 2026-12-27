@@ -137,7 +137,7 @@ impl App {
         let ink = rgb(COLOR.ink);
         // Only reuse an opaque rectangle bounded by whole pixels. A
         // partial edge could be blended twice by the status or tab bar.
-        let plain = complete && !p.gfx.on_card && a == b && p.view.comp.is_none() && find.is_none()
+        let plain = complete && a == b && p.view.comp.is_none() && find.is_none()
             && body > 0.0 && w > gutter
             && (y0 * dpi / 96.0).fract() == 0.0 && (STATUS_H * dpi / 96.0).fract() == 0.0;
         let page = plain.then(|| Body {

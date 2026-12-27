@@ -20,8 +20,7 @@ pub struct Gfx {
     d2d: ID2D1Factory,
     shaper: Rc<Shaper>,
     hwnd: HWND,
-    target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
-    buffer: BackBuffer,
+    target: Option<Target>,
     /// What draws while the graphics card is not in use.
     base: D2D1_RENDER_TARGET_TYPE,
     pub card: Card,
@@ -56,7 +55,7 @@ impl Gfx {
             let (base, card) = crate::boot::drawing(base, card);
             let shaper = Rc::new(shaper);
             Ok(Gfx {
-                d2d, shaper, hwnd, target: None, buffer: BackBuffer::Discard, base, card, on_card: false,
+                d2d, shaper, hwnd, target: None, base, card, on_card: false,
                 ui, labels: vec![], line_height, char_width, font_size,
             })
         }
@@ -67,7 +66,9 @@ impl Gfx {
         let (shaper, ui) = fonts(self.shaper.dw.clone(), font_size)?;
         (self.line_height, self.char_width, self.font_size) = (shaper.line_height, shaper.char_width, font_size);
         (self.shaper, self.ui) = (Rc::new(shaper), ui);
-        self.buffer.invalidate();
+        if let Some(t) = &mut self.target {
+            t.buffer.invalidate();
+        }
         self.labels.clear();
         Ok(())
     }
@@ -103,9 +104,9 @@ impl Gfx {
 
     pub fn resize(&mut self, w: u32, h: u32) {
         // Even a successful Resize to the *same* size invalidates the pixels.
-        self.buffer.invalidate();
-        if let Some((t, _)) = &self.target {
-            if unsafe { t.Resize(&pixels((w, h))) }.is_err() {
+        if let Some(t) = &mut self.target {
+            t.buffer.invalidate();
+            if unsafe { t.rt.Resize(&pixels((w, h))) }.is_err() {
                 self.target = None;
                 if self.on_card {
                     self.leave_card();
@@ -128,7 +129,7 @@ impl Gfx {
 
     #[cfg(test)]
     pub fn pixel_size(&self) -> Option<(u32, u32)> {
-        let s = unsafe { self.target.as_ref()?.0.GetPixelSize() };
+        let s = unsafe { self.target.as_ref()?.rt.GetPixelSize() };
         Some((s.width, s.height))
     }
 
@@ -142,12 +143,12 @@ impl Gfx {
     pub fn switch(&mut self, size: (u32, u32)) -> bool {
         let Some(set) = self.card.take() else { return false };
         let want = pixels(size);
-        if unsafe { set.target.GetPixelSize() } != want && unsafe { set.target.Resize(&want) }.is_err() {
+        if unsafe { set.target.rt.GetPixelSize() } != want && unsafe { set.target.rt.Resize(&want) }.is_err() {
             self.card.failed();
             return false;
         }
-        self.target = Some((set.target, set.brush));
-        self.buffer = BackBuffer::Discard;
+        // The background warm-up never draws on this window target.
+        self.target = Some(set.target);
         self.d2d = set.factory;
         self.on_card = true;
         self.card.active();
@@ -166,18 +167,7 @@ impl Gfx {
             loop {
                 if self.target.is_none() {
                     let kind = if self.on_card { self.card.kind } else { self.base };
-                    self.buffer = BackBuffer::Discard;
-                    let retained = !self.on_card && kind == D2D1_RENDER_TARGET_TYPE_SOFTWARE;
-                    let created = if retained {
-                        let result = make_target(&self.d2d, self.hwnd, kind, size, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS);
-                        if result.is_ok() {
-                            self.buffer = BackBuffer::Empty;
-                        }
-                        result.or_else(|_| target(&self.d2d, self.hwnd, kind, size))
-                    } else {
-                        target(&self.d2d, self.hwnd, kind, size)
-                    };
-                    match created {
+                    match target(&self.d2d, self.hwnd, kind, size) {
                         Ok(t) => self.target = Some(t),
                         Err(_) if self.on_card => {
                             self.leave_card();
@@ -186,18 +176,18 @@ impl Gfx {
                         Err(_) => return false,
                     }
                     #[cfg(feature = "bench")]
-                    if let Some((t, _)) = &self.target {
+                    if let Some(t) = &self.target {
                         crate::boot::mark(crate::boot::At::Target);
-                        crate::boot::drawn_by(t);
+                        crate::boot::drawn_by(&t.rt);
                     }
                 }
-                let (t, brush) = self.target.as_ref().unwrap();
+                let Target { rt: t, brush, buffer } = self.target.as_mut().unwrap();
                 t.SetDpi(dpi, dpi);
                 t.BeginDraw();
                 crate::window::trace::mark(if self.on_card { "顯示卡起繪" } else { "軟體起繪" });
                 let canvas = Canvas {
                     rt: t.cast().unwrap(), brush, dw: &self.shaper.dw, ui: &self.ui,
-                    retained: matches!(self.buffer, BackBuffer::Ready),
+                    retained: matches!(buffer, BackBuffer::Ready),
                     labels: RefCell::new(&mut self.labels), used: Cell::new(0),
                 };
                 draw(&canvas);
@@ -229,12 +219,11 @@ impl Gfx {
                     }.record();
                 }
                 if end.is_ok() {
-                    if matches!(self.buffer, BackBuffer::Empty) {
-                        self.buffer = BackBuffer::Ready;
+                    if matches!(buffer, BackBuffer::Empty) {
+                        *buffer = BackBuffer::Ready;
                     }
                     return true;
                 }
-                self.buffer = BackBuffer::Discard;
                 if !self.on_card {
                     self.target = None;
                     return false;
@@ -263,14 +252,30 @@ impl BackBuffer {
     }
 }
 
-/// A render target for the window, and its brush.
+/// The pixel guarantee belongs to the particular target that was
+/// created. A replacement cannot inherit it from another device.
+pub struct Target {
+    pub rt: ID2D1HwndRenderTarget,
+    pub brush: ID2D1SolidColorBrush,
+    buffer: BackBuffer,
+}
+
+#[cfg(test)]
+impl Target {
+    pub fn preserves_pixels(&self) -> bool {
+        !matches!(self.buffer, BackBuffer::Discard)
+    }
+}
+
+/// Prefer preserved pixels, but never require them of the driver.
 pub fn target(
     d2d: &ID2D1Factory,
     hwnd: HWND,
     r#type: D2D1_RENDER_TARGET_TYPE,
     size: (u32, u32),
-) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
-    make_target(d2d, hwnd, r#type, size, D2D1_PRESENT_OPTIONS_NONE)
+) -> Result<Target> {
+    make_target(d2d, hwnd, r#type, size, true)
+        .or_else(|_| make_target(d2d, hwnd, r#type, size, false))
 }
 
 fn make_target(
@@ -278,13 +283,14 @@ fn make_target(
     hwnd: HWND,
     r#type: D2D1_RENDER_TARGET_TYPE,
     size: (u32, u32),
-    options: D2D1_PRESENT_OPTIONS,
-) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
+    retain: bool,
+) -> Result<Target> {
     let kind = D2D1_RENDER_TARGET_PROPERTIES {
         r#type,
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
         ..Default::default()
     };
+    let options = if retain { D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS } else { D2D1_PRESENT_OPTIONS_NONE };
     let window = D2D1_HWND_RENDER_TARGET_PROPERTIES {
         hwnd,
         pixelSize: pixels(size),
@@ -294,7 +300,7 @@ fn make_target(
     unsafe {
         let t = d2d.CreateHwndRenderTarget(&kind, &window)?;
         let b = t.CreateSolidColorBrush(&rgb(0), None)?;
-        Ok((t, b))
+        Ok(Target { rt: t, brush: b, buffer: if retain { BackBuffer::Empty } else { BackBuffer::Discard } })
     }
 }
 
@@ -830,7 +836,7 @@ mod tests {
         g.hwnd = hwnd;
         let draw = |g: &mut Gfx| assert!(g.frame((200, 100), 96.0, |c| c.clear(rgb(0xFFFFFF))));
         draw(&mut g);
-        let kept = |g: &Gfx| (g.d2d.as_raw(), g.target.as_ref().unwrap().0.as_raw());
+        let kept = |g: &Gfx| (g.d2d.as_raw(), g.target.as_ref().unwrap().rt.as_raw());
         let (was, height) = (kept(&g), g.line_height);
         g.set_font_size(20.0).unwrap();
         draw(&mut g);
@@ -848,8 +854,15 @@ mod tests {
         g.card.kind = D2D1_RENDER_TARGET_TYPE_DEFAULT;
         g.on_card = true;
         g.card.active();
+        assert!(g.frame((200, 100), 96.0, |c| {
+            assert!(!c.retained);
+            c.clear(rgb(0xFFFFFF));
+        }));
+        assert!(g.on_card);
+        let preserves = g.target.as_ref().unwrap().preserves_pixels();
         let drawn = std::cell::Cell::new(0);
         assert!(g.frame((200, 100), 96.0, |c| {
+            assert_eq!(c.retained, drawn.get() == 0 && preserves);
             drawn.set(drawn.get() + 1);
             c.text("副本", 0.0, 0.0, 100.0, 22.0, rgb(0));
             // A clip left open makes EndDraw fail, as a lost device does.
@@ -862,6 +875,11 @@ mod tests {
         assert_eq!(g.labels.len(), 1);
         assert_eq!(g.labels[0].text, "副本");
         assert!(!g.on_card && g.target.is_some());
+        assert!(g.frame((200, 100), 96.0, |c| {
+            assert!(c.retained);
+            c.clear(rgb(0xFFFFFF));
+        }));
+        drop(g);
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 

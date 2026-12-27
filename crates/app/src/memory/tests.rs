@@ -8,7 +8,7 @@ struct TestFile(PathBuf);
 impl TestFile {
     fn new(bytes: &[u8]) -> Self {
         use std::io::Write;
-        let path = std::env::temp_dir().join(format!("fe-park-{}-{}.txt", std::process::id(), Tab::new().id));
+        let path = crate::session::tests::test_root().join(format!("fe-park-{}-{}.txt", std::process::id(), Tab::new().id));
         let mut f = std::fs::File::create_new(&path).unwrap();
         f.write_all(bytes).unwrap();
         Self(path)

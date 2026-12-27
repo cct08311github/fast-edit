@@ -188,24 +188,86 @@ pub fn read_full_at(file: &File, mut off: u64, mut buf: &mut [u8]) -> io::Result
     Ok(())
 }
 
-/// Checks one block, ignoring the lines cut by its edges.
-fn first_not_utf8(b: &[u8], first: bool, last: bool) -> Option<usize> {
-    let mut i = encoding_rs::Encoding::ascii_valid_up_to(b);
-    if i == b.len() {
-        return None;
+/// What checking one block on its own leaves open: a character may be cut at
+/// either end. A few bytes per job, however long the lines are.
+#[derive(Default)]
+struct Utf8Edges {
+    /// Leading continuation bytes, at most three, which finish an earlier character.
+    head: [u8; 3],
+    head_len: u8,
+    /// Nothing but those bytes.
+    all_head: bool,
+    /// First error after them that needs no other block.
+    bad: Option<usize>,
+    /// The unfinished character at the end.
+    tail: [u8; 3],
+    tail_len: u8,
+    len: usize,
+}
+
+impl Utf8Edges {
+    fn scan(b: &[u8]) -> Self {
+        let head_len = b.iter().take(3).take_while(|&&c| c & 0xC0 == 0x80).count();
+        let mut edges = Self { head_len: head_len as u8, all_head: head_len == b.len(), len: b.len(), ..Self::default() };
+        edges.head[..head_len].copy_from_slice(&b[..head_len]);
+        let rest = &b[head_len..];
+        let ok = encoding_rs::Encoding::utf8_valid_up_to(rest);
+        if ok < rest.len() {
+            let left = &rest[ok..];
+            if unfinished(left) {
+                edges.tail[..left.len()].copy_from_slice(left);
+                edges.tail_len = left.len() as u8;
+            } else {
+                edges.bad = Some(head_len + ok);
+            }
+        }
+        edges
     }
-    let mut end = b.len();
-    if !first {
-        i = i.max(memchr::memchr2(b'\r', b'\n', b)? + 1);
+}
+
+/// The start of a valid character that needs more bytes.
+fn unfinished(b: &[u8]) -> bool {
+    b.len() < 4 && std::str::from_utf8(b).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+}
+
+/// Joins the blocks in file order and returns the first offset that is not UTF-8.
+fn first_not_utf8(blocks: impl Iterator<Item = Utf8Edges>) -> Option<u64> {
+    // The character cut by the last join, and where it starts.
+    let (mut cut, mut n, mut from, mut off) = ([0; 4], 0, 0, 0u64);
+    for block in blocks {
+        let mut used = 0;
+        if n != 0 {
+            let need: usize = match cut[0] {
+                0xF0.. => 4,
+                0xE0.. => 3,
+                _ => 2,
+            };
+            used = (need - n).min(block.head_len as usize);
+            cut[n..n + used].copy_from_slice(&block.head[..used]);
+            n += used;
+            if n == need {
+                if std::str::from_utf8(&cut[..n]).is_err() {
+                    return Some(from);
+                }
+                n = 0;
+            } else if !(block.all_head && unfinished(&cut[..n])) {
+                return Some(from);
+            }
+        }
+        if used < block.head_len as usize {
+            return Some(off + used as u64);
+        }
+        if let Some(i) = block.bad {
+            return Some(off + i as u64);
+        }
+        if block.tail_len != 0 {
+            n = block.tail_len as usize;
+            cut[..n].copy_from_slice(&block.tail[..n]);
+            from = off + (block.len - n) as u64;
+        }
+        off += block.len as u64;
     }
-    if !last {
-        end = memchr::memrchr2(b'\r', b'\n', b)?;
-    }
-    if i >= end {
-        return None;
-    }
-    let ok = encoding_rs::Encoding::utf8_valid_up_to(&b[i..end]);
-    (i + ok < end).then_some(i + ok)
+    (n != 0).then_some(from)
 }
 
 impl Source {
@@ -597,6 +659,11 @@ impl Source {
         let counts: Vec<_> = (0..pages).map(|_| OnceLock::new()).collect();
         let head = OnceLock::new();
         let characters = characters::Scan::new(enc, self.len);
+        let utf8: Vec<OnceLock<Utf8Edges>> = if enc == Enc::Utf8 {
+            (0..pages.div_ceil(PER_JOB)).map(|_| OnceLock::new()).collect()
+        } else {
+            Vec::new()
+        };
         let next = AtomicUsize::new(0);
         let ok = AtomicBool::new(true);
         std::thread::scope(|s| {
@@ -632,9 +699,7 @@ impl Source {
                         let _ = head.set(prefix);
                     }
                     if enc == Enc::Utf8 {
-                        if let Some(i) = first_not_utf8(bytes, off == 0, off + n as u64 == self.len) {
-                            self.not_utf8.fetch_min(off + i as u64, Ordering::Relaxed);
-                        }
+                        let _ = utf8[first / PER_JOB].set(Utf8Edges::scan(bytes));
                     }
                     for (i, page) in bytes.chunks(PAGE).enumerate() {
                         let page_off = off + (i * PAGE) as u64;
@@ -659,6 +724,9 @@ impl Source {
         // A late encoding correction may add this map to an existing UTF-8 line index.
         if let Some(scan) = characters {
             let _ = self.characters.set(scan.finish());
+        }
+        if let Some(at) = first_not_utf8(utf8.into_iter().filter_map(OnceLock::into_inner)) {
+            self.not_utf8.store(at, Ordering::Relaxed);
         }
         let _ = self.index.set(LineIndex { head: head.into_inner().unwrap_or_default(), ..LineIndex::from_pages(&counts) });
         true
@@ -1243,6 +1311,73 @@ mod tests {
             assert_eq!(src.not_utf8(), Some((job + 3) as u64));
             assert!(src.index().unwrap().cr_only);
         }
+    }
+
+    fn first_bad(bytes: &[u8], sizes: impl Fn() -> usize) -> Option<u64> {
+        let mut rest = bytes;
+        first_not_utf8(std::iter::from_fn(|| {
+            (!rest.is_empty()).then(|| {
+                let (block, after) = rest.split_at(sizes().clamp(1, rest.len()));
+                rest = after;
+                Utf8Edges::scan(block)
+            })
+        }))
+    }
+
+    #[test]
+    fn utf8_checks_agree_with_the_whole_file_however_it_is_cut() {
+        let parts: [&[u8]; 14] = [
+            b"a", b"\n", "é".as_bytes(), "中".as_bytes(), "😀".as_bytes(), b"\x80", b"\xa4", b"\xc2",
+            b"\xe0\x80", b"\xed\xa0", b"\xf0\x90", b"\xf4\x90", b"\xff", b"\xc0",
+        ];
+        let state = std::cell::Cell::new(0x2545_F491_4F6C_DD1Du64);
+        let next = |n: usize| {
+            let mut x = state.get();
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state.set(x);
+            (x % n as u64) as usize
+        };
+        for round in 0..100_000 {
+            // Mostly valid text, so that late errors and clean files occur too.
+            let kinds = if round % 3 == 0 { parts.len() } else { 5 };
+            let mut bytes = Vec::new();
+            for _ in 0..next(12) {
+                bytes.extend_from_slice(parts[if next(9) == 0 { next(parts.len()) } else { next(kinds) }]);
+            }
+            let want = std::str::from_utf8(&bytes).err().map(|e| e.valid_up_to() as u64);
+            let widest = 1 + next(8);
+            assert_eq!(first_bad(&bytes, || 1 + next(widest)), want, "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn utf8_checks_cover_lines_cut_by_job_boundaries() {
+        let found = |bytes: Vec<u8>| Source::from_bytes(bytes, Enc::Utf8).not_utf8();
+        // No newline anywhere.
+        let mut bytes = vec![b'a'; 3 * BATCH];
+        for at in [BATCH + 5, BATCH - 1, BATCH, 2 * BATCH - 1] {
+            let mut bad = bytes.clone();
+            bad[at..at + 2].copy_from_slice(b"\xa4\xa4");
+            assert_eq!(found(bad), Some(at as u64));
+        }
+        // Only the line across the boundary is damaged.
+        let mut lines = bytes.clone();
+        lines.iter_mut().skip(3999).step_by(4000).for_each(|b| *b = b'\n');
+        lines[BATCH - 566..BATCH - 564].copy_from_slice(b"\xa4\xa4");
+        assert_eq!(found(lines), Some((BATCH - 566) as u64));
+        // A character across the boundary is not an error; one cut short by the end is.
+        for split in 1..4 {
+            bytes[BATCH - split..BATCH - split + 4].copy_from_slice("😀".as_bytes());
+            assert_eq!(found(bytes.clone()), None);
+            assert_eq!(found(bytes[..BATCH - split + 3].to_vec()), Some((BATCH - split) as u64));
+            bytes[BATCH - split..BATCH - split + 4].copy_from_slice(b"aaaa");
+        }
+        let t = Temp::new("utf8-cancel", 2 * BATCH);
+        std::fs::write(&t.path, vec![0xff; 2 * BATCH]).unwrap();
+        assert!(!t.build(&AtomicBool::new(true)));
+        assert_eq!(t.src.not_utf8(), None);
     }
 
     #[test]

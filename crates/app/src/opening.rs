@@ -199,7 +199,6 @@ impl App {
         let source = Source::from_bytes(text.as_bytes().to_vec(), Enc::Utf8);
         let t = &mut self.tabs[i];
         t.reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
-        t.buf.doc.index_ready();
         (t.buf.fixed, t.buf.locked, t.buf.crlf) = (Some(name), true, false);
     }
 
@@ -493,7 +492,6 @@ impl App {
                     self.tabs[i].buf.message = "檔案中有無法辨識的位元組，存檔時會原樣保留".into();
                 }
                 let buf = &mut self.tabs[i].buf;
-                buf.doc.index_ready();
                 if let Some(crlf) = buf.source.index().and_then(|ix| ix.first_crlf) {
                     buf.crlf = crlf;
                 }

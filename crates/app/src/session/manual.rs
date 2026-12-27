@@ -68,7 +68,7 @@ fn write(path: &Path, mut session: Session) -> io::Result<()> {
     match files::save_new_local(&snap, pin, &crate::protection::Protection::new(encrypted)) {
         Ok(_) => Ok(()),
         Err(SaveError::Io(e) | SaveError::NoTemp(e)) => Err(e),
-        Err(SaveError::Unconfirmed(e)) => Err(io::Error::other(format!("請先確認工作階段檔是否已建立（{e}）"))),
+        Err(SaveError::Unconfirmed(e, _)) => Err(io::Error::other(format!("請先確認工作階段檔是否已建立（{e}）"))),
         Err(_) => Err(io::Error::other("請選擇尚未使用的新檔名")),
     }
 }

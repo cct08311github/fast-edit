@@ -56,6 +56,17 @@ pub enum State {
     Copying,
 }
 
+/// Line counts an edit could not take from cached pages are read in the background.
+#[derive(Default)]
+pub enum Counting {
+    #[default]
+    Idle,
+    /// The flag that stops it, and the revision it counts.
+    Running(Arc<AtomicBool>, u64),
+    /// The read failed; the timer tries again.
+    Failed,
+}
+
 /// The state of one document. Two views of it would share this.
 pub struct Buffer {
     pub doc: Document,
@@ -88,6 +99,7 @@ pub struct Buffer {
     pub location_ticket: u64,
     /// Empty document until we have verified the bytes in the background.
     pub parked: Option<crate::memory::Parked>,
+    pub counting: Counting,
     /// Only available for an original source completely read and checked.
     pub digest: Option<[u8; 32]>,
     /// Changes whenever another document takes this one's place.
@@ -116,6 +128,8 @@ pub struct Buffer {
     pub changing_attribute: bool,
     pub message: String,
     pub saving: bool,
+    /// The path for which the person agreed to become the file's owner.
+    owner_consent: Option<PathBuf>,
     /// Where that save is writing to.
     pub saving_to: Option<PathBuf>,
     /// The revision a dispatched save can publish before the reply arrives.
@@ -167,6 +181,15 @@ impl Buffer {
         if self.protection.required() {
             self.protection = Arc::new(self.protection.next_attempt());
         }
+    }
+
+    /// Line numbers are unknown but on their way.
+    pub(crate) fn lines_pending(&self) -> bool {
+        self.doc.snapshot().newlines().is_none()
+            && self.parked.is_none()
+            && !matches!(self.state, State::Loading | State::Incomplete)
+            && !matches!(self.counting, Counting::Failed)
+            && self.source.index().is_some()
     }
 
     pub(crate) fn can_reinterpret(&self) -> bool {
@@ -270,6 +293,7 @@ impl Tab {
             destination: Default::default(),
             location_ticket: 0,
             parked: None,
+            counting: Counting::Idle,
             digest: None,
             token: 0,
             opening: 0,
@@ -288,6 +312,7 @@ impl Tab {
             changing_attribute: false,
             message: String::new(),
             saving: false,
+            owner_consent: None,
             saving_to: None,
             publishing: None,
             protection: Arc::default(),
@@ -339,6 +364,9 @@ impl Tab {
         b.protection = Arc::default();
         b.comparing = false;
         b.changing = None;
+        if let Counting::Running(stop, _) = std::mem::take(&mut b.counting) {
+            stop.store(true, Ordering::Relaxed);
+        }
         if b.waiting_revision.take().is_some() || b.save_after_copy.take().is_some() {
             (b.saving, b.saving_to) = (false, None);
         }
@@ -356,6 +384,7 @@ impl Tab {
         self.replace_bytes(doc, source);
         let b = &mut self.buf;
         b.parked = None;
+        b.owner_consent = None;
         b.digest = None;
         b.guessing = false;
         b.restoring = false;
@@ -449,7 +478,6 @@ impl App {
                 // The last handle of the original may be among these, on a share.
                 let old = (std::mem::replace(&mut buf.doc, doc), std::mem::replace(&mut buf.source, copy));
                 background::release_document(buf.path.as_deref(), old);
-                buf.doc.index_ready();
                 let len = buf.doc.snapshot().len();
                 view.caret = view.caret.min(len);
                 view.anchor = view.anchor.min(len);
@@ -481,6 +509,64 @@ impl App {
             }
             self.save(id, Some(to), copy);
         }
+    }
+
+    /// Starts counting wherever line numbers are unknown, one job for each tab.
+    pub(crate) fn count_lines(&mut self) {
+        for t in &mut self.tabs {
+            let b = &mut t.buf;
+            if let Counting::Running(stop, revision) = &b.counting {
+                // Overtaken by an edit: it reports back and is then started again.
+                if *revision != b.doc.revision() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+            // A conversion or save works on this very snapshot; count afterwards.
+            if !b.lines_pending() || b.changing.is_some() || b.saving {
+                continue;
+            }
+            let (tab, of) = (t.id, Version::Content(b.token));
+            let (snap, stop) = (b.doc.snapshot().clone(), Arc::new(AtomicBool::new(false)));
+            b.counting = Counting::Running(stop.clone(), b.doc.revision());
+            let started = background::spawn(move || {
+                let counted = snap.resolve(&stop);
+                deliver(tab, of, move |a, i| a.lines_counted(i, snap, counted));
+            });
+            if started.is_err() {
+                b.counting = Counting::Failed;
+            }
+        }
+    }
+
+    /// The timer's turn to try again what could not be read.
+    pub(crate) fn recount_lines(&mut self) {
+        for t in &mut self.tabs {
+            if matches!(t.buf.counting, Counting::Failed) {
+                t.buf.counting = Counting::Idle;
+            }
+        }
+        self.count_lines();
+    }
+
+    fn lines_counted(&mut self, i: usize, snap: Snapshot, counted: io::Result<Snapshot>) {
+        let b = &mut self.tabs[i].buf;
+        let Counting::Running(_, revision) = std::mem::take(&mut b.counting) else {
+            return background::release((snap, counted));
+        };
+        let current = revision == b.doc.revision() && b.changing.is_none() && !b.saving;
+        match &counted {
+            Ok(counted) if current && b.doc.counted(&snap, counted.clone()) => {
+                // What waited for line numbers can go on.
+                self.window_loaded(i);
+                self.position_if_ready(i);
+            }
+            // Stopped or overtaken work is not a failure of the file.
+            Err(e) if current && e.kind() != io::ErrorKind::Interrupted => b.counting = Counting::Failed,
+            _ => {}
+        }
+        // It may hold the last handle of a source that history has let go.
+        background::release((snap, counted));
     }
 
     pub(crate) fn compared(&mut self, i: usize, verified: bool) {
@@ -520,6 +606,18 @@ impl App {
             return self.give_up_saving(tab, "確認時文件或位置已變更，未取代檔案。".into());
         }
         self.start_save(tab, Some(request.path), SaveMode::Approved(request.target));
+    }
+
+    /// The answer "go on" to `Ask::Owner`.
+    pub(crate) fn accept_owner(&mut self, tab: u64, request: Replacement) {
+        let Some(i) = self.at(tab) else { return };
+        let t = &self.tabs[i];
+        if !t.is(request.version) || t.buf.path != request.original || t.buf.saving || t.buf.state != State::Ready {
+            return self.give_up_saving(tab, "確認時文件或位置已變更，沒有寫入。".into());
+        }
+        self.tabs[i].buf.owner_consent = Some(request.path.clone());
+        let mode = request.target.map_or(SaveMode::Normal, |target| SaveMode::Approved(Some(target)));
+        self.start_save(tab, Some(request.path), mode);
     }
 
     /// Probe on a worker before the question. A Yes can never mean
@@ -670,6 +768,7 @@ impl App {
         let confirm_alias = !same && (!approved && buf.confirm_original || protected_name);
         let local_only = buf.local_only;
         let protection = if copy { Arc::default() } else { buf.protection.clone() };
+        let accept_owner = buf.owner_consent.as_ref() == Some(&path);
         if buf.stamp.is_some_and(|s| s.encrypted) || expect.is_some_and(|v| v.stamp.encrypted) {
             protection.require();
         }
@@ -717,7 +816,7 @@ impl App {
                 protection.require();
             }
             let r = if let Some(expected) = expect {
-                files::save_checked(&snap, &path, Some(expected), saved.as_ref(), &protection, same && local_only)
+                files::save_checked(&snap, &path, Some(expected), saved.as_ref(), &protection, same && local_only, accept_owner)
             } else if same && local_only {
                 crate::instance::local::pin_parent(&path)
                     .map_err(SaveError::from)
@@ -727,6 +826,8 @@ impl App {
             };
             let r = match r {
                 Err(SaveError::Changed) if approved => Err(SaveError::Io(std::io::Error::other("確認後目標已變更，請重新儲存或另存新檔"))),
+                // Only an approved target has to be remembered for the retry.
+                Err(SaveError::Owner(target)) => Err(SaveError::Owner(target.filter(|_| approved))),
                 other => other,
             };
             // Whatever the tab holds by now, its save is over.
@@ -781,7 +882,7 @@ impl App {
         let backup_stamp = buf.backup_stamp();
         buf.end_publication();
         let code = match &r {
-            Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::Unconfirmed(e)) => e.raw_os_error(),
+            Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::Unconfirmed(e, _)) => e.raw_os_error(),
             _ => None,
         };
         (buf.saving, buf.saving_to) = (false, None);
@@ -805,7 +906,7 @@ impl App {
         }
         // A reload started before a possible switch must not replace the
         // document even when the save acknowledgement never arrived.
-        let cancel_reload = !copy && matches!(r, Ok(_) | Err(SaveError::Unconfirmed(_)))
+        let cancel_reload = !copy && matches!(r, Ok(_) | Err(SaveError::Unconfirmed(..)))
             && buf.reloading && buf.wanted.take().is_some();
         if cancel_reload {
             buf.opening += 1;
@@ -818,6 +919,9 @@ impl App {
             }
             Ok(files::FileVersion { stamp, digest }) => {
                 buf.doc.saved(id);
+                if buf.owner_consent.as_ref() != Some(&path) {
+                    buf.owner_consent = None;
+                }
                 buf.local_only &= buf.path.as_ref() == Some(&path);
                 buf.path = Some(path.clone());
                 if !buf.omit_save && !buf.temporary {
@@ -851,7 +955,12 @@ impl App {
             }
             Err(SaveError::Changed) if copy => self.give_up_saving(tab, "複本目標已變更，沒有寫入。".into()),
             Err(SaveError::Changed) => self.changed_target(i, path, Version::Revision(token, id)),
-            Err(e @ SaveError::Unconfirmed(_)) => {
+            Err(SaveError::Owner(target)) => {
+                let version = Version::Revision(buf.token, buf.doc.revision());
+                let original = buf.path.clone();
+                self.ask(tab, Ask::Owner(Box::new(Replacement { path, target, original, version })));
+            }
+            Err(e @ SaveError::Unconfirmed(..)) => {
                 // The old saved revision might no longer be on disk,
                 // even if Undo reached it before this reply arrived.
                 if !copy {
@@ -967,9 +1076,10 @@ impl App {
 fn save_failed(path: &Path, e: SaveError) -> String {
     let name = plain(&path.to_string_lossy());
     let why = match e {
-        SaveError::Unconfirmed(e) => {
-            return format!("無法確認是否已存檔：{name}\n請先核對目標檔案。資料夾中可能留有暫存檔。\n\n{e}");
+        SaveError::Unconfirmed(e, left) => {
+            return format!("無法確認是否已存檔：{name}\n請先核對目標檔案。同一資料夾中可能留有暫存檔 {left}。\n\n{e}");
         }
+        SaveError::Owner(_) => "這個檔案屬於其他使用者".into(),
         SaveError::Changed => "這個檔案已被其他程式修改或移除".into(),
         SaveError::NoTemp(e) => format!("無法用安全的方式存檔：{e}"),
         SaveError::OpenElsewhere | SaveError::MaybeElsewhere | SaveError::NoAnswer => "它可能正在開啟，或已由另一個頁籤使用".into(),

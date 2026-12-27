@@ -102,7 +102,7 @@ fn a_pinned_tab_returns_among_the_pinned() {
 
 #[test]
 fn a_file_that_changed_since_is_not_written_over() {
-    let dir = std::env::temp_dir().join(format!("fastedit-reopen-{}", std::process::id()));
+    let dir = crate::session::tests::test_root().join(format!("fastedit-reopen-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a.txt");
     std::fs::write(&file, "theirs").unwrap();
@@ -271,7 +271,7 @@ fn a_file_that_cannot_be_read_again_stays_to_be_tried() {
 
 #[test]
 fn a_file_brought_back_gets_its_caret_and_scroll_again() {
-    let dir = std::env::temp_dir().join(format!("fastedit-back-{}", std::process::id()));
+    let dir = crate::session::tests::test_root().join(format!("fastedit-back-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a.txt");
     std::fs::write(&file, "one\ntwo\nthree\n").unwrap();

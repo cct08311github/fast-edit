@@ -2,6 +2,7 @@
 //! serializes writing a draft, publishing a session and collecting orphans.
 //! A new draft never overwrites a file needed by either generation.
 use super::{check_file, delete, options, pin, regular, PendingFile, Store};
+use crate::files::spare;
 use crate::files::{index_threads, is_encrypted, Stamp};
 use fastedit_core::backup::{self, Checksum};
 use fastedit_core::filelist::path_key;
@@ -309,13 +310,14 @@ impl Backups {
         let mut pending = PendingFile::created(regular(o.open(self.path.join(&tmp))?)?);
         let f = &mut pending.file;
         let staged = check_file(f, &self.expected.join(&tmp))?;
-        pending.doom()?;
+        delete(&pending.file)?;
         let f = &mut pending.file;
         let actual = observed_efs(&f.metadata()?);
         require_encryption(encrypted, actual)?;
         let result = write(f, actual)?;
         pending.sync()?;
-        pending.keep()?;
+        // Only a complete, flushed file may survive the gap before its rename.
+        spare(&pending.file)?;
         let f = &pending.file;
         check_file(f, &staged)?;
         require_encryption(actual, observed_efs(&f.metadata()?))?;

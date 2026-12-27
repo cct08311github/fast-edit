@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -64,7 +65,9 @@ fn transfer(entry: Entry) -> (Option<[u8; 3]>, bool) {
 
 #[test]
 fn an_independent_window_acknowledges_only_a_current_saved_file() {
-    let dir = std::env::temp_dir().join(format!("fastedit-transfer-{}", std::process::id()));
+    // In the project, like the other tests' files.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target").join(format!("fastedit-transfer-{}", std::process::id()));
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("新視窗 & sample.txt");
     let data = "first\r\nsecond\r\n";

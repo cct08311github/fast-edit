@@ -16,6 +16,8 @@ pub(crate) enum Point {
     Published,
     /// Creating a file that has to be encrypted.
     Encrypt,
+    /// Asking a share what a name leads to.
+    Verify,
 }
 
 type Fault = (Point, i32, mpsc::Sender<()>);
@@ -233,28 +235,57 @@ fn unconfirmed(staged: Option<&Path>, locked: bool) {
     let staged = staged.unwrap_or(&alternate);
     let lock = locked.then(|| OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
     let checks = Cell::new(0);
-    let result = pending.publish(staged, &path, locked, &Protection::new(false), |_| {
+    let publish = || pending.publish(staged, &path, locked, &Protection::new(false), |_| {
         checks.set(checks.get() + 1);
         Ok(())
     });
+    // A refusal from anything but a local disk is asked about again. Here
+    // that cannot be answered.
+    let result = if locked && !crate::instance::local_disk_name(staged) {
+        fail_at(Point::Verify, 5, publish)
+    } else {
+        publish()
+    };
     drop(lock);
-    assert!(matches!(result, Err(SaveError::Unconfirmed(_))));
+    assert!(matches!(result, Err(SaveError::Unconfirmed(..))));
     assert_eq!(checks.get(), 1);
     assert_eq!(fs::read(&path).unwrap(), b"original");
     assert_eq!(fs::read(&temp).unwrap(), b"complete");
 }
 
-/// Use the existing loopback share fixture. Here both observations really
-/// match, but that is insufficient to authorize cleanup on a share.
+/// With the target held open, every attempt is refused. After asking again
+/// that nothing moved, it retries, then fails for certain and leaves nothing.
+fn refused_and_cleaned(target: &Path, staged: Option<&Path>) {
+    let temp = target.with_extension("staged");
+    let before = fs::read(target).unwrap();
+    let lock = OpenOptions::new().read(true).share_mode(0).open(target).unwrap();
+    let mut pending = PendingFile::new(&temp, false).unwrap();
+    pending.file.write_all(b"complete").unwrap();
+    let staged = staged.map_or_else(|| store::single_name(&pending.file).unwrap(), Path::to_owned);
+    assert!(!crate::instance::local_disk_name(&staged));
+    let checks = Cell::new(0);
+    let result = pending.publish(&staged, target, true, &Protection::new(false), |_| {
+        checks.set(checks.get() + 1);
+        Ok(())
+    });
+    assert!(matches!(result, Err(SaveError::Io(e)) if matches!(e.raw_os_error(), Some(5 | 32 | 33))));
+    assert_eq!(checks.get(), 10);
+    assert!(!temp.try_exists().unwrap());
+    drop(lock);
+    assert_eq!(fs::read(target).unwrap(), before);
+}
+
+/// Use the existing loopback share fixture.
 pub(super) fn locked_share(target: &Path) {
+    refused_and_cleaned(target, None);
+    // The same share, but the question cannot be answered.
     let temp = target.with_extension("staged");
     let lock = OpenOptions::new().read(true).share_mode(0).open(target).unwrap();
     let mut pending = PendingFile::new(&temp, false).unwrap();
     pending.file.write_all(b"complete").unwrap();
     pending.sync().unwrap();
     let staged = store::single_name(&pending.file).unwrap();
-    assert!(!crate::instance::local_disk_name(&staged));
-    assert!(pending.rename(&staged, target, true).is_err());
+    assert!(fail_at(Point::Verify, 5, || pending.rename(&staged, target, true)).is_err());
     assert_eq!(store::single_name(&pending.file).unwrap(), staged);
     assert!(!pending.cleanup);
     // Both handles still belong to the test, and the destination remains locked.
@@ -262,6 +293,16 @@ pub(super) fn locked_share(target: &Path) {
     drop(pending);
     drop(lock);
     assert_eq!(fs::read(target).unwrap(), b"x");
+}
+
+/// Without a share: the recorded name says the file is not on a local disk.
+#[test]
+fn a_refusal_that_can_be_checked_again_is_retried_and_cleaned() {
+    let d = Area::new();
+    let target = d.0.join("occupied.txt");
+    fs::write(&target, b"original").unwrap();
+    refused_and_cleaned(&target, Some(Path::new(r"\Device\Mup\host\share\occupied.staged")));
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
 }
 
 #[test]
@@ -276,11 +317,11 @@ fn a_lost_rename_reply_never_deletes_or_retries_the_published_document() {
         fs::write(&path, b"initial").unwrap();
         let before = FileVersion::capture(&path, false).unwrap().unwrap();
         let result = fail_at(Point::AfterRename, code, || save(&snap, &path, Some(before), false));
-        assert!(matches!(result, Err(SaveError::Unconfirmed(e)) if e.raw_os_error() == Some(code)));
+        assert!(matches!(result, Err(SaveError::Unconfirmed(e, _)) if e.raw_os_error() == Some(code)));
         assert_eq!(fs::read(&path).unwrap(), input);
         assert_ne!(Stamp::of_path(&path).unwrap().id, before.stamp.id);
         let result = fail_at(Point::AfterRename, code, || save_new(&snap, &new, &Protection::new(false)));
-        assert!(matches!(result, Err(SaveError::Unconfirmed(e)) if e.raw_os_error() == Some(code)));
+        assert!(matches!(result, Err(SaveError::Unconfirmed(e, _)) if e.raw_os_error() == Some(code)));
         assert_eq!(fs::read(&new).unwrap(), input);
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
     }

@@ -81,9 +81,10 @@ fn transition(enc: Enc, b: &[u8]) -> ([u8; 4], bool) {
         return ([0; 4], false);
     }
     let high = |c| (0x81..=0xfe).contains(&c);
+    // Which bytes pair both as lead and as whatever follows a lead. The Big5 and
+    // GB18030 decoders take two bytes for any lead before a non-ASCII byte.
     let last = match enc {
-        Enc::Big5 => last_other(&b[..at], |c| (0xa1..=0xfe).contains(&c)),
-        Enc::Gb18030 | Enc::EucKr => last_other(&b[..at], high),
+        Enc::Big5 | Enc::Gb18030 | Enc::EucKr => last_other(&b[..at], high),
         Enc::ShiftJis => last_other(&b[..at], |c| matches!(c, 0x81..=0x9f | 0xe0..=0xfc)),
         _ => unreachable!(),
     };
@@ -101,9 +102,9 @@ fn transition(enc: Enc, b: &[u8]) -> ([u8; 4], bool) {
             None => (enc.boundary_skips(b, at), false),
         };
     }
-    // A Big5 lead below A1 cannot be a trail. Other bytes outside the
-    // ambiguous set are not leads, so the next byte starts a character.
-    let start = if enc == Enc::Big5 && high(b[i]) { i } else { i + 1 };
+    // Bytes outside the ambiguous set are not leads, so the next byte starts a
+    // character.
+    let start = i + 1;
     ([if (at - start).is_multiple_of(2) { 0 } else { skip }; 4], false)
 }
 
@@ -253,6 +254,17 @@ mod tests {
     }
 
     #[test]
+    fn a_long_run_of_unmapped_big5_pairs_keeps_its_phase() {
+        // 81..A0 lead but are not trail bytes of any character: still two at a time.
+        for prefix in 0..2 {
+            let mut bytes = vec![b'x'; prefix];
+            bytes.resize(prefix + 4 * STEP, 0x90);
+            bytes.push(b'\n');
+            check(Enc::Big5, &bytes);
+        }
+    }
+
+    #[test]
     fn ordinary_encodings_and_short_edits_do_not_build_a_map() {
         let bytes = vec![0x81; STEP + 1];
         for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Windows1252] {
@@ -286,7 +298,6 @@ mod tests {
             for a in 0x81..=0xfe {
                 for b in 0x81..=0xfe {
                     let both = |c| match enc {
-                        Enc::Big5 => c >= 0xa1,
                         Enc::ShiftJis => matches!(c, 0x81..=0x9f | 0xe0..=0xfc),
                         _ => true,
                     };

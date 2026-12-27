@@ -2,7 +2,7 @@
 //! may restore, publish or inspect backup references. Other windows skip it.
 pub mod backup;
 
-use super::{delete, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide, PendingFile};
+use super::{delete, spare, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide, PendingFile};
 use fastedit_core::{
     session::{self, Session},
     settings::{self, Settings},
@@ -409,10 +409,11 @@ impl Store {
             .share_mode(FILE_SHARE_NONE.0);
         let mut pending = PendingFile::created(super::create(&mut opts, &self.folder.path.join(&tmp), false)?);
         let staged = check_file(&pending.file, &self.folder.expected.join(&tmp))?;
-        pending.doom()?;
+        delete(&pending.file)?;
         write(&mut pending.file)?;
         pending.sync()?;
-        pending.keep()?;
+        // Only a complete, flushed file may survive the gap before its rename.
+        spare(&pending.file)?;
         let replace = prepare()?;
         let renamed = pending.rename(&staged, &self.folder.path.join(name), replace);
         #[cfg(test)]

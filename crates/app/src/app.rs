@@ -45,6 +45,8 @@ pub enum Ask {
     Dirty(After),
     SaveChanged(Box<crate::tab::Replacement>),
     Replace(Box<crate::tab::Replacement>),
+    /// Saving makes someone else's file the current user's.
+    Owner(Box<crate::tab::Replacement>),
     SaveAs,
     /// So many files at once are worth a second thought.
     ManyFiles(Vec<PathBuf>),
@@ -68,7 +70,7 @@ impl Ask {
     }
     /// Part of deciding what happens to a tab's unsaved changes.
     pub fn about_changes(&self) -> bool {
-        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::SaveAs | Ask::Unrestorable { .. })
+        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::Owner(_) | Ask::SaveAs | Ask::Unrestorable { .. })
     }
 }
 fn list(failed: &[(String, String)]) -> String {
@@ -119,8 +121,8 @@ pub struct App {
     pub selecting: Option<u64>,
     pub blink: bool,
     pub focused: bool,
-    /// Where content that could not be saved was kept. Shown whenever there is no
-    /// message, so that opening a file cannot clear it away unread.
+    /// A lasting notice. Shown whenever there is no message, so that opening a
+    /// file cannot clear it away unread.
     pub kept: Option<String>,
     pub find_open: Option<bool>,
     pub match_case: bool,
@@ -240,6 +242,7 @@ impl App {
                 }
                 None => background::release(f),
             }
+            a.count_lines();
             // A round may have been waiting for just this.
             a.advance();
         });
@@ -295,11 +298,13 @@ impl App {
             self.rescue_typing(self.active);
         }
         self.trim_undo();
+        self.count_lines();
     }
     pub fn pump(&mut self) {
         if !self.tab().view.queue.is_empty() {
             self.here().pump();
             self.trim_undo();
+            self.count_lines();
         }
     }
     pub fn ask(&mut self, tab: u64, ask: Ask) {

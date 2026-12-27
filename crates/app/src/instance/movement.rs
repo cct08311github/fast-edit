@@ -1,6 +1,6 @@
 //! A move notification may change a name. It never supplies bytes, opens
 //! a document, or grants permission to overwrite the new file.
-use super::{local, redirect::Redirect, status, status::Identity};
+use super::{local, move_commit::MoveCommit, redirect::Redirect, status, status::Identity};
 use crate::app::App;
 use crate::background;
 use crate::files::{store::Store, Stamp};
@@ -250,17 +250,21 @@ pub(super) fn live(request: Moved) -> Answer {
         let _ = background::spawn(move || {
             // Keep names pinned until the UI commits, even if it is
             // delayed. Release the handles off the window thread.
-            let _guard = guard;
+            let active = guard;
             let mut pins = Vec::new();
             let Some(checked) = check(&request, rows, until, &mut pins) else { return };
             let (done, completed) = mpsc::sync_channel(1);
+            let pending = MoveCommit::new(until);
+            let ui = pending.clone();
             window::post(move |a| {
-                if Instant::now() < until && available(a) {
+                if ui.begin() && available(a) {
                     let _ = done.send(apply(a, checked));
                 }
             });
-            if let Ok(answer) = completed.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                drop(pins);
+            let answer = pending.wait(completed);
+            drop(pins);
+            drop(active);
+            if let Some(answer) = answer {
                 let _ = tx.send(answer);
             }
         });

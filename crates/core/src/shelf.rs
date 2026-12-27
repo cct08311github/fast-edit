@@ -121,7 +121,8 @@ impl Default for RecentFiles {
 impl RecentFiles {
     /// Puts a file first; the one opened longest ago makes room.
     pub fn add(&mut self, path: &Path) {
-        if !self.on {
+        // A name that cannot be written down exactly would open something else.
+        if !self.on || path.to_str().is_none() {
             return;
         }
         let name = path.to_string_lossy();
@@ -135,5 +136,19 @@ impl RecentFiles {
         if !on {
             self.files.clear();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod names {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_name_that_is_not_text_is_not_listed() {
+        let mut recent = RecentFiles::default();
+        recent.add(Path::new("kept"));
+        recent.add(Path::new(std::ffi::OsStr::from_bytes(b"lost\xff")));
+        assert_eq!(recent.files, [PathBuf::from("kept")]);
     }
 }

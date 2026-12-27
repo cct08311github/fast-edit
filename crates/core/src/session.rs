@@ -19,6 +19,19 @@ const MAX_X: f32 = 16_777_216.0;
 const MAGIC: &[u8; 8] = b"FEDIT-S\x01";
 const HEADER: usize = MAGIC.len() + 4 + 8 + 3 * 4;
 const CRC: usize = 4;
+// Fixed fields and extension flags, a full stamp, both backup IDs and a digest.
+const ENTRY_MAX: usize = 40 + 52 + 16 + 16 + 32;
+
+/// Whether this many tabs, with this much text in their names, are sure to fit
+/// in one record. Every way of opening a tab asks before adding it.
+pub fn fits(tabs: usize, path_bytes: usize) -> bool {
+    tabs <= MAX_TABS && path_bytes <= MAX_BYTES && HEADER + CRC + path_bytes + tabs * ENTRY_MAX <= MAX_BYTES
+}
+
+/// A horizontal scroll position that can be recorded.
+pub fn clamp_x(x: f32) -> f32 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, MAX_X) }
+}
 
 // The order on disk is independent of menu order and enum discriminants.
 // Shared by the session and backup formats. Keep IDs 0 through 5 unchanged.
@@ -548,6 +561,32 @@ mod tests {
             let mut body = bytes[..bytes.len() - CRC].to_vec();
             body[at..at + value.len()].copy_from_slice(value);
             assert!(Session::decode(&reseal(body)).is_err(), "field at {at}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+
+    #[test]
+    fn the_room_estimate_covers_the_largest_entry_and_the_offset_is_recordable() {
+        let path = r"C:\a".to_string();
+        let entry = Entry {
+            path: Some(path.clone()),
+            stamp: Some(FileState { identity: Some((1, [1; 16])), ..FileState::default() }),
+            backup: Some([1; 16]),
+            previous_backup: Some([2; 16]),
+            digest: Some([3; 32]),
+            x: clamp_x(f32::INFINITY),
+            ..Entry::default()
+        };
+        let size = Session { tabs: vec![entry], ..Session::default() }.encode().unwrap().len();
+        assert_eq!(size, HEADER + CRC + path.len() + ENTRY_MAX);
+        assert!(fits(MAX_TABS, 0) && !fits(MAX_TABS + 1, 0));
+        assert!(!fits(1, MAX_BYTES) && !fits(1, usize::MAX));
+        for (given, kept) in [(f32::NAN, 0.0), (-1.0, 0.0), (7.5, 7.5), (1e30, MAX_X)] {
+            assert_eq!(clamp_x(given), kept);
         }
     }
 }

@@ -1,7 +1,34 @@
 //! Numbers about time: what a measurement reports, and (for the window) how long
 //! something waits.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(30);
+
+/// How long to hold back writing again after it has failed, longer each time.
+#[derive(Clone, Copy, Default)]
+pub struct Retry {
+    at: Option<Instant>,
+    wait: Duration,
+}
+
+impl Retry {
+    pub fn blocked(&self, now: Instant) -> bool {
+        self.at.is_some_and(|t| now.duration_since(t) < self.wait)
+    }
+    pub fn failed(&mut self, now: Instant) {
+        self.wait = if self.wait.is_zero() { RETRY } else { (self.wait * 2).min(RETRY_MOST) };
+        self.at = Some(now);
+    }
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+    /// The person asked for something: that does not wait.
+    pub fn asked(&mut self) {
+        self.at = None;
+    }
+}
 
 /// A question nobody asked for by hand waits for this long without typing, so that the
 /// next key is not taken for its answer.
@@ -45,6 +72,22 @@ pub fn median(mut v: Vec<f64>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_failures_wait_longer_until_one_succeeds() {
+        let (mut r, start) = (Retry::default(), Instant::now());
+        assert!(!r.blocked(start));
+        for wait in [5, 10, 20, 30, 30] {
+            r.failed(start);
+            assert!(r.blocked(start + Duration::from_secs(wait) - Duration::from_millis(1)), "{wait}");
+            assert!(!r.blocked(start + Duration::from_secs(wait)), "{wait}");
+        }
+        r.asked();
+        assert!(!r.blocked(start));
+        r.succeeded();
+        r.failed(start);
+        assert!(!r.blocked(start + Duration::from_secs(5)));
+    }
 
     #[test]
     fn questions_from_the_background_wait_for_a_pause_in_typing() {

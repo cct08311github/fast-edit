@@ -7,6 +7,7 @@ pub(crate) use characters::CharacterMap;
 
 use crate::encoding::Enc;
 use crate::pool::Pool;
+use crate::showing::let_screen_show;
 use crate::watchplan;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -593,12 +594,16 @@ impl Source {
         }
         let mut v = Vec::new();
         v.try_reserve_exact(self.len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        v.resize(self.len as usize, 0);
-        for (i, part) in v.chunks_mut(BATCH).enumerate() {
+        let mut waiting = None;
+        while v.len() < self.len as usize {
+            let_screen_show(cancel, &mut waiting);
             if cancel.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            self.read_at((i * BATCH) as u64, part)?;
+            // Zeroing is the first use of this memory, so it grows a batch at a time.
+            let at = v.len();
+            v.resize(at + (self.len as usize - at).min(BATCH), 0);
+            self.read_at(at as u64, &mut v[at..])?;
         }
         verify(&v)?;
         if cancel.load(Ordering::Relaxed) {
@@ -679,7 +684,12 @@ impl Source {
                     }
                     let off = (first * PAGE) as u64;
                     let n = (self.len - off).min(BATCH as u64) as usize;
-                    self.yield_to_screen(cancel, &mut waiting);
+                    // Paged sources give way to the pages the screen asks for.
+                    if mem.is_some() {
+                        let_screen_show(cancel, &mut waiting);
+                    } else {
+                        self.yield_to_screen(cancel, &mut waiting);
+                    }
                     if cancel.load(Ordering::Relaxed) {
                         ok.store(false, Ordering::Relaxed);
                         return;
@@ -861,6 +871,7 @@ impl LineIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::showing::TEST_LIMIT;
 
     #[test]
     fn conversion_detects_truncation_after_the_first_complete_block() {
@@ -913,6 +924,106 @@ mod tests {
         assert!(s.chunk(end, Access::Block).is_some());
         assert!(s.chunk(end, Access::Cached).is_some());
         assert_eq!(failures(), 1);
+    }
+
+    /// Runs `load` on its own thread while a frame is being handed over, with
+    /// a limit this test never reaches, then does `end` and returns the result.
+    fn held<T: Send>(load: impl FnOnce() -> T + Send, end: impl FnOnce(crate::Showing)) -> T {
+        let showing = crate::Showing::start();
+        std::thread::scope(|scope| {
+            let load = scope.spawn(|| {
+                TEST_LIMIT.set(Duration::from_secs(60));
+                load()
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            let waited = !load.is_finished();
+            end(showing);
+            let result = load.join().unwrap();
+            assert!(waited, "the load did not wait for the screen");
+            result
+        })
+    }
+
+    fn contents(s: &Source) -> Vec<u8> {
+        let mut b = vec![0; s.len() as usize];
+        s.read_at(0, &mut b).unwrap();
+        b
+    }
+
+    #[test]
+    fn a_full_load_waits_while_a_frame_is_handed_over() {
+        let no = AtomicBool::new(false);
+        for (name, len) in [("show-uneven", 2 * BATCH + 37), ("show-even", 3 * BATCH)] {
+            let t = Temp::new(name, len);
+            let expected = std::fs::read(&t.path).unwrap();
+            let started = Instant::now();
+            held(|| t.src.load_all(&no), drop).unwrap();
+            // Released, not timed out.
+            assert!(started.elapsed() < Duration::from_secs(30));
+            assert!(t.src.in_memory() && contents(&t.src) == expected);
+        }
+        let t = Temp::new("show-empty", 0);
+        t.src.load_all(&no).unwrap();
+        assert!(t.src.in_memory() && t.src.is_empty());
+        // A read that fails part way publishes nothing.
+        let t = Temp::new("show-short", 2 * BATCH);
+        std::fs::OpenOptions::new().write(true).open(&t.path).unwrap().set_len(BATCH as u64 + 1).unwrap();
+        assert_eq!(t.src.load_all(&no).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!t.src.in_memory());
+    }
+
+    #[test]
+    fn a_screen_that_stays_busy_delays_a_load_only_once() {
+        let no = AtomicBool::new(false);
+        let t = Temp::new("show-stuck", 8 * BATCH);
+        let limit = Duration::from_secs(1);
+        let _showing = crate::Showing::start();
+        TEST_LIMIT.set(limit);
+        let started = Instant::now();
+        t.src.load_all(&no).unwrap();
+        let took = started.elapsed();
+        TEST_LIMIT.set(crate::showing::SHOW_LIMIT);
+        // Not once for each of the eight batches.
+        assert!(took >= limit && took < 5 * limit, "{took:?}");
+        assert!(t.src.in_memory());
+    }
+
+    #[test]
+    fn a_load_can_be_cancelled_while_it_waits_for_the_screen() {
+        let cancel = AtomicBool::new(false);
+        let t = Temp::new("show-cancel", 2 * BATCH);
+        let result = held(
+            || t.src.load_all(&cancel),
+            |showing| {
+                cancel.store(true, Ordering::Relaxed);
+                // Still busy: only the cancellation can end the wait in time.
+                std::thread::sleep(Duration::from_millis(500));
+                drop(showing);
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!t.src.in_memory());
+    }
+
+    #[test]
+    fn indexing_waits_only_for_bytes_already_in_memory() {
+        let no = AtomicBool::new(false);
+        let t = Temp::new("show-index", 2 * BATCH + 37);
+        // One thread: the work runs on the thread that has the test's limit.
+        let build = || t.src.build_index(Enc::Utf8, 1, &no, &|_| {});
+        // Paged: the same buffer is used again, so there is nothing to wait for.
+        {
+            let _showing = crate::Showing::start();
+            TEST_LIMIT.set(Duration::from_secs(60));
+            let started = Instant::now();
+            assert!(build());
+            TEST_LIMIT.set(crate::showing::SHOW_LIMIT);
+            assert!(started.elapsed() < Duration::from_secs(30));
+        }
+        let t = Temp::new("show-resident", 2 * BATCH + 37);
+        t.src.load_all(&no).unwrap();
+        assert!(held(|| t.src.build_index(Enc::Utf8, 1, &no, &|_| {}), drop));
+        assert_eq!(t.src.index().unwrap().total, t.lines);
     }
 
     /// A paged source over a temporary file, removed again on drop.

@@ -201,7 +201,11 @@ impl Gfx {
                 self.labels.truncate(used);
                 #[cfg(feature = "bench")]
                 let trimmed = Instant::now();
-                let end = t.EndDraw(None, None);
+                let end = {
+                    // Loads that would fault in much memory wait meanwhile.
+                    let _showing = fastedit_core::Showing::start();
+                    t.EndDraw(None, None)
+                };
                 #[cfg(feature = "bench")]
                 {
                     let finished = Instant::now();

@@ -493,17 +493,233 @@ fn same_length_conversions_keep_the_previous_draft_but_never_reuse_its_bytes() {
     assert!(a.tab().buf.protected());
 }
 
-#[test]
-fn a_lost_save_reply_preserves_the_undone_document_across_exit_and_restore() {
-    use files::interruption::{fail_at, Point};
-    let _one = posted_alone();
-    let d = Area::new();
-    let mut a = start(&d);
+fn open_before_change(d: &Area) -> (App, PathBuf) {
+    let mut a = start(d);
     let path = d.0.join("original.txt");
     fs::write(&path, b"before").unwrap();
     a.open_file(path.clone());
     run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
     assert_eq!(bytes(&a), b"before");
+    (a, path)
+}
+
+#[test]
+fn an_undo_before_the_save_reply_survives_a_checkpoint_and_restart() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    for lost in [false, true] {
+        let d = Area::new();
+        let (mut a, path) = open_before_change(&d);
+        durable(&mut a);
+        insert(&mut a, "change ");
+        let mut publish = || before_reply(|| a.save(a.id(), None, false));
+        if lost {
+            fail_at(Point::AfterRename, 64, publish);
+        } else {
+            publish();
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"change before");
+        a.push(Cmd::Undo);
+        assert_eq!(bytes(&a), b"before");
+        assert!(a.tab().buf.saving && !a.tab().buf.doc.dirty());
+        // The old revision is still the last acknowledged one in memory,
+        // but no longer exists at its original name on disk.
+        if lost {
+            before_reply(|| a.session_ending());
+        } else {
+            // Two real timer ticks, without dispatching the pending reply.
+            assert!(!a.checkpoint(false) && !a.journal.writing);
+            std::thread::sleep(Duration::from_millis(530));
+            before_reply(|| { assert!(!a.checkpoint(false)); });
+        }
+        assert!(a.tab().buf.saving && a.journal.writing);
+        let recorded = a.journal.store.as_ref().unwrap().lock().unwrap().load();
+        assert!(recorded.warning.is_empty());
+        let entry = &recorded.session.tabs[0];
+        assert!(entry.backup.is_some() && entry.confirm_original);
+        // Drain the replies without another checkpoint. Reopen only what
+        // reached the store while the save acknowledgement was still queued.
+        finish(&mut a);
+        assert!(!a.tab().buf.saving && a.tab().buf.doc.dirty());
+        assert_eq!(a.journal.last.as_ref(), Some(&recorded.session));
+        assert_eq!(a.modals.is_empty(), !lost);
+        watch::unwatch(a.id());
+        drop(a);
+        assert_undo_recovered(&d, &path);
+    }
+}
+
+#[test]
+fn undo_while_saving_as_keeps_the_draft_separate_from_the_new_name() {
+    use files::interruption::before_reply;
+    let _one = posted_alone();
+    for (named, seed, replace) in [
+        (false, false, false), (false, false, true), (false, true, false),
+        (false, true, true), (true, false, false), (true, false, true),
+    ] {
+        let d = Area::new();
+        let (mut a, original) = if named {
+            let (a, path) = open_before_change(&d);
+            (a, Some(path))
+        } else {
+            (start(&d), None)
+        };
+        if seed {
+            insert(&mut a, "a draft");
+            a.tab_mut().buf.doc.break_group();
+            assert_eq!(bytes(&a), b"a draft");
+        }
+        let before = bytes(&a);
+        insert(&mut a, "change ");
+        let published = bytes(&a);
+        let to = d.0.join("selected.txt");
+        if replace {
+            fs::write(&to, b"old target").unwrap();
+            a.save(a.id(), Some(to.clone()), false);
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            let Ask::Replace(request) = a.modals.pop_front().unwrap().ask else { panic!("expected confirmation") };
+            assert_eq!(fs::read(&to).unwrap(), b"old target");
+            before_reply(|| a.answer(|a| a.replace_named_file(a.id(), *request)));
+        } else {
+            before_reply(|| a.save(a.id(), Some(to.clone()), false));
+        }
+        assert_eq!(fs::read(&to).unwrap(), published);
+        a.push(Cmd::Undo);
+        assert!(a.tab().buf.saving && a.tab().buf.needs_backup());
+        assert_eq!(a.tab().buf.doc.dirty(), seed);
+        assert_eq!(bytes(&a), before);
+        before_reply(|| a.session_ending());
+        finish(&mut a);
+        assert!(a.tab().buf.protected() && a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&to));
+        watch::unwatch(a.id());
+        drop(a);
+        let mut a = start(&d);
+        run_posted(&mut a, |a| {
+            let b = &a.tab().buf;
+            !b.restoring && b.protected() && original.as_ref().is_none_or(|p| watch::registered(a.id(), b.token, p))
+        });
+        let b = &a.tab().buf;
+        assert_eq!(b.path, original);
+        assert_eq!(b.confirm_original, named);
+        assert!(b.doc.dirty());
+        assert_eq!(bytes(&a), before);
+        assert_eq!(fs::read(&to).unwrap(), published);
+        if let Some(path) = original {
+            assert_eq!(fs::read(path).unwrap(), before);
+            watch::unwatch(a.id());
+        }
+    }
+}
+
+#[test]
+fn missing_original_after_lost_reply_preserves_the_backup_encryption_requirement() {
+    use files::interruption::{before_reply, fail_at, Point};
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::EncryptFileW};
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("original.txt");
+    fs::write(&path, b"before").unwrap();
+    // SAFETY: only this test's synthetic file, with a terminated path.
+    let result = unsafe { EncryptFileW(PCWSTR(files::wide(&path).as_ptr())) };
+    let encrypted = Stamp::of_path(&path).unwrap().encrypted;
+    if result.is_ok() || std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(encrypted, "expected EFS on the test volume: {result:?}");
+    }
+    let mut a = start(&d);
+    a.open_file(path.clone());
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!(a.tab().buf.stamp.unwrap().encrypted, encrypted);
+    insert(&mut a, "change ");
+    fail_at(Point::AfterRename, 64, || before_reply(|| a.save(a.id(), None, false)));
+    let away = d.0.join("away.txt");
+    fs::rename(&path, &away).unwrap();
+    assert_eq!(Stamp::of_path(&away).unwrap().encrypted, encrypted);
+    if !encrypted {
+        // On a volume without EFS the recorded requirement must fail closed.
+        a.tab_mut().buf.stamp.as_mut().unwrap().encrypted = true;
+    }
+    a.push(Cmd::Undo);
+    assert!(a.tab().buf.saving && a.tab().buf.needs_backup() && !a.tab().buf.doc.dirty());
+    before_reply(|| a.session_ending());
+    let mut first = None;
+    for (pass, expected) in [b"before".as_slice(), b"next before"].into_iter().enumerate() {
+        if pass != 0 {
+            assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(msg) if msg.contains("無法確認是否已存檔")));
+            (a.tab_mut().view.caret, a.tab_mut().view.anchor) = (0, 0);
+            insert(&mut a, "next ");
+            assert!(!a.checkpoint(true));
+        }
+        assert!(a.journal.writing);
+        run_posted(&mut a, |a| !a.journal.writing && !a.tab().buf.saving);
+        let b = &a.tab().buf;
+        assert!(b.doc.dirty() && b.confirm_original);
+        assert_eq!(bytes(&a), expected);
+        assert_eq!(fs::read(&away).unwrap(), b"change before");
+        assert!(!path.try_exists().unwrap());
+        assert_eq!(a.journal.failed, !encrypted);
+        if encrypted {
+            let saved = b.receipt.unwrap().saved;
+            assert!(b.protected() && saved.encrypted);
+            assert_ne!(first, Some(saved.id));
+            let entry = &a.journal.last.as_ref().unwrap().tabs[0];
+            assert_eq!((entry.backup, entry.previous_backup), (Some(saved.id), first));
+            first = Some(saved.id);
+            let mut count = 0;
+            for file in fs::read_dir(draft_dir(&d)).unwrap() {
+                let file = file.unwrap();
+                assert!(file.file_type().unwrap().is_file());
+                assert!(Stamp::of_path(&file.path()).unwrap().encrypted);
+                count += 1;
+            }
+            assert_eq!(count, pass + 1);
+        } else {
+            assert!(!b.protected() && b.receipt.is_none() && b.backup_warning.is_some());
+            assert!(!draft_dir(&d).try_exists().unwrap() || fs::read_dir(draft_dir(&d)).unwrap().next().is_none());
+        }
+    }
+    watch::unwatch(a.id());
+    drop(a);
+    fs::rename(&away, &path).unwrap();
+    if encrypted {
+        assert_conflict_after_recovery(&d, &path, b"next before");
+    }
+}
+
+#[test]
+fn a_pending_save_never_overrides_temporary_or_disabled_backup_rules() {
+    use files::interruption::before_reply;
+    let _one = posted_alone();
+    for temporary in [false, true] {
+        let d = Area::new();
+        let (mut a, path) = open_before_change(&d);
+        a.tab_mut().buf.temporary = temporary;
+        if !temporary {
+            a.set_backup(false);
+            finish(&mut a);
+        }
+        insert(&mut a, "change ");
+        before_reply(|| a.save(a.id(), None, false));
+        a.push(Cmd::Undo);
+        assert!(a.tab().buf.needs_backup() && !a.tab().buf.doc.dirty());
+        a.checkpoint(true);
+        run_posted(&mut a, |a| !a.journal.writing && !a.tab().buf.saving);
+        assert!(!a.journal.failed);
+        assert!(a.journal.last.as_ref().unwrap().tabs.iter().all(|e| e.backup.is_none()));
+        assert!(a.tab().buf.receipt.is_none() && a.tab().buf.doc.dirty());
+        assert_eq!(bytes(&a), b"before");
+        assert_eq!(fs::read(&path).unwrap(), b"change before");
+        assert!(!draft_dir(&d).try_exists().unwrap() || fs::read_dir(draft_dir(&d)).unwrap().next().is_none());
+        watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn a_lost_save_reply_preserves_the_undone_document_across_exit_and_restore() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let (mut a, path) = open_before_change(&d);
     insert(&mut a, "change ");
     fail_at(Point::AfterRename, 64, || {
         a.save(a.id(), None, false);
@@ -521,20 +737,28 @@ fn a_lost_save_reply_preserves_the_undone_document_across_exit_and_restore() {
     assert!(a.tab().buf.protected() && a.may_quit());
     watch::unwatch(a.id());
     drop(a);
-    let mut a = start(&d);
+    assert_undo_recovered(&d, &path);
+}
+
+fn assert_undo_recovered(d: &Area, path: &Path) {
+    assert_conflict_after_recovery(d, path, b"before");
+}
+
+fn assert_conflict_after_recovery(d: &Area, path: &Path, expected: &[u8]) {
+    let mut a = start(d);
     // Only the completion callback of the original-file check registers
     // this recovered revision. An interim confirmation flag is not enough.
     run_posted(&mut a, |a| {
         let b = &a.tab().buf;
-        !b.restoring && b.protected() && watch::registered(a.id(), b.token, &path)
+        !b.restoring && b.protected() && watch::registered(a.id(), b.token, path)
     });
     assert!(!a.tab().buf.message.contains("正在核對"));
-    assert_eq!(bytes(&a), b"before");
+    assert_eq!(bytes(&a), expected);
     assert!(a.tab().buf.doc.dirty() && a.tab().buf.protected() && a.tab().buf.confirm_original);
     a.save(a.id(), None, false);
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == path));
-    assert_eq!(fs::read(&path).unwrap(), b"change before");
+    assert_eq!(fs::read(path).unwrap(), b"change before");
     watch::unwatch(a.id());
 }
 

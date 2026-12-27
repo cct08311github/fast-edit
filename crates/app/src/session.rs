@@ -380,7 +380,7 @@ impl App {
         self.journal.checked = Some(Instant::now());
         self.journal.failed = true;
         for t in &mut self.tabs {
-            if t.buf.doc.dirty() && !t.buf.dormant_draft() {
+            if t.buf.needs_backup() && !t.buf.dormant_draft() {
                 t.buf.backup_warning = Some(why.clone());
             }
         }

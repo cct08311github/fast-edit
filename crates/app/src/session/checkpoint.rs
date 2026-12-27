@@ -185,7 +185,7 @@ impl Batch {
 
 impl App {
     fn dirty_for_backup(&self, tab: &Tab) -> bool {
-        tab.buf.doc.dirty() && !tab.buf.temporary && !self.journal.backup_off && !tab.buf.protected()
+        tab.buf.needs_backup() && !tab.buf.temporary && !self.journal.backup_off && !tab.buf.protected()
     }
 
     fn backup_due(&mut self, now: Instant) -> bool {
@@ -218,13 +218,16 @@ impl App {
             }
             // A confirmed "do not save" applies to this revision alone.
             let given_up = self.leaving.as_ref().is_some_and(|plan| b.doc.dirty() && !plan.asks(tab.id, tab.facts()));
-            let draft = b.doc.dirty() && !given_up && (!self.journal.backup_off || b.dormant_draft());
+            let draft = b.needs_backup() && !given_up && (!self.journal.backup_off || b.dormant_draft());
             // The bytes typed in an empty tab while open is pending do
             // not belong to the file we have not yet seen.
             let separate = draft && b.path.is_none() && b.wanted.is_some();
             let mut entry = if separate { None } else { tab.session_entry()? };
             if draft {
                 let e = entry.get_or_insert_with(Entry::default);
+                // A clean revision only needs a draft if another revision
+                // may already be on disk. Require confirmation after restart.
+                e.confirm_original |= !b.doc.dirty() && b.path.is_some();
                 e.mark = tab.mark;
                 e.untitled = b.untitled;
                 e.stamp = b.stamp.map(Into::into);
@@ -295,7 +298,7 @@ impl App {
         }
         if self.journal.tried_exit
             || !self.backup_enabled()
-            || !self.tabs.iter().any(|t| t.buf.doc.dirty() && !t.buf.temporary && !t.buf.dormant_draft())
+            || !self.tabs.iter().any(|t| t.buf.needs_backup() && !t.buf.temporary && !t.buf.dormant_draft())
         {
             return false;
         }

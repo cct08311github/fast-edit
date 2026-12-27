@@ -116,6 +116,7 @@ fn undo_during_an_unconfirmed_save_cannot_make_the_document_look_saved() {
             a.push(Cmd::Undo);
             assert_eq!(bytes(a.tab()), b"initial");
             assert!(!a.tab().buf.doc.dirty());
+            assert_eq!(a.tab().buf.needs_backup(), !copy);
             run_posted(&mut a, |a| !a.tab().buf.saving);
         });
         let Ask::Error(msg) = a.modals.pop_front().unwrap().ask else { panic!() };
@@ -126,6 +127,7 @@ fn undo_during_an_unconfirmed_save_cannot_make_the_document_look_saved() {
         assert_eq!(b.path.as_ref(), Some(&path));
         assert_eq!(b.stamp, Some(stamp));
         assert_eq!(b.doc.dirty(), !copy);
+        assert_eq!(b.needs_backup(), !copy);
         assert_eq!(b.confirm_original, !copy);
         assert_eq!(b.wanted.is_some(), copy);
         assert_eq!(b.reloading, copy);
@@ -145,6 +147,33 @@ fn undo_during_an_unconfirmed_save_cannot_make_the_document_look_saved() {
             assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(_))));
             assert_eq!(fs::read(&path).unwrap(), b"edited");
         }
+    }
+}
+
+#[test]
+fn a_cancelled_or_failed_write_releases_the_pending_revision() {
+    use crate::files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    for ask in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let path = named(&mut a, &dir, "original.txt");
+        let to = dir.0.join("existing.txt");
+        fs::write(&to, b"other").unwrap();
+        if ask {
+            before_reply(|| a.save(a.id(), Some(to.clone()), false));
+        } else {
+            fail_at(Point::BeforeRename, 112, || before_reply(|| a.save(a.id(), None, false)));
+        }
+        a.push(Cmd::Undo);
+        assert!(a.tab().buf.needs_backup() && !a.tab().buf.doc.dirty());
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        // An offer for a previous revision cannot be accepted after Undo.
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+        assert!(!a.tab().buf.needs_backup() && a.tab().buf.saving_to.is_none());
+        assert_eq!(bytes(a.tab()), b"initial");
+        assert_eq!(fs::read(path).unwrap(), b"initial");
+        assert_eq!(fs::read(to).unwrap(), b"other");
     }
 }
 

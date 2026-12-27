@@ -18,6 +18,7 @@ type Fault = (Point, i32, mpsc::Sender<()>);
 
 thread_local! {
     static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    static FINISHED: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
 }
 
 pub(super) fn at(point: Point) -> io::Result<()> {
@@ -54,11 +55,26 @@ pub(crate) fn fail_at<T>(point: Point, code: i32, write: impl FnOnce() -> T) -> 
     result
 }
 
+/// Wait for the next real writer to finish without pumping the window's
+/// queue. This lets a second operation take its snapshot before the reply.
+pub(crate) fn before_reply(start: impl FnOnce()) {
+    let (done, wait) = mpsc::channel();
+    assert!(FINISHED.replace(Some(done)).is_none());
+    start();
+    assert!(FINISHED.take().is_none(), "no writer started");
+    wait.recv_timeout(Duration::from_secs(20)).unwrap();
+}
+
 pub(super) fn on_writer(job: impl FnOnce()) -> impl FnOnce() {
-    let fault = FAULT.take();
-    move || match fault {
-        Some(fault) => armed(fault, job),
-        None => job(),
+    let (fault, done) = (FAULT.take(), FINISHED.take());
+    move || {
+        match fault {
+            Some(fault) => armed(fault, job),
+            None => job(),
+        }
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
     }
 }
 

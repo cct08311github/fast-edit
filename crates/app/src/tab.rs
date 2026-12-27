@@ -112,6 +112,9 @@ pub struct Buffer {
     pub saving: bool,
     /// Where that save is writing to.
     pub saving_to: Option<PathBuf>,
+    /// The revision a dispatched save can publish before the reply arrives.
+    /// A copy, attribute change or rename cannot replace this document's bytes.
+    publishing: Option<u64>,
     /// The person chose to drop unsaved changes.
     abandon: bool,
     /// What to do once it is safe to leave this document.
@@ -132,6 +135,12 @@ pub enum Version {
 }
 
 impl Buffer {
+    /// Undo can reach the last acknowledged revision after a different
+    /// one has replaced it on disk. Keep the visible bytes recoverable.
+    pub(crate) fn needs_backup(&self) -> bool {
+        self.doc.dirty() || self.publishing.is_some_and(|id| id != self.doc.revision())
+    }
+
     pub(crate) fn can_reinterpret(&self) -> bool {
         !self.doc.dirty() && self.doc.revision() == 0 && !self.doc.has_history() && self.doc.snapshot().is_whole_source(&self.source)
     }
@@ -249,6 +258,7 @@ impl Tab {
             message: String::new(),
             saving: false,
             saving_to: None,
+            publishing: None,
             abandon: false,
             after: None,
         };
@@ -293,6 +303,7 @@ impl Tab {
         b.cancel = Default::default();
         b.progress = Default::default();
         b.token += 1;
+        b.publishing = None;
         b.comparing = false;
         b.changing = None;
         if b.waiting_revision.take().is_some() || b.save_after_copy.take().is_some() {
@@ -512,6 +523,7 @@ impl App {
     fn offer_replacement(&mut self, i: usize, request: Replacement, changed: bool) {
         let t = &mut self.tabs[i];
         let tab = t.id;
+        t.buf.publishing = None;
         (t.buf.saving, t.buf.saving_to) = (false, None);
         t.buf.message.clear();
         if !t.is(request.version) || t.buf.path != request.original || t.buf.abandon {
@@ -688,7 +700,9 @@ impl App {
         } else if !copy {
             // The selected revision must survive the next keystroke
             // even if the background result has not reached us yet.
-            self.tabs[i].buf.doc.break_group();
+            let buf = &mut self.tabs[i].buf;
+            buf.publishing = Some(id);
+            buf.doc.break_group();
         }
     }
 
@@ -723,6 +737,7 @@ impl App {
     /// `id` and `token` tell which content was written.
     pub(crate) fn save_ended(&mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
+        buf.publishing = None;
         let code = match &r {
             Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::Unconfirmed(e)) => e.raw_os_error(),
             _ => None,

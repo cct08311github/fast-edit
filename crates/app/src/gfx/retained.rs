@@ -289,6 +289,81 @@ fn one_edited_row_matches_full_pixels_and_caret_even_at_fractional_line_heights(
 }
 
 #[test]
+fn distant_moving_cuts_match_a_full_paint_after_each_edit() {
+    use crate::{app::App, edit::Cmd, view::UI};
+    use fastedit_core::{rows::CUT, EditKind};
+
+    let insert = |s: &str| Cmd::Insert(s.into(), EditKind::Single);
+    // One candidate at each cut. The eleventh will slip out of its
+    // window on insertion, changing two rows far below the caret.
+    let mut bytes = vec![b'a'; 40 * CUT as usize];
+    for (i, row) in bytes.chunks_exact_mut(CUT as usize).enumerate() {
+        let at = if i == 10 { row.len() - 32 } else { 1700 };
+        row[at..at + 9].copy_from_slice(format!(" {i:08}").as_bytes());
+    }
+    bytes[1740] = b'0';
+    let text = String::from_utf8(bytes).unwrap();
+    for dpi in [96.0, 120.0, 144.0] {
+        let hwnd = test_window(500, 540);
+        let mut a = App::new(hwnd, dpi).unwrap();
+        a.size = (500, 540);
+        readable_target(&mut a.gfx, a.size);
+        a.here().push(insert(&text));
+        a.tab_mut().buf.opening = 1;
+        a.focused = true;
+        let v = &mut a.tab_mut().view;
+        (v.top, v.x, v.reveal, v.caret, v.anchor) = (0, 0.0, false, 1704, 1704);
+        a.blink = true;
+        assert!(a.paint().is_some() && a.frame_complete);
+        let distant = 11 * CUT;
+        let start = |a: &App| a.tab().buf.doc.snapshot().row_start(distant, UI).unwrap();
+        assert_eq!(start(&a), distant - 31);
+        let partial = dpi != 120.0;
+        compare_edit(&mut a, insert("中"), partial);
+        assert_eq!(start(&a), distant);
+        let r = a.here().row(distant).unwrap();
+        assert!(r.text.line.cache.iter().any(|p| p.layout.get().is_none()));
+        assert_eq!(r.at_x(r.x(distant + 2)), distant + 2);
+        compare_edit(&mut a, Cmd::Backspace, partial);
+        assert_eq!(start(&a), distant - 31);
+        assert_eq!(a.tab().buf.doc.snapshot().read(0, text.len() as u64, UI).unwrap(), text.as_bytes());
+        // A stationary, horizontally scrolled viewport clips both bands.
+        let scroll = a.here().row(1701).unwrap().x(1781) - 48.25;
+        assert!(scroll > 0.0);
+        let v = &mut a.tab_mut().view;
+        (v.x, v.caret, v.anchor, v.reveal) = (scroll, 1781, 1781, false);
+        assert!(a.paint().is_some() && a.frame_complete);
+        compare_edit(&mut a, insert("X"), partial);
+        compare_edit(&mut a, Cmd::Backspace, partial);
+        assert_eq!(a.tab().view.x, scroll);
+        compare_edit(&mut a, insert("e\u{301}🙂"), false);
+        compare_edit(&mut a, Cmd::Undo, false);
+        // A new word can displace the very first visible cut. Keep an
+        // actual row at the top, not a fragment from the previous frame.
+        let v = &mut a.tab_mut().view;
+        (v.top, v.caret, v.anchor, v.reveal, v.x) = (1701, 1710, 1710, false, 0.0);
+        assert!(a.paint().is_some() && a.frame_complete);
+        compare_edit(&mut a, insert(" "), false);
+        assert_eq!(a.tab().buf.doc.snapshot().row_start(1711, UI), Some(1711));
+        assert_eq!(a.tab().view.top, 0);
+        compare_edit(&mut a, Cmd::Undo, false);
+        // The new caret can be several rows beyond the moved cut.
+        let v = &mut a.tab_mut().view;
+        (v.top, v.caret, v.anchor, v.reveal, v.x) = (1701, 1710, 1710, false, 0.0);
+        assert!(a.paint().is_some() && a.frame_complete);
+        let paste = format!(" {}0{}", "a".repeat(30), "z".repeat(2468));
+        compare_edit(&mut a, insert(&paste), false);
+        let s = a.tab().buf.doc.snapshot();
+        assert_eq!(s.row_start(a.tab().view.caret, UI), Some(2 * CUT));
+        assert_eq!(s.row_start(1711, UI), Some(1711));
+        assert_eq!(a.tab().view.top, 0);
+        compare_edit(&mut a, insert("\n"), false);
+        drop(a);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}
+
+#[test]
 fn reusing_the_document_matches_a_full_repaint_pixel_for_pixel() {
     use crate::{app::App, edit::Cmd};
     use fastedit_core::EditKind;

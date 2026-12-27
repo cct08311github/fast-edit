@@ -1,18 +1,50 @@
 //! Display rows: one per line, except that a very long line is cut into pieces.
 //!
-//! A cut sits at a multiple of `CUT` (adjusted to a character start) when no
-//! newline lies in the `CUT` bytes before it. The rule only looks at nearby
+//! A cut sits at or near a multiple of `CUT` when no newline lies in the
+//! `CUT` bytes before that multiple. The rule only looks at nearby
 //! bytes, so any position in a 500 MB line finds its row without scanning the line.
 use crate::source::Access;
 use crate::tree::Snapshot;
+use crate::Enc;
+use std::cmp::Ordering;
 
 pub const CUT: u64 = 2048;
+
+/// A unique word start usually moves with the text after a nearby edit,
+/// leaving the bytes of subsequent rows unchanged. Compare from the end
+/// so an increasing numeric prefix does not always pick the first word.
+fn word_start(bytes: &[u8]) -> Option<usize> {
+    let mut words = bytes.windows(32).enumerate().filter(|(_, w)| {
+        matches!(w[0], b' ' | b',' | b';' | b'|' | b'\t') && w[1].is_ascii_graphic()
+    });
+    let mut best = words.next()?;
+    let mut unique = true;
+    for word in words {
+        match word.1.iter().rev().cmp(best.1.iter().rev()) {
+            Ordering::Less => {
+                best = word;
+                unique = true;
+            }
+            Ordering::Equal => unique = false,
+            Ordering::Greater => {}
+        }
+    }
+    unique.then_some(best.0 + 1)
+}
 
 impl Snapshot {
     fn cut(&self, b: &[u8], base: u64, i: usize, access: Access) -> Option<u64> {
         let at = base + i as u64;
         let start = i - CUT as usize;
         let enc = self.enc;
+        if enc == Enc::Utf8 {
+            // Inside the already checked, break-free interval. Two ASCII
+            // bytes guarantee a character boundary even in malformed UTF-8.
+            const WINDOW: usize = CUT as usize / 4;
+            if let Some(offset) = word_start(&b[i - WINDOW..i]) {
+                return Some(base + (i - WINDOW + offset) as u64);
+            }
+        }
         if !enc.mbcs() {
             return Some(at - CUT + enc.snap(&b[start..], CUT as usize) as u64);
         }

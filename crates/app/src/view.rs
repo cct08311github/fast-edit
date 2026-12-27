@@ -30,8 +30,8 @@ pub struct Text {
 /// Compare immutable text identities without keeping old rows alive.
 pub(crate) enum RowChanges {
     Same,
-    One(usize, Weak<Text>),
-    Many,
+    Edited(Vec<(usize, Weak<Text>)>),
+    Resized,
 }
 
 #[derive(Clone)]
@@ -171,17 +171,18 @@ impl View {
             let hint = Rc::downgrade(&row.text);
             if let Some(last) = self.previous.get_mut(i) {
                 if !last.ptr_eq(&hint) {
-                    changes = match changes {
-                        RowChanges::Same => RowChanges::One(i, last.clone()),
-                        _ => RowChanges::Many,
-                    };
+                    match &mut changes {
+                        RowChanges::Same => changes = RowChanges::Edited(vec![(i, last.clone())]),
+                        RowChanges::Edited(rows) => rows.push((i, last.clone())),
+                        RowChanges::Resized => {}
+                    }
                 }
                 if let Some(text) = last.upgrade() {
                     row.text.line.reuse(&text.line);
                 }
                 *last = hint;
             } else {
-                changes = RowChanges::Many;
+                changes = RowChanges::Resized;
                 self.previous.push(hint);
             }
             if let Some(bytes) = row.deferred.take() {
@@ -189,7 +190,7 @@ impl View {
             }
         }
         if self.previous.len() != self.rows.len() {
-            changes = RowChanges::Many;
+            changes = RowChanges::Resized;
         }
         self.previous.truncate(self.rows.len());
         if !deferred.is_empty() {
@@ -357,6 +358,12 @@ impl Pane<'_> {
     pub fn show_caret(&mut self) -> Option<()> {
         let row = self.snap().row_start(self.view.caret, UI)?;
         let n = self.visible().max(1);
+        // Editing the first visible word can move its cut to the right.
+        // Keep the old top byte visible without inventing a short row.
+        let top = self.view.top;
+        if self.enc() == Enc::Utf8 && top > 0 && row > top {
+            self.view.top = self.snap().row_start(top, UI)?;
+        }
         if row < self.view.top {
             let near = (0..3).try_fold(row, |at, _| self.snap().next_row(at, UI)?.or(Some(at)))? >= self.view.top;
             self.view.top = self.up(row, if near { 0 } else { n / 2 })?;

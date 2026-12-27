@@ -163,6 +163,73 @@ fn rows_agree_in_both_directions() {
 }
 
 #[test]
+fn editing_a_long_record_keeps_distant_words_on_the_same_rows() {
+    let bytes = (0..4000).map(|n| format!(" {n:08},欄位{x:06} ", x = n * 13)).collect::<String>().into_bytes();
+    let mut doc = Document::new(Snapshot::from_source(Source::from_bytes(bytes.clone(), Enc::Utf8), Enc::Utf8));
+    let starts = |s: &Snapshot| {
+        let mut rows = vec![0];
+        while let Some(next) = s.next_row(*rows.last().unwrap(), B).unwrap() {
+            assert!(next > *rows.last().unwrap());
+            assert!(std::str::from_utf8(&s.read(*rows.last().unwrap(), next, B).unwrap()).is_ok());
+            assert_eq!(s.prev_row(next, B), Some(rows.last().copied()));
+            rows.push(next);
+        }
+        rows
+    };
+    let before = starts(doc.snapshot());
+    for input in ["x", "文", "🦀"] {
+        doc.edit(1, 1, input.as_bytes(), 1, EditKind::Single);
+        let after = starts(doc.snapshot());
+        let retained = before.windows(2).zip(after.windows(2))
+            .filter(|(a, b)| a.iter().zip(*b).all(|(&x, &y)| x + input.len() as u64 == y))
+            .count();
+        assert!(retained * 5 > before.len() * 4, "only {retained} stable rows out of {}", before.len());
+        let mut expected = bytes.clone();
+        expected.splice(1..1, input.bytes());
+        assert_eq!(all(doc.snapshot()), expected);
+        doc.undo(0).unwrap();
+        assert_eq!(all(doc.snapshot()), bytes);
+        assert_eq!(starts(doc.snapshot()), before);
+    }
+}
+
+#[test]
+fn row_lookup_matches_walking_past_utf8_words_breaks_and_invalid_bytes() {
+    use fastedit_core::rows::CUT;
+    let size = CUT as usize;
+    for ending in [b"".as_slice(), b"\n", b"\r", b"\r\n"] {
+        for len in [size * 4 - 1, size * 4, size * 4 + 1] {
+            let mut bytes = vec![b'a'; len];
+            bytes[2 * size - 1..][..ending.len()].copy_from_slice(ending);
+            for k in 1..=4 {
+                let pos = size * k - if k % 2 == 0 { 512 } else { 32 };
+                bytes[pos..pos + 5].copy_from_slice(b" x\xff\x80y");
+            }
+            let s = Snapshot::from_source(Source::from_bytes(bytes.clone(), Enc::Utf8), Enc::Utf8);
+            assert_eq!(s.next_row(0, B), Some(Some(CUT - 31)));
+            let mut start = 0;
+            let mut rebuilt = vec![];
+            loop {
+                let next = s.next_row(start, B).unwrap();
+                let end = next.unwrap_or(s.len() + 1);
+                assert!(start < end);
+                for p in start..end {
+                    assert_eq!(s.row_start(p, B), Some(start), "{ending:?} len {len} pos {p}");
+                }
+                rebuilt.extend(s.read(start, end.min(s.len()), B).unwrap());
+                let Some(n) = next else { break };
+                assert_eq!(s.prev_row(n, B), Some(Some(start)));
+                start = n;
+            }
+            assert_eq!(bytes, rebuilt);
+        }
+    }
+    let repeated = b" xxxxxxxxxxxxxxx".repeat(400);
+    let s = Snapshot::from_source(Source::from_bytes(repeated, Enc::Utf8), Enc::Utf8);
+    assert_eq!(s.next_row(0, B), Some(Some(CUT)));
+}
+
+#[test]
 fn search_matches_a_simple_scan() {
     let mut r = Rng(9);
     for enc in Enc::ALL {

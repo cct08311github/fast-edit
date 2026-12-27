@@ -443,6 +443,7 @@ impl Shaper {
 #[derive(Default)]
 struct PieceCache {
     layout: OnceCell<Option<IDWriteTextLayout>>,
+    bounded: OnceCell<bool>,
     // Only a successful sum of simple character widths. Never an estimate
     // or a subtraction of two rounded positions from another line.
     advance: Cell<Option<f32>>,
@@ -454,7 +455,6 @@ pub struct Line {
     text: Vec<u16>,
     pieces: Vec<Piece>,
     cache: Vec<PieceCache>,
-    bounded: OnceCell<bool>,
     /// X of the pieces measured so far, then of the end of the last of them.
     starts: RefCell<Vec<f32>>,
 }
@@ -465,20 +465,24 @@ impl Line {
         if pieces.len() == 1 {
             let _ = cache[0].layout.set(Some(shaper.layout(&text).ok()?));
         }
-        Some(Line { shaper, text, pieces, cache, bounded: OnceCell::new(), starts: RefCell::new(vec![0.0]) })
+        Some(Line { shaper, text, pieces, cache, starts: RefCell::new(vec![0.0]) })
     }
 
     /// A narrow repaint needs a bound on the ink of every row, including
     /// neighbours outside the clip. Never shape extra pieces to get one.
     pub fn stays_near_row(&self) -> bool {
-        *self.bounded.get_or_init(|| {
-            if self.text.is_empty() {
-                return true; // No ink. The caret is checked separately.
-            }
-            if self.pieces.len() != 1 || !self.pieces[0].simple {
-                return false;
-            }
-            let Some(layout) = self.layout(0) else { return false };
+        self.text.is_empty() || (self.pieces.len() == 1 && self.pieces[0].simple && self.bounded(0))
+    }
+
+    pub fn stays_near_segmented_row(&self, x: f32, bounds: (f32, f32)) -> bool {
+        let (from, to) = self.visible_range(x, bounds);
+        self.pieces.len() > 1 && self.pieces.iter().all(|p| p.simple)
+            && self.visible_pieces(from, to).all(|k| self.bounded(k))
+    }
+
+    fn bounded(&self, k: usize) -> bool {
+        *self.cache[k].bounded.get_or_init(|| {
+            let Some(layout) = self.layout(k) else { return false };
             // SAFETY: the immutable layout has a box exactly one line high.
             let Ok(m) = (unsafe { layout.GetOverhangMetrics() }) else { return false };
             let limit = self.shaper.line_height * 0.5;
@@ -601,13 +605,22 @@ impl Line {
         }
     }
 
-    /// Layouts, with their x, of the pieces that reach into `from..to`. A whole row always does.
-    fn shown(&self, from: f32, to: f32) -> impl Iterator<Item = (f32, &IDWriteTextLayout)> {
+    fn visible_range(&self, x: f32, (left, right): (f32, f32)) -> (f32, f32) {
+        // Glyphs may reach a little outside their advance.
+        let spare = self.shaper.line_height;
+        (left - x - spare, right - x + spare)
+    }
+
+    fn visible_pieces(&self, from: f32, to: f32) -> impl Iterator<Item = usize> + '_ {
         let whole = self.pieces.len() == 1;
         (0..self.pieces.len())
             .take_while(move |&k| whole || self.start(k) < to)
             .filter(move |&k| whole || self.start(k + 1) > from)
-            .filter_map(move |k| Some((self.start(k), self.layout(k)?)))
+    }
+
+    /// Layouts, with their x, of the pieces that reach into `from..to`. A whole row always does.
+    fn shown(&self, from: f32, to: f32) -> impl Iterator<Item = (f32, &IDWriteTextLayout)> {
+        self.visible_pieces(from, to).filter_map(move |k| Some((self.start(k), self.layout(k)?)))
     }
 
     #[cfg(any(test, feature = "bench"))]
@@ -667,10 +680,9 @@ impl Canvas<'_> {
         unsafe { self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, l, self.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
     }
     /// Draws a row starting at `x`, as far as it shows between `left` and `right`.
-    pub fn line(&self, x: f32, y: f32, l: &Line, c: D2D1_COLOR_F, (left, right): (f32, f32)) {
-        // Glyphs may reach a little outside their advance.
-        let spare = l.shaper.line_height;
-        let mut shown = l.shown(left - x - spare, right - x + spare);
+    pub fn line(&self, x: f32, y: f32, l: &Line, c: D2D1_COLOR_F, bounds: (f32, f32)) {
+        let (from, to) = l.visible_range(x, bounds);
+        let mut shown = l.shown(from, to);
         let Some((at, first)) = shown.next() else { return };
         self.layout(x + at, y, first, c);
         for (at, piece) in shown {
@@ -780,6 +792,23 @@ mod tests {
         assert!(m.top.max(m.bottom) > g.line_height * 0.5);
         assert!(!line.stays_near_row());
     }
+
+    #[test]
+    fn narrow_repaint_checks_exactly_the_visible_pieces_including_overhang() {
+        let g = gfx();
+        let line = g.line(repeat("W")).unwrap();
+        let k = line.pieces.len() - 1;
+        let x = line.start(k);
+        assert!(line.stays_near_segmented_row(0.0, (0.0, 500.0)));
+        assert!(line.cache[k].layout.get().is_none());
+        let layout = line.layout(k).unwrap();
+        // SAFETY: private test layout with at least one character,
+        // before the overhang of this piece is measured.
+        unsafe { layout.SetFontSize(160.0, DWRITE_TEXT_RANGE { startPosition: 0, length: 1 }).unwrap() };
+        assert!(!line.stays_near_segmented_row(-x, (0.0, 500.0)));
+        assert!(line.stays_near_segmented_row(0.0, (0.0, 500.0)));
+    }
+
     fn repeat(s: &str) -> Vec<u16> {
         s.encode_utf16().cycle().take(2048).collect()
     }

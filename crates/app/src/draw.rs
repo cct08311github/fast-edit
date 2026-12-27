@@ -35,6 +35,7 @@ struct Page {
     top: f32,
     height: f32,
     line_height: f32,
+    continued: bool,
     numbers: Vec<Option<u64>>,
 }
 
@@ -51,36 +52,71 @@ struct Band {
     end: usize,
 }
 
-/// Only a single edit in a stationary, plain view can use this path.
-/// Include both the old and new ink and caret, with a row of padding.
-fn repaint_band(old: &Body, new: &Body, changes: &RowChanges, lines: &[Line]) -> Option<Band> {
-    let RowChanges::One(i, prior) = changes else { return None };
+/// One edit in a stationary plain view. When the same long line fills
+/// the page, several distant cuts may move independently.
+fn repaint_bands(old: &Body, new: &Body, changes: &RowChanges, lines: &[Line], width: f32) -> Option<Vec<Band>> {
+    let RowChanges::Edited(rows) = changes else { return None };
     let page = &new.page;
-    if old.page != *page || old.revision.checked_add(1) != Some(new.revision) {
-        return None;
-    }
-    let y = lines.get(*i)?.y;
-    if [old.caret, new.caret].into_iter().flatten().any(|(_, cy)| cy != y)
-        || !prior.upgrade()?.line.stays_near_row()
-        || !lines.iter().all(|l| l.row.text.line.stays_near_row())
+    if old.page != *page || old.revision.checked_add(1) != Some(new.revision)
+        || (!page.continued && rows.len() != 1)
     {
         return None;
     }
+    for (_, y) in [old.caret, new.caret].into_iter().flatten() {
+        if !rows.iter().any(|(i, _)| lines.get(*i).is_some_and(|l| l.y == y)) {
+            return None;
+        }
+    }
     let scale = page.dpi / 96.0;
     let lh = page.line_height;
-    if scale < 1.0 || lh < 8.0 {
+    let bounded = |line: &gfx::Line| if page.continued {
+        line.stays_near_segmented_row(page.tx, (page.gutter, width))
+    } else {
+        line.stays_near_row()
+    };
+    if scale < 1.0 || lh < 8.0 || !lines.iter().all(|l| bounded(&l.row.text.line)) {
         return None;
     }
-    let top = ((y - lh) * scale).floor() / scale;
-    let bottom = ((y + 2.0 * lh) * scale).ceil() / scale;
-    // The clip can cut through a neighbouring row. Draw beyond both
-    // boundaries to restore all its ink, in the original painting order.
-    Some(Band {
-        top: top.max(page.top),
-        bottom: bottom.min(page.top + page.height),
-        first: i.saturating_sub(3),
-        end: (i + 4).min(lines.len()),
-    })
+    let mut bands: Vec<Band> = Vec::new();
+    for &(i, ref prior) in rows {
+        let y = lines.get(i)?.y;
+        if !bounded(&prior.upgrade()?.line) {
+            return None;
+        }
+        let top = ((y - lh) * scale).floor() / scale;
+        let bottom = ((y + 2.0 * lh) * scale).ceil() / scale;
+        // Draw beyond the pixel-aligned clip to restore neighbouring
+        // ink in the original order. Merge overlapping spans as we go.
+        let band = Band {
+            top: top.max(page.top),
+            bottom: bottom.min(page.top + page.height),
+            first: i.saturating_sub(3),
+            end: (i + 4).min(lines.len()),
+        };
+        if let Some(last) = bands.last_mut().filter(|b| b.end >= band.first) {
+            last.bottom = band.bottom;
+            last.end = band.end;
+        } else {
+            bands.push(band);
+        }
+    }
+    Some(bands)
+}
+
+#[test]
+fn a_missing_edited_row_requires_a_full_paint() {
+    let changes = RowChanges::Edited(vec![(1, std::rc::Weak::new())]);
+    for caret in [None, Some((32.0, 40.0))] {
+        let body = |revision| Body {
+            page: Page {
+                tab: 1, document: 1, scroll: 0, size: (300, 200), dpi: 96.0, gutter: 24.0,
+                tx: 28.0, top: 40.0, height: 120.0, line_height: 20.0, continued: false, numbers: vec![],
+            },
+            revision,
+            caret,
+        };
+        assert!(repaint_bands(&body(1), &body(2), &changes, &[], 300.0).is_none());
+    }
 }
 
 pub(crate) fn copy_status(percent: u64) -> String {
@@ -191,14 +227,15 @@ impl App {
             page: Page {
                 tab: p.tab, document: p.buf.token, scroll: p.view.top, size: p.size,
                 dpi, gutter, tx, top: y0, height: body, line_height: lh,
+                continued: !out.is_empty() && out.iter().all(|l| l.row.next == Some(l.row.to)),
                 numbers: out.iter().map(|l| l.number).collect(),
             },
             revision: p.buf.doc.revision(),
             caret: caret.filter(|_| show_caret),
         }).filter(|_| self.strip.tip_for.is_none());
         let same = matches!(changes, RowChanges::Same) && page.is_some() && page == self.painted;
-        let band = self.painted.as_ref().zip(page.as_ref())
-            .and_then(|(old, new)| repaint_band(old, new, &changes, &out));
+        let bands = self.painted.as_ref().zip(page.as_ref())
+            .and_then(|(old, new)| repaint_bands(old, new, &changes, &out, w));
         #[cfg(any(test, feature = "bench"))]
         let retained = std::cell::Cell::new(false);
         let (strip, tabs, active) = (&self.strip, &self.tabs, self.active);
@@ -240,12 +277,14 @@ impl App {
             if same && c.retained {
                 c.keep_numbers(numbers(&out));
                 mark("沿用正文");
-            } else if let Some(b) = band.as_ref().filter(|_| c.retained) {
-                c.clip(0.0, b.top, w, b.bottom - b.top, || {
-                    c.rect(0.0, 0.0, w, h, rgb(COLOR.page));
-                    c.keep_numbers(numbers(&out[..b.first]));
-                    paint(&out[b.first..b.end]);
-                });
+            } else if let Some(bands) = bands.as_ref().filter(|_| c.retained) {
+                for b in bands {
+                    c.clip(0.0, b.top, w, b.bottom - b.top, || {
+                        c.rect(0.0, 0.0, w, h, rgb(COLOR.page));
+                        c.keep_numbers(numbers(&out[..b.first]));
+                        paint(&out[b.first..b.end]);
+                    });
+                }
                 c.keep_numbers(numbers(&out));
             } else {
                 c.clear(rgb(COLOR.page));
@@ -278,7 +317,7 @@ impl App {
         #[cfg(any(test, feature = "bench"))]
         if self.frame_complete && retained.get() {
             self.body_reuses += u64::from(same);
-            self.row_repaints += u64::from(band.is_some());
+            self.row_repaints += u64::from(bands.is_some());
         }
         if self.frame_complete {
             #[cfg(feature = "bench")]

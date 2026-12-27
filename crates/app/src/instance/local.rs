@@ -1,14 +1,27 @@
-//! Open an existing move target without following links or contacting a share.
-use super::network::Drives;
+//! Open a local file without following links or contacting a share.
+use super::network::{local_disk_name, Drives};
+use super::resolve::Walk;
 use crate::files;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::*;
 
 // Bound both the simultaneous directory handles and the work of opening prefixes.
 const MAX_DEPTH: usize = 128;
+// The bit of a reparse tag that says it stands for another name.
+const SURROGATE: u32 = 0x2000_0000;
+
+/// What may stand on a path. `Harmless` lets through reparse points that are
+/// the file itself, as a cloud folder's are, and never one that names another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Links {
+    Refused,
+    Harmless,
+}
 
 /// A drive letter alone does not rule out a junction into another volume.
 pub(crate) fn same_volume(path: &Path, resolved: &Path) -> bool {
@@ -27,6 +40,7 @@ pub(crate) struct Pinned {
 pub(crate) struct Parent {
     parents: Vec<File>,
     path: String,
+    links: Links,
 }
 
 impl Parent {
@@ -41,7 +55,7 @@ impl Parent {
     pub(crate) fn prepare_rename(&mut self) -> io::Result<()> {
         let end = self.path.rfind('\\').ok_or(io::ErrorKind::InvalidInput)?;
         let name = &self.path[..end + usize::from(self.parents.len() == 1)];
-        let dir = checked(name, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, true)?;
+        let dir = checked(name, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, true, self.links)?;
         *self.parents.last_mut().ok_or(io::ErrorKind::InvalidInput)? = dir;
         Ok(())
     }
@@ -49,12 +63,16 @@ impl Parent {
     /// Recheck this leaf under the very same directories, including just
     /// before a save. A redirect placed here later must never be followed.
     pub(crate) fn existing(&self) -> io::Result<File> {
-        files::regular(checked(&self.path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, false)?)
+        self.leaf(FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE)
     }
 
     /// The same leaf without keeping anyone else from writing it.
     pub(crate) fn shared(&self) -> io::Result<File> {
-        files::regular(checked(&self.path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, false)?)
+        self.leaf(FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    }
+
+    fn leaf(&self, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<File> {
+        files::regular(checked(&self.path, access, share, false, self.links)?)
     }
 }
 
@@ -74,7 +92,7 @@ impl Pinned {
 }
 
 pub(crate) fn for_change(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<Pinned> {
-    let mut pin = acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | access, FILE_SHARE_READ)?;
+    let mut pin = acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | access, FILE_SHARE_READ, Links::Refused)?;
     if access.contains(DELETE) {
         pin.parent.prepare_rename()?;
     }
@@ -84,33 +102,42 @@ pub(crate) fn for_change(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<
 pub(crate) fn pin(path: &Path) -> io::Result<Pinned> {
     // Attribute access alone does not participate in Windows share checks.
     // Request read access to exclude writers and renames, without reading data.
-    acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ)
+    acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, Links::Refused)
 }
 
 /// A comparison reader locks nobody out: it detects a change by checking the
 /// identity, size and time before and after.
 pub(super) fn open(path: &Path, read: bool) -> io::Result<File> {
-    leaf(path, read, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    leaf(path, read, Links::Refused)
 }
 
 /// Watchers and reloads must not stop another program from updating the file.
 pub(crate) fn shared(path: &Path, read: bool) -> io::Result<File> {
-    leaf(path, read, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    leaf(path, read, Links::Harmless)
 }
 
 // Only the pinned handoff retains the parent handles after opening the file.
-fn leaf(path: &Path, read: bool, share: FILE_SHARE_MODE) -> io::Result<File> {
+fn leaf(path: &Path, read: bool, links: Links) -> io::Result<File> {
     let access = if read { FILE_GENERIC_READ } else { FILE_READ_ATTRIBUTES };
-    Ok(acquire(path, access, share)?.file)
+    Ok(acquire(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, links)?.file)
 }
 
-fn acquire(path: &Path, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<Pinned> {
-    let parent = pin_parent(path)?;
-    let file = files::regular(checked(&parent.path, access, share, false)?)?;
+fn acquire(path: &Path, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, links: Links) -> io::Result<Pinned> {
+    let parent = parents_of(path, links)?;
+    let file = parent.leaf(access, share)?;
     Ok(Pinned { file, parent })
 }
 
 pub(crate) fn pin_parent(path: &Path) -> io::Result<Parent> {
+    parents_of(path, Links::Refused)
+}
+
+/// For saving what `shared` opened.
+pub(crate) fn pin_for_save(path: &Path) -> io::Result<Parent> {
+    parents_of(path, Links::Harmless)
+}
+
+fn parents_of(path: &Path, links: Links) -> io::Result<Parent> {
     let name = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
     if !fast_protocol::is_path_accepted(name)
         || name.starts_with('\\')
@@ -123,14 +150,16 @@ pub(crate) fn pin_parent(path: &Path) -> io::Result<Parent> {
 
     // Only the OS can supply the direct, numbered local device. Never resolve
     // the drive letter again between checking a parent and opening its child.
-    let device = Drives::default().local_device(name).ok_or(io::ErrorKind::PermissionDenied)?;
+    let device = Drives::default()
+        .local_device(name)
+        .ok_or_else(|| denied("這個磁碟不是直接的本機磁碟"))?;
     let mut current = format!(r"\\?\GLOBALROOT{device}\");
     let mut parts = name[3..].split('\\'); // The protocol accepts only X:\ here.
     let leaf = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
 
     // Hold every directory without write or delete sharing until the file
     // is open. Always inspect the last component itself, without a trailing slash.
-    let pin_dir = |dir: &str| checked(dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, true);
+    let pin_dir = |dir: &str| checked(dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, true, links);
     let mut parents = vec![pin_dir(&current)?];
     for part in parts {
         current.push_str(part);
@@ -138,29 +167,108 @@ pub(crate) fn pin_parent(path: &Path) -> io::Result<Parent> {
         current.push('\\');
     }
     current.push_str(leaf);
-    Ok(Parent { parents, path: current })
+    Ok(Parent { parents, path: current, links })
 }
 
-fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, directory: bool) -> io::Result<File> {
-    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL;
-    if directory {
-        flags |= FILE_FLAG_BACKUP_SEMANTICS;
-    }
-    let file = OpenOptions::new()
+fn denied(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, why)
+}
+
+fn open_as(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, flags: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
+    OpenOptions::new()
         .access_mode(access.0)
         .share_mode(share.0)
         .custom_flags(flags.0)
         .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(name)?;
-    let meta = file.metadata()?;
-    let forbidden = FILE_ATTRIBUTE_REPARSE_POINT
-        | FILE_ATTRIBUTE_OFFLINE
-        | FILE_ATTRIBUTE_RECALL_ON_OPEN
-        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-    if meta.is_dir() != directory || meta.file_attributes() & forbidden.0 != 0 {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        .open(name)
+}
+
+/// Whether this is a link, junction or mount point: a name for something else.
+fn names_another(file: &File) -> io::Result<bool> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the handle is open and the buffer is of the size passed.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }?;
+    Ok(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && info.ReparseTag & SURROGATE != 0)
+}
+
+fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, directory: bool, links: Links) -> io::Result<File> {
+    let strict = links == Links::Refused;
+    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+    if directory {
+        flags |= FILE_FLAG_BACKUP_SEMANTICS;
     }
-    Ok(file)
+    // A file that a provider has to fetch is fetched as in any other open.
+    if strict {
+        flags |= FILE_FLAG_OPEN_NO_RECALL;
+    }
+    let file = open_as(name, access, share, flags)?;
+    let meta = file.metadata()?;
+    let attributes = meta.file_attributes();
+    let recall = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+    if meta.is_dir() != directory {
+        return Err(denied("路徑上的資料夾或檔案種類不符"));
+    }
+    if strict && (reparse || attributes & recall.0 != 0) {
+        return Err(denied("路徑上有重新導向點或需要下載的檔案"));
+    }
+    if reparse && names_another(&file)? {
+        return Err(denied("路徑上有連接點或符號連結"));
+    }
+    if !reparse || directory {
+        return Ok(file);
+    }
+    // Read through it, and make sure that led to the very same file on a disk here.
+    let through = open_as(name, access, share, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+    if files::Stamp::of(&through)?.id != files::Stamp::of(&file)?.id || !local_disk_name(&files::real_path(&through)?) {
+        return Err(denied("無法確認重新導向點指向的是同一個檔案"));
+    }
+    Ok(through)
+}
+
+/// Looks at each part of a direct local path without following it.
+pub(super) fn walk(path: &str, drives: &mut Drives) -> Walk {
+    let (Some(device), Some(below)) = (drives.local_device(path), path.get(3..)) else {
+        return Walk::Unsure("無法確認磁碟位置");
+    };
+    if path.matches('\\').count() > MAX_DEPTH {
+        return Walk::Unsure("路徑層數過多");
+    }
+    let mut current = format!(r"\\?\GLOBALROOT{device}\");
+    // Held so that a part already looked at cannot be swapped for a link.
+    let mut held = Vec::new();
+    let mut end = 2;
+    let mut parts = below.split('\\').peekable();
+    while let Some(part) = parts.next() {
+        current.push_str(part);
+        end += 1 + part.len();
+        let list = if parts.peek().is_some() { FILE_LIST_DIRECTORY } else { FILE_ACCESS_RIGHTS(0) };
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL;
+        let file = match open_as(&current, list | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, flags) {
+            Ok(file) => file,
+            // The open that follows says so.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Walk::Direct,
+            Err(_) => return Walk::Unsure("無法檢查路徑上的資料夾"),
+        };
+        match names_another(&file) {
+            Ok(false) => {}
+            Ok(true) => {
+                let target = std::fs::read_link(&current).ok().and_then(|t| t.into_os_string().into_string().ok());
+                return target.map_or(Walk::Unsure("無法讀出連結目標"), |target| Walk::Link { end, target });
+            }
+            Err(_) => return Walk::Unsure("無法檢查路徑上的資料夾"),
+        }
+        held.push(file);
+        current.push('\\');
+    }
+    Walk::Direct
 }
 
 #[cfg(test)]
@@ -243,6 +351,19 @@ mod tests {
 
         let link = area.join("link");
         files::tests::junction(&link, &dir);
+        // A junction is read, not followed, and the open itself still refuses it.
+        let through = link.join("範例.txt");
+        let through = through.to_str().unwrap();
+        match walk(through, &mut Drives::default()) {
+            Walk::Link { end, target } => {
+                assert_eq!(&through[..end], link.to_str().unwrap());
+                assert!(target.trim_end_matches('\\').ends_with("existing"), "{target}");
+            }
+            _ => panic!("the junction was not seen"),
+        }
+        assert!(matches!(walk(path.to_str().unwrap(), &mut Drives::default()), Walk::Direct));
+        let found = super::super::resolve::resolve(through, &mut Drives::default(), walk, super::super::network::volume_letter);
+        assert_eq!(found, super::super::resolve::Resolved::Local(path.to_str().unwrap().into()));
         assert!(pin(&link.join("範例.txt")).is_err());
         for read in [false, true] {
             assert!(shared(&link.join("範例.txt"), read).is_err());

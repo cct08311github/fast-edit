@@ -1,6 +1,8 @@
 //! The pipe supplies data only. All decisions that need the user are
 //! made in the window, after acknowledging an accepted request.
-use super::{listener::Permit, location, network::Drives};
+use super::resolve::{resolve, Resolved};
+use super::{listener::Permit, local, location, network};
+use network::Drives;
 use crate::app::{deliver, App, Ask};
 use crate::background;
 use crate::files;
@@ -25,6 +27,9 @@ pub(crate) struct Destination {
 struct Wanted {
     path: PathBuf,
     mapped: Option<String>,
+    /// For a path that could not be resolved, what its drive looked like when
+    /// the person was asked.
+    seen: Option<Option<String>>,
     destination: Destination,
 }
 
@@ -37,6 +42,9 @@ impl Wanted {
             }
             // No drive lookup in the worker, watcher or a later session.
             return Ok(PathBuf::from(unc));
+        }
+        if self.seen.as_ref().is_some_and(|seen| *seen != drives.remote(&name)) {
+            return Err(self.path);
         }
         if self.destination.local_only && drives.remote(&name).is_some() {
             return Err(self.path);
@@ -53,6 +61,7 @@ fn a_mapping_must_still_have_the_confirmed_share_before_dispatch() {
     let wanted = || Wanted {
         path: path.into(),
         mapped: Some(drive(root).mapped(path).unwrap()),
+        seen: None,
         destination: Destination::default(),
     };
     for other in [
@@ -80,34 +89,62 @@ impl Batch {
     pub(super) fn checked(open: Open, mut slot: Permit) -> Result<Self, Code> {
         let mut drives = Drives::default();
         let mut servers = BTreeSet::new();
+        let mut unsure = Vec::new();
         let mut pending = VecDeque::with_capacity(open.files.len());
         for place in open.files {
             let name = &place.file.path;
-            let path = files::disk_path(Path::new(name)).map_err(|_| Code::PATH)?;
+            let mut path = files::disk_path(Path::new(name)).map_err(|_| Code::PATH)?;
             if path.as_os_str() != Path::new(name).as_os_str() {
                 return Err(Code::PATH);
             }
             let server = drives.remote(name);
-            let mut mapped = None;
-            if let Some(host) = &server {
-                if !named_server(host) {
-                    return Err(Code::PATH);
-                }
-                if !name.starts_with(r"\\") {
-                    let unc = drives.mapped(name).ok_or(Code::PATH)?;
-                    if files::disk_path(Path::new(&unc)).map_err(|_| Code::PATH)?.as_os_str() != unc.as_str() {
+            let (mut mapped, mut local_only, mut why) = (None, false, None);
+            match &server {
+                // A disk of a kind not known here is for the person to decide.
+                Some(host) if host.is_empty() && name.as_bytes().get(1) == Some(&b':') => why = Some("無法判斷磁碟的種類"),
+                Some(host) => {
+                    if !named_server(host) {
                         return Err(Code::PATH);
                     }
-                    slot.reserve(unc.len())?;
-                    mapped = Some(unc);
+                    if !name.starts_with(r"\\") {
+                        let unc = drives.mapped(name).ok_or(Code::PATH)?;
+                        if files::disk_path(Path::new(&unc)).map_err(|_| Code::PATH)?.as_os_str() != unc.as_str() {
+                            return Err(Code::PATH);
+                        }
+                        slot.reserve(unc.len())?;
+                        mapped = Some(unc);
+                    }
+                    servers.insert(host.clone());
                 }
-                servers.insert(host.clone());
+                // This runs on the pipe's thread, never the window's.
+                None => match resolve(name, &mut drives, local::walk, network::volume_letter) {
+                    Resolved::Local(actual) => {
+                        local_only = true;
+                        if actual != *name {
+                            slot.reserve(actual.len())?;
+                            path = actual.into();
+                        }
+                    }
+                    Resolved::Network(unc) => match drives.remote(&unc).filter(|host| named_server(host)) {
+                        Some(host) if files::disk_path(Path::new(&unc)).is_ok_and(|p| p.as_os_str() == unc.as_str()) => {
+                            slot.reserve(unc.len())?;
+                            servers.insert(format!("{host}（由本機的連結指向）"));
+                            path = unc.into();
+                        }
+                        _ => why = Some("連結指向無法確認的網路位置"),
+                    },
+                    Resolved::Unsure(reason) => why = Some(reason),
+                },
             }
+            let seen = why.map(|why| {
+                unsure.push(format!("{}（{why}）", plain(name)));
+                server.clone()
+            });
             let at = (place.line.is_some() || place.column.is_some()).then(|| (place.line.unwrap_or(1), place.column.unwrap_or(1)));
-            let destination = Destination { temporary: open.temporary, local_only: server.is_none(), at };
-            pending.push_back(Wanted { path, mapped, destination });
+            let destination = Destination { temporary: open.temporary, local_only, at };
+            pending.push_back(Wanted { path, mapped, seen, destination });
         }
-        let questions = questions(pending.len(), servers);
+        let questions = questions(pending.len(), servers, unsure);
         Ok(Self { pending, questions, _slot: slot })
     }
 }
@@ -138,10 +175,10 @@ pub(crate) fn session_questions(s: &mut Session) -> io::Result<VecDeque<String>>
             servers.insert(host);
         }
     }
-    Ok(questions(s.tabs.len(), servers))
+    Ok(questions(s.tabs.len(), servers, Vec::new()))
 }
 
-fn questions(count: usize, servers: BTreeSet<String>) -> VecDeque<String> {
+fn questions(count: usize, servers: BTreeSet<String>, unsure: Vec<String>) -> VecDeque<String> {
     let mut prompt = String::new();
     if count > ASK_ABOVE {
         prompt = format!("要求一次開啟 {count} 個檔案，需要一些時間和記憶體。\n\n");
@@ -160,7 +197,14 @@ fn questions(count: usize, servers: BTreeSet<String>) -> VecDeque<String> {
             prompt += &format!("\n\n是否允許連線？（第 {}／{} 組，全部同意才會開啟）", page + 1, servers.len().div_ceil(8));
             questions.push_back(std::mem::take(&mut prompt));
         }
-    } else if !prompt.is_empty() {
+    }
+    for (page, files) in unsure.chunks(8).enumerate() {
+        prompt += "無法確認下列檔案實際在哪裡。開啟時 Windows 可能連到伺服器並自動傳送登入資訊。\n";
+        prompt += &files.join("\n");
+        prompt += &format!("\n\n是否仍要開啟？（第 {}／{} 組，全部同意才會開啟）", page + 1, unsure.len().div_ceil(8));
+        questions.push_back(std::mem::take(&mut prompt));
+    }
+    if !prompt.is_empty() {
         questions.push_back(prompt + "是否開啟這批檔案？");
     }
     questions

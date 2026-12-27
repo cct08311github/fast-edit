@@ -91,12 +91,19 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
         Election::Answer(answer) if answer.code == Code::TAKEN => None,
         Election::NotSent => Some(independent),
         result => {
-            let text = if matches!(result, Election::NoAnswer) {
-                "另一個視窗沒有回覆，可能已經開啟檔案。仍要開新視窗嗎？"
-            } else {
-                "另一個視窗無法接受這個要求。要改用新視窗嗎？"
+            let text = match result {
+                Election::NoAnswer => "另一個視窗沒有回覆，可能已經開啟檔案。仍要開新視窗嗎？".into(),
+                Election::Answer(answer) => {
+                    let why = match answer.code {
+                        Code::PATH => "不支援這個檔案路徑或磁碟位置",
+                        Code::BUSY => "它正忙，或等待中的要求太多",
+                        _ => "它不接受這種要求",
+                    };
+                    format!("另一個視窗無法接受這個要求：{why}。要改用新視窗嗎？新視窗不記錄工作階段，沒有備份。")
+                }
+                _ => "無法交給另一個視窗。要改用新視窗嗎？".into(),
             };
-            (window::message(HWND::default(), text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(independent)
+            (window::message(HWND::default(), &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(independent)
         }
     }
 }

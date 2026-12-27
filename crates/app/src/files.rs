@@ -315,7 +315,7 @@ fn data_dir() -> io::Result<PathBuf> {
 
 /// Where a handle really is, after every link on the way has been followed. An NT device
 /// path: only for comparing with another result of this, never to open or to show.
-fn real_path(f: &File) -> io::Result<PathBuf> {
+pub(crate) fn real_path(f: &File) -> io::Result<PathBuf> {
     let mut b = vec![0; 32 * 1024];
     // Not a drive letter name: a volume may have none, or one the mount manager does not know.
     // FILE_NAME_NORMALIZED is zero, so long names are still what comes back.
@@ -895,7 +895,7 @@ pub fn save_checked(
     accept_owner: bool,
 ) -> Result<FileVersion, SaveError> {
     if local_only {
-        let mut pin = crate::instance::local::pin_parent(path)?;
+        let mut pin = crate::instance::local::pin_for_save(path)?;
         save_to(s, pin.path().to_owned(), expect, saved, Publish::Replace { accept_owner }, protection, Some(&mut pin))
     } else {
         save_to(s, disk_path(path)?, expect, saved, Publish::Replace { accept_owner }, protection, None)

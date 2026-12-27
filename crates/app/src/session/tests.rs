@@ -52,6 +52,31 @@ impl Drop for Area {
     }
 }
 
+/// Shortens the wait for the session lock until dropped, also by a failing test.
+struct ShortLockWait(Duration);
+
+impl ShortLockWait {
+    fn new() -> Self {
+        Self(TEST_LOCK_WAIT.replace(Duration::from_millis(100)))
+    }
+}
+
+impl Drop for ShortLockWait {
+    fn drop(&mut self) {
+        TEST_LOCK_WAIT.set(self.0);
+    }
+}
+
+#[test]
+fn a_shortened_lock_wait_is_put_back_when_a_test_fails() {
+    let before = TEST_LOCK_WAIT.get();
+    let failed = std::panic::catch_unwind(|| {
+        let _wait = ShortLockWait::new();
+        panic!("a failing test");
+    });
+    assert!(failed.is_err() && TEST_LOCK_WAIT.get() == before);
+}
+
 fn app() -> App {
     App::new(HWND::default(), 96.0).unwrap()
 }
@@ -294,7 +319,7 @@ fn the_launch_file_is_delivered_even_if_the_session_lock_is_busy() {
     let path = PathBuf::from(d.entry(1).path.unwrap());
     let mut a = app();
     a.journal.initial.push(path.clone());
-    TEST_LOCK_WAIT.set(Duration::from_millis(100));
+    let _wait = ShortLockWait::new();
     a.begin_session(Some(d.0.clone()));
     run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
     assert_eq!(a.tab().file(), Some(&path));
@@ -343,7 +368,7 @@ fn giving_up_on_the_session_stays_visible() {
     let d = Area::new();
     let _held = Store::at(d.0.clone()).unwrap();
     let mut a = app();
-    TEST_LOCK_WAIT.set(Duration::from_millis(100));
+    let _wait = ShortLockWait::new();
     a.begin_session(Some(d.0.clone()));
     run_posted(&mut a, |a| a.journal.loading.is_none());
     a.kept = Some("另一個訊息".into());
@@ -456,7 +481,7 @@ fn losing_the_writer_lock_or_thread_does_not_touch_the_session() {
     d.seed(&s);
     let mut held = Store::at(d.0.clone()).unwrap();
     let mut a = app();
-    TEST_LOCK_WAIT.set(Duration::from_millis(100));
+    let _wait = ShortLockWait::new();
     a.begin_session(Some(d.0.clone()));
     run_posted(&mut a, |a| a.journal.loading.is_none());
     assert!(a.kept.as_ref().unwrap().contains("獨立視窗"));
@@ -469,4 +494,17 @@ fn losing_the_writer_lock_or_thread_does_not_touch_the_session() {
     background::FAIL.set(false);
     assert!(b.journal.loading.is_none() && b.journal.store.is_none() && b.kept.is_some());
     assert_eq!(Store::at(d.0.clone()).unwrap().load().session, s);
+}
+
+#[test]
+fn another_reason_a_tab_is_not_recorded_is_said_too() {
+    let mut a = app();
+    let id = a.tab().id;
+    a.say_unrecorded(&[(id, "原因甲")]);
+    assert_eq!(a.tab().buf.message, "原因甲");
+    a.tab_mut().buf.message.clear();
+    a.say_unrecorded(&[(id, "原因甲")]);
+    assert_eq!(a.tab().buf.message, "");
+    a.say_unrecorded(&[(id, "原因乙")]);
+    assert_eq!(a.tab().buf.message, "原因乙");
 }

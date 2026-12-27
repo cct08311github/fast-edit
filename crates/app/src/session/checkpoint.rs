@@ -623,17 +623,17 @@ impl App {
         false
     }
 
-    /// Say once, for each tab, why the record does not have it as it is.
-    fn say_unrecorded(&mut self, now: &[(u64, &'static str)]) {
+    /// Say once, for each tab and reason, why the record does not have it as it is.
+    pub(super) fn say_unrecorded(&mut self, now: &[(u64, &'static str)]) {
         for &(id, why) in now {
-            if !self.journal.unrecorded.contains(&id) {
+            if !self.journal.unrecorded.contains(&(id, why)) {
                 if let Some(i) = self.at(id) {
                     self.kept = Some(format!("「{}」{why}", self.tabs[i].name()));
                     self.tabs[i].buf.message = why.into();
                 }
             }
         }
-        self.journal.unrecorded = now.iter().map(|&(id, _)| id).collect();
+        self.journal.unrecorded = now.iter().copied().collect();
     }
 
     /// Make a checkpoint for a sign-out, then ask about what it could not

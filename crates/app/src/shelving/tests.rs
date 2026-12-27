@@ -353,3 +353,50 @@ fn reopening_aligns_positions_when_the_bytes_changed_behind_the_same_stamp() {
     crate::watch::unwatch(a.id());
     let _ = std::fs::remove_file(path);
 }
+
+/// Takes `bytes` of the room for paths, without any file.
+fn filler(a: &mut App, bytes: usize) {
+    let id = a.add_tab();
+    let i = a.at(id).unwrap();
+    a.tabs[i].buf.path = Some(format!(r"C:\{}", "f".repeat(bytes)).into());
+}
+
+/// Closes a tab that had a file of this name.
+fn shelve_file(a: &mut App, path: &str) {
+    a.new_tab();
+    a.tab_mut().buf.path = Some(path.into());
+    let tab = a.id();
+    a.close_tab(tab);
+    assert!(a.at(tab).is_none());
+}
+
+#[test]
+fn going_to_an_open_tab_takes_no_room() {
+    let mut a = app();
+    a.recent_files.on = false;
+    typed(&mut a, "first");
+    let path = r"C:\there\open.txt";
+    shelve_file(&mut a, path);
+    a.new_tab();
+    a.tab_mut().buf.path = Some(path.into());
+    let held = a.id();
+    filler(&mut a, fastedit_core::session::MAX_BYTES);
+    a.modals.clear();
+    a.reopen();
+    assert!(a.id() == held && a.modals.is_empty() && a.closed.is_empty());
+}
+
+#[test]
+fn a_long_name_is_counted_before_it_is_brought_back() {
+    let mut a = app();
+    a.recent_files.on = false;
+    typed(&mut a, "first");
+    let path = format!(r"C:\{}", "p".repeat(30_000));
+    shelve_file(&mut a, &path);
+    filler(&mut a, fastedit_core::session::MAX_BYTES - 30_000);
+    a.modals.clear();
+    let tabs = a.tabs.len();
+    a.reopen();
+    assert_eq!((a.tabs.len(), a.modals.len()), (tabs, 1));
+    assert!(!a.closed.is_empty());
+}

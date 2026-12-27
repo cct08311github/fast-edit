@@ -73,7 +73,7 @@ pub struct Journal {
     retry: Retry,
     prefs_retry: Retry,
     /// Tabs already said to be missing from the record.
-    unrecorded: HashSet<u64>,
+    unrecorded: HashSet<(u64, &'static str)>,
     /// Windows is waiting to sign out for a write to end.
     ending: Option<checkpoint::Ending>,
     backup_off: bool,

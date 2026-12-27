@@ -130,9 +130,17 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
 impl App {
     /// Brings back the tab closed last, where it was.
     pub fn reopen(&mut self) {
-        // Asked before anything is taken off the shelf.
-        if !self.closed.is_empty() && !self.room().take(!self.pristine(), Path::new("")) {
-            return self.refuse_full();
+        // Asked before anything is taken off the shelf. Going to a tab that has the
+        // file, or saying that nothing is left, takes no room.
+        if let Some((g, content)) = self.closed.peek() {
+            let kept = matches!(content, Content::Kept(_));
+            let held = g.path.as_ref().is_some_and(|p| self.holder(&p.to_string_lossy()).is_some());
+            let opens = kept || !held && !(g.path.is_none() && *content == Content::Lost);
+            // Kept content whose file is taken comes back unnamed.
+            let path = g.path.as_deref().filter(|_| !held).unwrap_or(Path::new("")).to_path_buf();
+            if opens && !self.room().take(!self.pristine(), &path) {
+                return self.refuse_full();
+            }
         }
         let Some((g, content)) = self.closed.pop() else { return };
         if content == Content::Lost && g.path.is_none() {

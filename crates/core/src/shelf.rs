@@ -100,6 +100,10 @@ impl<T> Shelf<T> {
             self.items.remove(i);
         }
     }
+    /// What `pop` would give.
+    pub fn peek(&self) -> Option<&(T, Content)> {
+        self.items.last()
+    }
     pub fn pop(&mut self) -> Option<(T, Content)> {
         self.items.pop()
     }

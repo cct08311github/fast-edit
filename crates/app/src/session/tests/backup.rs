@@ -1,7 +1,7 @@
 use super::*;
 use crate::tab::After;
 use std::os::windows::fs::OpenOptionsExt;
-use std::sync::atomic::AtomicBool;
+use crate::protection::Protection;
 
 fn start(area: &Area) -> App {
     let mut a = app();
@@ -817,6 +817,158 @@ fn an_approved_replacement_protects_both_drafts_without_transferring_identity() 
 }
 
 #[test]
+fn a_failed_sync_does_not_let_a_retry_overtake_a_plain_checkpoint() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let to = d.0.join("selected.txt");
+    fs::write(&to, b"old target").unwrap();
+    let encrypted = encrypt_fixture(&to);
+    let folder = d.0.join("protected");
+    fs::create_dir(&folder).unwrap();
+    let inherited = encrypt_fixture(&folder);
+    let retry = folder.join("new.txt");
+    let mut a = start(&d);
+    insert(&mut a, "draft");
+    durable(&mut a);
+    let saved = a.tab().buf.receipt.unwrap().saved;
+    let first = a.tab().buf.protection.clone();
+    let committing = first.checkpoint().unwrap().unwrap();
+    a.save(a.id(), Some(to.clone()), false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    let Ask::Replace(request) = a.modals.pop_front().unwrap().ask else { panic!("expected confirmation") };
+    fail_at(Point::Sync, 112, || before_reply(|| a.answer(|a| a.replace_named_file(a.id(), *request))));
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    assert_eq!(fs::read(&to).unwrap(), b"old target");
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
+    assert_eq!(first.required(), encrypted);
+    let next = a.tab().buf.protection.clone();
+    assert!(!next.required());
+    a.save(a.id(), Some(retry.clone()), false);
+    if inherited {
+        run_posted(&mut a, |a| next.required() || !a.tab().buf.saving);
+        assert!(next.required() && a.tab().buf.saving);
+        assert!(!retry.try_exists().unwrap());
+    }
+    drop(committing);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.modals.is_empty());
+    assert_eq!(fs::read(&to).unwrap(), b"old target");
+    assert_eq!(fs::read(&retry).unwrap(), b"draft");
+    assert_eq!(Stamp::of_path(&retry).unwrap().encrypted, inherited);
+    assert_eq!(read_generation(&a, saved.id, saved.encrypted), b"draft");
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn a_failed_session_commit_does_not_accept_an_efs_upgrade_or_another_tabs_receipt() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let folder = d.0.join("protected");
+    fs::create_dir(&folder).unwrap();
+    let encrypted = encrypt_fixture(&folder);
+    let target = folder.join("new.txt");
+    let mut a = start(&d);
+    insert(&mut a, "first");
+    let first = a.id();
+    a.new_tab();
+    insert(&mut a, "second");
+    durable(&mut a);
+    let old = a.journal.last.clone().unwrap();
+    insert(&mut a, " newer");
+    a.activate(first);
+    let store = a.journal.store.as_ref().unwrap().clone();
+    let root = d.0.join("FastEdit").join(files::store::FOLDER);
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(root.join(files::store::SLOTS[0])).unwrap();
+    let locked = store.lock().unwrap();
+    assert!(!a.checkpoint(true) && a.journal.writing);
+    fail_at(Point::AfterRename, 64, || before_reply(|| a.save(first, Some(target.clone()), false)));
+    drop(locked);
+    run_posted(&mut a, |a| !a.journal.writing && !a.tab().buf.saving);
+    assert!(a.journal.failed);
+    assert_eq!(a.journal.last.as_ref(), Some(&old));
+    for (t, e) in a.tabs.iter().zip(&old.tabs) {
+        assert_eq!(t.buf.receipt.map(|r| r.saved.id), e.backup);
+    }
+    assert!(!a.tabs[1].buf.protected());
+    drop(held);
+    assert_eq!(store.lock().unwrap().load().session, old);
+    assert_eq!(fs::read(&target).unwrap(), b"first");
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    durable(&mut a);
+    let latest = store.lock().unwrap().load().session;
+    assert_eq!(latest.tabs.len(), 2);
+    assert_eq!(latest.active, 0);
+    assert_eq!(read_generation(&a, latest.tabs[0].backup.unwrap(), encrypted), b"first");
+    assert_eq!(read_generation(&a, latest.tabs[1].backup.unwrap(), false), b"second newer");
+    assert!(a.tabs.iter().all(|t| t.buf.protected()));
+}
+
+#[test]
+fn a_queued_checkpoint_rechecks_efs_after_a_new_name_is_published() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    for (prior, lost) in [(false, false), (true, false), (false, true), (true, true)] {
+        let d = Area::new();
+        let folder = d.0.join("protected");
+        fs::create_dir(&folder).unwrap();
+        let encrypted = encrypt_fixture(&folder);
+        let target = folder.join("new.txt");
+        let mut a = start(&d);
+        insert(&mut a, "queued");
+        if prior {
+            durable(&mut a);
+        }
+        let old = a.tab().buf.receipt.map(|r| r.saved);
+        if prior && std::env::var_os("GITHUB_ACTIONS").is_some() {
+            assert!(!old.unwrap().encrypted);
+        }
+        let store = a.journal.store.as_ref().unwrap().clone();
+        let locked = store.lock().unwrap();
+        // Force a session change even when a plain receipt is reusable.
+        a.tab_mut().view.x = 10.0;
+        assert!(!a.checkpoint(true) && a.journal.writing);
+        a.tab_mut().buf.doc.break_group();
+        insert(&mut a, " newer");
+        let mut save = || before_reply(|| a.save(a.id(), Some(target.clone()), false));
+        if lost {
+            fail_at(Point::AfterRename, 64, save);
+        } else {
+            save();
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"queued newer");
+        assert_eq!(Stamp::of_path(&target).unwrap().encrypted, encrypted);
+        assert!(a.tab().buf.saving);
+        drop(locked);
+        finish(&mut a);
+        let loaded = store.lock().unwrap().load();
+        assert!(loaded.warning.is_empty());
+        let e = &loaded.session.tabs[0];
+        assert!(e.path.is_none() && e.stamp.and_then(|s| s.identity).is_none());
+        assert_eq!(e.stamp.is_some_and(|s| s.encrypted), encrypted);
+        assert_eq!(read_generation(&a, e.backup.unwrap(), encrypted), b"queued");
+        if let Some(old) = old.filter(|old| encrypted && !old.encrypted) {
+            assert_ne!(e.backup, Some(old.id));
+            assert_eq!(e.previous_backup, Some(old.id));
+            assert_eq!(read_generation(&a, old.id, false), b"queued");
+        }
+        assert_eq!(bytes(&a), b"queued newer");
+        assert_eq!(a.modals.is_empty(), !lost);
+        watch::unwatch(a.id());
+        drop(store);
+        drop(a);
+        let mut a = start(&d);
+        run_posted(&mut a, |a| !a.tab().buf.restoring && a.tab().buf.protected());
+        assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.stamp.is_some_and(|s| s.encrypted), encrypted);
+        assert_eq!(bytes(&a), b"queued");
+        assert_eq!(fs::read(&target).unwrap(), b"queued newer");
+    }
+}
+
+#[test]
 fn a_new_file_inherits_efs_before_any_save_reply_is_dispatched() {
     use files::interruption::{before_reply, fail_at, Point};
     let _one = posted_alone();
@@ -1059,7 +1211,7 @@ fn quit_after_delayed_save(case: ExitCase) {
     // the newer draft. Exercise both success and failed replacement.
     let b = &mut a.tab_mut().buf;
     let (revision, content) = (b.doc.revision(), b.token);
-    let saved = files::save_new(b.doc.snapshot(), &path, &AtomicBool::new(false)).ok().unwrap();
+    let saved = files::save_new(b.doc.snapshot(), &path, &Protection::new(false)).ok().unwrap();
     b.saving = true;
     b.saving_to = Some(path.clone());
     b.doc.break_group();

@@ -39,6 +39,8 @@ mod memory;
 mod mouse;
 #[cfg(windows)]
 mod opening;
+#[cfg(any(windows, test))]
+mod protection;
 #[cfg(all(windows, any(test, feature = "bench")))]
 mod process_usage;
 #[cfg(all(windows, test))]

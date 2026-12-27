@@ -67,6 +67,8 @@ struct Work {
     local_only: bool,
     stamp: Option<Stamp>,
     encrypted: bool,
+    protection: Arc<crate::protection::Protection>,
+    current: bool,
     snap: Snapshot,
     source: Arc<Source>,
     previous: Option<Receipt>,
@@ -96,7 +98,7 @@ impl Batch {
         let (send, receive) = std::sync::mpsc::channel();
         let start = Instant::now();
         for (i, w) in self.work.iter_mut().enumerate() {
-            if w.encrypted {
+            if w.encrypted || w.current {
                 continue;
             }
             let Some(path) = w.original.clone() else { continue };
@@ -127,10 +129,31 @@ impl Batch {
     /// Serialize immutable snapshots on the store thread, before changing
     /// the session. An inaccessible volume or EFS failure in one tab must
     /// not stop the others from receiving their backups.
-    fn write(&mut self, store: &Store, report: &mut Report, files: &mut BatchFiles) {
+    fn write(&mut self, store: &mut Store, report: &mut Report, files: &mut BatchFiles) -> io::Result<()> {
+        let mut work = std::mem::take(&mut self.work);
+        // Reusable receipts usually need only the final session commit.
+        // Leave them unlocked while other tabs write large drafts.
+        work.sort_by_key(|w| w.current);
+        // Start guarding each plain draft only when we reach it. A save
+        // in a later tab need not wait for earlier drafts to be staged.
+        let mut plain = Vec::new();
         let mut omit = Vec::new();
-        for w in std::mem::take(&mut self.work) {
-            let encrypted = w.encrypted;
+        for w in &work {
+            if !w.encrypted {
+                if let Some(guard) = w.protection.checkpoint()? {
+                    plain.push(guard);
+                }
+            }
+            let required = w.protection.required();
+            if required {
+                let entry = &mut self.record.tabs[w.index];
+                entry.stamp.get_or_insert_default().encrypted = true;
+                entry.confirm_original |= w.original.is_some() && !w.stamp.is_some_and(|s| s.encrypted);
+            }
+            let encrypted = w.encrypted || required;
+            if w.current && (!encrypted || w.previous.is_some_and(|r| r.saved.encrypted)) {
+                continue;
+            }
             let saved = if let Some(previous) = w.previous.filter(|r| r.revision == w.revision).map(|r| r.saved) {
                 // A receipt alone cannot prove that the file still exists.
                 match store.check_backup(previous, w.snap.enc, encrypted) {
@@ -153,7 +176,7 @@ impl Batch {
                 Ok(saved) => {
                     let entry = &mut self.record.tabs[w.index];
                     entry.backup = Some(saved.id);
-                    if let Some(old) = w.fallback.filter(|old| old.backup != entry.backup) {
+                    if let Some(old) = w.fallback.as_ref().filter(|old| old.backup != entry.backup) {
                         entry.previous_backup = old.backup;
                     }
                     report.receipts.push((w.tab, w.token, Receipt { revision: w.revision, source: w.source.id(), saved }));
@@ -161,7 +184,7 @@ impl Batch {
                 Err(e) => {
                     crate::diagnostics::failure(crate::diagnostics::Stage::Backup, e.raw_os_error());
                     report.failed.push((w.tab, w.token, format!("未能備份最新修改，請先存檔（{e}）")));
-                    if let Some(mut old) = w.fallback {
+                    if let Some(mut old) = w.fallback.clone() {
                         if let Some(id) = old.backup {
                             self.unverified.insert(id);
                         }
@@ -173,6 +196,7 @@ impl Batch {
                 }
             }
         }
+        omit.sort_unstable();
         for index in omit.into_iter().rev() {
             self.record.tabs.remove(index);
             if index < self.record.active {
@@ -180,6 +204,7 @@ impl Batch {
             }
         }
         self.record.active = self.record.active.min(self.record.tabs.len().saturating_sub(1));
+        store.write_checked(&self.record, &self.unverified)
     }
 }
 
@@ -246,8 +271,13 @@ impl App {
                         e.backup = Some(id);
                     }
                     Some(_) => return Err(io::Error::other("尚未讀取的內容不能當作空白草稿")),
-                    None if b.protected() && !check_receipts => e.backup = b.receipt.map(|r| r.saved.id),
                     None => {
+                        // Even a reusable plain receipt may need upgrading
+                        // after a save discovers EFS on the destination.
+                        let current = !check_receipts && b.protected();
+                        if current {
+                            e.backup = b.receipt.map(|r| r.saved.id);
+                        }
                         let fallback = match old {
                             Some(old) => Some(old.clone()),
                             None if separate => None,
@@ -262,6 +292,8 @@ impl App {
                             local_only: b.local_only,
                             stamp,
                             encrypted: stamp.is_some_and(|s| s.encrypted),
+                            protection: b.protection.clone(),
+                            current,
                             snap: b.doc.snapshot().clone(),
                             source: b.source.clone(),
                             // A conversion or its undo can swap bases at the same length.
@@ -348,7 +380,7 @@ impl App {
         let prefs = self.journal.settings != Some(settings);
         let recent = self.journal.purge_recent;
         let purge = self.journal.purge_backups;
-        let session = purge || recent || !batch.work.is_empty() || self.journal.last.as_ref() != Some(&batch.record);
+        let session = purge || recent || batch.work.iter().any(|w| !w.current) || self.journal.last.as_ref() != Some(&batch.record);
         if !session && !prefs {
             self.journal.failed = false;
             return true;
@@ -365,8 +397,7 @@ impl App {
                 let mut s = store.lock().map_err(|_| io::Error::other("工作階段寫入中斷"))?;
                 let mut staged = BatchFiles::default();
                 let write = if session {
-                    batch.write(&s, &mut report, &mut staged);
-                    s.write_checked(&batch.record, &batch.unverified)
+                    batch.write(&mut s, &mut report, &mut staged)
                 } else {
                     Ok(())
                 };

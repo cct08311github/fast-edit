@@ -206,10 +206,14 @@ impl Store {
             }
         }
         out.warning = warnings.join(" ");
-        match self.archived() {
+        // Reading them waits for a cleanup, so the start does not. All of them
+        // were there before this run made anything.
+        match self.set_aside() {
             Ok(bad) if !bad.is_empty() => {
                 out.notice =
                     format!("有 {} 份待檢查的舊工作階段（*.bad），位置：{}", bad.len(), self.folder.path.display());
+                let mut since = self.since.borrow_mut();
+                bad.into_iter().for_each(|name| since.saw(name));
             }
             Ok(_) => {}
             Err(e) => out.notice = e.to_string(),
@@ -396,18 +400,26 @@ impl Store {
         Ok(())
     }
 
-    /// The records set aside as `.bad`, with what can still be read of
-    /// each. One that cannot be read has references nobody knows.
-    pub(super) fn archived(&self) -> io::Result<Vec<(OsString, Option<Session>)>> {
+    /// The names of the records set aside as `.bad`, without opening them.
+    fn set_aside(&self) -> io::Result<Vec<OsString>> {
         let mut found = Vec::new();
         for (n, entry) in fs::read_dir(&self.folder.path)?.enumerate() {
             if n >= 4096 {
                 return Err(io::Error::other("工作階段資料夾的檔案過多，已暫停清理備份"));
             }
             let name = entry?.file_name();
-            if !Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bad")) {
-                continue;
+            if Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bad")) {
+                found.push(name);
             }
+        }
+        Ok(found)
+    }
+
+    /// Those records, with what can still be read of each. One that cannot
+    /// be read has references nobody knows.
+    pub(super) fn archived(&self) -> io::Result<Vec<(OsString, Option<Session>)>> {
+        let mut found = Vec::new();
+        for name in self.set_aside()? {
             let Some(text) = name.to_str() else {
                 self.since.borrow_mut().saw(name.clone());
                 found.push((name, None));

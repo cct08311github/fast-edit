@@ -272,8 +272,9 @@ impl Enc {
         }
     }
 
-    /// The decoder decides how much of an invalid pair to consume. A bad
-    /// Shift-JIS or EUC-KR lead before ASCII must not swallow the ASCII byte.
+    /// The decoder decides how much of an invalid pair to consume, but for a
+    /// second byte in the trail range (see `unassigned`). A bad Shift-JIS or
+    /// EUC-KR lead before other ASCII must not swallow the ASCII byte.
     fn extra_unit(self, b: &[u8]) -> (usize, Option<u16>) {
         let lead = match self {
             Self::ShiftJis => matches!(b[0], 0x81..=0x9F | 0xE0..=0xFC),
@@ -285,13 +286,26 @@ impl Enc {
         let mut decoder = self.rs().new_decoder_without_bom_handling();
         match decoder.decode_to_utf16_without_replacement(&b[..n], &mut units, true) {
             (DecoderResult::InputEmpty, read, 1) if read == n => (n, Some(units[0])),
-            (DecoderResult::Malformed(len, _), ..) => (len as usize, None),
+            (DecoderResult::Malformed(len, _), ..) if n == 1 || !self.unassigned(b[1]) => (len as usize, None),
+            (DecoderResult::Malformed(..), ..) => (n, None),
             _ => (1, None),
         }
     }
 
+    /// Whether a lead and this ASCII byte are one two-byte code even when the
+    /// codec has no character for it, as for a user's own characters. The
+    /// decoder would leave the second byte to stand alone, where an edit could
+    /// reach half of the code. GB18030 assigns every such pair.
+    fn unassigned(self, trail: u8) -> bool {
+        match self {
+            Self::Big5 | Self::ShiftJis => matches!(trail, 0x40..=0x7E),
+            Self::EucKr => trail.is_ascii_alphabetic(),
+            _ => false,
+        }
+    }
+
     /// Every two-byte Big5 or GB18030 sequence as the decoder reads it, indexed
-    /// by lead and trail. Valid: one or two UTF-16 units, else `[0, consumed]`.
+    /// by lead and trail. Valid: one or two UTF-16 units, else `[0, length]`.
     fn pairs(self) -> &'static [[u16; 2]] {
         static BIG5: OnceLock<Box<[[u16; 2]]>> = OnceLock::new();
         static GB18030: OnceLock<Box<[[u16; 2]]>> = OnceLock::new();
@@ -303,7 +317,7 @@ impl Enc {
                     let mut decoder = self.rs().new_decoder_without_bom_handling();
                     match decoder.decode_to_utf16_without_replacement(&code.to_be_bytes(), &mut units, true) {
                         (DecoderResult::InputEmpty, ..) => units,
-                        (DecoderResult::Malformed(len, _), ..) => [0, u16::from(len)],
+                        (DecoderResult::Malformed(len, _), ..) => [0, if self.unassigned(code as u8) { 2 } else { u16::from(len) }],
                         (DecoderResult::OutputFull, ..) => unreachable!("two bytes give at most two units"),
                     }
                 })

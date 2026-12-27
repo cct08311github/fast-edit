@@ -173,7 +173,7 @@ fn all_shift_jis_and_korean_pairs_match_whole_string_decoding() {
             let [hi, lo] = pair.to_be_bytes();
             let bytes = [hi, lo, b'!'];
             let decoded = enc.decode(&bytes);
-            let expected = codec.decode_without_bom_handling(&bytes).0;
+            let expected = whole(enc, codec, &[&[hi, lo], b"!"]);
             assert_eq!(String::from_utf16(&decoded.text).unwrap(), expected, "{enc:?} {pair:04X}");
             let (n, ok) = enc.char_len(&bytes);
             assert_eq!(decoded.offsets[1], n as u32);
@@ -302,10 +302,36 @@ fn session_and_backup_ids_are_stable_and_unknown_codes_are_rejected() {
     }
 }
 
-/// Characters, offsets and lengths are those of the decoder reading the whole string.
-fn matches_codec(enc: Enc, codec: &'static rs::Encoding, bytes: &[u8]) {
+/// The decoder's reading of the parts, each a character or whole characters,
+/// except that a two-byte code it has no character for is one bad character.
+fn whole(enc: Enc, codec: &'static rs::Encoding, parts: &[&[u8]]) -> String {
+    let own = |p: &[u8]| {
+        let lead = match enc {
+            Enc::ShiftJis => matches!(p.first(), Some(0x81..=0x9F | 0xE0..=0xFC)),
+            Enc::Big5 | Enc::EucKr => matches!(p.first(), Some(0x81..=0xFE)),
+            _ => false,
+        };
+        let trail = |c: u8| if enc == Enc::EucKr { c.is_ascii_alphabetic() } else { (0x40..=0x7E).contains(&c) };
+        lead && p.len() == 2 && trail(p[1]) && codec.decode_without_bom_handling_and_without_replacement(p).is_none()
+    };
+    let mut read = String::new();
+    let mut plain = Vec::new();
+    for &part in parts {
+        if own(part) {
+            read += &codec.decode_without_bom_handling(&plain).0;
+            read.push('\u{fffd}');
+            plain.clear();
+        } else {
+            plain.extend_from_slice(part);
+        }
+    }
+    read += &codec.decode_without_bom_handling(&plain).0;
+    read
+}
+
+/// Offsets and lengths agree with the characters, which are as `expected`.
+fn matches_text(enc: Enc, bytes: &[u8], expected: &str) {
     let shown = enc.decode(bytes);
-    let expected = codec.decode_without_bom_handling(bytes).0;
     assert_eq!(String::from_utf16(&shown.text).unwrap(), expected, "{enc:?} {bytes:02X?}");
     let mut at = 0;
     while at < bytes.len() {
@@ -317,6 +343,11 @@ fn matches_codec(enc: Enc, codec: &'static rs::Encoding, bytes: &[u8]) {
     assert_eq!(at, bytes.len());
 }
 
+/// Characters, offsets and lengths are those of the decoder reading the whole string.
+fn matches_codec(enc: Enc, codec: &'static rs::Encoding, bytes: &[u8]) {
+    matches_text(enc, bytes, &codec.decode_without_bom_handling(bytes).0);
+}
+
 const DBCS: [(Enc, &rs::Encoding); 2] = [(Enc::Big5, rs::BIG5), (Enc::Gb18030, rs::GB18030)];
 
 #[test]
@@ -326,7 +357,8 @@ fn all_big5_and_gb18030_pairs_match_whole_string_decoding() {
         for pair in 0..=u16::MAX {
             let pair = pair.to_be_bytes();
             for tail in [&b"!"[..], &han] {
-                matches_codec(enc, codec, &[&han[..], &pair, tail, b"z"].concat());
+                let bytes = [&han[..], &pair, tail, b"z"].concat();
+                matches_text(enc, &bytes, &whole(enc, codec, &[&han, &pair, tail, b"z"]));
             }
         }
     }
@@ -368,16 +400,59 @@ fn gb18030_four_byte_sequences_match_the_decoder_in_every_phase() {
 }
 
 #[test]
-fn a_bad_big5_or_gb18030_sequence_never_hides_ascii() {
-    for (enc, text) in [(Enc::Big5, [0x81, b'@']), (Enc::Gb18030, [0xFF, b'@'])] {
+fn a_bad_sequence_hides_no_ascii_but_the_second_byte_of_a_two_byte_code() {
+    // Below the trail range, a line end included, ASCII always stands.
+    for (enc, lead) in [(Enc::Big5, 0x81), (Enc::Gb18030, 0xFF), (Enc::ShiftJis, 0x81), (Enc::EucKr, 0x81)] {
+        for second in [b'\n', b'\r', b' ', b'?'] {
+            let shown = enc.decode(&[lead, second]);
+            assert_eq!((shown.text, shown.offsets), (vec![0xFFFD, u16::from(second)], vec![0, 1, 2]), "{enc:?}");
+        }
+    }
+    for (enc, text) in [(Enc::Big5, [0x81, 0x7F]), (Enc::Gb18030, [0xFF, b'@']), (Enc::EucKr, [0xC9, b'@'])] {
         let shown = enc.decode(&text);
-        assert_eq!((shown.text, shown.offsets), (vec![0xFFFD, u16::from(b'@')], vec![0, 1, 2]));
+        assert_eq!((shown.text, shown.offsets), (vec![0xFFFD, u16::from(text[1])], vec![0, 1, 2]), "{enc:?}");
     }
     assert_eq!(Enc::Gb18030.decode(&[0x80]).text, ['€' as u16]);
     // Still not a lossless conversion: the encoder writes the euro sign as A2 E3.
     let s = snapshot(Enc::Gb18030, vec![0x80]);
     assert_eq!(run(&s, to(Enc::Utf8)).0.irreversible, 1);
     assert_eq!(run(&s, Target::Newlines(Eol::Lf)).1, [0x80]);
+}
+
+#[test]
+fn a_two_byte_code_with_no_character_is_one_character_everywhere() {
+    let cancel = AtomicBool::new(false);
+    // As a company's own characters are in Big5.
+    for (enc, code) in [(Enc::Big5, [0x81, b'A']), (Enc::ShiftJis, [0x85, b'A']), (Enc::EucKr, [0xC9, b'A'])] {
+        let raw = [b"a".as_slice(), &code, b"A\r\n"].concat();
+        let shown = enc.decode(&raw);
+        assert_eq!(shown.text, "a\u{fffd}A\r\n".encode_utf16().collect::<Vec<_>>(), "{enc:?}");
+        assert_eq!(shown.offsets, [0, 1, 3, 4, 5, 6]);
+        assert_eq!(enc.char_len(&code), (2, false));
+        assert_eq!(enc.snap(&raw, 2), 1);
+        assert!(!enc.is_boundary(&raw, 2));
+        let s = snapshot(enc, raw.clone());
+        // Neither searched for, whatever the case, nor edited by half.
+        for match_case in [false, true] {
+            let q = Query::new("A", enc, match_case).unwrap();
+            assert_eq!(q.next(&s, 0, &cancel).unwrap(), Some(if match_case { 3 } else { 0 }), "{enc:?}");
+            assert_eq!(q.count(&s, 1, &cancel).unwrap(), Some(if match_case { 1 } else { 2 }));
+            assert_eq!(q.prev(&s, 3, &cancel).unwrap(), (!match_case).then_some(0));
+        }
+        let mut d = Document::new(s);
+        assert!(d.edit_many(&[Change { start: 2, end: 3, text: "" }], 0).is_err());
+        assert!(d.edit_many(&[Change { start: 3, end: 4, text: "z" }], 0).unwrap());
+        let s = d.snapshot();
+        assert_eq!(s.read(0, s.len(), Access::Block).unwrap(), [b"a".as_slice(), &code, b"z\r\n"].concat());
+        // It cannot be converted, and nothing of it passes as text.
+        let (r, out) = run(s, to(Enc::Utf8));
+        assert_eq!((r.invalid, r.errors, r.samples[0].offset), (1, 1, 1), "{enc:?}");
+        assert!(out.is_empty());
+        assert_eq!(run(s, Target::Newlines(Eol::Lf)).0.errors, 1);
+        // A lead left at the end cannot take a letter typed after it.
+        let s = snapshot(enc, vec![code[0]]);
+        assert!(Document::new(s).edit_many(&[Change { start: 1, end: 1, text: "A" }], 0).is_err());
+    }
 }
 
 #[test]

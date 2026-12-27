@@ -14,6 +14,9 @@ struct Used {
     jobs: usize,
     files: usize,
     bytes: usize,
+    // Accepted, but not yet handed to the window's own queue.
+    posted: usize,
+    closed: bool,
 }
 
 pub(super) struct Permit {
@@ -22,23 +25,47 @@ pub(super) struct Permit {
 }
 
 const BYTES: usize = 8 << 20;
-static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, files: 0, bytes: 0 });
+static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, files: 0, bytes: 0, posted: 0, closed: false });
+
+impl Listener {
+    /// Only the window thread may finish closing. A request that has
+    /// already received TAKEN must reach that thread first.
+    pub(crate) fn finish(a: &mut App) -> bool {
+        let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+        if used.posted == 0 && a.requests.is_empty() && !a.front_requested {
+            used.closed = true;
+            return true;
+        }
+        drop(used);
+        a.carry_on();
+        a.tab_mut().buf.message = "有新的視窗要求，已暫停結束程式".into();
+        false
+    }
+
+    pub(crate) fn stop() {
+        USED.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    }
+
+    pub(crate) fn reopen() {
+        USED.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
+    }
+}
 
 impl Permit {
     #[cfg(test)]
-    fn counts() -> (usize, usize, usize) {
+    fn counts() -> (usize, usize, usize, usize) {
         let used = USED.lock().unwrap();
-        (used.jobs, used.files, used.bytes)
+        (used.jobs, used.files, used.bytes, used.posted)
     }
 
     #[cfg(test)]
     pub(super) fn assert_empty() {
-        assert_eq!(Self::counts(), (0, 0, 0));
+        assert_eq!(Self::counts(), (0, 0, 0, 0));
     }
 
     fn take(files: usize, bytes: usize) -> Option<Self> {
         let mut used = USED.lock().ok()?;
-        if used.jobs >= 64 || files > 12_000 - used.files || bytes > BYTES - used.bytes {
+        if used.closed || used.jobs >= 64 || files > 12_000 - used.files || bytes > BYTES - used.bytes {
             return None;
         }
         used.jobs += 1;
@@ -76,6 +103,16 @@ pub(super) enum Pending {
     Open(Batch),
 }
 
+// A queued callback owns both its ordinary reservation and this extra
+// hand-off. Both must be released even if startup fails before delivery.
+struct Posted;
+
+impl Drop for Posted {
+    fn drop(&mut self) {
+        USED.lock().unwrap_or_else(|e| e.into_inner()).posted -= 1;
+    }
+}
+
 impl Pending {
     pub(super) fn checked(action: Action) -> Result<Self, Code> {
         match action {
@@ -90,14 +127,34 @@ impl Pending {
     }
 
     pub(super) fn enqueue(self) -> Answer {
-        post(move |a| {
+        self.delivery().map_or_else(Answer::from, Self::submit)
+    }
+
+    fn submit(job: impl FnOnce(&mut App) + Send + 'static) -> Answer {
+        // Forced shutdown or startup failure can close the queue even
+        // with a hand-off outstanding. Never acknowledge a rejected job.
+        if crate::window::try_post(job) { Code::TAKEN.into() } else { Code::BUSY.into() }
+    }
+
+    fn delivery(self) -> Result<impl FnOnce(&mut App), Code> {
+        // Validation may have raced with shutdown. Do not post or drop
+        // a permit while holding the lock that its destructor needs.
+        let handoff = {
+            let mut used = USED.lock().map_err(|_| Code::BUSY)?;
+            if used.closed {
+                return Err(Code::BUSY);
+            }
+            used.posted += 1;
+            Posted
+        };
+        Ok(move |a: &mut App| {
             a.front_requested = true;
             match self {
                 Self::Show(slot) => drop(slot),
                 Self::Open(batch) => a.requests.push_back(batch),
             }
-        });
-        Code::TAKEN.into()
+            drop(handoff);
+        })
     }
 }
 
@@ -109,7 +166,15 @@ impl Receiver for Listener {
     fn take(&self, action: Action) -> Answer {
         match action {
             Action::Show {} | Action::Open(_) => Pending::checked(action).map_or_else(Answer::from, Pending::enqueue),
-            Action::Moved(request) => super::movement::live(request),
+            Action::Moved(request) => {
+                // Unlike open/show, this requires the UI's answer. If it
+                // closes after this check, live() returns BUSY on disconnect.
+                if USED.lock().is_ok_and(|used| !used.closed) {
+                    super::movement::live(request)
+                } else {
+                    Code::BUSY.into()
+                }
+            }
             Action::Status(query) => {
                 let Some(slot) = Permit::take(0, 0) else { return Code::BUSY.into() };
                 let (send, recv) = mpsc::sync_channel(1);
@@ -187,13 +252,103 @@ mod tests {
     }
 
     #[test]
+    fn accepted_requests_hold_the_window_open_and_late_requests_are_refused() {
+        let _one = posted_alone();
+        Permit::assert_empty();
+        let mut app = App::new(Default::default(), 96.0).unwrap();
+        let open = || Action::Open(Open {
+            files: vec![opened(r"C:\FastEdit-test\pending.txt")],
+            temporary: true,
+        });
+        let quit = |app: &mut App| {
+            app.quit_asked();
+            assert!(app.may_quit());
+            Listener::finish(app)
+        };
+
+        // Discarded without running, as on a startup error.
+        let abandoned = Pending::checked(open()).ok().unwrap().delivery().unwrap();
+        assert_eq!(Permit::counts().3, 1);
+        drop(abandoned);
+        Permit::assert_empty();
+
+        // Pending in the global queue, then in the window's own queue.
+        assert_eq!(Listener.take(open()).code, Code::TAKEN);
+        assert!(!quit(&mut app));
+        assert!(!app.quit && app.leaving.is_none());
+        run_posted(&mut app, |a| !a.requests.is_empty());
+        assert!(app.front_requested);
+        app.front_requested = false;
+        assert!(!quit(&mut app));
+        assert!(!app.quit && app.requests.len() == 1);
+        drop(app.requests.pop_front());
+        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        run_posted(&mut app, |a| a.front_requested);
+        assert!(!quit(&mut app));
+        app.front_requested = false;
+        Permit::assert_empty();
+
+        // Already validated when the user quits, not yet accepted.
+        let late = Pending::checked(open()).ok().unwrap();
+        assert!(quit(&mut app));
+        assert_eq!(late.enqueue().code, Code::BUSY);
+        assert_eq!(Listener.take(open()).code, Code::BUSY);
+        assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+        let status = Action::Status(Files { files: vec![FileRef::new(r"C:\FastEdit-test\sample")] });
+        assert_eq!(Listener.take(status).code, Code::BUSY);
+        let moved = fast_protocol::Moved {
+            from: FileRef::new(r"C:\FastEdit-test\old"),
+            to: FileRef::new(r"C:\FastEdit-test\new"),
+        };
+        assert_eq!(Listener.take(Action::Moved(moved)).code, Code::BUSY);
+        Permit::assert_empty();
+        Listener::reopen();
+        app.carry_on();
+        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        run_posted(&mut app, |a| a.front_requested);
+        assert!(!app.quit && app.requests.is_empty() && app.tab().buf.is_blank());
+        Permit::assert_empty();
+    }
+
+    #[test]
+    fn failed_startup_disconnects_early_and_in_flight_requests() {
+        // Detach is permanent in a one-window process.
+        const ARGS: [&str; 4] = [
+            "--exact",
+            "instance::listener::tests::failed_startup_disconnects_early_and_in_flight_requests",
+            "--test-threads=1",
+            "--nocapture",
+        ];
+        const DONE: &str = "startup cleanup verified";
+        if !std::env::args_os().skip(1).eq(ARGS) {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(ARGS)
+                .stderr(std::process::Stdio::inherit())
+                .output()
+                .unwrap();
+            let reached = String::from_utf8_lossy(&result.stdout).contains(DONE);
+            assert!(result.status.success() && reached, "child {}, completed={reached}", result.status);
+            return;
+        }
+        let open = Action::Open(Open { files: vec![opened(r"C:\FastEdit-test\early.txt")], temporary: true });
+        assert_eq!(Listener.take(open).code, Code::TAKEN);
+        let late = Pending::checked(Action::Show {}).ok().unwrap().delivery().unwrap();
+        assert_eq!(Permit::counts().3, 2);
+        crate::window::failed_startup();
+        assert_eq!(Permit::counts(), (1, 0, 0, 1));
+        assert_eq!(Pending::submit(late).code, Code::BUSY);
+        Permit::assert_empty();
+        println!("{DONE}");
+    }
+
+    #[test]
     fn an_expired_status_callback_releases_its_slot_without_opening_anything() {
         let _one = posted_alone();
         Permit::assert_empty();
         let mut app = App::new(Default::default(), 96.0).unwrap();
         let query = Files { files: vec![FileRef::new(r"C:\FastEdit-test\unknown")] };
         assert_eq!(Listener.take(Action::Status(query)).code, Code::BUSY);
-        assert_eq!(Permit::counts(), (1, 0, 0));
+        assert_eq!(Permit::counts(), (1, 0, 0, 0));
         run_posted(&mut app, |_| Permit::counts().0 == 0);
         Permit::assert_empty();
         assert!(app.tab().buf.is_blank() && app.requests.is_empty() && !app.front_requested && app.modals.is_empty());

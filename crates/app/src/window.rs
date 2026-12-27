@@ -34,7 +34,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Job = Box<dyn FnOnce(&mut App) + Send>;
-static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+// Accept early jobs before attach, none after detach (one window per process).
+static JOBS: Mutex<Option<VecDeque<Job>>> = Mutex::new(Some(VecDeque::new()));
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
@@ -121,21 +122,46 @@ fn wake() -> bool {
 /// needs its initial wake even if nobody posts anything after startup.
 fn attach(h: HWND) {
     MAIN.store(h.0 as isize, Ordering::Relaxed);
-    if !JOBS.lock().unwrap().is_empty() {
+    if pending_jobs() {
         wake();
     }
 }
 
+fn pending_jobs() -> bool {
+    JOBS.lock().unwrap().as_ref().is_some_and(|queue| !queue.is_empty())
+}
+
+#[cfg(test)]
+pub(crate) fn failed_startup() {
+    detach();
+}
+
+fn detach() {
+    crate::instance::Listener::stop();
+    MAIN.store(0, Ordering::Relaxed);
+    // Disconnect pending replies before joining the server. Captured
+    // resources may take locks or post more work as they drop.
+    let abandoned = JOBS.lock().unwrap().take();
+    drop(abandoned);
+}
+
 /// Runs `f` on the UI thread, then repaints. Wake once per burst.
 pub fn post(f: impl FnOnce(&mut App) + Send + 'static) {
+    let _ = try_post(f);
+}
+
+/// True only if a live queue actually accepted the job.
+pub(crate) fn try_post(f: impl FnOnce(&mut App) + Send + 'static) -> bool {
     let first = {
-        let mut queue = JOBS.lock().unwrap();
+        let mut jobs = JOBS.lock().unwrap();
+        let Some(queue) = jobs.as_mut() else { return false };
         queue.push_back(Box::new(f));
         queue.len() == 1
     };
     if first {
         wake();
     }
+    true
 }
 /// For a test that waits for what other threads post: held from before it starts them,
 /// so that no other such test takes its results away.
@@ -150,7 +176,7 @@ pub fn run_posted(a: &mut App, done: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !done(a) {
         assert!(Instant::now() < end, "nothing arrived");
-        let job = JOBS.lock().unwrap().pop_front();
+        let job = JOBS.lock().unwrap().as_mut().and_then(VecDeque::pop_front);
         match job {
             Some(job) => job(a),
             None => std::thread::sleep(Duration::from_millis(5)),
@@ -168,7 +194,8 @@ fn job_slice(start: Instant) -> Option<bool> {
     with(|a| {
         for _ in 0..JOB_BATCH {
             let (job, last) = {
-                let mut pending = JOBS.lock().unwrap();
+                let mut jobs = JOBS.lock().unwrap();
+                let Some(pending) = jobs.as_mut() else { return false };
                 let Some(job) = pending.pop_front() else { return false };
                 (job, pending.is_empty())
             };
@@ -195,7 +222,7 @@ fn jobs(h: HWND) {
     let ran = job_slice(start);
     trace::mark("背景回傳");
     let opening = requests();
-    let more = ran.unwrap_or_else(|| !JOBS.lock().unwrap().is_empty());
+    let more = ran.unwrap_or_else(pending_jobs);
     if !opening && !more {
         return;
     }
@@ -343,9 +370,31 @@ fn modals(h: HWND) {
         with(|a| a.answer(|_| {}));
         invalidate(h);
     }
-    BUSY.set(false);
     if with(|a| a.may_quit()) == Some(true) {
-        let _ = unsafe { DestroyWindow(h) };
+        if with(crate::instance::Listener::finish) == Some(true) {
+            // No queue lock or App borrow across synchronous destruction.
+            // SAFETY: the window belongs to this thread. If it survived
+            // an error it still needs a working inbox.
+            if let Err(e) = unsafe { DestroyWindow(h) } {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Command, Some(e.code().0));
+                resume_after_failed_close(h);
+            }
+        } else {
+            wake();
+        }
+    }
+    BUSY.set(false);
+}
+
+fn resume_after_failed_close(h: HWND) {
+    // SAFETY: check the original main window on its owning thread.
+    if MAIN.load(Ordering::Relaxed) == h.0 as isize && unsafe { IsWindow(Some(h)) }.as_bool() {
+        crate::instance::Listener::reopen();
+        with(|a| {
+            a.carry_on();
+            a.tab_mut().buf.message = "無法關閉視窗，請再試一次".into();
+        });
+        invalidate(h);
     }
 }
 fn dirty_question(name: Option<String>, note: Option<&str>) -> String {
@@ -829,7 +878,15 @@ fn requests() -> bool {
     }
     // Restoring sends WM_SIZE and WM_SETFOCUS synchronously. Release
     // the App borrow first so these messages can update the editor.
-    let front = with(|a| std::mem::take(&mut a.front_requested).then_some(a.hwnd)).flatten();
+    let front = with(|a| {
+        if !std::mem::take(&mut a.front_requested) {
+            return None;
+        }
+        // A request delivered while a quit was waiting for a dialog or
+        // a save must not restore the window only to have it close.
+        a.carry_on();
+        Some(a.hwnd)
+    }).flatten();
     if let Some(h) = front {
         // SAFETY: this is the live window on its own UI thread.
         unsafe {
@@ -1139,7 +1196,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_ENDSESSION => {
             let _ = unsafe { ShutdownBlockReasonDestroy(h) };
         }
-        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        WM_DESTROY => {
+            detach();
+            unsafe { PostQuitMessage(0) };
+        }
         _ => return None,
     }
     Some(0)
@@ -1319,16 +1379,26 @@ pub fn install_panic_report() {
     }));
 }
 
-pub fn run(startup: crate::instance::Start) {
+pub fn run(mut startup: crate::instance::Start) {
     #[cfg(feature = "bench")]
     crate::boot::mark(crate::boot::At::Ready);
-    if let Err(e) = start(startup) {
+    let result = start(&mut startup);
+    // Also cover failed startup and a loop ending without WM_DESTROY.
+    detach();
+    // Release private copies and the session before allowing another
+    // process to win the pipe, even if the driver is still starting.
+    let card = APP.take().map(|mut app| std::mem::replace(&mut app.gfx.card, Card::off()));
+    drop(startup);
+    if let Some(card) = card {
+        card.finish(Duration::from_secs(3));
+    }
+    if let Err(e) = result {
         crate::diagnostics::failure(crate::diagnostics::Stage::Start, Some(e.code().0));
         message(HWND::default(), &format!("無法啟動\n\n{e}"), MB_ICONERROR);
     }
 }
 
-fn start(mut startup: crate::instance::Start) -> windows::core::Result<()> {
+fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = w!("FastEditMain");
@@ -1438,14 +1508,6 @@ fn start(mut startup: crate::instance::Start) -> windows::core::Result<()> {
             }
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
-        }
-        // Closes the private copies, which deletes them.
-        if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
-            let card = std::mem::replace(&mut app.gfx.card, Card::off());
-            drop(app);
-            // Ending in the middle of a driver's set-up is best avoided. The window is
-            // gone by now, so nothing can be waiting for it.
-            card.finish(Duration::from_secs(3));
         }
     }
     Ok(())

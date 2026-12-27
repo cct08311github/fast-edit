@@ -9,7 +9,7 @@ const CLASS: PCWSTR = w!("FastEditShowRequestTest");
 // Leave painting to Windows: a complete editor frame would start tidy_once.
 extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        WM_APP | WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS | WM_CHAR => wndproc(h, m, w, l),
+        WM_APP | WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS | WM_CHAR | WM_DESTROY => wndproc(h, m, w, l),
         WM_TIMER if w.0 == JOB_TIMER => wndproc(h, m, w, l),
         // SAFETY: forward the original parameters of this window's message.
         _ => unsafe { DefWindowProcW(h, m, w, l) },
@@ -55,7 +55,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains(DONE));
         return;
     }
-    assert!(JOBS.lock().unwrap().is_empty());
+    assert!(!pending_jobs());
     assert_eq!(MAIN.load(Ordering::Relaxed), 0);
     assert!(with(|_| ()).is_none());
     // SAFETY: the class name and procedure are static. Only this thread's
@@ -134,8 +134,73 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert!(finish_composition(h));
         exercise_completion(h);
         let _ = ImmAssociateContext(h, old);
+
+        // A blank isolated app, so WM_CLOSE has no save questions.
+        APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
+        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
+        assert!(IsWindow(Some(h)).as_bool());
+        assert_eq!(with(|a| a.quit), Some(false));
+        assert_eq!(handle(h, WM_APP, WPARAM(0), LPARAM(0)), Some(0));
+        assert_eq!(with(|a| a.front_requested), Some(false));
+        assert!(!pending_jobs());
+        exercise_reopening(h);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        post(move |_| tx.send(()).unwrap());
+        assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
+        assert!(!IsWindow(Some(h)).as_bool());
+        window.h = HWND::default();
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+        resume_after_failed_close(h);
+        assert_eq!(MAIN.load(Ordering::Relaxed), 0);
+        assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+        struct Probe;
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(JOBS.try_lock().is_ok(), "rejected job dropped under queue lock");
+            }
+        }
+        let probe = Probe;
+        assert!(!try_post(move |_| {
+            drop(probe);
+            panic!("late callback");
+        }));
+        assert!(JOBS.lock().unwrap().is_none());
     }
     println!("{DONE}");
+}
+
+fn exercise_reopening(h: HWND) {
+    use fast_protocol::{FileRef, Open, Place};
+
+    with(|a| {
+        a.quit_asked();
+        assert!(a.may_quit() && Listener::finish(a));
+    }).unwrap();
+    assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+    resume_after_failed_close(h);
+    assert_eq!(with(|a| a.quit), Some(false));
+
+    let place = Place { file: FileRef::new(r"C:\FastEdit-test\pending.txt"), line: None, column: None, page: None };
+    assert_eq!(Listener.take(Action::Open(Open { files: vec![place], temporary: true })).code, Code::TAKEN);
+    assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
+    assert_eq!(with(|a| a.quit), Some(false));
+    // No file access. Model an IME session beginning before the open.
+    with(|a| a.tab_mut().view.comp = Some((vec![0x3105], 1))).unwrap();
+    assert_eq!(handle(h, WM_APP, WPARAM(0), LPARAM(0)), Some(0));
+    with(|a| {
+        assert_eq!(a.requests.len(), 1);
+        assert!(a.tab().view.comp.is_some() && !a.front_requested);
+        a.tab_mut().view.comp = None;
+        a.requests.clear();
+        // A quit waiting for the next visit to modals.
+        a.quit_asked();
+        assert!(a.quit);
+    }).unwrap();
+    assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+    assert_eq!(handle(h, WM_APP, WPARAM(0), LPARAM(0)), Some(0));
+    assert_eq!(with(|a| (a.quit, a.front_requested)), Some((false, false)));
+    assert!(!pending_jobs());
 }
 
 // Model synchronous callbacks from ImmNotifyIME without depending on

@@ -5,12 +5,15 @@ use crate::{background, files, window};
 use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Incoming, Open, Place, Program, Receiver, Request, Server};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
 
 const EDITOR: Program = Program::FastEdit;
+// How long before the deadline the writing of "taken" must have begun.
+const MARGIN: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(crate) struct Start {
@@ -110,14 +113,19 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
 
 /// Code 0 is only ever given in time: after the deadline this program ends,
 /// and the caller must not have been told that a window took the request.
-/// A caller that does not read must not hold this thread, so the answer is
-/// written by another, which is left behind if it does not finish.
+/// So "taken" is begun with time to spare or not at all, and once begun is
+/// waited for until the deadline. A caller that does not read must not hold
+/// this thread, so the answer is written by another, which is left behind if
+/// it does not finish.
 fn settle<R: FnOnce(&Answer) + Send + 'static>(ready: &mpsc::Receiver<(Option<Start>, Answer, R)>, until: Instant) -> Result<Option<Start>, i32> {
     let (start, answer, reply) = ready.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| 2)?;
     let taken = answer.code == Code::TAKEN;
     let (done, written) = mpsc::sync_channel(1);
+    // Set by whichever comes first: the writer beginning, or this thread giving up.
+    let claimed = Arc::new(AtomicBool::new(false));
+    let theirs = claimed.clone();
     background::spawn(move || {
-        if !taken || Instant::now() < until {
+        if !taken || (Instant::now() + MARGIN < until && !theirs.swap(true, Ordering::SeqCst)) {
             reply(&answer);
             let _ = done.send(());
         }
@@ -125,7 +133,11 @@ fn settle<R: FnOnce(&Answer) + Send + 'static>(ready: &mpsc::Receiver<(Option<St
     .map_err(|_| 2)?;
     // A refusal may still be given just after the deadline.
     let wait = until.saturating_duration_since(Instant::now());
-    written.recv_timeout(if taken { wait } else { wait.max(Duration::from_secs(1)) }).map_err(|_| 2)?;
+    if written.recv_timeout(if taken { wait } else { wait.max(Duration::from_secs(1)) }).is_err() {
+        claimed.store(true, Ordering::SeqCst);
+        // It may have finished just now.
+        written.try_recv().map_err(|_| 2)?;
+    }
     Ok(start)
 }
 
@@ -335,10 +347,30 @@ mod tests {
             let (release, held) = mpsc::channel::<()>();
             tx.send((None, code.into(), move |_: &Answer| { let _ = held.recv(); })).unwrap();
             let from = Instant::now();
-            assert_eq!(settle(&rx, from + Duration::from_millis(300)).map(|_| ()), Err(2));
+            // Long enough for "taken" to be begun.
+            assert_eq!(settle(&rx, from + MARGIN + Duration::from_millis(300)).map(|_| ()), Err(2));
             assert!(from.elapsed() < Duration::from_secs(10));
             drop(release);
         }
+    }
+
+    #[test]
+    fn taken_is_begun_with_time_to_spare_and_may_then_finish_after_that() {
+        let run = |left: Duration, takes: Duration| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (said, heard) = mpsc::channel();
+            tx.send((None, Code::TAKEN.into(), move |a: &Answer| {
+                std::thread::sleep(takes);
+                said.send(a.code).unwrap();
+            }))
+            .unwrap();
+            (settle(&rx, Instant::now() + left).map(|_| ()), heard.try_iter().next())
+        };
+        // Begun at once, it returns after the last moment it could have begun.
+        let takes = Duration::from_millis(1500);
+        assert_eq!(run(MARGIN + Duration::from_secs(1), takes), (Ok(()), Some(Code::TAKEN)));
+        // Too late to begin, though the deadline has not passed.
+        assert_eq!(run(MARGIN / 2, Duration::ZERO), (Err(2), None));
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub struct Gfx {
     shaper: Rc<Shaper>,
     hwnd: HWND,
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
+    buffer: BackBuffer,
     /// What draws while the graphics card is not in use.
     base: D2D1_RENDER_TARGET_TYPE,
     pub card: Card,
@@ -54,7 +55,10 @@ impl Gfx {
             #[cfg(feature = "bench")]
             let (base, card) = crate::boot::drawing(base, card);
             let shaper = Rc::new(shaper);
-            Ok(Gfx { d2d, shaper, hwnd, target: None, base, card, on_card: false, ui, labels: vec![], line_height, char_width, font_size })
+            Ok(Gfx {
+                d2d, shaper, hwnd, target: None, buffer: BackBuffer::Discard, base, card, on_card: false,
+                ui, labels: vec![], line_height, char_width, font_size,
+            })
         }
     }
 
@@ -63,6 +67,7 @@ impl Gfx {
         let (shaper, ui) = fonts(self.shaper.dw.clone(), font_size)?;
         (self.line_height, self.char_width, self.font_size) = (shaper.line_height, shaper.char_width, font_size);
         (self.shaper, self.ui) = (Rc::new(shaper), ui);
+        self.buffer.invalidate();
         self.labels.clear();
         Ok(())
     }
@@ -97,6 +102,8 @@ impl Gfx {
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
+        // Even a successful Resize to the *same* size invalidates the pixels.
+        self.buffer.invalidate();
         if let Some((t, _)) = &self.target {
             if unsafe { t.Resize(&pixels((w, h))) }.is_err() {
                 self.target = None;
@@ -140,6 +147,7 @@ impl Gfx {
             return false;
         }
         self.target = Some((set.target, set.brush));
+        self.buffer = BackBuffer::Discard;
         self.d2d = set.factory;
         self.on_card = true;
         self.card.active();
@@ -158,7 +166,18 @@ impl Gfx {
             loop {
                 if self.target.is_none() {
                     let kind = if self.on_card { self.card.kind } else { self.base };
-                    match target(&self.d2d, self.hwnd, kind, size) {
+                    self.buffer = BackBuffer::Discard;
+                    let retained = !self.on_card && kind == D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+                    let created = if retained {
+                        let result = make_target(&self.d2d, self.hwnd, kind, size, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS);
+                        if result.is_ok() {
+                            self.buffer = BackBuffer::Empty;
+                        }
+                        result.or_else(|_| target(&self.d2d, self.hwnd, kind, size))
+                    } else {
+                        target(&self.d2d, self.hwnd, kind, size)
+                    };
+                    match created {
                         Ok(t) => self.target = Some(t),
                         Err(_) if self.on_card => {
                             self.leave_card();
@@ -178,6 +197,7 @@ impl Gfx {
                 crate::window::trace::mark(if self.on_card { "顯示卡起繪" } else { "軟體起繪" });
                 let canvas = Canvas {
                     rt: t.cast().unwrap(), brush, dw: &self.shaper.dw, ui: &self.ui,
+                    retained: matches!(self.buffer, BackBuffer::Ready),
                     labels: RefCell::new(&mut self.labels), used: Cell::new(0),
                 };
                 draw(&canvas);
@@ -209,8 +229,12 @@ impl Gfx {
                     }.record();
                 }
                 if end.is_ok() {
+                    if matches!(self.buffer, BackBuffer::Empty) {
+                        self.buffer = BackBuffer::Ready;
+                    }
                     return true;
                 }
+                self.buffer = BackBuffer::Discard;
                 if !self.on_card {
                     self.target = None;
                     return false;
@@ -225,12 +249,36 @@ fn pixels((w, h): (u32, u32)) -> D2D_SIZE_U {
     D2D_SIZE_U { width: w.max(1), height: h.max(1) }
 }
 
+enum BackBuffer {
+    Discard,
+    Empty,
+    Ready,
+}
+
+impl BackBuffer {
+    fn invalidate(&mut self) {
+        if matches!(self, Self::Ready) {
+            *self = Self::Empty;
+        }
+    }
+}
+
 /// A render target for the window, and its brush.
 pub fn target(
     d2d: &ID2D1Factory,
     hwnd: HWND,
     r#type: D2D1_RENDER_TARGET_TYPE,
     size: (u32, u32),
+) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
+    make_target(d2d, hwnd, r#type, size, D2D1_PRESENT_OPTIONS_NONE)
+}
+
+fn make_target(
+    d2d: &ID2D1Factory,
+    hwnd: HWND,
+    r#type: D2D1_RENDER_TARGET_TYPE,
+    size: (u32, u32),
+    options: D2D1_PRESENT_OPTIONS,
 ) -> Result<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
     let kind = D2D1_RENDER_TARGET_PROPERTIES {
         r#type,
@@ -241,7 +289,7 @@ pub fn target(
         hwnd,
         pixelSize: pixels(size),
         // Do not wait for vertical sync: a key press shows as soon as it is drawn.
-        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | options,
     };
     unsafe {
         let t = d2d.CreateHwndRenderTarget(&kind, &window)?;
@@ -456,6 +504,10 @@ impl Line {
         }).as_ref()
     }
 
+    pub fn layout_failed(&self) -> bool {
+        self.cache.iter().any(|entry| matches!(entry.layout.get(), Some(None)))
+    }
+
     /// X of piece `k`, or of the end of the row if there are `k` pieces.
     fn start(&self, k: usize) -> f32 {
         let mut starts = self.starts.borrow_mut();
@@ -551,6 +603,7 @@ struct Label {
 
 pub struct Canvas<'a> {
     rt: ID2D1RenderTarget,
+    pub retained: bool,
     brush: &'a ID2D1SolidColorBrush,
     dw: &'a IDWriteFactory,
     ui: &'a IDWriteTextFormat,
@@ -622,6 +675,12 @@ impl Canvas<'_> {
         Some(labels[slot].layout.clone())
     }
 
+    /// Preserve the slots used for line numbers above the status labels.
+    /// A prior layout failure may have left fewer slots than numbers.
+    pub fn keep_numbers(&self, count: usize) {
+        self.used.set(count.min(self.labels.borrow().len()));
+    }
+
     pub fn text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, c: D2D1_COLOR_F) {
         if s.is_empty() || w <= 0.0 || h <= 0.0 { return }
         #[cfg(feature = "bench")]
@@ -667,6 +726,9 @@ pub fn test_window(w: i32, h: i32) -> HWND {
     let (ex, class) = (WINDOW_EX_STYLE(0), w!("STATIC"));
     unsafe { CreateWindowExW(ex, class, None, WS_POPUP, 0, 0, w, h, None, None, None, None) }.unwrap()
 }
+
+#[cfg(test)]
+mod retained;
 
 #[cfg(test)]
 mod tests {

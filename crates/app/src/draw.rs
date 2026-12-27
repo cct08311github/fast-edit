@@ -1,7 +1,7 @@
 //! Putting a frame together: the text, the find bar and the status line.
 use crate::app::App;
 use crate::gfx::{self, rgb};
-use crate::tab::State;
+use crate::tab::{State, Version};
 use crate::text::{commas, composed, size};
 use crate::view::{Pane, Row, FIND_H, PAD, STATUS_H, UI};
 use fastedit_core::theme::LIGHT as COLOR;
@@ -12,6 +12,24 @@ use std::time::Instant;
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 
 const PAGE: u64 = fastedit_core::source::PAGE as u64;
+
+/// The text identities are checked by View::visible_rows without
+/// retaining an extra copy of any row. Everything else inside the
+/// document rectangle, including line numbers, must also match.
+#[derive(PartialEq)]
+pub(crate) struct Body {
+    tab: u64,
+    version: Version,
+    size: (u32, u32),
+    dpi: f32,
+    gutter: f32,
+    tx: f32,
+    top: f32,
+    height: f32,
+    line_height: f32,
+    caret: Option<(f32, f32)>,
+    numbers: Vec<Option<u64>>,
+}
 
 pub(crate) fn copy_status(percent: u64) -> String {
     format!("正在建立本機副本 {percent}%")
@@ -73,7 +91,7 @@ impl App {
             out.push(Line { y, number, row });
             y += lh;
         }
-        p.view.visible_rows(out.iter_mut().map(|l| (&mut l.row, l.y)));
+        let same_rows = p.view.visible_rows(out.iter_mut().map(|l| (&mut l.row, l.y)));
         let len = p.snap().len();
         let bottom = at.unwrap_or(len);
         p.view.scroll = (p.view.top, bottom.saturating_sub(p.view.top).max(1), len.max(1));
@@ -117,38 +135,59 @@ impl App {
         });
         let (gutter, dpi) = (p.view.gutter, p.dpi);
         let ink = rgb(COLOR.ink);
+        // Only reuse an opaque rectangle bounded by whole pixels. A
+        // partial edge could be blended twice by the status or tab bar.
+        let plain = complete && !p.gfx.on_card && a == b && p.view.comp.is_none() && find.is_none()
+            && body > 0.0 && w > gutter
+            && (y0 * dpi / 96.0).fract() == 0.0 && (STATUS_H * dpi / 96.0).fract() == 0.0;
+        let page = plain.then(|| Body {
+            tab: p.tab, version: Version::Revision(p.buf.token, p.buf.doc.revision()), size: p.size,
+            dpi, gutter, tx, top: y0, height: body, line_height: lh,
+            caret: caret.filter(|_| show_caret),
+            numbers: out.iter().map(|l| l.number).collect(),
+        }).filter(|_| self.strip.tip_for.is_none());
+        let same = same_rows && page.is_some() && page == self.painted;
+        #[cfg(any(test, feature = "bench"))]
+        let reused = std::cell::Cell::new(false);
         let (strip, tabs, active) = (&self.strip, &self.tabs, self.active);
         mark("排版");
         let ok = self.gfx.frame(self.size, dpi, |c| {
-            c.clear(rgb(COLOR.page));
-            c.rect(0.0, y0, gutter, body, rgb(COLOR.gutter));
-            for l in &out {
-                if let Some(n) = l.number {
-                    c.text(&n.to_string(), PAD, l.y, gutter - PAD, lh, rgb(COLOR.faint));
-                }
-            }
-            mark("背景與行號");
-            c.clip(gutter, y0, w - gutter, body, || {
+            #[cfg(any(test, feature = "bench"))]
+            reused.set(same && c.retained);
+            if same && c.retained {
+                c.keep_numbers(out.iter().filter(|l| l.number.is_some()).count());
+                mark("沿用正文");
+            } else {
+                c.clear(rgb(COLOR.page));
+                c.rect(0.0, y0, gutter, body, rgb(COLOR.gutter));
                 for l in &out {
-                    let r = &l.row;
-                    if a < b && a <= r.to && b > r.start && composing.is_none() {
-                        let (x1, x2) = (r.x(a.max(r.from)), r.x(b.min(r.to)));
-                        let eol = if r.next.is_some_and(|n| b >= n && n > r.to) { lh * 0.35 } else { 0.0 };
-                        c.rect(tx + x1, l.y, x2 - x1 + eol, lh, rgb(COLOR.selection));
-                    }
-                    match &composing {
-                        Some((s, layout)) if *s == r.start => c.layout(tx, l.y, layout, ink),
-                        _ => c.line(tx, l.y, &r.text.line, ink, (gutter, w)),
+                    if let Some(n) = l.number {
+                        c.text(&n.to_string(), PAD, l.y, gutter - PAD, lh, rgb(COLOR.faint));
                     }
                 }
-                if let Some(y) = waiting {
-                    c.text(wait_text, gutter + PAD, y, w, lh, rgb(COLOR.faint));
-                }
-                if let (Some((x, y)), true) = (caret, show_caret) {
-                    c.rect(x.max(gutter), y, 1.5, lh, ink);
-                }
-            });
-            mark("正文");
+                mark("背景與行號");
+                c.clip(gutter, y0, w - gutter, body, || {
+                    for l in &out {
+                        let r = &l.row;
+                        if a < b && a <= r.to && b > r.start && composing.is_none() {
+                            let (x1, x2) = (r.x(a.max(r.from)), r.x(b.min(r.to)));
+                            let eol = if r.next.is_some_and(|n| b >= n && n > r.to) { lh * 0.35 } else { 0.0 };
+                            c.rect(tx + x1, l.y, x2 - x1 + eol, lh, rgb(COLOR.selection));
+                        }
+                        match &composing {
+                            Some((s, layout)) if *s == r.start => c.layout(tx, l.y, layout, ink),
+                            _ => c.line(tx, l.y, &r.text.line, ink, (gutter, w)),
+                        }
+                    }
+                    if let Some(y) = waiting {
+                        c.text(wait_text, gutter + PAD, y, w, lh, rgb(COLOR.faint));
+                    }
+                    if let (Some((x, y)), true) = (caret, show_caret) {
+                        c.rect(x.max(gutter), y, 1.5, lh, ink);
+                    }
+                });
+                mark("正文");
+            }
             if let Some(t) = &find {
                 c.rect(0.0, top, w, FIND_H, rgb(COLOR.bar));
                 c.text(t, 330.0, top, w - 330.0, FIND_H, ink);
@@ -165,7 +204,18 @@ impl App {
         #[cfg(feature = "bench")]
         let now = Instant::now();
         mark("顯示");
+        if out.iter().any(|l| l.row.text.line.layout_failed()) {
+            // A failed piece is cached in its Line. Do not credit this
+            // frame or keep returning the same failure on later paints.
+            complete = false;
+            self.tab_mut().view.forget_failed_texts();
+        }
         self.frame_complete = complete && ok;
+        self.painted = page.filter(|_| self.frame_complete);
+        #[cfg(any(test, feature = "bench"))]
+        if self.frame_complete && reused.get() {
+            self.body_reuses += 1;
+        }
         if self.frame_complete {
             #[cfg(feature = "bench")]
             if crate::boot::frame(self.tab().buf.path.is_some(), self.tab().view.pending()) {

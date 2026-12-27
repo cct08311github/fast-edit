@@ -153,24 +153,30 @@ impl View {
         self.previous.shrink_to_fit();
     }
 
-    pub fn visible_rows<'a>(&mut self, rows: impl Iterator<Item = (&'a mut Row, f32)>) {
+    /// True only for the exact same immutable texts in the same order.
+    /// A newly decoded row must be painted even if it reuses some layouts.
+    pub fn visible_rows<'a>(&mut self, rows: impl Iterator<Item = (&'a mut Row, f32)>) -> bool {
+        let mut same = true;
         self.rows.clear();
         let mut deferred = Vec::new();
         for (i, (row, y)) in rows.enumerate() {
             self.rows.push((row.start, y));
             let hint = Rc::downgrade(&row.text);
             if let Some(last) = self.previous.get_mut(i) {
+                same &= last.ptr_eq(&hint);
                 if let Some(text) = last.upgrade() {
                     row.text.line.reuse(&text.line);
                 }
                 *last = hint;
             } else {
+                same = false;
                 self.previous.push(hint);
             }
             if let Some(bytes) = row.deferred.take() {
                 deferred.push((i, bytes, &mut row.text));
             }
         }
+        same &= self.previous.len() == self.rows.len();
         self.previous.truncate(self.rows.len());
         if !deferred.is_empty() {
             // All hints have been consumed. Even when two tall viewports
@@ -186,6 +192,7 @@ impl View {
                 }
             }
         }
+        same
     }
 
     fn cache(&mut self, bytes: Vec<u8>, text: &Rc<Text>) {
@@ -194,12 +201,21 @@ impl View {
         self.texts.insert(bytes, (self.frame, text.clone()));
     }
 
-    fn trim(&mut self, oldest: u64) {
+    fn retain_texts(&mut self, keep: impl Fn(u64, &Text) -> bool) {
         self.texts.retain(|_, (frame, row)| {
-            if *frame >= oldest { return true }
+            if keep(*frame, row) { return true }
             self.units -= row.dec.text.len();
             false
         });
+    }
+
+    pub fn forget_failed_texts(&mut self) {
+        self.retain_texts(|_, row| !row.line.layout_failed());
+        self.previous.clear();
+    }
+
+    fn trim(&mut self, oldest: u64) {
+        self.retain_texts(|frame, _| frame >= oldest);
         self.trimmed = Some(self.frame);
     }
 

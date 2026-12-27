@@ -1,0 +1,200 @@
+//! Repainting tests on a hidden software target.
+use super::*;
+use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+#[test]
+fn software_pixels_survive_only_an_uninterrupted_successful_frame() {
+    let hwnd = test_window(240, 125);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    let paint = |g: &mut Gfx, retained: bool| {
+        assert!(g.frame((240, 125), 96.0, |c| {
+            assert_eq!(c.retained, retained);
+            c.clear(rgb(0xFFFFFF));
+        }));
+    };
+    paint(&mut g, false);
+    paint(&mut g, true);
+    g.resize(240, 125);
+    paint(&mut g, false);
+    paint(&mut g, true);
+    g.set_font_size(19.0).unwrap();
+    paint(&mut g, false);
+    assert!(!g.frame((240, 125), 96.0, |c| {
+        assert!(c.retained);
+        let r = D2D_RECT_F { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 };
+        // SAFETY: the unbalanced clip deliberately fails EndDraw.
+        unsafe { c.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) };
+    }));
+    paint(&mut g, false);
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+// Use a software HWND target with GDI readback enabled only in this
+// test. The window remains hidden. Never sample the desktop.
+fn readable_target(g: &mut Gfx, size: (u32, u32)) {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    let kind = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+        usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+        ..Default::default()
+    };
+    let window = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+        hwnd: g.hwnd, pixelSize: pixels(size),
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
+    };
+    // SAFETY: the hidden window outlives the target and its brush.
+    let t = unsafe { g.d2d.CreateHwndRenderTarget(&kind, &window) }.unwrap();
+    let brush = unsafe { t.CreateSolidColorBrush(&rgb(0), None) }.unwrap();
+    g.target = Some((t, brush));
+    g.buffer = BackBuffer::Empty;
+}
+
+fn read_pixels(g: &Gfx) -> Vec<u32> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::GetPixel;
+    let t = &g.target.as_ref().unwrap().0;
+    let copy: ID2D1GdiInteropRenderTarget = t.cast().unwrap();
+    // SAFETY: read from the retained buffer only, between BeginDraw
+    // and EndDraw. Release the acquired DC without modifying pixels.
+    let mut image = Vec::new();
+    unsafe {
+        let s = t.GetPixelSize();
+        image.reserve(s.width as usize * s.height as usize);
+        t.BeginDraw();
+        let dc = copy.GetDC(D2D1_DC_INITIALIZE_MODE_COPY).unwrap();
+        for y in 0..s.height {
+            for x in 0..s.width {
+                image.push(GetPixel(dc, x as i32, y as i32).0);
+            }
+        }
+        copy.ReleaseDC(Some(&RECT::default())).unwrap();
+        t.EndDraw(None, None).unwrap();
+    }
+    assert!(!image.contains(&u32::MAX));
+    assert!(image.windows(2).any(|p| p[0] != p[1]));
+    image
+}
+
+#[test]
+fn reusing_the_document_matches_a_full_repaint_pixel_for_pixel() {
+    use crate::{app::App, edit::Cmd};
+    use fastedit_core::EditKind;
+
+    let hwnd = test_window(456, 184);
+    let mut a = App::new(hwnd, 96.0).unwrap();
+    a.size = (456, 184);
+    readable_target(&mut a.gfx, a.size);
+    let text = format!("abc 中文\n{}\nthird", "一a 二b 三c ".repeat(170));
+    a.here().push(Cmd::Insert(text, EditKind::Typing));
+    // Synthetic in-memory document. Do not start private-copy cleanup.
+    a.tab_mut().buf.opening = 1;
+    let locate = |a: &mut App| {
+        let v = &mut a.tab_mut().view;
+        (v.top, v.x, v.reveal, v.caret, v.anchor) = (0, 0.0, false, 3, 3);
+    };
+    locate(&mut a);
+    let paint = |a: &mut App, reuse: bool| {
+        let before = a.body_reuses;
+        let caret = a.paint();
+        assert!(a.frame_complete);
+        assert_eq!(a.body_reuses - before, u64::from(reuse));
+        caret
+    };
+    let compare = |a: &mut App| {
+        let at = paint(a, true);
+        assert_eq!(paint(a, true), at);
+        let kept = read_pixels(&a.gfx);
+        a.painted = None;
+        assert_eq!(paint(a, false), at);
+        let full = read_pixels(&a.gfx);
+        assert_eq!(kept.len(), full.len());
+        assert_eq!(kept.iter().zip(full).position(|(a, b)| *a != b), None);
+        kept
+    };
+    assert!(paint(&mut a, false).is_some());
+    let first = compare(&mut a);
+    a.blink = false;
+    paint(&mut a, false);
+    let no_caret = compare(&mut a);
+    assert!(first != no_caret);
+    a.focused = false;
+    assert!(no_caret != compare(&mut a));
+    a.focused = true;
+    a.here().push(Cmd::Insert("R".into(), EditKind::Typing));
+    paint(&mut a, false);
+    let edited = compare(&mut a);
+    assert!(first != edited);
+    a.tab_mut().view.x = 37.25;
+    paint(&mut a, false);
+    assert!(edited != compare(&mut a));
+    a.tab_mut().view.anchor = 0;
+    paint(&mut a, false);
+    paint(&mut a, false);
+    locate(&mut a);
+    a.tab_mut().view.comp = Some((vec![0x3105], 1));
+    paint(&mut a, false);
+    paint(&mut a, false);
+    a.tab_mut().view.comp = None;
+    a.strip.tip_for = Some(a.id());
+    paint(&mut a, false);
+    paint(&mut a, false);
+    let with_tip = read_pixels(&a.gfx);
+    a.strip.tip_for = None;
+    paint(&mut a, false);
+    assert!(with_tip != compare(&mut a));
+    a.find_open = Some(false);
+    paint(&mut a, false);
+    paint(&mut a, false);
+    let with_find = read_pixels(&a.gfx);
+    a.find_open = None;
+    paint(&mut a, false);
+    assert!(with_find != compare(&mut a));
+    let initial_tab = a.id();
+    let new_tab = a.add_tab();
+    a.activate(new_tab);
+    a.tab_mut().buf.opening = 1;
+    paint(&mut a, false);
+    let blank = compare(&mut a);
+    let reuses = a.body_reuses;
+    a.tab_mut().buf.parked = Some(crate::memory::Parked::Session(None));
+    a.paint();
+    assert!(!a.frame_complete && a.painted.is_none());
+    assert_eq!(a.body_reuses, reuses);
+    a.tab_mut().buf.parked = None;
+    paint(&mut a, false);
+    assert!(blank == compare(&mut a));
+    a.activate(initial_tab);
+    paint(&mut a, false);
+    let back = compare(&mut a);
+    assert!(blank != back);
+    a.zoom(3.0);
+    paint(&mut a, false);
+    assert!(back != compare(&mut a));
+    a.tab_mut().view.forget_texts();
+    // Simulate a failed first layout in the second, fragmented row.
+    let good = a.here().row(0).unwrap();
+    let second = good.next.unwrap();
+    let row = a.here().row(second).unwrap();
+    assert!(row.text.line.cache.len() > 1);
+    row.text.line.cache[0].layout.set(None).unwrap();
+    let reuses = a.body_reuses;
+    a.paint();
+    assert!(!a.frame_complete && a.painted.is_none());
+    assert_eq!(a.body_reuses, reuses);
+    assert!(Rc::ptr_eq(&good.text, &a.here().row(0).unwrap().text));
+    assert!(!Rc::ptr_eq(&row.text, &a.here().row(second).unwrap().text));
+    paint(&mut a, false);
+    compare(&mut a);
+    a.dpi = 120.0; // fractional status bar edge
+    paint(&mut a, false);
+    paint(&mut a, false);
+    a.dpi = 144.0;
+    paint(&mut a, false);
+    compare(&mut a);
+    a.gfx.resize(a.size.0, a.size.1);
+    paint(&mut a, false);
+    compare(&mut a);
+    drop(a);
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}

@@ -133,6 +133,9 @@ pub struct App {
     /// The round that decided to quit, to be checked again right before doing so.
     pub leaving: Option<Closing>,
     pub frame_complete: bool,
+    pub(crate) painted: Option<crate::draw::Body>,
+    #[cfg(any(test, feature = "bench"))]
+    pub body_reuses: u64,
     #[cfg(feature = "bench")]
     pub stats: crate::bench::Stats,
     born: Instant,
@@ -175,6 +178,9 @@ impl App {
             quit: false,
             leaving: None,
             frame_complete: false,
+            painted: None,
+            #[cfg(any(test, feature = "bench"))]
+            body_reuses: 0,
             #[cfg(feature = "bench")]
             stats: Default::default(),
             born: Instant::now(),

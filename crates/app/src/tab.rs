@@ -56,6 +56,17 @@ pub enum State {
     Copying,
 }
 
+/// Line counts an edit could not take from cached pages are read in the background.
+#[derive(Default)]
+pub enum Counting {
+    #[default]
+    Idle,
+    /// The flag that stops it, and the revision it counts.
+    Running(Arc<AtomicBool>, u64),
+    /// The read failed; the timer tries again.
+    Failed,
+}
+
 /// The state of one document. Two views of it would share this.
 pub struct Buffer {
     pub doc: Document,
@@ -82,6 +93,7 @@ pub struct Buffer {
     pub location_ticket: u64,
     /// Empty document until we have verified the bytes in the background.
     pub parked: Option<crate::memory::Parked>,
+    pub counting: Counting,
     /// Only available for an original source completely read and checked.
     pub digest: Option<[u8; 32]>,
     /// Changes whenever another document takes this one's place.
@@ -163,6 +175,15 @@ impl Buffer {
         if self.protection.required() {
             self.protection = Arc::new(self.protection.next_attempt());
         }
+    }
+
+    /// Line numbers are unknown but on their way.
+    pub(crate) fn lines_pending(&self) -> bool {
+        self.doc.snapshot().newlines().is_none()
+            && self.parked.is_none()
+            && !matches!(self.state, State::Loading | State::Incomplete)
+            && !matches!(self.counting, Counting::Failed)
+            && self.source.index().is_some()
     }
 
     pub(crate) fn can_reinterpret(&self) -> bool {
@@ -263,6 +284,7 @@ impl Tab {
             destination: Default::default(),
             location_ticket: 0,
             parked: None,
+            counting: Counting::Idle,
             digest: None,
             token: 0,
             opening: 0,
@@ -333,6 +355,9 @@ impl Tab {
         b.protection = Arc::default();
         b.comparing = false;
         b.changing = None;
+        if let Counting::Running(stop, _) = std::mem::take(&mut b.counting) {
+            stop.store(true, Ordering::Relaxed);
+        }
         if b.waiting_revision.take().is_some() || b.save_after_copy.take().is_some() {
             (b.saving, b.saving_to) = (false, None);
         }
@@ -442,7 +467,6 @@ impl App {
                 // The last handle of the original may be among these, on a share.
                 let old = (std::mem::replace(&mut buf.doc, doc), std::mem::replace(&mut buf.source, copy));
                 background::release_document(buf.path.as_deref(), old);
-                buf.doc.index_ready();
                 let len = buf.doc.snapshot().len();
                 view.caret = view.caret.min(len);
                 view.anchor = view.anchor.min(len);
@@ -474,6 +498,64 @@ impl App {
             }
             self.save(id, Some(to), copy);
         }
+    }
+
+    /// Starts counting wherever line numbers are unknown, one job for each tab.
+    pub(crate) fn count_lines(&mut self) {
+        for t in &mut self.tabs {
+            let b = &mut t.buf;
+            if let Counting::Running(stop, revision) = &b.counting {
+                // Overtaken by an edit: it reports back and is then started again.
+                if *revision != b.doc.revision() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+            // A conversion or save works on this very snapshot; count afterwards.
+            if !b.lines_pending() || b.changing.is_some() || b.saving {
+                continue;
+            }
+            let (tab, of) = (t.id, Version::Content(b.token));
+            let (snap, stop) = (b.doc.snapshot().clone(), Arc::new(AtomicBool::new(false)));
+            b.counting = Counting::Running(stop.clone(), b.doc.revision());
+            let started = background::spawn(move || {
+                let counted = snap.resolve(&stop);
+                deliver(tab, of, move |a, i| a.lines_counted(i, snap, counted));
+            });
+            if started.is_err() {
+                b.counting = Counting::Failed;
+            }
+        }
+    }
+
+    /// The timer's turn to try again what could not be read.
+    pub(crate) fn recount_lines(&mut self) {
+        for t in &mut self.tabs {
+            if matches!(t.buf.counting, Counting::Failed) {
+                t.buf.counting = Counting::Idle;
+            }
+        }
+        self.count_lines();
+    }
+
+    fn lines_counted(&mut self, i: usize, snap: Snapshot, counted: io::Result<Snapshot>) {
+        let b = &mut self.tabs[i].buf;
+        let Counting::Running(_, revision) = std::mem::take(&mut b.counting) else {
+            return background::release((snap, counted));
+        };
+        let current = revision == b.doc.revision() && b.changing.is_none() && !b.saving;
+        match &counted {
+            Ok(counted) if current && b.doc.counted(&snap, counted.clone()) => {
+                // What waited for line numbers can go on.
+                self.window_loaded(i);
+                self.position_if_ready(i);
+            }
+            // Stopped or overtaken work is not a failure of the file.
+            Err(e) if current && e.kind() != io::ErrorKind::Interrupted => b.counting = Counting::Failed,
+            _ => {}
+        }
+        // It may hold the last handle of a source that history has let go.
+        background::release((snap, counted));
     }
 
     pub(crate) fn compared(&mut self, i: usize, verified: bool) {

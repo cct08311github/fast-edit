@@ -228,7 +228,12 @@ impl App {
     pub(crate) fn position_if_ready(&mut self, i: usize) {
         let tab = &mut self.tabs[i];
         let b = &mut tab.buf;
-        if b.parked.is_some() || b.wanted.is_some() || matches!(b.state, State::Loading | State::Incomplete) {
+        // Without line counts yet, `lines_counted` comes back here.
+        if b.parked.is_some()
+            || b.wanted.is_some()
+            || matches!(b.state, State::Loading | State::Incomplete)
+            || b.doc.snapshot().newlines().is_none()
+        {
             return;
         }
         let Some((line, column)) = b.destination.at else { return };

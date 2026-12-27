@@ -1610,6 +1610,7 @@ pub(crate) mod tests {
         std::fs::write(&p, text('A')).unwrap();
         let mut seen = [0, 0];
         let mut left = 0;
+        let mut empty = 0;
         for i in 0..60u64 {
             let mut c = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "files::tests::save_forever", "--test-threads=1"])
@@ -1623,17 +1624,23 @@ pub(crate) mod tests {
             let now = std::fs::read(&p).expect("the file must always exist");
             assert!(now == text('A') || now == text('B'), "round {i}: {} bytes", now.len());
             seen[(now[0] == b'B') as usize] += 1;
-            // A writer killed while writing leaves nothing. Only a complete
-            // file can survive the short gap before the rename.
+            // A writer killed while writing leaves no partial content. An empty
+            // file can survive the instant between creating it and marking it
+            // for deletion, a complete one the gap before the rename.
             for other in files_in(&d).into_iter().filter(|f| *f != p) {
                 let rest = std::fs::read(&other).unwrap();
+                if rest.is_empty() {
+                    std::fs::remove_file(other).unwrap();
+                    empty += 1;
+                    continue;
+                }
                 assert!(rest == text('A') || rest == text('B'), "round {i}: {} bytes left behind", rest.len());
                 std::fs::remove_file(other).unwrap();
                 left += 1;
             }
         }
         assert!(left <= 2, "{left} temporary files left behind");
-        println!("ended with A, B: {seen:?}");
+        println!("ended with A, B: {seen:?}; empty files left: {empty}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

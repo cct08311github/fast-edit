@@ -296,8 +296,7 @@ impl App {
     /// claim any of these names, even before the first write completes.
     fn claimed_paths(&self) -> HashSet<String> {
         self.tabs.iter()
-            .flat_map(|t| [&t.buf.path, &t.buf.wanted, &t.buf.saving_to])
-            .flatten()
+            .flat_map(|t| t.buf.held_paths())
             .map(|p| path_key(&p.to_string_lossy()))
             .collect()
     }

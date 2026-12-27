@@ -88,10 +88,7 @@ impl App {
     }
 
     fn held_names(&self) -> impl Iterator<Item = (String, u64)> + '_ {
-        self.tabs.iter().flat_map(|t| {
-            [&t.buf.path, &t.buf.wanted, &t.buf.saving_to].into_iter().flatten()
-                .map(move |p| (path_key(&p.to_string_lossy()), t.id))
-        })
+        self.tabs.iter().flat_map(|t| t.buf.held_paths().map(move |p| (path_key(&p.to_string_lossy()), t.id)))
     }
 
     /// The tab that has, awaits or is writing this path. Only the text is compared.

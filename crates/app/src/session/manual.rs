@@ -234,8 +234,7 @@ impl App {
             if b.path.is_none() && b.wanted.is_some() && (b.doc.dirty() || t.view.pending_edits()) {
                 count += 1;
             }
-            bytes +=
-                [&b.path, &b.wanted, &b.saving_to].into_iter().flatten().map(|p| p.to_string_lossy().len()).max().unwrap_or(0);
+            bytes += b.held_paths().map(|p| p.to_string_lossy().len()).max().unwrap_or(0);
         }
         if self.recent_files.on {
             bytes += self.recent_files.files.iter().map(|p| 4 + p.to_string_lossy().len()).sum::<usize>();

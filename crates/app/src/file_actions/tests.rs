@@ -366,7 +366,7 @@ fn save_copy_never_rebinds_the_original_or_changes_undo_recent_and_dirty_state()
 #[test]
 fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
     let _one = posted_alone();
-    for change in ["nothing", "target", "same stamp", "edit", "missing"] {
+    for change in ["nothing", "target", "same stamp", "edit", "missing", "opening"] {
         let dir = Area::new();
         let mut a = app();
         let original = named(&mut a, &dir, "from.txt");
@@ -381,6 +381,7 @@ fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
             "same stamp" => overwrite_without_changing_stamp(&dest, b"latest"),
             "edit" => a.push(Cmd::Insert("new ".into(), EditKind::Single)),
             "missing" => fs::remove_file(&dest).unwrap(),
+            "opening" => a.tab_mut().buf.wanted = Some(dest.clone()),
             _ => {}
         }
         a.answer(|a| a.replace_named_file(a.id(), *request));
@@ -401,6 +402,10 @@ fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
                 }
                 "target" => assert_eq!(fs::read(dest).unwrap(), b"new version"),
                 "same stamp" => assert_eq!(fs::read(dest).unwrap(), b"latest"),
+                "opening" => {
+                    assert_eq!(a.tab().buf.wanted.as_ref(), Some(&dest));
+                    assert_eq!(fs::read(dest).unwrap(), b"theirs");
+                }
                 _ => assert!(!dest.exists()),
             }
         }
@@ -528,6 +533,200 @@ fn editor_read_only_blocks_history_cut_and_edit_without_changing_the_attribute()
     a.push(Cmd::Redo);
     assert_eq!(bytes(a.tab()), b"initial");
     assert!(a.tab().buf.locked && !a.tabs[0].buf.read_only);
+}
+
+#[test]
+fn a_reload_of_the_same_document_does_not_block_its_save() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let path = named(&mut a, &dir, "reload.txt");
+    a.tab_mut().buf.wanted = Some(path.clone());
+    a.tab_mut().buf.reloading = true;
+    a.save(a.id(), None, false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.modals.is_empty());
+    assert!(!a.tab().buf.doc.dirty() && a.tab().buf.wanted.is_none() && !a.tab().buf.reloading);
+    assert_eq!(fs::read(path).unwrap(), b"edited");
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn save_as_invalidates_a_reload_but_not_a_separate_unavailable_open() {
+    let _one = posted_alone();
+    for reload in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let original = named(&mut a, &dir, "original.txt");
+        let waiting = if reload { original.clone() } else { dir.0.join("missing").join("pending.txt") };
+        let to = dir.0.join("selected.txt");
+        let b = &mut a.tab_mut().buf;
+        b.wanted = Some(waiting.clone());
+        b.reloading = reload;
+        b.opening += 1;
+        let first = crate::tab::Version::Opening(b.opening);
+        a.save(a.id(), Some(to.clone()), false);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert_eq!(a.tab().is(first), !reload);
+        if reload {
+            a.receive(a.id(), first, |_, _| panic!("late reload accepted"));
+        }
+        let b = &a.tab().buf;
+        assert_eq!(b.path.as_ref(), Some(&to));
+        assert_eq!(b.wanted.as_ref(), (!reload).then_some(&waiting));
+        assert!(!b.reloading && !b.doc.dirty() && a.modals.is_empty());
+        if !reload {
+            a.receive(a.id(), first, move |a, i| {
+                let err = io::ErrorKind::NotFound.into();
+                a.open_ended(i, Err(err), waiting, 0, (0, 0), crate::opening::Load::Asked { made: true });
+            });
+            assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(t) if t.contains("pending.txt")));
+            assert!(a.tab().buf.wanted.is_none() && !a.tab().buf.doc.dirty());
+            assert_eq!(a.tab().buf.path.as_ref(), Some(&to));
+        }
+        assert_eq!(bytes(a.tab()), b"edited");
+        assert_eq!(fs::read(&original).unwrap(), b"initial");
+        assert_eq!(fs::read(&to).unwrap(), b"edited");
+        watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn a_draft_cannot_replace_its_own_pending_open_by_name_or_alias() {
+    let _one = posted_alone();
+    for local in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let waiting = dir.0.join("incoming.txt");
+        let link = dir.0.join("second.txt");
+        let draft = dir.0.join("draft.txt");
+        fs::write(&waiting, b"unread").unwrap();
+        fs::hard_link(&waiting, &link).unwrap();
+        a.tab_mut().buf.wanted = Some(waiting.clone());
+        a.tab_mut().buf.destination.local_only = local;
+        a.push(Cmd::Insert("mine".into(), EditKind::Typing));
+        for named in [false, true] {
+            if named {
+                a.save(a.id(), Some(draft.clone()), false);
+                run_posted(&mut a, |a| !a.tab().buf.saving);
+                assert_eq!(fs::read(&draft).unwrap(), b"mine");
+                assert!(!a.tab().buf.doc.dirty());
+                a.push(Cmd::Insert("!".into(), EditKind::Typing));
+            }
+            let version = a.tab().buf.doc.snapshot().clone();
+            for destination in [&waiting, &link] {
+                a.save(a.id(), Some(destination.clone()), false);
+                if destination == &waiting {
+                    assert!(!a.tab().buf.saving);
+                }
+                run_posted(&mut a, |a| !a.tab().buf.saving);
+                assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(t) if t.contains("正在開啟")));
+                let b = &a.tab().buf;
+                assert_eq!(b.wanted.as_ref(), Some(&waiting));
+                assert_eq!(b.path.as_ref(), named.then_some(&draft));
+                assert!(b.doc.dirty() && b.doc.snapshot().same_as(&version));
+                assert_eq!(fs::read(destination).unwrap(), b"unread");
+            }
+        }
+        assert_eq!(fs::read(&draft).unwrap(), b"mine");
+        a.save(a.id(), None, false);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.wanted.as_ref(), Some(&waiting));
+        assert_eq!(fs::read(&waiting).unwrap(), b"unread");
+        assert_eq!(fs::read(&draft).unwrap(), bytes(a.tab()));
+
+        // The pending open still protects its own name, but accepting a
+        // replacement must not conflict with the completed first probe.
+        let replace = dir.0.join("replace.txt");
+        fs::write(&replace, b"theirs").unwrap();
+        a.save(a.id(), Some(replace.clone()), false);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        let Ask::Replace(request) = a.modals.pop_front().unwrap().ask else { panic!("expected confirmation") };
+        assert!(a.tab().buf.saving_to.is_none());
+        assert_eq!(fs::read(&replace).unwrap(), b"theirs");
+        a.answer(|a| a.replace_named_file(a.id(), *request));
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&replace));
+        assert_eq!(a.tab().buf.wanted.as_ref(), Some(&waiting));
+        assert_eq!(fs::read(&waiting).unwrap(), b"unread");
+        assert_eq!(fs::read(&replace).unwrap(), bytes(a.tab()));
+        assert_eq!(fs::read(&draft).unwrap(), bytes(a.tab()));
+        watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn another_tabs_pending_open_stays_reserved_after_its_draft_gets_a_name() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let draft = named(&mut a, &dir, "draft.txt");
+    let owner = a.id();
+    let waiting = dir.0.join("waiting.txt");
+    let writing = dir.0.join("writing.txt");
+    a.tab_mut().buf.wanted = Some(waiting.clone());
+    let original = named(&mut a, &dir, "other.txt");
+    let other = a.id();
+    assert_ne!(owner, other);
+    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.saving_to = Some(writing.clone());
+    for local in [true, false] {
+        let b = &mut a.tabs[0].buf;
+        b.local_only = local;
+        b.destination.local_only = !local;
+        assert_eq!(b.local_only_for(&draft), local);
+        assert_eq!(b.local_only_for(&writing), local);
+        assert_eq!(b.local_only_for(&waiting), !local);
+    }
+    for name in [&draft, &waiting, &writing] {
+        assert_eq!(a.holder(name.to_str().unwrap()), Some(owner));
+        assert!(a.held_elsewhere(other, name));
+        assert!(!a.held_elsewhere(owner, name));
+    }
+    let dest = dir.0.join("WAITING.txt");
+    assert!(a.held_elsewhere(other, &dest));
+    assert!(!a.held_elsewhere(other, &dir.0.join("waiting.txt.bak")));
+    for copy in [false, true] {
+        a.save(other, Some(dest.clone()), copy);
+        assert!(!a.tab().buf.saving);
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    }
+    assert!(a.can_manage_file());
+    a.change_file(Some(waiting.clone()));
+    assert!(!a.tab().buf.saving);
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    assert_eq!(a.tabs[0].buf.wanted.as_ref(), Some(&waiting));
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&original));
+    assert!(a.tabs.iter().all(|t| t.buf.doc.dirty() && bytes(t) == b"edited"));
+    assert!(!waiting.try_exists().unwrap() && !dest.try_exists().unwrap());
+    assert_eq!(fs::read(draft).unwrap(), b"initial");
+    assert_eq!(fs::read(&original).unwrap(), b"initial");
+
+    // Another tab may have changed the target's identity but not handled
+    // the acknowledgement yet. Its write destination is still reserved.
+    let alias = dir.0.join("second.txt");
+    fs::write(&writing, b"published").unwrap();
+    fs::hard_link(&writing, &alias).unwrap();
+    a.save(other, Some(alias.clone()), false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(t) if t.contains("另一個頁籤")));
+    assert_eq!(fs::read(&writing).unwrap(), b"published");
+    assert_eq!(fs::read(alias).unwrap(), b"published");
+
+    // Releasing one reservation must not release a different pending write.
+    a.tabs[0].buf.wanted = None;
+    assert!(!a.held_elsewhere(other, &waiting) && a.held_elsewhere(other, &writing));
+    a.save(other, Some(waiting.clone()), true);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert_eq!(fs::read(waiting).unwrap(), b"edited");
+    assert_eq!(fs::read(original).unwrap(), b"initial");
+    assert!(a.modals.is_empty() && a.tab().buf.doc.dirty());
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(a.tab()), b"initial");
+    a.push(Cmd::Redo);
+    assert_eq!(bytes(a.tab()), b"edited");
 }
 
 #[test]

@@ -144,10 +144,28 @@ impl Buffer {
         }.into();
     }
 
-    /// The selected file and a pending open can belong to different
-    /// documents when typing or saving while the request is in flight.
+    pub(crate) fn pending_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.wanted.iter().chain(&self.saving_to)
+    }
+
+    /// Typing and saving in a blank tab can give it a file of its own
+    /// before a different file finishes opening. Both names stay reserved.
+    pub(crate) fn held_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.path.iter().chain(self.pending_paths())
+    }
+
+    /// Only a separate pending open uses the incoming file's restrictions.
+    /// A write or rename belongs to the current document.
     pub(crate) fn local_only_for(&self, path: &Path) -> bool {
-        if self.path.as_deref() == Some(path) { self.local_only } else { self.destination.local_only }
+        if self.path.as_deref() != Some(path) && self.wanted.as_deref() == Some(path) {
+            self.destination.local_only
+        } else {
+            self.local_only
+        }
+    }
+
+    fn probe(&self, path: &Path) -> Probe {
+        Probe::new(path, self.parked.is_some() || self.local_only_for(path))
     }
 
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
@@ -569,21 +587,27 @@ impl App {
             self.finish(tab);
             return;
         }
-        // Another tab's file is not to be written over: it would then be open twice.
-        // By name here, and by the file's identity on the saving thread.
-        if !same && self.held_elsewhere(tab, &path) {
-            self.refuse_save(tab, &path);
-            return;
+        let (mut held, mut loading) = (Vec::new(), Vec::new());
+        if !same {
+            // A reload belongs to the current document. A separate pending
+            // open in this tab keeps its name even after saving the draft.
+            if let Some(p) = buf.wanted.as_ref().filter(|_| !buf.reloading) {
+                if same_path(&p.to_string_lossy(), &path.to_string_lossy()) {
+                    return self.refuse_save(tab, &path);
+                }
+                loading.push(buf.probe(p));
+            }
+            if self.held_elsewhere(tab, &path) {
+                return self.refuse_save(tab, &path);
+            }
+            for t in self.tabs.iter().filter(|t| t.id != tab) {
+                let b = &t.buf;
+                if let (Some(stamp), Some(p)) = (b.stamp, &b.path) {
+                    held.push((stamp, b.probe(p)));
+                }
+                loading.extend(b.pending_paths().map(|p| b.probe(p)));
+            }
         }
-        let others = self.tabs.iter().filter(|t| t.id != tab);
-        let held: Vec<_> = others.clone().filter_map(|t| {
-            let b = &t.buf;
-            Some((b.stamp?, Probe::new(b.path.as_ref()?, b.local_only || b.parked.is_some())))
-        }).collect();
-        let loading = others.filter_map(|t| {
-            let p = t.buf.wanted.as_ref()?;
-            Some(Probe::new(p, t.buf.local_only_for(p) || t.buf.parked.is_some()))
-        }).collect();
         let buf = &mut self.tabs[i].buf;
         buf.saving_to = Some(path.clone());
         buf.saving = true;
@@ -670,14 +694,14 @@ impl App {
 
     pub(crate) fn held_elsewhere(&self, tab: u64, path: &Path) -> bool {
         let text = path.to_string_lossy();
-        let mut held = self.tabs.iter().filter(|t| t.id != tab).flat_map(|t| [t.file(), t.buf.saving_to.as_ref()]).flatten();
+        let mut held = self.tabs.iter().filter(|t| t.id != tab).flat_map(|t| t.buf.held_paths());
         held.any(|p| same_path(&p.to_string_lossy(), &text))
     }
     fn refuse_save(&mut self, tab: u64, path: &Path) {
         let name = plain(&path.to_string_lossy());
         self.give_up_saving(
             tab,
-            format!("無法存到 {name}\n這個檔案已在另一個頁籤開啟。請先關閉那個頁籤，或換一個名稱再存。\n檔案沒有被寫入，您的內容仍在編輯器中。"),
+            format!("無法存到 {name}\n這個檔案正在開啟，或已由另一個頁籤使用。請等候操作完成。若已開啟，請先關閉那個頁籤，或換一個名稱再存。\n檔案沒有被寫入，您的內容仍在編輯器中。"),
         );
     }
     /// A save that did not happen: whatever waited for it is called off, as by Cancel.
@@ -890,7 +914,7 @@ fn save_failed(path: &Path, e: SaveError) -> String {
         }
         SaveError::Changed => "這個檔案已被其他程式修改或移除".into(),
         SaveError::NoTemp(e) => format!("無法用安全的方式存檔：{e}"),
-        SaveError::OpenElsewhere | SaveError::MaybeElsewhere | SaveError::NoAnswer => "它可能已在另一個頁籤開啟".into(),
+        SaveError::OpenElsewhere | SaveError::MaybeElsewhere | SaveError::NoAnswer => "它可能正在開啟，或已由另一個頁籤使用".into(),
         SaveError::Io(e) => e.to_string(),
     };
     format!("存檔失敗：{name}\n\n{why}")

@@ -278,6 +278,21 @@ fn a_failed_save_asks_in_that_tab() {
 }
 
 #[test]
+fn alias_probes_keep_dormant_files_local_even_with_a_pending_open() {
+    let (mut a, _, _) = two();
+    let b = &mut a.tabs[0].buf;
+    b.path = Some("open.txt".into());
+    b.wanted = Some("pending.txt".into());
+    b.saving_to = Some("writing.txt".into());
+    b.local_only = false;
+    b.destination.local_only = false;
+    assert!(b.held_paths().map(PathBuf::as_path).eq(["open.txt", "pending.txt", "writing.txt"].map(Path::new)));
+    assert!(b.held_paths().all(|p| b.probe(p) == Probe::new(p, false)));
+    b.parked = Some(crate::memory::Parked::Session(None));
+    assert!(b.held_paths().all(|p| b.probe(p) == Probe::new(p, true)));
+}
+
+#[test]
 fn saving_over_another_tabs_file_under_another_name_is_refused() {
     let _one = crate::window::posted_alone();
     let d = std::env::temp_dir().join(format!("fastedit-test-held-{}", std::process::id()));

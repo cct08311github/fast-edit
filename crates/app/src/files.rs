@@ -1090,20 +1090,29 @@ fn save_to(
             }
             seen = Some(now);
         }
-        // The long comparison is over. What follows needs the temporary file
-        // by name, and then the rename.
-        persist(pending)?;
         if let Some(g) = &grants {
-            // A change in authorization may not change the write time.
+            // EFS needs both names. A change in authorization may not
+            // change the write time.
             let seen = seen.as_ref().ok_or(SaveError::Changed)?;
+            persist(pending)?;
             by_name(local, seen, || g.verify(path, &tmp))?;
         }
         drop(seen);
-        if information(pending)?.nNumberOfLinks != 1 {
-            return Err(SaveError::Io(std::io::Error::other("無法確認暫存檔只有一個名稱")));
-        }
         if let Some(original) = &rights {
             original.require_as(pending, mine.unwrap_or(original))?;
+            #[cfg(test)]
+            if tests::EXPECT_MARK.replace(false) {
+                assert_eq!(delete_pending(pending), Some(true));
+            }
+        }
+        // Ordinary files need only the handle for the access check. Keep
+        // the deletion mark until that check is over. Count links after the
+        // mark is gone, before reopening the destination for the last time.
+        persist(pending)?;
+        if information(pending)?.nNumberOfLinks != 1 {
+            return Err(SaveError::Io(std::io::Error::other(
+                "無法確認暫存檔只有一個名稱",
+            )));
         }
         // Without an original, the kernel enforces create-only publication.
         drop(checked);
@@ -1221,6 +1230,41 @@ pub(crate) mod tests {
         pub(super) static IGNORE_ENCRYPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Stands in for a system that leaves the deletion mark in place.
         pub(super) static KEEP_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Arming a single ordinary save asks the final access check to
+        /// verify that killing the writer would still remove its output.
+        pub(super) static EXPECT_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn an_ordinary_save_stays_marked_through_the_staged_access_check() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("saved.txt");
+        let update = snap(b"replacement".to_vec());
+        for restricted in [false, true] {
+            std::fs::write(&path, b"original").unwrap();
+            let before = Stamp::of_path(&path).unwrap();
+            let write = || {
+                if restricted {
+                    save_local(&update, &path, Some(before.into()), false)
+                } else {
+                    save(&update, &path, Some(before.into()), false)
+                }
+            };
+            EXPECT_MARK.set(true);
+            KEEP_MARK.set(true);
+            let refused = write();
+            KEEP_MARK.set(false);
+            assert!(!EXPECT_MARK.replace(false), "missed the access check");
+            assert!(matches!(refused, Err(SaveError::Io(e)) if e.to_string().contains("刪除標記")));
+            assert_eq!(Stamp::of_path(&path).unwrap(), before);
+            assert_eq!(std::fs::read(&path).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(&area.0).unwrap().count(), 1);
+            EXPECT_MARK.set(true);
+            assert!(write().is_ok());
+            assert!(!EXPECT_MARK.replace(false), "missed the access check");
+            assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+            assert_eq!(std::fs::read_dir(&area.0).unwrap().count(), 1);
+        }
     }
 
     #[test]

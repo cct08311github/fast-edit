@@ -125,8 +125,9 @@ fn lost_draft_reply(alternate: bool) {
     let mut staged = BatchFiles::default();
     let result = fail_at(Point::AfterRename, 64, || s.stage_backup(&snap, &source, false, None, &mut staged));
     assert!(result.is_err_and(|e| e.raw_os_error() == Some(64)));
-    assert_eq!(staged.1.len(), 1);
-    let attempted = *staged.1.iter().next().unwrap();
+    assert_eq!(staged.attempted.len(), 1);
+    let attempted = *staged.attempted.iter().next().unwrap();
+    assert!(staged.created.contains(&attempted));
     s.clean_except(staged).unwrap();
     assert!(!path(&s, Key::Draft(expired.id)).try_exists().unwrap());
     drop(s);
@@ -166,7 +167,7 @@ fn cleanup_waits_until_the_unacknowledged_generation_has_been_loaded() {
     assert!(lost.is_err_and(|e| e.raw_os_error() == Some(64)));
     let stale = |e: io::Error| e.to_string().contains("無法核對目前工作階段");
     assert!(s.clean_backups().is_err_and(stale));
-    let batch = BatchFiles(HashSet::from([Key::Draft(old.id)]), Default::default());
+    let batch = BatchFiles { reused: HashSet::from([Key::Draft(old.id)]), ..Default::default() };
     assert!(s.clean_except(batch).is_err_and(stale));
     assert_eq!(contents(), before);
     let loaded = s.load();
@@ -289,6 +290,8 @@ fn a_link_cannot_redirect_reads_publication_or_collection() {
     s.write_session(&Session::default()).unwrap();
     assert!(save(&s, b"draft", false).is_err());
     assert!(s.clean_backups().is_err());
+    assert!(s.left_backups().is_err());
+    assert!(!s.cannot_encrypt(&io::ErrorKind::PermissionDenied.into()));
     assert!(read(&s, id, false).is_err());
     assert_eq!(fs::read(&other).unwrap(), b"external");
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
@@ -385,8 +388,9 @@ fn an_unconfirmed_base_survives_only_its_own_cleanup_pass() {
         let result = fail_at(point, 112, || dir.save_base(&src, false, None, &mut attempted));
         assert!(result.is_err_and(|e| e.raw_os_error() == Some(112)));
         // Keep the attempted name until this batch finishes, never a receipt.
-        assert_eq!(attempted.1.len(), 1);
-        assert!(matches!(attempted.1.iter().next(), Some(Key::Copy(_))));
+        assert_eq!(attempted.attempted.len(), 1);
+        assert!(matches!(attempted.attempted.iter().next(), Some(Key::Copy(_))));
+        assert!(attempted.created.is_empty());
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
     }
     let result = fail_at(Point::AfterRename, 64, || dir.save_base(&src, false, None, &mut staged));
@@ -396,7 +400,8 @@ fn an_unconfirmed_base_survives_only_its_own_cleanup_pass() {
     assert!(entries.next().is_none());
     let attempted = Key::parse(p.file_name().unwrap().to_str().unwrap()).unwrap();
     assert!(matches!(attempted, Key::Copy(_)));
-    assert!(staged.1 == HashSet::from([attempted]));
+    assert!(staged.attempted == HashSet::from([attempted]));
+    assert!(staged.created.contains(&attempted));
     let (expired, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
     drop(held);
     drop(dir);
@@ -439,6 +444,71 @@ fn a_replaced_base_is_never_trusted_for_reuse() {
 }
 
 #[test]
+fn checking_remaining_files_or_efs_does_not_create_the_backup_directory() {
+    let b = Sandbox::new();
+    let s = b.store();
+    let root = s.folder.path.join(FOLDER);
+    assert_eq!(s.left_backups().unwrap(), (0, root.clone()));
+    let _ = s.cannot_encrypt(&io::ErrorKind::PermissionDenied.into());
+    assert!(!root.try_exists().unwrap());
+    assert!(check_count(32_767).is_ok());
+    assert!(check_count(32_768).is_err());
+}
+
+#[test]
+fn an_unfinished_part_does_not_pin_unrelated_copies() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    s.write_session(&Session::default()).unwrap();
+    let dir = Backups::at(&s, true).unwrap();
+    let source = Source::from_bytes(b"copy".to_vec(), Enc::Utf8);
+    let (base, held) = dir.save_base(&source, false, None, &mut BatchFiles::default()).unwrap();
+    drop(held);
+    let copy = path(&s, Key::Copy(base.id));
+    assert_eq!(s.left_backups().unwrap(), (1, dir.path.clone()));
+    let part = dir.path.join(format!("{}.part", Key::Draft(new_id().unwrap()).name()));
+    fs::write(&part, [0; HEADER]).unwrap();
+    s.clean_backups().unwrap();
+    assert!(!copy.try_exists().unwrap());
+    assert_eq!(fs::read(&part).unwrap(), [0; HEADER]);
+}
+
+#[test]
+fn discarding_waits_for_busy_drafts_and_never_removes_a_reused_copy() {
+    let b = Sandbox::new();
+    let s = b.store();
+    let dir = Backups::at(&s, true).unwrap();
+    let src = Source::from_bytes(b"source".to_vec(), Enc::Utf8);
+    let mut batch = BatchFiles::default();
+    let (base, held) = dir.save_base(&src, false, None, &mut batch).unwrap();
+    drop(held);
+    let copy = path(&s, Key::Copy(base.id));
+    let mut reused = BatchFiles::default();
+    let (other, held) = dir.save_base(&src, false, Some(base), &mut reused).unwrap();
+    drop(held);
+    assert_eq!(other, base);
+    s.discard(reused);
+    assert!(copy.try_exists().unwrap());
+    let snap = Snapshot::from_source(src.clone(), Enc::Utf8);
+    let draft = s.stage_backup(&snap, &src, false, None, &mut batch).unwrap();
+    let draft_path = path(&s, Key::Draft(draft.id));
+    let locked = OpenOptions::new().read(true).share_mode(0).open(&draft_path).unwrap();
+    s.discard(batch);
+    drop(locked);
+    assert!(copy.try_exists().unwrap());
+    assert_eq!(read(&s, draft.id, false).unwrap().saved, draft);
+}
+
+#[test]
+fn a_cancelled_read_stops_before_opening_an_absent_backup() {
+    let b = Sandbox::new();
+    let s = b.store();
+    let read = s.read_backup([9; 16], Enc::Utf8, false, &AtomicBool::new(true), Arc::new(|| panic!("page request")));
+    assert!(read.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+    assert!(!s.folder.path.join(FOLDER).try_exists().unwrap());
+}
+
+#[test]
 fn a_large_draft_shares_one_checked_copy_without_exposing_the_footer() {
     let b = Sandbox::new();
     let mut s = b.store();
@@ -453,6 +523,17 @@ fn a_large_draft_shares_one_checked_copy_without_exposing_the_footer() {
     assert!(src.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|_| {}));
     let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
     doc.edit(1, 2, b"draft", 0, EditKind::Single);
+    // The base may land even before the first draft can be attempted.
+    use crate::files::interruption::{fail_at, Point};
+    let mut attempt = BatchFiles::default();
+    let lost = fail_at(Point::AfterRename, 64, || s.stage_backup(doc.snapshot(), &src, false, None, &mut attempt));
+    assert!(lost.is_err_and(|e| e.raw_os_error() == Some(64)));
+    let made = *attempt.created.first().unwrap();
+    assert!(matches!(made, Key::Copy(_)));
+    assert!(s.since.borrow().fresh.contains(&made));
+    s.discard(attempt);
+    assert!(!path(&s, made).try_exists().unwrap());
+    assert!(!s.since.borrow().fresh.contains(&made));
     let a = s.write_backup(doc.snapshot(), &src, false, None).unwrap();
     let base = a.base.unwrap();
     let copy_path = path(&s, Key::Copy(base.id));

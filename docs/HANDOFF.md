@@ -1,12 +1,12 @@
 # FastEdit 交接
 
-**接力棒：** 進行中：Codex（2026-12-28 21:39 UTC+8 接手）。目前為進行中（送審凍結）。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。確認 PR 已併入主線且已記錄完工後，接力棒改為「可接手」，從最新的 `origin/main` 接續。
+**接力棒：** 進行中：Codex（2026-12-28 21:39 UTC+8 接手）。本輪補登 #30 留言 8161091103、#35 留言 8161091768、#36 留言 8161092391。已解除 `a7a7a48` 的送審凍結，驗收未完成，禁止合併與發佈。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。確認 PR 已併入主線且已記錄完工後，接力棒改為「可接手」，從最新的 `origin/main` 接續。
 
 先讀[工作方式](workflow.md)，再照 [AGENTS.md](../AGENTS.md) 接手。測試、`wip/` 分支與 CI 注意事項見 [handoff-details.md](handoff-details.md)，歷次驗證見 [step1-history.md](step1-history.md)。每一步的變更須經 ai-review 審完才往下走。任務驗收與審查通過後主動併入 `main` 並清理分支。1.0 發佈前另審全部程式（含安全），完成實機驗收並取得發佈同意。不發預覽版。
 
 ## 現況
 
-- 第 0、1 步由 PR #1 整合。#11 按多檔案、內容保護與單一視窗的整合範圍結案。#7、#28、#32 已結案。#30、#35、#36 已修正，驗收與結案進度以各議題及 PR 的最終紀錄為準。fast-protocol 仍釘在 `f3ffb6d`，[fast-common 於 `1b4d7cf` 的交接文件](https://github.com/cct08311github/fast-common/blob/1b4d7cf7492f1536e5fbdba7060580383eed292c/docs/HANDOFF.md)標示該提交尚未完成全版審查。
+- 第 0、1 步由 PR #1 整合。#11 按多檔案、內容保護與單一視窗的整合範圍結案。#7、#28、#32 已結案。#30、#35、#36 的後續驗收進行中，結案進度以各議題及 PR 的最終紀錄為準。fast-protocol 仍釘在 `f3ffb6d`，[fast-common 於 `1b4d7cf` 的交接文件](https://github.com/cct08311github/fast-common/blob/1b4d7cf7492f1536e5fbdba7060580383eed292c/docs/HANDOFF.md)標示該提交尚未完成全版審查。
 - `be26eb8` 讓 #30 的兩條 `status` 路徑只讀記憶體，無法確定時回 `unknown`。`357325e` 讓 #35 每次改名前重驗目的檔身分。`b65bcc2` 讓 #36 明示停用備份設定寫入失敗時，清除最近檔案紀錄也會延後。三項均已補回歸測試。[Windows 檢查](https://github.com/cct08311github/fast-edit/actions/runs/52310950019)的程式測試 620 項、共用路徑、雙使用者 EFS、元件、繪圖與供應鏈檢查通過。
 - `b65bcc2` 的 GitHub Actions 三台 Windows 測試機使用同一建置，各 110 項達標，未量測 0 項。大視窗打字從送出至繪圖指令完成的 p99，超長單行檔最高 7.3 毫秒，一般記錄檔最高 4.6 毫秒。開 100、200 檔最長停頓分別為 18.2、16.9 毫秒，百檔重讀逐位元組相同。還原 200 頁最久 9.0 毫秒，期間最長停頓 3.3 毫秒。實機待測。
 - [早一批量測](https://github.com/cct08311github/fast-edit/actions/runs/52276944776)的第 1 組使用大視窗、軟體繪圖，從送出按鍵起算，#7 超長單行檔的 p99 為 16.9 毫秒（目標 16），同一建置重跑為 5.4 毫秒。兩次處理器型號不同，超時原因未證實。若再超過 16 毫秒，須查明原因。#32 一般記錄檔同兩次為 9.7、7.0 毫秒。
@@ -53,7 +53,7 @@
 
 ## 下一步
 
-1. 先確認 PR #1 凍結提交的 Windows 驗收、三台量測、保護規則、安全與獨立審查結果。全部通過才結案並合併，核對合併結果後清理任務分支。合併後從 `origin/main` 開 #12 的工作分支。
+1. 先處理 PR #1 本輪意見，再凍結新提交並核對 Windows 驗收、三台量測、保護規則、安全與獨立審查結果。全部通過才結案並合併，核對合併結果後清理任務分支。合併後從 `origin/main` 開 #12 的工作分支。
 2. **第 2 步（#12）：新介面。** 改用 fast-common 的畫面元件與輸入法並刪掉 `crates/ui`，作法已定案，見 [handoff-details.md 第 4 節](handoff-details.md)；之後照[設計的後續步驟](design.md#後續步驟)第 1 項做選單、頁籤列、狀態列等。開工前先看 fast-common 的 `docs/HANDOFF.md`：全版審查定案後才換用元件並換 fast-protocol 的釘選提交；還沒定案時先做不依賴它的部分。
 3. **還沒審的程式：** `wip/core-table`、`wip/core-syntax`、`wip/core-folding` 沒審過，`wip/core-diff` 有 3 項必修未修；併入前都要處理並審查，見 [handoff-details.md 第 3 節](handoff-details.md)。
 4. `hide_results`、`quick_note` 只給 FastNotes，FastEdit 不宣告，收到回代碼 4。
@@ -71,8 +71,8 @@
 
 ## 未解決與待確認
 
-- Claude Opus 5.6 審查 `4429226..b65bcc2` 的三項存檔意見已於 `b3bfb05` 修正並補測。`8325ae0` 另補窄視窗提示及三種縮放比例的測試。本機工作區 329 項、工具 18 項通過，Windows 四種組態交叉檢查通過。這兩筆後續修正的 Windows 驗收與整批複審，請核對 PR #1 凍結提交的紀錄。
-- [`775c416` 的 Windows 中止測試](https://github.com/cct08311github/fast-edit/actions/runs/52324464610)有 3 份完整暫存檔殘留，超過 2 份上限，原檔均完整。#35 後續將一般存檔的自動刪除延續到權限核對完成，補驗無法解除標記與再次存檔。保留 60 次中止和原上限。[`581b912` 的 Windows 複驗](https://github.com/cct08311github/fast-edit/actions/runs/52332017946)通過，主程式 623 項，三台各 110 項達標，未量測 0 項。凍結提交的完整結果見 PR #1。
+- Claude Opus 5.6 審查 `4429226..b65bcc2` 的三項存檔意見已於 `b3bfb05` 修正並補測。`8325ae0` 另補窄視窗提示及三種縮放比例的測試。本機工作區 329 項、工具 18 項通過，Windows 四種組態交叉檢查通過。這兩筆的 Windows 驗收通過，整批複審仍待完成。
+- [`775c416` 的 Windows 中止測試](https://github.com/cct08311github/fast-edit/actions/runs/52324464610)有 3 份完整暫存檔殘留，超過 2 份上限，原檔均完整。#35 後續將一般存檔的自動刪除延續到權限核對完成，補驗無法解除標記與再次存檔。保留 60 次中止和原上限。[`581b912` 的 Windows 複驗](https://github.com/cct08311github/fast-edit/actions/runs/52332017946)通過，主程式 623 項，三台各 110 項達標，未量測 0 項。[`a7a7a48` 的 Windows 驗收](https://github.com/cct08311github/fast-edit/actions/runs/52343293067)亦通過，三台各 110 項達標。
 - #25 維持結案。任一台開啟 100 檔、開啟 200 檔或還原 200 頁時停頓超過 50 毫秒，或發生還原超過 500 毫秒、重讀內容不符、畫面漏更新，均須重開。
 - #6：啟動、縮放與繪圖切換要在有實體顯示卡的電腦複測。
 - 1.0 前要驗收：未存檔內容在當機與斷電後的還原；存檔中斷電、斷線與磁碟寫滿；由右至左文字標示；實體磁碟間移動；組織的 EFS 憑證；各種輸入法的實機選字。

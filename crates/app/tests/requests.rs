@@ -6,8 +6,13 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 fn invoke(arg: &str, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fastedit"))
-        .arg(arg)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
+    command.arg(arg);
+    run(command, input)
+}
+
+fn run(mut command: Command, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
+    let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -115,10 +120,32 @@ fn reports_only_implemented_actions_and_no_window_is_needed() {
     );
     let answer = reply(br#"{"version":1,"request_id":"q1","action":"status","files":[{"path":"C:\\synthetic\\a"},{"path":"\\\\offline\\share\\b"}]}"#, "q1");
     assert_eq!(answer.code, Code::TAKEN);
-    assert_eq!(
-        answer.result["states"],
-        serde_json::json!(["closed", "closed"])
-    );
+    // "closed" is only certain on a profile without a saved session.
+    let state = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join(r"FastEdit\state");
+    let saved = ["session.0", "session.1"].iter().any(|name| state.join(name).exists());
+    let expected = if saved { "unknown" } else { "closed" };
+    assert_eq!(answer.result["states"], serde_json::json!([expected, expected]));
+}
+
+/// Over a state folder of the test's own, so that both answers are certain.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_file_is_certainly_closed_only_without_a_saved_session() {
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("status-{}", std::process::id()));
+    let state = base.join(r"FastEdit\state");
+    std::fs::create_dir_all(&state).unwrap();
+    let states = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
+        command.arg("--request").env("FASTEDIT_TEST_APPDATA", &base);
+        let ask = br#"{"version":1,"request_id":"q1","action":"status","files":[{"path":"C:\\synthetic\\a"}]}"#;
+        let (exit, output) = run(command, Some(ask.to_vec()));
+        assert_eq!(exit, 0);
+        Answer::read(&output, "q1").unwrap().result["states"].clone()
+    };
+    assert_eq!(states(), serde_json::json!(["closed"]));
+    std::fs::write(state.join("session.0"), b"sample").unwrap();
+    assert_eq!(states(), serde_json::json!(["unknown"]));
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]

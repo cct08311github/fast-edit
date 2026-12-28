@@ -14,14 +14,19 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HANDLE;
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
 use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
 use windows::Win32::System::Pipes::PeekNamedPipe;
 
 pub(crate) const FROM_TAB: &str = "--from-tab";
 pub(crate) const BENCH: &str = "量測版不支援在新視窗開啟檔案，請使用一般版。";
 const SAVE_FIRST: &str = "請先將檔案儲存到本機一般資料夾，再於新視窗開啟。";
-const UNCERTAIN: &str = "無法核對新視窗中的檔案與原頁籤相同，已保留原頁籤。";
+const UNCERTAIN: &str = "無法核對新視窗中的檔案與原頁籤相同，已保留原頁籤。新視窗可能已開啟。";
+const FAILED: &str = "無法在新視窗開啟，已保留原頁籤。";
+// How long a child of ours may take to close when asked.
+const CLOSING: Duration = Duration::from_secs(2);
 const WAIT: Duration = Duration::from_secs(30);
 const READY: [u8; 3] = *b"FE1";
 // One maximum-length Windows path encoded as UTF-8 plus the entry's fixed fields.
@@ -130,7 +135,8 @@ impl App {
     /// or typing into the new window cannot acknowledge the original request.
     pub(crate) fn window_loaded(&mut self, i: usize) {
         let t = &self.tabs[i];
-        if self.window_request.as_ref().is_none_or(|r| r.tab != t.id) {
+        // Line counts arrive after the scan; this is called again then.
+        if self.window_request.as_ref().is_none_or(|r| r.tab != t.id) || t.buf.doc.snapshot().newlines().is_none() {
             return;
         }
         let Some(request) = self.window_request.take() else { return };
@@ -292,43 +298,105 @@ impl Origin {
         Ok(bytes)
     }
 
-    fn checked(&self, snap: &Snapshot, cancel: &AtomicBool) -> io::Result<local::Pinned> {
+    /// The reading holds nobody off, and the stamp on both sides of it tells
+    /// of a change. The pin before it refuses a file that is being written.
+    fn checked(&self, snap: &Snapshot, cancel: &AtomicBool, until: Option<Instant>) -> io::Result<()> {
         let path = local_name(&self.entry).ok_or(io::ErrorKind::InvalidInput)?;
         let stamp = self.entry.stamp.ok_or(io::ErrorKind::InvalidInput)?.into();
-        // Deny renames, reparse-point swaps and writes through the handoff.
         // A clean, saved piece tree can differ from its original Source.
-        let pin = pinned(&self.entry)?;
-        if pin.file().metadata()?.permissions().readonly() != self.locked || !same_saved(snap, path, stamp, cancel)? {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(pin)
-    }
-
-    fn launch(&self, snap: Snapshot, cancel: &AtomicBool, until: Instant) -> io::Result<(Child, local::Pinned)> {
-        let data = self.encode()?;
-        let pin = self.checked(&snap, cancel)?;
-        drop(snap);
-        if Instant::now() >= until || cancel.load(Ordering::Relaxed) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let (mut command, executable) = own_command()?;
-        let mut child = command.spawn()?;
-        drop(executable);
-        let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        background::spawn(move || {
-            let _ = input.write_all(&data);
-        })?;
-        let out = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        wait(&out, cancel, until, || Ok(child.try_wait()?.is_none()))?;
-        let path = local_name(&self.entry).ok_or(io::ErrorKind::InvalidInput)?;
-        let stamp = self.entry.stamp.ok_or(io::ErrorKind::InvalidInput)?.into();
-        if Stamp::probe(path, true)? != stamp
-            || Stamp::of(pin.file())? != stamp
-            || pin.file().metadata()?.permissions().readonly() != self.locked
+        if pinned(&self.entry)?.file().metadata()?.permissions().readonly() != self.locked
+            || !same_saved(snap, path, stamp, cancel, until)?
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok((child, pin))
+        Ok(())
+    }
+
+    /// The child that has loaded the file. An error says whether a window of it
+    /// may be open all the same.
+    fn launch(&self, snap: Snapshot, cancel: &AtomicBool, until: Instant) -> Result<Child, bool> {
+        let data = self.encode().map_err(|_| false)?;
+        self.checked(&snap, cancel, Some(until)).map_err(|_| false)?;
+        drop(snap);
+        if Instant::now() >= until || cancel.load(Ordering::Relaxed) {
+            return Err(false);
+        }
+        let (mut command, executable) = own_command().map_err(|_| false)?;
+        let mut child = command.spawn().map_err(|_| false)?;
+        drop(executable);
+        match self.confirm(&mut child, data, cancel, until) {
+            Ok(()) => Ok(child),
+            // It answered: the window is showing the file and stays.
+            Err(true) => Err(true),
+            Err(false) => Err(!stop(&mut child)),
+        }
+    }
+
+    /// An error says whether the child has answered.
+    fn confirm(&self, child: &mut Child, data: Vec<u8>, cancel: &AtomicBool, until: Instant) -> Result<(), bool> {
+        let mut input = child.stdin.take().ok_or(false)?;
+        background::spawn(move || {
+            let _ = input.write_all(&data);
+        })
+        .map_err(|_| false)?;
+        let out = child.stdout.take().ok_or(false)?;
+        if wait(&out, cancel, until, || Ok(child.try_wait()?.is_none())).is_err() {
+            // The answer may have crossed the deadline.
+            return Err(acknowledged(&out).unwrap_or(false));
+        }
+        // The last check, short enough to hold writers off.
+        match pinned(&self.entry).and_then(|pin| Ok(pin.file().metadata()?.permissions().readonly())) {
+            Ok(readonly) if readonly == self.locked => Ok(()),
+            _ => Err(true),
+        }
+    }
+}
+
+struct Search {
+    process: u32,
+    found: Option<HWND>,
+}
+
+/// SAFETY: only `main_window` passes this, with its own `Search` as `data`.
+unsafe extern "system" fn of_process(h: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: see above; the value outlives the enumeration.
+    let search = unsafe { &mut *(data.0 as *mut Search) };
+    let (mut process, mut class) = (0, [0u16; 32]);
+    // SAFETY: both outputs are live, and the slice carries its own length.
+    let n = unsafe {
+        GetWindowThreadProcessId(h, Some(&mut process));
+        GetClassNameW(h, &mut class)
+    };
+    if process == search.process && String::from_utf16_lossy(&class[..n.max(0) as usize]) == crate::window::CLASS {
+        search.found = Some(h);
+        return false.into();
+    }
+    true.into()
+}
+
+fn main_window(process: u32) -> Option<HWND> {
+    let mut search = Search { process, found: None };
+    // SAFETY: the callback only uses the value passed here. Stopping early
+    // is reported as an error, which says nothing.
+    let _ = unsafe { EnumWindows(Some(of_process), LPARAM(&mut search as *mut Search as isize)) };
+    search.found
+}
+
+/// Ends a child that never confirmed. One that has a window is asked to close,
+/// so that anything typed into it is asked about, not lost. True once it is gone.
+fn stop(child: &mut Child) -> bool {
+    match main_window(child.id()) {
+        // SAFETY: a plain message without pointers to a window of our child.
+        Some(h) => drop(unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) }),
+        None => drop(child.kill()),
+    }
+    let until = Instant::now() + CLOSING;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            _ => return false,
+        }
     }
 }
 
@@ -348,7 +416,7 @@ impl App {
             return;
         }
         if self.window_busy(self.id()) {
-            self.tab_mut().buf.message = UNCERTAIN.into();
+            self.tab_mut().buf.message = FAILED.into();
             return;
         }
         let Some(origin) = Origin::capture(self.tab()) else {
@@ -366,19 +434,25 @@ impl App {
         let until = Instant::now() + WAIT;
         let started = background::spawn(move || {
             let _guard = guard;
-            let (mut child, pin) = origin.launch(snap, &cancel, until).ok().unzip();
+            // No file is held while waiting for the child or the window.
+            let mut child = origin.launch(snap, &cancel, until);
             let (tx, rx) = mpsc::sync_channel(1);
             deliver(id, Version::Any, move |a, i| {
-                let confirmed = Instant::now() < until && child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                a.finish_window(i, origin, moving, confirmed);
+                match &mut child {
+                    Ok(child) => {
+                        let confirmed = Instant::now() < until && matches!(child.try_wait(), Ok(None));
+                        a.finish_window(i, origin, moving, confirmed);
+                    }
+                    Err(true) => a.finish_window(i, origin, moving, false),
+                    Err(false) => a.tabs[i].buf.message = FAILED.into(),
+                }
                 let _ = tx.send(());
             });
-            // Release handles on the worker, even if the window cannot answer.
+            // No second window is started before this one is dealt with.
             let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
-            drop(pin);
         });
         if started.is_err() {
-            self.tab_mut().buf.message = UNCERTAIN.into();
+            self.tab_mut().buf.message = FAILED.into();
         }
     }
 

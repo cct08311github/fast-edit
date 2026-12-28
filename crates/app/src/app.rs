@@ -45,11 +45,16 @@ pub enum Ask {
     Dirty(After),
     SaveChanged(Box<crate::tab::Replacement>),
     Replace(Box<crate::tab::Replacement>),
+    /// Saving makes someone else's file the current user's.
+    Owner(Box<crate::tab::Replacement>),
     SaveAs,
     /// So many files at once are worth a second thought.
     ManyFiles(Vec<PathBuf>),
     Requested(crate::instance::Batch, String),
     Import(Box<crate::session::Import>, String),
+    /// A dormant tab's draft cannot be read. `disabling` is backup being
+    /// switched off, which goes on once the tab is gone.
+    Unrestorable { why: String, disabling: bool },
 }
 impl Ask {
     /// Keep the detailed message for the user only. Diagnostics receive
@@ -65,7 +70,7 @@ impl Ask {
     }
     /// Part of deciding what happens to a tab's unsaved changes.
     pub fn about_changes(&self) -> bool {
-        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::SaveAs)
+        matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::Owner(_) | Ask::SaveAs | Ask::Unrestorable { .. })
     }
 }
 fn list(failed: &[(String, String)]) -> String {
@@ -116,8 +121,8 @@ pub struct App {
     pub selecting: Option<u64>,
     pub blink: bool,
     pub focused: bool,
-    /// Where content that could not be saved was kept. Shown whenever there is no
-    /// message, so that opening a file cannot clear it away unread.
+    /// A lasting notice. Shown whenever there is no message, so that opening a
+    /// file cannot clear it away unread.
     pub kept: Option<String>,
     pub find_open: Option<bool>,
     pub match_case: bool,
@@ -133,6 +138,8 @@ pub struct App {
     /// The round that decided to quit, to be checked again right before doing so.
     pub leaving: Option<Closing>,
     pub frame_complete: bool,
+    /// Frames in a row that could not be drawn.
+    pub draw_failures: u32,
     pub(crate) painted: Option<crate::draw::Painted>,
     #[cfg(any(test, feature = "bench"))]
     pub body_reuses: u64,
@@ -184,6 +191,7 @@ impl App {
             quit: false,
             leaving: None,
             frame_complete: false,
+            draw_failures: 0,
             painted: None,
             #[cfg(any(test, feature = "bench"))]
             body_reuses: 0,
@@ -245,6 +253,7 @@ impl App {
                 }
                 None => background::release(f),
             }
+            a.count_lines();
             // A round may have been waiting for just this.
             a.advance();
         });
@@ -291,7 +300,7 @@ impl App {
         if b.path.is_some() {
             b.destination.at = None;
         }
-        if b.state == State::Incomplete && matches!(c, Cmd::Insert(..)) {
+        if b.state == State::Incomplete && matches!(c, Cmd::Insert(..) | Cmd::Paste(_)) {
             self.tab_mut().view.queue.push_back(c);
             return self.rescue_typing(self.active);
         }
@@ -301,6 +310,7 @@ impl App {
             self.rescue_typing(self.active);
         }
         self.trim_undo();
+        self.count_lines();
     }
     pub fn pump(&mut self) {
         if !self.tab().view.queue.is_empty() {
@@ -308,6 +318,7 @@ impl App {
                 self.rescue_typing(self.active);
             }
             self.trim_undo();
+            self.count_lines();
         }
     }
     pub fn ask(&mut self, tab: u64, ask: Ask) {
@@ -386,6 +397,9 @@ impl App {
         let tab = &self.tabs[self.active];
         let shown = self.frame_complete && (tab.buf.opening == 0 || tab.buf.path.is_some());
         if !self.quit && (shown || self.born.elapsed() > Duration::from_secs(5)) {
+            // Beside the card's preparation rather than before it, which would put off the
+            // move to the card; that warm-up is off the screen's thread however long it takes.
+            crate::font_files::start();
             self.gfx.prepare_card(self.size, self.dpi, Instant::now());
         }
         self.gfx.card.poll();

@@ -225,8 +225,11 @@ fn private_and_extended_big5_codes_are_flagged_in_both_directions() {
     let (r, back) = run(&snapshot(Enc::Utf8, utf), encoding(Enc::Big5), [0; 3]);
     assert_eq!((r.errors, r.warnings), (0, 4));
     assert_eq!(back, bytes);
+    // 81 40 has no character: one bad two-byte code, warned about like any other.
     let (r, _) = run(&snapshot(Enc::Big5, vec![0x81, 0x40, 0x88, 0x62]), encoding(Enc::Utf8), [0; 3]);
     assert_eq!((r.warnings, r.invalid, r.irreversible), (2, 1, 1));
+    let (r, _) = run(&snapshot(Enc::Big5, vec![0x81, 0xA1]), encoding(Enc::Utf8), [0; 3]);
+    assert_eq!((r.warnings, r.invalid), (1, 1));
 }
 
 #[test]

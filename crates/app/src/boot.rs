@@ -89,7 +89,7 @@ pub fn arguments(args: &[OsString]) -> Option<OsString> {
         }
         _ => None,
     };
-    let plain = args.first().is_some_and(|a| a != "--bench" && a != "--bench-start");
+    let plain = args.first().is_some_and(|a| a != "--bench" && a != "--bench-start" && a != "--bench-window");
     WANTS_FILE.store(plain || file.is_some(), Ordering::Relaxed);
     file
 }

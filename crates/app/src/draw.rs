@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 
+const ROW_FAILED: &str = "這一列無法顯示";
 const PAGE: u64 = fastedit_core::source::PAGE as u64;
 
 pub(crate) struct Painted {
@@ -151,6 +152,7 @@ impl App {
         let (focused, blink, find_open, match_case) = (self.focused, self.blink, self.find_open, self.match_case);
         let kept = self.kept.clone();
         let closing = self.closing_after_save();
+        let notice = self.journal.notice();
         let mut p = self.here();
         p.view.frame += 1;
         let loaded = p.buf.parked.is_none();
@@ -214,7 +216,7 @@ impl App {
                 .find(|l| l.row.start <= p.view.caret && l.row.next.map_or(p.view.caret <= len, |n| p.view.caret < n))
                 .map(|l| (tx + l.row.x(p.view.caret), l.y));
         }
-        let (left, right) = p.status(kept.as_deref(), closing);
+        let (left, right) = p.status(notice, kept.as_deref(), closing);
         if p.view.read_warning.update(unreadable.then_some(p.buf.source.id())) {
             crate::diagnostics::failure(crate::diagnostics::Stage::Read, None);
         }
@@ -259,7 +261,8 @@ impl App {
         let retained = std::cell::Cell::new(false);
         mark("排版");
         let px = |v: f32| (v * dpi / 96.0) as i32;
-        let caret_rect = caret.map(|(x, y)| (px(x), px(y), px(lh)));
+        // The input method's window stays where it can be seen.
+        let caret_rect = caret.map(|(x, y)| (px(x.clamp(gutter, w.max(gutter))), px(y), px(lh)));
         // Still run the commands, layout, caret and scrollbar updates. Only
         // avoid presenting the identical frame after background callbacks.
         // "same" requires a complete, unobscured page on both paints.
@@ -305,12 +308,18 @@ impl App {
                             Some((s, layout)) if *s == r.start => c.layout(tx, l.y, layout, ink),
                             _ => c.line(tx, l.y, &r.text.line, ink, (gutter, w)),
                         }
+                        // Not a matter of waiting: the rows below are still shown.
+                        if r.text.line.layout_failed() {
+                            c.rect(gutter, l.y, w - gutter, lh, rgb(COLOR.page));
+                            c.text(ROW_FAILED, gutter + PAD, l.y, w, lh, rgb(COLOR.faint));
+                        }
                     }
                     if let Some(y) = waiting {
                         c.text(wait_text, gutter + PAD, y, w, lh, rgb(COLOR.faint));
                     }
-                    if let (Some((x, y)), true) = (caret, show_caret) {
-                        c.rect(x.max(gutter), y, 1.5, lh, ink);
+                    // Scrolled off to the left, it is not drawn anywhere else.
+                    if let (Some((x, y)), true) = (caret.filter(|c| c.0 >= gutter), show_caret) {
+                        c.rect(x, y, 1.5, lh, ink);
                     }
                 });
                 mark("正文");
@@ -355,6 +364,7 @@ impl App {
             complete = false;
             self.tab_mut().view.forget_failed_texts();
         }
+        self.draw_failures = if ok { 0 } else { self.draw_failures.saturating_add(1) };
         self.frame_complete = complete && ok;
         self.painted = page.filter(|_| self.frame_complete).map(|body| {
             let status = (left.len() <= gfx::LABEL_BYTES && right.len() <= gfx::LABEL_BYTES).then_some((left, right));
@@ -396,7 +406,7 @@ impl App {
 }
 
 impl Pane<'_> {
-    fn status(&self, kept: Option<&str>, closing: bool) -> (String, String) {
+    fn status(&self, notice: Option<&str>, kept: Option<&str>, closing: bool) -> (String, String) {
         let pct = || {
             let bytes = self.buf.progress.load(Ordering::Relaxed);
             #[cfg(feature = "bench")]
@@ -405,7 +415,8 @@ impl Pane<'_> {
             }
             bytes * 100 / self.buf.source.len().max(1)
         };
-        let mut left: Vec<String> = vec![];
+        // First, so that no narrow window cuts it off.
+        let mut left: Vec<String> = notice.into_iter().map(String::from).collect();
         if closing {
             left.push("存檔完成後會關閉".into());
         }

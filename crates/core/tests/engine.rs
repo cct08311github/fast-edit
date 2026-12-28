@@ -57,6 +57,13 @@ fn check(s: &Snapshot, m: &[u8], r: &mut Rng) {
     }
 }
 
+/// Counts the lines an edit left unknown, as the window does in the background.
+fn resolve(doc: &mut Document) {
+    let now = doc.snapshot().clone();
+    let resolved = now.resolve(&no()).unwrap();
+    assert!(doc.counted(&now, resolved));
+}
+
 fn random_edits(enc: Enc, edits: u64, seed: u64) {
     let mut r = Rng(seed);
     let mut m = sample(enc, &mut r, 3 * PAGE + 777);
@@ -68,7 +75,8 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
     for i in 0..edits {
         if i == 50 {
             assert!(src.build_index(enc, 3, &no(), &|_| {}));
-            doc.index_ready();
+            assert_eq!(all(doc.snapshot()), m);
+            resolve(&mut doc);
         }
         let len = m.len() as u64 / u;
         let a = r.below(len + 1) * u;
@@ -87,6 +95,9 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
         doc.edit(a, b, &text, a, EditKind::Single);
         m.splice(a as usize..b as usize, text);
         if i % 5000 < 20 && i % 5000 > 0 && i > 50 {
+            // Before counting, which the content must not depend on.
+            assert_eq!(all(doc.snapshot()), m);
+            resolve(&mut doc);
             check(doc.snapshot(), &m, &mut r);
         }
         if i % 5000 == 19 {
@@ -102,6 +113,8 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
             history.clear();
         }
     }
+    assert_eq!(all(doc.snapshot()), m);
+    resolve(&mut doc);
     check(doc.snapshot(), &m, &mut r);
     let _ = std::fs::remove_file(path);
 }
@@ -376,6 +389,129 @@ fn late_non_utf8_text_is_noticed() {
     for p in [path, path2, path3] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// A big file as it is edited: indexed, with nothing cached.
+fn indexed(name: &str, pages: usize) -> (std::path::PathBuf, Arc<Source>, Vec<u8>) {
+    let m = b"0123456789 line\n".repeat(pages * PAGE / 16);
+    let (path, src) = paged(name, &m);
+    assert!(src.build_index(Enc::Utf8, 2, &no(), &|_| {}));
+    (path, src, m)
+}
+
+/// Edits far apart, so that the second one splits a piece whose start is not cached.
+fn two_distant_edits(doc: &mut Document, src: &Source, m: &mut Vec<u8>) {
+    let (first, second) = (10 * PAGE + PAGE / 2, 30 * PAGE + PAGE / 2);
+    doc.edit(first as u64, first as u64, b"\n", 0, EditKind::Single);
+    m.insert(first, b'\n');
+    src.drop_pages();
+    assert!(doc.snapshot().read(second as u64, second as u64 + 1, B).is_some());
+    doc.edit(second as u64, second as u64, b"\n", 0, EditKind::Single);
+    m.insert(second, b'\n');
+}
+
+#[test]
+fn an_edit_never_reads_a_missing_page_and_the_lines_are_counted_later() {
+    let (path, src, mut m) = indexed("lazy-lines", 40);
+    let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
+    two_distant_edits(&mut doc, &src, &mut m);
+    assert_eq!(all(doc.snapshot()), m);
+    // Only a read on this thread could have supplied the count.
+    assert_eq!(doc.snapshot().newlines(), None);
+    let now = doc.snapshot().clone();
+    assert_eq!(now.resolve(&AtomicBool::new(true)).err().map(|e| e.kind()), Some(std::io::ErrorKind::Interrupted));
+    let resolved = now.resolve(&no()).unwrap();
+    let before = (doc.revision(), doc.dirty(), doc.history_bytes());
+    assert!(doc.counted(&now, resolved));
+    assert_eq!(before, (doc.revision(), doc.dirty(), doc.history_bytes()));
+    check(doc.snapshot(), &m, &mut Rng(9));
+    assert!(doc.undo(0).is_some() && doc.undo(0).is_some() && doc.undo(0).is_none());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_failed_read_is_reported_and_the_count_can_be_tried_again() {
+    let (path, src, mut m) = indexed("lost-lines", 40);
+    let original = m.clone();
+    let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
+    doc.edit(0, 0, b"", 0, EditKind::Single);
+    src.drop_pages();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(PAGE as u64).unwrap();
+    let at = 30 * PAGE + 7;
+    doc.edit(at as u64, at as u64, b"\n", 0, EditKind::Single);
+    m.insert(at, b'\n');
+    assert_eq!(doc.snapshot().newlines(), None);
+    assert!(doc.snapshot().resolve(&no()).is_err());
+    std::fs::write(&path, &original).unwrap();
+    resolve(&mut doc);
+    assert_eq!(doc.snapshot().newlines(), Some(Enc::Utf8.count_newlines(&m)));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn counting_that_an_edit_overtook_is_dropped() {
+    let (path, src, mut m) = indexed("overtaken-lines", 40);
+    let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
+    two_distant_edits(&mut doc, &src, &mut m);
+    let old = doc.snapshot().clone();
+    let resolved = old.resolve(&no()).unwrap();
+    doc.edit(1, 1, b"x", 1, EditKind::Typing);
+    m.insert(1, b'x');
+    assert!(!doc.counted(&old, resolved));
+    assert_eq!(all(doc.snapshot()), m);
+    // Counting between two keys does not split their undo step.
+    let undone = all(&old);
+    resolve(&mut doc);
+    doc.edit(2, 2, b"y", 2, EditKind::Typing);
+    m.insert(2, b'y');
+    resolve(&mut doc);
+    check(doc.snapshot(), &m, &mut Rng(11));
+    assert_eq!(doc.undo(3), Some(1));
+    assert_eq!(all(doc.snapshot()), undone);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn undo_and_redo_do_not_read_the_file() {
+    let m = b"0123456789 line\n".repeat(40 * PAGE / 16);
+    let (path, src) = paged("undo-lines", &m);
+    // Typed before the index was there, so both revisions have unknown counts.
+    let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
+    let at = (20 * PAGE + 7) as u64;
+    doc.edit(at, at, b"x", at, EditKind::Single);
+    let other = (30 * PAGE + 7) as u64;
+    doc.edit(other, other, b"x", at, EditKind::Single);
+    assert_eq!(doc.snapshot().len(), m.len() as u64 + 2);
+    assert!(src.build_index(Enc::Utf8, 2, &no(), &|_| {}));
+    src.drop_pages();
+    for _ in 0..2 {
+        assert!(doc.undo(0).is_some());
+        assert_eq!((doc.snapshot().newlines(), src.cached_bytes()), (None, 0));
+    }
+    assert!(!doc.dirty());
+    for _ in 0..2 {
+        assert!(doc.redo(0).is_some());
+        assert_eq!((doc.snapshot().newlines(), src.cached_bytes()), (None, 0));
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// A debug build stops at the mistake; a release build ignores it.
+#[test]
+fn a_range_that_cannot_be_changes_nothing() {
+    let mut doc = Document::new(Snapshot::from_source(Source::from_bytes(b"abc".to_vec(), Enc::Utf8), Enc::Utf8));
+    for (start, end) in [(2, 1), (0, 4), (4, 4), (u64::MAX, u64::MAX)] {
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.edit(start, end, b"x", 0, EditKind::Single)));
+        assert_eq!(stopped.is_err(), cfg!(debug_assertions));
+        assert_eq!((all(doc.snapshot()), doc.dirty(), doc.has_history()), (b"abc".to_vec(), false, false));
+    }
+}
+
+#[test]
+fn reading_past_the_end_reserves_only_what_there_is() {
+    let s = Snapshot::from_source(Source::from_bytes(b"abc".to_vec(), Enc::Utf8), Enc::Utf8);
+    assert_eq!(s.read(1, u64::MAX, B), Some(b"bc".to_vec()));
+    assert_eq!(s.read(u64::MAX, u64::MAX, B), Some(vec![]));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! What characters and numbers look like on screen.
 
 use fastedit_core::pieces;
+use std::ops::Range;
 
 /// Characters that are invisible, or that make text read differently from what it is,
 /// are shown as a visible mark.
@@ -12,18 +13,24 @@ fn stand_in(c: u16) -> u16 {
         0x2028 | 0x2029 | 0x85 => 0x2424,
         0x80..=0x9F => 0x2426,
         0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C => 0x21C4,
-        0x200B..=0x200D | 0x2060..=0x2065 | 0xFEFF | 0xAD | 0x034F | 0x115F | 0x1160 | 0x180E | 0x3164 | 0xFFA0 => 0x237D,
+        0x200B..=0x200D | 0x2060..=0x2065 | 0x206A..=0x206F | 0xFFF9..=0xFFFC | 0xFEFF | 0xAD | 0x034F => 0x237D,
+        0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x2800 | 0x3164 | 0xFFA0 => 0x237D,
         c => c,
     }
 }
-/// Keep every UTF-16 index aligned with the original byte map. Tags get
-/// one visible supplementary character (LABEL), never two half-characters.
+/// Keep every UTF-16 index aligned with the original byte map. Tags and the other
+/// invisible supplementary characters get one visible supplementary character
+/// (LABEL), never two half-characters.
 /// Other pairs with the same high surrogate include ideographic variation
 /// selectors. They must reach the shaper intact with their base character.
 fn mark(text: &mut [u16], title: bool) {
     let mut i = 0;
     while i < text.len() {
-        if text[i] == 0xdb40 && matches!(text.get(i + 1), Some(0xdc01 | 0xdc20..=0xdc7f)) {
+        let invisible = matches!(
+            (text[i], text.get(i + 1)),
+            (0xdb40, Some(0xdc01 | 0xdc20..=0xdc7f)) | (0xd834, Some(0xdd73..=0xdd7a)) | (0xd82f, Some(0xdca0..=0xdca3))
+        );
+        if invisible {
             '\u{1f3f7}'.encode_utf16(&mut text[i..i + 2]);
             i += 2;
         } else {
@@ -42,6 +49,35 @@ pub fn shown(text: &[u16]) -> Vec<u16> {
     t
 }
 
+/// Where a shown row needs telling apart from the file's own text.
+#[derive(Default, Debug, PartialEq)]
+pub struct Marks {
+    /// Runs of units that stand in for something else.
+    pub stand_ins: Vec<Range<usize>>,
+    /// Spaces that only look like the ordinary one. They keep their own width; the
+    /// ideographic space, ordinary in Chinese, is left alone.
+    pub spaces: Vec<usize>,
+}
+
+pub fn marks(raw: &[u16], shown: &[u16]) -> Marks {
+    let mut m = Marks::default();
+    // As in `shown`: a long printable row has neither.
+    if raw.len() > pieces::WHOLE && pieces::is_simple(raw) {
+        return m;
+    }
+    for (i, (&r, &s)) in raw.iter().zip(shown).enumerate() {
+        if r != s {
+            match m.stand_ins.last_mut() {
+                Some(run) if run.end == i => run.end += 1,
+                _ => m.stand_ins.push(i..i + 1),
+            }
+        } else if matches!(r, 0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F) {
+            m.spaces.push(i);
+        }
+    }
+    m
+}
+
 /// A row's text while composing at `at`: stand-ins around the composed text.
 pub fn composed(text: &[u16], at: usize, comp: &[u16]) -> Vec<u16> {
     let mut t = shown(text);
@@ -51,6 +87,12 @@ pub fn composed(text: &[u16], at: usize, comp: &[u16]) -> Vec<u16> {
     }
     t.splice(at..at, comp.iter().copied());
     t
+}
+/// Clipboard text ends at its first NUL. An unpaired surrogate is refused: replacing
+/// it would change what was copied without saying so.
+pub fn pasted(units: &[u16]) -> Option<String> {
+    let n = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16(&units[..n]).ok()
 }
 /// For file names in titles and questions.
 pub fn plain(s: &str) -> String {
@@ -128,6 +170,18 @@ mod tests {
     }
 
     #[test]
+    fn pasted_text_ends_at_nul_and_never_replaces_a_lone_surrogate() {
+        let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(pasted(&units("甲\r\n😀\0rest")).as_deref(), Some("甲\r\n😀"));
+        assert_eq!(pasted(&[]).as_deref(), Some(""));
+        for lone in [[0xd800, b'a' as u16], [b'a' as u16, 0xdc00]] {
+            assert_eq!(pasted(&lone), None);
+        }
+        // What follows the end is not part of the text.
+        assert_eq!(pasted(&[b'a' as u16, 0, 0xd800]).as_deref(), Some("a"));
+    }
+
+    #[test]
     fn large_file_status_and_word_classes() {
         assert_eq!(commas(2 << 30), "2,147,483,648");
         assert_eq!(size(2 << 30), "2.00 GB");
@@ -181,6 +235,37 @@ mod tests {
         assert_eq!(after_cluster(&map, 1, 5), 5);
         assert_eq!(after_cluster(&map, 6, 8), 6);
         assert_eq!(after_cluster(&[0], 0, 0), 0);
+    }
+
+    #[test]
+    fn invisible_characters_get_a_visible_stand_in_of_the_same_length() {
+        let invisible = (0x206a..=0x206f).chain(0xfff9..=0xfffc).chain(0x1d173..=0x1d17a).chain(0x1bca0..=0x1bca3).chain([0x17b4, 0x17b5, 0x2800]);
+        for value in invisible {
+            let original = char::from_u32(value).unwrap().to_string();
+            let text = original.encode_utf16().collect::<Vec<_>>();
+            let display = shown(&text);
+            assert_eq!(display.len(), text.len(), "{value:x}");
+            let expected = if text.len() == 1 { "\u{237d}" } else { "\u{1f3f7}" };
+            assert_eq!(String::from_utf16(&display).unwrap(), expected, "{value:x}");
+        }
+        // Neighbours of the new ranges are left as they are.
+        for other in "\u{2070}\u{fffd}\u{1d172}\u{1d17b}\u{1bca4}\u{2801}".chars() {
+            assert_eq!(plain(&other.to_string()), other.to_string());
+        }
+    }
+
+    #[test]
+    fn stand_ins_and_look_alike_spaces_are_told_apart_without_changing_widths() {
+        // A real symbol for NUL, then a NUL, a tag, and every look-alike space.
+        let text: Vec<u16> = "\u{2400}\0\u{e0001}a\t\u{a0}\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}\u{3000} ".encode_utf16().collect();
+        let display = shown(&text);
+        let found = marks(&text, &display);
+        assert_eq!(found.stand_ins.len(), 1);
+        assert_eq!(found.stand_ins[0], 1..4);
+        assert_eq!(found.spaces, (6..12).collect::<Vec<_>>());
+        assert_eq!(display[6..], text[6..]);
+        let long = vec![b'a' as u16; pieces::WHOLE + 1];
+        assert_eq!(marks(&long, &shown(&long)), Marks::default());
     }
 
     #[test]

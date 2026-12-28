@@ -26,6 +26,13 @@ pub fn idle(quiet: Duration, composing: bool, pending: bool, dragging: bool) -> 
     quiet >= QUIET && !composing && !pending && !dragging
 }
 
+/// Whether an error says there is no card to use, rather than that using it failed.
+#[cfg(any(test, feature = "bench"))]
+pub fn no_card(error: i32) -> bool {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED};
+    [DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_NOT_FOUND].iter().any(|e| e.0 == error)
+}
+
 /// A factory with the target and brush it made.
 pub struct Set {
     pub factory: ID2D1Factory,
@@ -234,6 +241,18 @@ mod tests {
     use super::*;
     use crate::gfx::{test_window, Gfx};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE};
+
+    #[test]
+    fn only_a_missing_card_leaves_a_measurement_out() {
+        // DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_NOT_FOUND.
+        for code in [0x887a_0004u32, 0x887a_0002] {
+            assert!(no_card(code as i32));
+        }
+        // Out of memory, a removed device, an unexplained failure.
+        for code in [0x8007_000eu32, 0x887a_0005, 0x8000_4005] {
+            assert!(!no_card(code as i32));
+        }
+    }
 
     /// Waits as the program does: handling the window's messages all the while.
     fn settle(card: &mut Card) {

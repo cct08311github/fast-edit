@@ -1,16 +1,22 @@
 //! Exactly one primary window. Only the winner owns the session and the
 //! server. If a request might have been delivered it is never sent again.
-use super::{listener::Pending, status, Listener, ACTIONS};
+use super::{listener::{once, Pending}, status, Listener, ACTIONS};
 use crate::{background, files, window};
 use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Incoming, Open, Place, Program, Receiver, Request, Server};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
 
 const EDITOR: Program = Program::FastEdit;
+// How long before the deadline the writing of "taken" must have begun.
+const MARGIN: Duration = Duration::from_secs(1);
+// How long the protocol waits for an answer to be written before it returns
+// all the same, without saying which of the two happened.
+const SEND: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct Start {
@@ -18,6 +24,8 @@ pub(crate) struct Start {
     pub window_request: Option<crate::separate::Request>,
     // Keep the listener alive until after the window is gone.
     server: Option<Server>,
+    // Says, for as long as this lives, that a separate window is running.
+    _separate: Option<std::fs::File>,
 }
 
 impl Start {
@@ -36,14 +44,31 @@ pub(super) enum Election {
 /// The pipe itself decides the winner, including simultaneous cold
 /// starts. Both operations check the caller's elevation in fast-protocol.
 pub(super) fn elect(file: &Path, request: &Request, receiver: Arc<dyn Receiver>) -> Election {
-    match Server::start(EDITOR, receiver) {
-        Ok(server) => Election::Owner(server),
+    contest(|| match Server::start(EDITOR, receiver.clone()) {
+        Ok(server) => Some(Election::Owner(server)),
         Err(_) => match ask(EDITOR, file, request) {
-            Ok(answer) => Election::Answer(answer),
-            Err(Failed::NoAnswer) => Election::NoAnswer,
-            Err(_) => Election::NotSent,
+            // It may have been taken over: the same as no answer.
+            Ok(answer) if answer.code == Code::NO_ANSWER => Some(Election::NoAnswer),
+            Ok(answer) => Some(Election::Answer(answer)),
+            Err(Failed::NoAnswer) => Some(Election::NoAnswer),
+            // The other window has just gone. Nothing was sent.
+            Err(Failed::NotRunning) => None,
+            Err(_) => Some(Election::NotSent),
         },
+    })
+}
+
+/// A vanished pipe is a reason to try for it again, three times at most.
+fn contest(mut attempt: impl FnMut() -> Option<Election>) -> Election {
+    for left in (0..3).rev() {
+        if let Some(outcome) = attempt() {
+            return outcome;
+        }
+        if left > 0 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
+    Election::NotSent
 }
 
 fn direct(paths: &[PathBuf]) -> Option<Request> {
@@ -74,57 +99,149 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
         Election::Answer(answer) if answer.code == Code::TAKEN => None,
         Election::NotSent => Some(independent),
         result => {
-            let text = if matches!(result, Election::NoAnswer) {
-                "另一個視窗沒有回覆，可能已經開啟檔案。仍要開新視窗嗎？"
-            } else {
-                "另一個視窗無法接受這個要求。要改用新視窗嗎？"
+            let text = match result {
+                Election::NoAnswer => "另一個視窗沒有回覆，可能已經開啟檔案。仍要開新視窗嗎？".into(),
+                Election::Answer(answer) => {
+                    let why = match answer.code {
+                        Code::PATH => "不支援這個檔案路徑或磁碟位置",
+                        Code::BUSY => "它正忙，或等待中的要求太多",
+                        _ => "它不接受這種要求",
+                    };
+                    format!("另一個視窗無法接受這個要求：{why}。要改用新視窗嗎？新視窗不記錄工作階段，沒有備份。")
+                }
+                _ => "無法交給另一個視窗。要改用新視窗嗎？".into(),
             };
-            (window::message(HWND::default(), text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(independent)
+            (window::message(HWND::default(), &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(independent)
         }
     }
 }
 
-/// The protocol receiver reads only stdin pipes. Keep a caller that
-/// never closes its input or reads stdout from hanging the program.
-fn input() -> Result<Option<Start>, i32> {
-    let (tx, rx) = mpsc::sync_channel(1);
+/// The result of `cold`. Without a listener, the reply is all that was done, and
+/// it has to reach the caller. A listener that was started may already have told
+/// others "taken", so its window opens whatever becomes of our own reply: a
+/// caller that got none does not know the result.
+///
+/// `serving` is set by whichever comes first: `cold` about to start a listener,
+/// or this giving up, after which none is started. A start under way at the
+/// deadline is waited for a little longer.
+fn settle<R: FnOnce(&Answer) + Send + 'static>(
+    ready: &mpsc::Receiver<(Option<Start>, Answer, R)>,
+    until: Instant,
+    serving: &AtomicBool,
+) -> Result<Option<Start>, i32> {
+    let (start, answer, reply) = match ready.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(done) => done,
+        Err(_) if serving.swap(true, Ordering::SeqCst) => ready.recv_timeout(SEND).map_err(|_| 2)?,
+        Err(_) => return Err(2),
+    };
+    let told = tell(answer, reply, until);
+    if start.is_none() {
+        told?;
+    }
+    Ok(start)
+}
+
+/// Code 0 is only ever given in time: after the deadline this program ends,
+/// unless it has a window to open, and the caller must not have been told that a
+/// window took the request. So "taken" is begun with time to spare or not at
+/// all, and once begun is waited for until the deadline. Sending gives up only
+/// after `SEND`, which may be past the deadline, so it has a thread of its own.
+/// A "taken" that took that long to send may not have been written and does not
+/// count.
+fn tell<R: FnOnce(&Answer) + Send + 'static>(answer: Answer, reply: R, until: Instant) -> Result<(), i32> {
+    let taken = answer.code == Code::TAKEN;
+    let (done, written) = mpsc::sync_channel(1);
+    // Set by whichever comes first: the writer beginning, or this thread giving up.
+    let claimed = Arc::new(AtomicBool::new(false));
+    let theirs = claimed.clone();
     background::spawn(move || {
-        let result = match fast_protocol::from_input(EDITOR, |name| ACTIONS.contains(&name)) {
-            Incoming::Done(code) => Err(code),
-            Incoming::Mine(action, reply) => {
-                let (start, answer) = cold(action);
-                reply.send(&answer);
-                Ok(start)
+        if !taken || (Instant::now() + MARGIN < until && !theirs.swap(true, Ordering::SeqCst)) {
+            let from = Instant::now();
+            reply(&answer);
+            if !taken || from.elapsed() < SEND {
+                let _ = done.send(());
             }
-        };
-        let _ = tx.send(result);
+        }
     })
     .map_err(|_| 2)?;
-    rx.recv_timeout(Duration::from_secs(14)).unwrap_or(Err(2))
+    // A refusal may still be given just after the deadline.
+    let wait = until.saturating_duration_since(Instant::now());
+    if written.recv_timeout(if taken { wait } else { wait.max(Duration::from_secs(1)) }).is_err() {
+        claimed.store(true, Ordering::SeqCst);
+        // It may have finished just now.
+        written.try_recv().map_err(|_| 2)?;
+    }
+    Ok(())
 }
 
-fn cold(action: Action) -> (Option<Start>, Answer) {
-    match action {
+/// The protocol bounds reading, passing on and replying one by one. This
+/// bounds them together with the checks of a cold start.
+fn input() -> Result<Option<Start>, i32> {
+    let until = Instant::now() + Duration::from_secs(14);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (done, ended) = mpsc::sync_channel(1);
+    let serving = Arc::new(AtomicBool::new(false));
+    let theirs = serving.clone();
+    background::spawn(move || match fast_protocol::from_input(EDITOR, |name| ACTIONS.contains(&name)) {
+        Incoming::Done(code) => {
+            let _ = done.send(code);
+        }
+        Incoming::Mine(request, reply) => {
+            let (start, answer) = cold(request, until, &theirs);
+            let _ = tx.send((start, answer, move |answer: &Answer| reply.send(answer)));
+        }
+    })
+    .map_err(|_| 2)?;
+    // Without a request of our own the sender of it is dropped, and the exit
+    // code of the pass-on arrives on the other channel.
+    settle(&rx, until, &serving).map_err(|code| ended.try_recv().unwrap_or(code))
+}
+
+fn cold(request: Request, until: Instant, serving: &AtomicBool) -> (Option<Start>, Answer) {
+    // Registered before the pipe is served: the sender may send it again there.
+    let (mut server, id) = (None, request.id.clone());
+    // One MARGIN is for `settle`, the other for starting the listener.
+    let by = until.checked_sub(2 * MARGIN).unwrap_or_else(Instant::now);
+    let answer = match request.action {
         // No instance was available to ask. Never open a window or read
         // session files just to answer a status query.
-        Action::Status(query) => (None, status::Inventory::default().answer(&query.files)),
-        Action::Moved(request) => (None, super::movement::cold(request)),
-        Action::Open(_) | Action::Show {} => {
-            let pending = match Pending::checked(action) {
-                Ok(pending) => pending,
-                Err(code) => return (None, code.into()),
-            };
-            let Ok(server) = Server::start(EDITOR, Arc::new(Listener)) else {
-                // Another start won the race. The shared API has already
-                // consumed the id. Do not create a second owner or resend.
-                return (None, Code::BUSY.into());
-            };
-            let answer = pending.enqueue();
-            let start = (answer.code == Code::TAKEN).then_some(Start { server: Some(server), ..Start::default() });
-            (start, answer)
+        Action::Status(query) => {
+            let mut inventory = status::Inventory::default();
+            if files::store::may_be_in_use() {
+                inventory.uncertain();
+            }
+            inventory.answer(&query.files)
         }
-        _ => (None, Code::ACTION.into()),
-    }
+        action @ (Action::Moved(_) | Action::Open(_) | Action::Show {}) => {
+            once(Request { id, action }, by, |action| match action {
+                Action::Moved(_) if Instant::now() >= by => Code::BUSY.into(),
+                Action::Moved(moved) => super::movement::cold(moved),
+                action => {
+                    let pending = match Pending::checked(action, by) {
+                        Ok(pending) => pending,
+                        Err(code) => return code.into(),
+                    };
+                    // Not looked at again once serving: others may have queued by then.
+                    // Nor once `settle` has given up.
+                    if Instant::now() >= by || serving.swap(true, Ordering::SeqCst) {
+                        return Code::BUSY.into();
+                    }
+                    let Ok(started) = Server::start(EDITOR, Arc::new(Listener)) else {
+                        // Another start won the race. The shared API has already
+                        // consumed the id. Do not create a second owner or resend.
+                        return Code::BUSY.into();
+                    };
+                    server = Some(started);
+                    pending.enqueue()
+                }
+            })
+        }
+        _ => Code::ACTION.into(),
+    };
+    // A server that is not kept is joined here, after its waiting callers
+    // have their answer.
+    let start = server.filter(|_| answer.code == Code::TAKEN).map(|server| Start { server: Some(server), ..Start::default() });
+    (start, answer)
 }
 
 pub(crate) fn launch() -> Option<Start> {
@@ -152,6 +269,23 @@ pub(crate) fn launch() -> Option<Start> {
         }
         return input().unwrap_or_else(|code| std::process::exit(code));
     }
+    let start = chosen(args);
+    start.map(|mut s| {
+        if !s.primary() {
+            // Without the marker `status` could miss this window. Nothing
+            // else depends on it, so the window opens all the same.
+            s._separate = separate_mark(files::store::mark_separate());
+        }
+        s
+    })
+}
+
+fn separate_mark(mark: io::Result<std::fs::File>) -> Option<std::fs::File> {
+    mark.map_err(|e| crate::diagnostics::failure(crate::diagnostics::Stage::Start, e.raw_os_error())).ok()
+}
+
+fn chosen(args: Vec<std::ffi::OsString>) -> Option<Start> {
+    let flag = |name: &str| args.first().is_some_and(|a| a == name);
     let separate = flag("--new-window");
     if separate && args.get(1).is_some_and(|a| a == crate::separate::FROM_TAB) {
         if args.len() != 2 {
@@ -176,6 +310,10 @@ mod race;
 mod tests {
     use super::*;
 
+    fn cold_now(action: Action) -> (Option<Start>, Answer) {
+        cold(crate::instance::request(action), Instant::now() + Duration::from_secs(30), &AtomicBool::default())
+    }
+
     #[test]
     fn a_cold_request_is_checked_before_election_and_losing_does_not_post() {
         use super::super::listener::Permit;
@@ -183,7 +321,7 @@ mod tests {
         let _pipe = race::PIPE.lock().unwrap();
         let _one = window::posted_alone();
         Permit::assert_empty();
-        let (owner, answer) = cold(Action::Show {});
+        let (owner, answer) = cold_now(Action::Show {});
         assert_eq!(answer.code, Code::TAKEN);
         let owner = owner.unwrap();
         assert!(owner.primary());
@@ -194,11 +332,11 @@ mod tests {
         // Even with the pipe occupied, refuse an invalid path before
         // attempting to serve. Rejections must release their reservations.
         for _ in 0..64 {
-            let (start, answer) = cold(open("relative.txt"));
+            let (start, answer) = cold_now(open("relative.txt"));
             assert!(start.is_none());
             assert_eq!(answer.code, Code::PATH);
         }
-        let (start, answer) = cold(open(r"C:\FastEdit-test\sample.txt"));
+        let (start, answer) = cold_now(open(r"C:\FastEdit-test\sample.txt"));
         assert!(start.is_none());
         assert_eq!(answer.code, Code::BUSY);
         let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
@@ -208,7 +346,7 @@ mod tests {
         assert!(app.front_requested && app.requests.is_empty());
         Permit::assert_empty();
         drop(owner);
-        let (start, answer) = cold(open(r"C:\FastEdit-test\sample.txt"));
+        let (start, answer) = cold_now(open(r"C:\FastEdit-test\sample.txt"));
         assert_eq!(answer.code, Code::TAKEN);
         assert!(start.as_ref().is_some_and(Start::primary));
         app.front_requested = false;
@@ -216,6 +354,183 @@ mod tests {
         assert!(app.front_requested && app.requests.len() == 1);
         drop(app);
         Permit::assert_empty();
+    }
+
+    #[test]
+    fn a_cold_start_too_late_to_answer_takes_nothing() {
+        use super::super::listener::Permit;
+
+        let _pipe = race::PIPE.lock().unwrap();
+        let _one = window::posted_alone();
+        Permit::assert_empty();
+        let open = Action::Open(Open {
+            files: vec![Place { file: FileRef::new(r"C:\FastEdit-test\late.txt"), line: None, column: None, page: None }],
+            temporary: true,
+        });
+        for action in [Action::Show {}, open] {
+            // Still time to answer, but not to start serving first.
+            let (start, answer) = cold(crate::instance::request(action), Instant::now() + MARGIN + MARGIN / 2, &AtomicBool::default());
+            assert_eq!(answer.code, Code::BUSY);
+            assert!(start.is_none());
+            Permit::assert_empty();
+        }
+    }
+
+    #[test]
+    fn what_a_cold_start_took_is_not_done_again_through_the_pipe() {
+        let _pipe = race::PIPE.lock().unwrap();
+        let _one = window::posted_alone();
+        let request = crate::instance::request(Action::Show {});
+        let (owner, answer) = cold(request.clone(), Instant::now() + Duration::from_secs(30), &AtomicBool::default());
+        assert_eq!(answer.code, Code::TAKEN);
+        assert!(owner.is_some());
+        let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
+        window::run_posted(&mut app, |a| a.front_requested);
+        app.front_requested = false;
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(ask(EDITOR, &exe, &request).unwrap().code, Code::TAKEN);
+        let (tx, rx) = mpsc::channel();
+        window::post(move |_| tx.send(()).unwrap());
+        window::run_posted(&mut app, |_| rx.try_recv().is_ok());
+        assert!(!app.front_requested);
+        drop(owner);
+    }
+
+    #[test]
+    fn a_vanished_pipe_is_tried_for_again_but_not_forever() {
+        let mut attempts = 0;
+        let mut after = |gone: u32| {
+            let mut left = gone;
+            attempts = 0;
+            let outcome = contest(|| {
+                attempts += 1;
+                match left.checked_sub(1) {
+                    Some(n) => {
+                        left = n;
+                        None
+                    }
+                    None => Some(Election::NoAnswer),
+                }
+            });
+            (matches!(outcome, Election::NoAnswer), attempts)
+        };
+        assert_eq!(after(2), (true, 3));
+        assert_eq!(after(3), (false, 3));
+    }
+
+    #[test]
+    fn nothing_is_reported_as_taken_after_the_deadline() {
+        let run = |code: Code, until| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (said, heard) = mpsc::channel();
+            tx.send((None, code.into(), move |a: &Answer| said.send(a.code).unwrap())).unwrap();
+            (settle(&rx, until, &AtomicBool::default()).map(|_| ()), heard.try_iter().next())
+        };
+        let soon = Instant::now() + Duration::from_secs(30);
+        assert_eq!(run(Code::TAKEN, soon), (Ok(()), Some(Code::TAKEN)));
+        assert_eq!(run(Code::TAKEN, Instant::now()), (Err(2), None));
+        assert_eq!(run(Code::BUSY, Instant::now()), (Ok(()), Some(Code::BUSY)));
+    }
+
+    #[test]
+    fn a_caller_that_does_not_read_is_not_waited_for_past_the_deadline() {
+        for code in [Code::TAKEN, Code::BUSY] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (release, held) = mpsc::channel::<()>();
+            tx.send((None, code.into(), move |_: &Answer| { let _ = held.recv(); })).unwrap();
+            let from = Instant::now();
+            // Long enough for "taken" to be begun.
+            assert_eq!(settle(&rx, from + MARGIN + Duration::from_millis(300), &AtomicBool::default()).map(|_| ()), Err(2));
+            assert!(from.elapsed() < Duration::from_secs(10));
+            drop(release);
+        }
+    }
+
+    #[test]
+    fn a_reply_that_gave_up_is_not_counted_as_taken() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        // As the protocol does when nobody reads: returns after its limit.
+        tx.send((None, Code::TAKEN.into(), |_: &Answer| std::thread::sleep(SEND))).unwrap();
+        assert_eq!(settle(&rx, Instant::now() + Duration::from_secs(30), &AtomicBool::default()).map(|_| ()), Err(2));
+    }
+
+    #[test]
+    fn taken_is_begun_with_time_to_spare_and_may_then_finish_after_that() {
+        let run = |left: Duration, takes: Duration| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (said, heard) = mpsc::channel();
+            tx.send((None, Code::TAKEN.into(), move |a: &Answer| {
+                std::thread::sleep(takes);
+                said.send(a.code).unwrap();
+            }))
+            .unwrap();
+            (settle(&rx, Instant::now() + left, &AtomicBool::default()).map(|_| ()), heard.try_iter().next())
+        };
+        // Begun at once, it returns after the last moment it could have begun.
+        let takes = Duration::from_millis(1500);
+        assert_eq!(run(MARGIN + Duration::from_secs(1), takes), (Ok(()), Some(Code::TAKEN)));
+        // Too late to begin, though the deadline has not passed.
+        assert_eq!(run(MARGIN / 2, Duration::ZERO), (Err(2), None));
+    }
+
+    #[test]
+    fn a_window_that_serves_opens_whatever_becomes_of_the_reply() {
+        let run = |left: Duration, reply: Box<dyn FnOnce(&Answer) + Send>| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send((Some(Start::default()), Code::TAKEN.into(), reply)).unwrap();
+            settle(&rx, Instant::now() + left, &AtomicBool::default()).map(|s| s.is_some())
+        };
+        // Sent too slowly to count.
+        assert_eq!(run(Duration::from_secs(30), Box::new(|_| std::thread::sleep(SEND))), Ok(true));
+        // Too late to begin.
+        assert_eq!(run(MARGIN / 2, Box::new(|_| panic!("begun too late"))), Ok(true));
+        // Never read.
+        let (release, held) = mpsc::channel::<()>();
+        assert_eq!(run(MARGIN + Duration::from_millis(300), Box::new(move |_| { let _ = held.recv(); })), Ok(true));
+        drop(release);
+        // No thread to send it with.
+        background::FAIL.set(true);
+        let result = run(Duration::from_secs(30), Box::new(|_| {}));
+        background::FAIL.set(false);
+        assert_eq!(result, Ok(true));
+    }
+
+    #[test]
+    fn no_listener_is_started_after_the_wait_for_it_was_given_up() {
+        use super::super::listener::Permit;
+
+        let _pipe = race::PIPE.lock().unwrap();
+        let _one = window::posted_alone();
+        Permit::assert_empty();
+        let serving = AtomicBool::default();
+        let (_tx, rx) = mpsc::sync_channel::<(Option<Start>, Answer, fn(&Answer))>(1);
+        assert_eq!(settle(&rx, Instant::now(), &serving).map(|_| ()), Err(2));
+        let until = Instant::now() + Duration::from_secs(30);
+        let (start, answer) = cold(crate::instance::request(Action::Show {}), until, &serving);
+        assert_eq!(answer.code, Code::BUSY);
+        assert!(start.is_none());
+        Permit::assert_empty();
+    }
+
+    #[test]
+    fn a_listener_being_started_at_the_deadline_is_waited_for() {
+        for (start, code) in [(true, Code::TAKEN), (false, Code::BUSY)] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                tx.send((start.then(Start::default), code.into(), |_: &Answer| {})).unwrap();
+            });
+            let serving = AtomicBool::new(true);
+            assert_eq!(settle(&rx, Instant::now(), &serving).map(|s| s.is_some()), Ok(start));
+            late.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_marked_is_recorded() {
+        crate::diagnostics::SEEN.take();
+        assert!(separate_mark(Err(io::ErrorKind::PermissionDenied.into())).is_none());
+        assert_eq!(crate::diagnostics::SEEN.take(), [crate::diagnostics::Stage::Start]);
     }
 
     #[test]
@@ -249,7 +564,7 @@ mod tests {
                     s.spawn(move || {
                         arrive.send(()).unwrap();
                         let _go = gate.read().unwrap();
-                        cold(request.action)
+                        cold(request, Instant::now() + Duration::from_secs(30), &AtomicBool::default())
                     })
                 })
                 .collect();

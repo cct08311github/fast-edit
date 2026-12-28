@@ -125,8 +125,8 @@ fn lost_draft_reply(alternate: bool) {
     let mut staged = BatchFiles::default();
     let result = fail_at(Point::AfterRename, 64, || s.stage_backup(&snap, &source, false, None, &mut staged));
     assert!(result.is_err_and(|e| e.raw_os_error() == Some(64)));
-    assert_eq!(staged.0.len(), 1);
-    let attempted = *staged.0.iter().next().unwrap();
+    assert_eq!(staged.1.len(), 1);
+    let attempted = *staged.1.iter().next().unwrap();
     s.clean_except(staged).unwrap();
     assert!(!path(&s, Key::Draft(expired.id)).try_exists().unwrap());
     drop(s);
@@ -166,7 +166,7 @@ fn cleanup_waits_until_the_unacknowledged_generation_has_been_loaded() {
     assert!(lost.is_err_and(|e| e.raw_os_error() == Some(64)));
     let stale = |e: io::Error| e.to_string().contains("無法核對目前工作階段");
     assert!(s.clean_backups().is_err_and(stale));
-    let batch = BatchFiles(HashSet::from([Key::Draft(old.id)]));
+    let batch = BatchFiles(HashSet::from([Key::Draft(old.id)]), Default::default());
     assert!(s.clean_except(batch).is_err_and(stale));
     assert_eq!(contents(), before);
     let loaded = s.load();
@@ -244,7 +244,7 @@ fn cleanup_requires_both_generations_and_a_valid_header_for_each_reference() {
     fs::write(&slot, b"damaged").unwrap();
     assert!(s.clean_backups().is_err());
     s.write_session(&Session::default()).unwrap();
-    assert!(s.clean_backups().is_err()); // Preserved .bad file.
+    s.clean_backups().unwrap(); // An unreadable .bad file keeps what was there.
     assert!(path(&s, Key::Draft(extra.id)).exists());
     assert!(path(&s, Key::Draft(current.id)).exists());
     assert_eq!(fs::read(&old_path).unwrap(), bytes);
@@ -385,8 +385,8 @@ fn an_unconfirmed_base_survives_only_its_own_cleanup_pass() {
         let result = fail_at(point, 112, || dir.save_base(&src, false, None, &mut attempted));
         assert!(result.is_err_and(|e| e.raw_os_error() == Some(112)));
         // Keep the attempted name until this batch finishes, never a receipt.
-        assert_eq!(attempted.0.len(), 1);
-        assert!(matches!(attempted.0.iter().next(), Some(Key::Copy(_))));
+        assert_eq!(attempted.1.len(), 1);
+        assert!(matches!(attempted.1.iter().next(), Some(Key::Copy(_))));
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
     }
     let result = fail_at(Point::AfterRename, 64, || dir.save_base(&src, false, None, &mut staged));
@@ -396,7 +396,7 @@ fn an_unconfirmed_base_survives_only_its_own_cleanup_pass() {
     assert!(entries.next().is_none());
     let attempted = Key::parse(p.file_name().unwrap().to_str().unwrap()).unwrap();
     assert!(matches!(attempted, Key::Copy(_)));
-    assert!(staged.0 == HashSet::from([attempted]));
+    assert!(staged.1 == HashSet::from([attempted]));
     let (expired, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
     drop(held);
     drop(dir);
@@ -561,12 +561,12 @@ fn rotating_past_a_damaged_dormant_draft_preserves_the_previous_session() {
         let mut next = latest;
         next.tabs.push(Entry { backup: Some(other.id), enc: Some(Enc::Utf8), untitled: 13, ..Entry::default() });
         s.write_checked(&next, &unchecked).unwrap();
-        assert!(s.clean_backups().is_err());
+        s.clean_backups().unwrap();
         drop(s);
 
         let mut s = b.store();
         assert_eq!(s.load().session, next);
-        assert!(s.clean_backups().is_err());
+        s.clean_backups().unwrap();
         let archived: Vec<_> = fs::read_dir(&s.folder.path)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -675,7 +675,7 @@ fn renamed_draft(cross_volume: bool) {
     }
     s.write_checked(&next, &unchecked).unwrap();
     assert_eq!(s.load().session, next);
-    assert!(s.clean_backups().is_err());
+    s.clean_backups().unwrap();
     let archive = fs::read_dir(&s.folder.path)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -720,7 +720,7 @@ fn moving_a_dormant_draft_checks_the_retiring_revision_under_either_name() {
         drop(held);
         assert_eq!(s.load().session, moved);
         if damaged {
-            assert!(s.clean_backups().is_err());
+            s.clean_backups().unwrap();
             let archive = fs::read_dir(&s.folder.path)
                 .unwrap()
                 .map(|e| e.unwrap().path())
@@ -734,6 +734,84 @@ fn moving_a_dormant_draft_checks_the_retiring_revision_under_either_name() {
             assert_eq!(s.generations().unwrap(), [moved, current]);
             assert!(!path(&s, Key::Draft(first.id)).exists());
             s.check_backup(second, Enc::Utf8, false).unwrap();
+        }
+    }
+}
+
+fn set_aside(s: &Store, name: &str, bytes: &[u8]) {
+    fs::write(s.folder.path.join(name), bytes).unwrap();
+}
+
+#[test]
+fn a_readable_set_aside_record_protects_only_what_it_names() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let [named, orphan, current] = [b"named", b"other", b"newer"].map(|t| save(&s, t, false).unwrap());
+    let mut old = session(named);
+    // One it names is already gone: that must not stop the cleanup.
+    old.tabs.push(Entry { backup: Some([9; 16]), enc: Some(Enc::Utf8), untitled: 2, ..Entry::default() });
+    set_aside(&s, "session.0.old.bad", &old.encode_generation(7).unwrap());
+    s.write_session(&session(current)).unwrap();
+    s.clean_backups().unwrap();
+    assert!(path(&s, Key::Draft(named.id)).exists() && path(&s, Key::Draft(current.id)).exists());
+    assert!(!path(&s, Key::Draft(orphan.id)).exists());
+    assert_eq!(s.left_backups().unwrap().0, 2);
+}
+
+#[test]
+fn an_unreadable_set_aside_record_leaves_only_later_files_of_this_run_collectable() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let before = save(&s, b"before", false).unwrap();
+    set_aside(&s, "session.0.first.bad", b"broken");
+    s.load();
+    let later = save(&s, b"later", false).unwrap();
+    let current = save(&s, b"current", false).unwrap();
+    s.write_session(&session(current)).unwrap();
+    s.clean_backups().unwrap();
+    let exists = |s: &Store, saved: Saved| path(s, Key::Draft(saved.id)).exists();
+    assert!(exists(&s, before) && exists(&s, current) && !exists(&s, later));
+    // Another one appears: what came before it is unknown again.
+    let between = save(&s, b"between", false).unwrap();
+    set_aside(&s, "session.1.second.bad", b"broken");
+    s.clean_backups().unwrap();
+    let after = save(&s, b"after", false).unwrap();
+    s.clean_backups().unwrap();
+    assert!(exists(&s, between) && !exists(&s, after));
+    // A later run has created none of what it finds.
+    drop(s);
+    let mut s = b.store();
+    s.load();
+    s.clean_backups().unwrap();
+    assert!(exists(&s, before) && exists(&s, between));
+}
+
+#[test]
+fn discard_removes_only_what_the_checkpoint_created() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let old = save(&s, b"published", false).unwrap();
+    s.write_session(&session(old)).unwrap();
+    let mut batch = BatchFiles::default();
+    let src = Source::from_bytes(b"unpublished".to_vec(), Enc::Utf8);
+    let snap = Snapshot::from_source(src.clone(), Enc::Utf8);
+    let new = s.stage_backup(&snap, &src, false, None, &mut batch).unwrap();
+    s.discard(batch);
+    assert!(!path(&s, Key::Draft(new.id)).exists());
+    assert!(path(&s, Key::Draft(old.id)).exists());
+}
+
+#[test]
+fn only_a_machine_or_disk_without_efs_counts_as_unable_to_encrypt() {
+    let b = Sandbox::new();
+    let s = b.store();
+    for code in [6004, 6014, 6015] {
+        assert!(s.cannot_encrypt(&io::Error::from_raw_os_error(code)));
+    }
+    // The test volume supports EFS in CI; nothing else is taken as proof.
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        for code in [5, 32, 112, 6000, 6006] {
+            assert!(!s.cannot_encrypt(&io::Error::from_raw_os_error(code)));
         }
     }
 }

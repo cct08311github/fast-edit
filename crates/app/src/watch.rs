@@ -54,6 +54,8 @@ impl Watched {
     }
 }
 
+pub const CHANGED: &str = "檔案已被其他程式修改";
+
 /// False if the file cannot be watched for now.
 pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp, local_only: bool) -> bool {
     let group = watchplan::group(&path.to_string_lossy());
@@ -131,7 +133,7 @@ fn run(group: String) {
             Ok(now) if now.id != was.id => Some("檔案已被換成另一個新檔"),
             Ok(now) if now.len > was.len => Some("檔案有新增內容"),
             Ok(now) if now.len < was.len => Some("檔案已被截短"),
-            Ok(_) => Some("檔案已被其他程式修改"),
+            Ok(_) => Some(CHANGED),
             Err(e) if !away && e.kind() == std::io::ErrorKind::NotFound => Some("檔案已被移除或改名"),
             Err(_) => Some("目前連不上這個檔案"),
         };
@@ -166,6 +168,7 @@ fn run(group: String) {
         }
         deliver(tab, Version::Content(token), move |a, i| {
             let buf = &mut a.tabs[i].buf;
+            let note = note.or(buf.stale.then_some(CHANGED));
             if buf.stamp == Some(was) && buf.path.as_ref() == Some(&path) && buf.external != note {
                 buf.external = note;
                 #[cfg(feature = "bench")]
@@ -188,6 +191,7 @@ mod tests {
     const PATH: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt";
     const GROUP: &str = "volume{00000000-0000-0000-0000-000000000000}";
 
+    #[track_caller]
     fn until(f: impl Fn(&mut Watched) -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
         while !with(&f) {

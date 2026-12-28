@@ -5,17 +5,18 @@ use crate::background;
 use crate::edit::Cmd;
 use crate::files::{self, Opened, Probe, Scan};
 use crate::instance::Destination;
+use crate::session::Room;
 use crate::shelving::Back;
 use crate::tab::{State, Tab, Version};
 use crate::text::plain;
 use crate::view::UI;
 use crate::watch;
-use fastedit_core::filelist::path_key;
+use fastedit_core::filelist::{path_key, same_path};
 use fastedit_core::tabs::ASK_ABOVE;
 use fastedit_core::{Document, Enc, Snapshot, Source, SMALL_FILE};
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 #[cfg(not(test))]
 use std::sync::{Arc, Mutex};
@@ -82,8 +83,9 @@ impl App {
             }
             held
         });
+        let mut room = self.room();
         for path in paths {
-            self.request_file(path, Destination::default(), batch.as_mut());
+            self.request_file(path, Destination::default(), batch.as_mut(), &mut room);
         }
     }
 
@@ -107,10 +109,11 @@ impl App {
     }
 
     pub(crate) fn open_requested(&mut self, path: PathBuf, destination: Destination) {
-        self.request_file(path, destination, None);
+        let mut room = self.room();
+        self.request_file(path, destination, None, &mut room);
     }
 
-    fn request_file(&mut self, path: PathBuf, destination: Destination, batch: Option<&mut HashMap<String, u64>>) {
+    fn request_file(&mut self, path: PathBuf, destination: Destination, batch: Option<&mut HashMap<String, u64>>, room: &mut Room) {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
         let key = path_key(&path.to_string_lossy());
@@ -119,6 +122,7 @@ impl App {
             None => self.holder_by_key(&key),
         };
         if let Some(tab) = found {
+            self.check_spelling(tab, &path, destination.local_only);
             // Selecting a dormant tab can initiate a read. Do not use a
             // less restricted session entry to service a local-only request.
             if let Some(i) = self.at(tab).filter(|&i| destination.local_only && self.needs_local_check(i)) {
@@ -132,7 +136,10 @@ impl App {
             }
             return;
         }
-        let made = !self.tab().buf.is_blank();
+        let made = !self.tab().is_unused();
+        if !room.take(made || self.pristine(), &path) {
+            return self.refuse_full();
+        }
         let tab = if made { self.add_tab() } else { self.id() };
         self.activate(tab);
         self.tab_mut().buf.destination = destination;
@@ -141,6 +148,35 @@ impl App {
         // let such a request hide a later retry in the same batch.
         if let Some(held) = batch.filter(|_| self.id() == tab && self.tab().buf.wanted.is_some()) {
             held.insert(key, tab);
+        }
+    }
+
+    /// Tabs are told apart by spelling without regard to case. A folder set to
+    /// regard it can hold two files of one such name: say so, rather than show
+    /// the other one in silence. Only one of them can be open.
+    pub(crate) fn check_spelling(&mut self, tab: u64, path: &Path, local_only: bool) {
+        let Some(i) = self.at(tab) else { return };
+        let b = &self.tabs[i].buf;
+        let key = path_key(&path.to_string_lossy());
+        let Some(held) = b.held_paths().find(|p| path_key(&p.to_string_lossy()) == key) else { return };
+        if held.as_os_str() == path.as_os_str() {
+            return;
+        }
+        let held = Probe::new(held, b.parked.is_some() || b.local_only_for(held));
+        self.tell_if_another(tab, held, path.to_owned(), local_only);
+    }
+
+    fn tell_if_another(&mut self, tab: u64, held: Probe, path: PathBuf, local_only: bool) {
+        let started = background::open_job(&path.clone(), tab, move || {
+            if Probe::new(&path, local_only).certainly_another(&held) {
+                deliver(tab, Version::Any, move |a, _| {
+                    let why = "無法同時開啟只有大小寫不同的檔案；請先關閉已開啟的那一個";
+                    a.open_failed(plain(&path.to_string_lossy()), why.into(), None);
+                });
+            }
+        });
+        if let Err(e) = started {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Open, e.raw_os_error());
         }
     }
 
@@ -187,13 +223,12 @@ impl App {
         if let Some(tab) = self.tabs.iter().find(|t| t.buf.fixed == Some(name)).map(|t| t.id) {
             return self.activate(tab);
         }
-        let tab = if self.tab().buf.is_blank() { self.id() } else { self.add_tab() };
+        let tab = if self.tab().is_unused() { self.id() } else { self.add_tab() };
         self.activate(tab);
         let Some(i) = self.at(tab) else { return };
         let source = Source::from_bytes(text.as_bytes().to_vec(), Enc::Utf8);
         let t = &mut self.tabs[i];
         t.reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
-        t.buf.doc.index_ready();
         (t.buf.fixed, t.buf.locked, t.buf.crlf) = (Some(name), true, false);
     }
 
@@ -227,6 +262,10 @@ impl App {
                 return;
             }
             let r = files::open_scoped(&path, repaint_later(), local_only);
+            let how = match (how, &r) {
+                (Load::Back(back), Ok(o)) => Load::Back(back.aligned(o)),
+                _ => how,
+            };
             deliver(tab, of, move |a, i| a.open_ended(i, r, path, seen, at, how));
         });
         match queued {
@@ -249,7 +288,7 @@ impl App {
                 let shown = self.active == i;
                 // A background result never takes the screen from someone who is composing.
                 let composing = self.tab().view.comp.is_some();
-                let unused = how.made() && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
+                let unused = how.made() && self.tabs[i].is_unused();
                 if self.tabs[i].buf.parked.is_some() {
                     self.tabs[i].buf.message = "檔案無法重讀，請按 F5 再試一次".into();
                     self.rescue_typing(i);
@@ -317,7 +356,7 @@ impl App {
         let shown = self.active == i;
         // A background result never takes the screen from someone who is composing.
         let composing = self.tab().view.comp.is_some();
-        let unused = how.made() && self.tabs[i].buf.is_blank() && self.tabs[i].view.comp.is_none();
+        let unused = how.made() && self.tabs[i].is_unused();
         let destination = std::mem::take(&mut self.tabs[i].buf.destination);
         if let Some(other) = found {
             self.tabs[i].buf.message.clear();
@@ -344,7 +383,7 @@ impl App {
         }
         let note = unsure.and_then(|t| self.at(t)).map(|n| format!("無法確認是否與「{}」是同一個檔案，已另開頁籤", self.tabs[n].name()));
         let buf = &self.tabs[i].buf;
-        let taken = !buf.is_blank() || self.tabs[i].view.comp.is_some();
+        let taken = !self.tabs[i].is_unused();
         // If the empty tab was typed into meanwhile, what was typed stays where it is.
         let omitted = buf.omit_open == Some(buf.opening);
         let to = if taken { self.add_tab() } else { tab };
@@ -414,8 +453,12 @@ impl App {
 
     fn opened(&mut self, i: usize, o: Opened, at: (u64, u64)) {
         let t = &mut self.tabs[i];
+        // Reading the same file again keeps the read-only asked for; another document does not.
+        let same = |p: &PathBuf| same_path(&p.to_string_lossy(), &o.path.to_string_lossy());
+        let read_only = t.buf.read_only && t.buf.path.as_ref().is_some_and(same);
         t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
         let Tab { buf, view, .. } = t;
+        buf.read_only = read_only;
         buf.path = Some(o.path.clone());
         buf.local_only = o.local_only;
         if !buf.temporary && buf.omit_open != Some(buf.opening) {
@@ -483,7 +526,6 @@ impl App {
                     self.tabs[i].buf.message = "檔案中有無法辨識的位元組，存檔時會原樣保留".into();
                 }
                 let buf = &mut self.tabs[i].buf;
-                buf.doc.index_ready();
                 if let Some(crlf) = buf.source.index().and_then(|ix| ix.first_crlf) {
                     buf.crlf = crlf;
                 }

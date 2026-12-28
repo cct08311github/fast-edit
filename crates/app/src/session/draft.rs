@@ -23,7 +23,7 @@ impl App {
     }
 
     pub fn can_change_backup(&self) -> bool {
-        self.journal.store.is_some() && !self.journal.writing && !self.journal.purge_backups && !self.quit && self.round.is_none()
+        self.journal.store.is_some() && !self.journal.writing && !self.quit && self.round.is_none()
     }
 
     pub fn set_backup(&mut self, enabled: bool) {
@@ -34,14 +34,39 @@ impl App {
             // A placeholder may be the only reference to a person's changes.
             if let Some(tab) = self.tabs.iter().find(|t| t.buf.dormant_draft()) {
                 let id = tab.id;
+                if let Some(why) = tab.buf.unrestorable.clone() {
+                    return self.ask(id, Ask::Unrestorable { why, disabling: true });
+                }
                 self.activate(id);
                 self.ask(id, Ask::error(crate::diagnostics::Stage::Backup, None, "仍有尚未還原的修改。請先確認這些頁籤的內容，再關閉備份。已保留備份。".into()));
                 return;
             }
             self.journal.purge_backups = true;
+        } else {
+            // Switching it off may still be waiting for the settings.
+            self.journal.purge_backups = false;
         }
         self.journal.backup_off = !enabled;
         self.checkpoint(true);
+    }
+
+    /// The person gives up a draft that cannot be read. One that has been
+    /// read since the question was put, or is being tried again, stays.
+    pub fn drop_unrestorable(&mut self, tab: u64, disabling: bool) {
+        let Some(i) = self.at(tab).filter(|&i| self.tabs[i].buf.dormant_draft()) else { return };
+        let b = &mut self.tabs[i].buf;
+        if b.restoring || b.unrestorable.is_none() {
+            b.message = "正在重試還原，頁籤與備份都保留".into();
+            return;
+        }
+        if disabling && !self.can_change_backup() {
+            self.tabs[i].buf.message = "正在寫入備份，還不能停用；頁籤與備份都保留，請稍後再試".into();
+            return;
+        }
+        self.remove_tabs(&[tab], self.id());
+        if disabling {
+            self.set_backup(false);
+        }
     }
 
     pub(crate) fn resume_draft(&mut self, id: Id) {
@@ -52,6 +77,7 @@ impl App {
             return;
         }
         b.restoring = true;
+        b.unrestorable = None;
         b.opening += 1;
         b.message = "正在還原未儲存的修改…".into();
         let version = Version::Opening(b.opening);
@@ -93,9 +119,11 @@ impl App {
             Err(e) => {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Restore, e.raw_os_error());
                 t.buf.message = format!("無法還原備份，沒有覆蓋檔案。按 F5 重試（{e}）");
+                t.buf.unrestorable = Some(e.to_string());
                 let tab = t.id;
                 if self.round.as_ref().is_some_and(|r| !r.plan.is_quit() && r.plan.covers(tab)) {
                     self.call_off();
+                    self.ask(tab, Ask::Unrestorable { why: e.to_string(), disabling: false });
                 }
                 return self.rescue_typing(i);
             }
@@ -116,12 +144,14 @@ impl App {
             let needs_confirmation = b.confirm_original;
             let local_only = b.local_only;
             b.confirm_original = true;
+            b.checking_original = true;
             b.message = "已還原未儲存的修改，正在核對原檔…".into();
             let (tab, token, stamp, digest, cancel) = (t.id, b.token, b.stamp, b.digest, b.cancel.clone());
             let started = background::scan_job(&path.clone(), tab, false, move || {
                 let changed = original(&path, stamp, digest, &cancel, local_only);
                 deliver(tab, Version::Content(token), move |a, i| {
                     let b = &mut a.tabs[i].buf;
+                    b.checking_original = false;
                     if b.stamp != stamp || b.path.as_ref() != Some(&path) {
                         return;
                     }
@@ -137,6 +167,7 @@ impl App {
                 });
             });
             if started.is_err() {
+                self.tabs[i].buf.checking_original = false;
                 self.tabs[i].buf.message = "已還原未儲存的修改。無法核對原檔，存檔前會再詢問".into();
             }
         }

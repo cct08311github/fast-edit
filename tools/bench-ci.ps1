@@ -4,7 +4,11 @@ New-Item -ItemType Directory -Force out | Out-Null
 $dir = (Resolve-Path out).Path
 $exe = (Resolve-Path exe/fastedit.exe).Path
 $bench = (Resolve-Path exe/fastedit-bench.exe).Path
-choco install notepadplusplus -y --no-progress | Select-Object -Last 3
+choco install notepadplusplus --version=8.9.9.1 -y --no-progress | Select-Object -Last 3
+# 3010: installed, and Windows asks for a restart.
+if ($LASTEXITCODE -notin 0, 3010) { throw "Notepad++ install failed: $LASTEXITCODE" }
+# An accepted 3010 must not become the exit code of this step.
+$global:LASTEXITCODE = 0
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 # Keep the desktop, other programs and the taskbar out of public artifacts.
 function Shot($name, [IntPtr]$handle) {
@@ -169,7 +173,8 @@ if (-not $closed) { throw 'tabs : did not close' }
 New-Item -ItemType Directory planted | Out-Null
 Copy-Item $exe planted/fastedit.exe
 $names = 'version', 'dwrite', 'd2d1', 'psapi', 'imm32', 'comdlg32', 'uxtheme', 'dwmapi', 'textinputframework', 'cryptbase', 'propsys', 'profapi', 'd3d11', 'dxgi', 'd3d10warp', 'windowscodecs', 'vcruntime140', 'comctl32',
-    'shell32', 'ole32', 'oleaut32', 'combase', 'advapi32', 'crypt32', 'shlwapi', 'shcore', 'sechost', 'rpcrt4', 'msctf', 'clbcatq', 'cfgmgr32', 'windows.storage'
+    'shell32', 'ole32', 'oleaut32', 'combase', 'advapi32', 'crypt32', 'shlwapi', 'shcore', 'sechost', 'rpcrt4', 'msctf', 'clbcatq', 'cfgmgr32', 'windows.storage',
+    'feclient', 'ntmarta', 'mpr', 'netapi32', 'srvcli', 'netutils', 'edputil', 'bcrypt', 'userenv', 'wintypes', 'textshaping', 'coremessaging', 'd3d10_1', 'd3d10_1core', 'apphelp', 'cscapi'
 foreach ($n in $names) {
     Set-Content "planted/$n.dll" 'not a library'
 }
@@ -289,6 +294,10 @@ foreach ($part in ($t -split "(?m)^== ")) {
 }
 if (-not $done) { exit 1 }
 if ($p.ExitCode -ne 0) { throw "bench: process failed with exit code $($p.ExitCode)" }
+# What this computer could not measure is said out loud: neither passed nor missed.
+if ($t -cmatch '(?m)^未量測：([1-9]\d*) 項\r?\n((?:    .*\r?\n)+)') {
+    "::warning::未量測 $($Matches[1]) 項：$((($Matches[2] -split "\r?\n") | ForEach-Object Trim | Where-Object { $_ }) -join '、')"
+}
 # Publish the report first, including any missed targets. The count is the final line.
 if ($t -cnotmatch '(?m)^未達標或未完成的項目：0\r?\n\z' -or
     [regex]::Matches($t, '(?m)^未達標或未完成的項目：').Count -ne 1) {

@@ -1,6 +1,8 @@
 use super::*;
 use crate::tab::After;
+use crate::watch;
 use std::os::windows::fs::OpenOptionsExt;
+use crate::memory::Parked;
 use crate::protection::Protection;
 
 fn start(area: &Area) -> App {
@@ -19,11 +21,13 @@ fn bytes(a: &App) -> Vec<u8> {
     s.read(0, s.len(), Access::Block).unwrap()
 }
 
+#[track_caller]
 fn finish(a: &mut App) {
     run_posted(a, |a| !a.journal.writing);
     assert!(!a.journal.failed, "{:?}", a.kept);
 }
 
+#[track_caller]
 fn durable(a: &mut App) {
     a.checkpoint(true);
     finish(a);
@@ -264,6 +268,38 @@ fn successful_quit_restores_untitled_drafts_only_when_selected() {
 }
 
 #[test]
+fn a_launch_file_opened_during_the_wait_gives_way_to_its_draft() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("kept.txt");
+    fs::write(&path, b"on disk").unwrap();
+    let ready = |a: &App| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready;
+    let mut a = start(&d);
+    a.open_file(path.clone());
+    run_posted(&mut a, ready);
+    insert(&mut a, "draft ");
+    a.quit_asked();
+    finish(&mut a);
+    assert!(a.quit);
+    drop(a);
+
+    let held = files::store::Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.journal.initial.push(path.clone());
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, ready);
+    assert!(a.journal.loading.is_some() && !a.tab().buf.doc.dirty());
+    drop(held);
+    run_posted(&mut a, |a| a.journal.loading.is_none() && !a.tab().buf.restoring);
+    assert_eq!(a.tabs.len(), 1);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+    assert_eq!(bytes(&a), b"draft on disk");
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(fs::read(&path).unwrap(), b"on disk");
+    watch::unwatch(a.id());
+}
+
+#[test]
 fn typing_during_a_write_can_never_authorize_quit_on_the_old_revision() {
     let _one = posted_alone();
     let d = Area::new();
@@ -432,7 +468,9 @@ fn a_damaged_draft_is_never_replaced_with_an_empty_document() {
     a.close_tab(first);
     run_posted(&mut a, |a| !a.tab().buf.restoring);
     assert!(!a.tab().buf.can_save() && a.tab().buf.dormant_draft());
-    assert!(a.round.is_none() && a.modals.is_empty() && a.tabs.len() == 1);
+    assert!(a.round.is_none() && a.tabs.len() == 1);
+    // Keeping it is the default answer to the question now put.
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Unrestorable { disabling: false, .. }));
     assert_eq!(fs::read(&path).unwrap(), b"broken");
     fs::write(&path, intact).unwrap();
     a.resume_file();
@@ -1387,7 +1425,7 @@ fn temporary_pipe_requests_release_capacity_on_cancel_and_after_the_last_slice()
         // Repeating one local file crosses the prompt threshold without
         // needing network access or opening a hundred distinct files.
         let request = Open { files: vec![place.clone(); 101], temporary: true };
-        assert_eq!(Listener.take(Action::Open(request)).code, Code::TAKEN);
+        assert_eq!(Listener.take(crate::instance::request(Action::Open(request))).code, Code::TAKEN);
         assert_eq!(Listener::queue_usage(), (1, 101, path_bytes, 1));
         run_posted(&mut a, |a| !a.requests.is_empty());
         assert_eq!(Listener::queue_usage(), held);
@@ -1468,7 +1506,7 @@ fn temporary_requests_open_distinct_tabs_without_retaining_paths() {
             Place { file: FileRef::new(p.to_str().unwrap()), line: None, column: None, page: None }
         })
         .collect();
-    assert_eq!(Listener.take(Action::Open(Open { files, temporary: true })).code, Code::TAKEN);
+    assert_eq!(Listener.take(crate::instance::request(Action::Open(Open { files, temporary: true }))).code, Code::TAKEN);
     run_posted(&mut a, |a| !a.requests.is_empty());
     assert!(a.open_requests(None));
     for _ in 0..paths.len() {
@@ -1605,4 +1643,397 @@ fn disabling_backup_cleans_both_generations_and_keeps_the_editor_dirty() {
     drop(a);
     let loaded = Store::at(d.0.clone()).unwrap().load();
     assert!(!loaded.settings.backup && loaded.session.tabs.is_empty());
+}
+
+fn count(d: &Area) -> usize {
+    fs::read_dir(draft_dir(d)).unwrap().count()
+}
+
+fn write_ends(a: &mut App) {
+    run_posted(a, |a| !a.journal.writing);
+}
+
+fn backups_of(a: &App) -> Vec<Option<[u8; 16]>> {
+    a.journal.last.as_ref().unwrap().tabs.iter().map(|e| e.backup).collect()
+}
+
+#[test]
+fn a_session_that_cannot_be_written_leaves_no_drafts_behind() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "one");
+    durable(&mut a);
+    insert(&mut a, " two");
+    let slot = d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SLOTS[0]);
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(slot).unwrap();
+    for _ in 0..3 {
+        a.checkpoint(true);
+        write_ends(&mut a);
+        assert!(a.journal.failed && !a.tab().buf.protected());
+        assert_eq!(count(&d), 1);
+    }
+    // The timer holds back; what the person asks for does not.
+    assert!(!a.checkpoint(false) && !a.journal.writing);
+    a.clear_recent();
+    a.checkpoint(false);
+    assert!(a.journal.writing);
+    write_ends(&mut a);
+    drop(held);
+    durable(&mut a);
+    assert!(a.tab().buf.protected());
+    assert_eq!(count(&d), 2);
+}
+
+#[test]
+fn an_unanswered_session_publication_is_adopted_and_its_draft_used_again() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "one");
+    durable(&mut a);
+    insert(&mut a, " two");
+    fail_at(Point::Published, 64, || {
+        a.checkpoint(true);
+        write_ends(&mut a);
+    });
+    assert!(a.journal.failed && !a.tab().buf.protected());
+    assert_eq!(count(&d), 2);
+    let sent = a.tab().buf.unconfirmed.unwrap().saved.id;
+    // Nothing is typed: the same draft is verified and becomes the receipt.
+    durable(&mut a);
+    assert!(a.tab().buf.protected());
+    assert_eq!(a.tab().buf.receipt.unwrap().saved.id, sent);
+    assert_eq!(count(&d), 2);
+}
+
+#[test]
+fn a_draft_that_cannot_be_written_keeps_its_predecessor_and_not_the_others() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "first");
+    a.new_tab();
+    insert(&mut a, "second");
+    durable(&mut a);
+    let old = backups_of(&a);
+    for i in 0..2 {
+        a.activate(a.tabs[i].id);
+        insert(&mut a, " more");
+    }
+    fail_at(Point::Sync, 112, || before_reply(|| {
+        a.checkpoint(true);
+    }));
+    write_ends(&mut a);
+    let new = backups_of(&a);
+    assert_eq!(new[0], old[0]);
+    assert_ne!(new[1], old[1]);
+    assert!(!a.tabs[0].buf.protected() && a.tabs[1].buf.protected());
+    assert_eq!(count(&d), 3);
+}
+
+#[test]
+fn a_name_that_is_not_text_costs_only_that_tab_its_name() {
+    use std::os::windows::ffi::OsStringExt;
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    let weird = d.0.join(std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x62]));
+    a.tab_mut().buf.path = Some(weird.clone());
+    a.tab_mut().view.x = f32::NAN;
+    insert(&mut a, "weird");
+    a.new_tab();
+    a.tab_mut().buf.path = Some(weird);
+    a.new_tab();
+    insert(&mut a, "plain");
+    durable(&mut a);
+    let entries = a.journal.last.as_ref().unwrap().tabs.clone();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.path.is_none() && e.backup.is_some()));
+    assert_ne!(entries[0].untitled, entries[1].untitled);
+    assert!(a.tabs[0].buf.protected() && a.tabs[2].buf.protected());
+    assert!(a.tabs[0].buf.message.contains("未命名") && a.tabs[1].buf.message.contains("不會列入"));
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert_eq!(a.tabs.len(), 2);
+    assert_eq!(bytes(&a), b"plain");
+}
+
+#[test]
+fn an_unread_tab_keeps_its_published_entry_while_others_are_backed_up() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "first");
+    a.new_tab();
+    insert(&mut a, "second");
+    durable(&mut a);
+    let old = backups_of(&a);
+    a.tabs[0].buf.parked = Some(Parked::Session(Some(Enc::Utf8)));
+    insert(&mut a, " more");
+    durable(&mut a);
+    let new = backups_of(&a);
+    assert_eq!(new.len(), 2);
+    assert_eq!(new[0], old[0]);
+    assert_ne!(new[1], old[1]);
+}
+
+#[test]
+fn an_unanswered_probe_falls_back_only_where_nothing_can_encrypt() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    let share = PathBuf::from(r"\\fe-probe.invalid\share\note.txt");
+    let held = Arc::new(std::sync::Mutex::new(()));
+    let block = held.lock().unwrap();
+    // Both places of this share are taken, so no look at it ever returns.
+    for _ in 0..2 {
+        let held = held.clone();
+        crate::background::open_job(&share, 0, move || drop(held.lock())).unwrap();
+    }
+    for (encrypted, code, plain) in [(false, 6004, true), (false, 5, false), (true, 6004, false)] {
+        let d = Area::new();
+        let mut a = start(&d);
+        a.tab_mut().buf.path = Some(share.clone());
+        a.tab_mut().buf.stamp = Some(Stamp { encrypted, ..fastedit_core::session::FileState::default().into() });
+        insert(&mut a, "offline edit");
+        fail_at(Point::Encrypt, code, || before_reply(|| {
+            a.checkpoint(true);
+        }));
+        write_ends(&mut a);
+        assert_eq!(a.tab().buf.protected(), plain, "{encrypted} {code}");
+        if plain {
+            assert!(!a.tab().buf.receipt.unwrap().saved.encrypted);
+        }
+        if !encrypted {
+            a.checkpoint(true);
+            write_ends(&mut a);
+            // The buffer and the one look still waiting.
+            assert_eq!(Arc::strong_count(&a.tab().buf.probing), 2);
+        }
+    }
+    drop(block);
+}
+
+#[test]
+fn a_broken_preferences_file_does_not_unprotect_anything() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "kept");
+    durable(&mut a);
+    fs::write(d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SETTINGS), b"not settings").unwrap();
+    a.zoom(1.0);
+    insert(&mut a, " more");
+    a.checkpoint(true);
+    write_ends(&mut a);
+    assert!(a.tab().buf.protected() && a.tab().buf.backup_warning.is_none() && !a.journal.failed);
+    assert!(a.kept.as_ref().unwrap().contains("設定"));
+    // Held back on its own interval, without delaying any draft.
+    assert!(a.journal.prefs_retry.blocked(Instant::now()) && !a.journal.retry.blocked(Instant::now()));
+}
+
+#[test]
+fn drafts_stay_until_switching_backup_off_is_on_disk() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "kept");
+    durable(&mut a);
+    let prefs = d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SETTINGS);
+    let good = fs::read(&prefs).unwrap();
+    fs::write(&prefs, b"not settings").unwrap();
+    a.set_backup(false);
+    write_ends(&mut a);
+    // Tried again, it still waits.
+    a.checkpoint(true);
+    write_ends(&mut a);
+    assert_eq!(count(&d), 1);
+    assert!(a.journal.last.as_ref().unwrap().tabs[0].backup.is_some());
+    let said = a.kept.clone().unwrap();
+    assert!(said.contains("尚未完成") && !said.contains("不受影響"), "{said}");
+    // It can be switched back on meanwhile, and off again.
+    assert!(a.can_change_backup());
+    a.set_backup(true);
+    write_ends(&mut a);
+    a.set_backup(false);
+    write_ends(&mut a);
+    assert_eq!(count(&d), 1);
+    // Once the settings can be written, the drafts go.
+    fs::write(&prefs, good).unwrap();
+    a.checkpoint(true);
+    finish(&mut a);
+    assert_eq!(count(&d), 0);
+}
+
+#[test]
+fn leaving_is_possible_when_backup_cannot_be_switched_off() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "kept");
+    durable(&mut a);
+    fs::write(d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SETTINGS), b"not settings").unwrap();
+    a.set_backup(false);
+    write_ends(&mut a);
+    a.modals.clear();
+    a.quit_asked();
+    a.discard_then(a.id(), After::Close);
+    // As the dialog that was just answered.
+    a.modals.clear();
+    assert!(!a.may_quit());
+    write_ends(&mut a);
+    // Asked once, and the answer is enough.
+    let asked = a.modals.iter().filter(|m| matches!(m.ask, Ask::SessionError(_))).count();
+    assert_eq!(asked, 1);
+    a.allow_failed_exit();
+    a.modals.clear();
+    assert!(a.may_quit());
+    assert_eq!(count(&d), 1);
+}
+
+#[test]
+fn a_draft_that_cannot_be_read_can_be_given_up() {
+    let _one = posted_alone();
+    for disabling in [false, true] {
+        let d = Area::new();
+        let mut a = start(&d);
+        insert(&mut a, "lost");
+        durable(&mut a);
+        drop(a);
+        let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
+        fs::write(&draft, b"broken").unwrap();
+        let mut a = start(&d);
+        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        let tab = a.id();
+        if disabling {
+            a.set_backup(false);
+        } else {
+            a.close_tab(tab);
+            run_posted(&mut a, |a| !a.tab().buf.restoring);
+        }
+        let Ask::Unrestorable { why, disabling: asked } = a.modals.pop_front().unwrap().ask else { panic!("not asked") };
+        assert!(!why.is_empty() && asked == disabling);
+        a.drop_unrestorable(tab, asked);
+        assert!(a.at(tab).is_none() && a.closed.is_empty());
+        assert_eq!(a.backup_enabled(), !disabling);
+        write_ends(&mut a);
+    }
+}
+
+#[test]
+fn a_draft_is_kept_while_backups_cannot_be_switched_off() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "lost");
+    durable(&mut a);
+    drop(a);
+    let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
+    fs::write(&draft, b"broken").unwrap();
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    write_ends(&mut a);
+    let tab = a.id();
+    a.journal.writing = true;
+    a.drop_unrestorable(tab, true);
+    assert!(a.at(tab).is_some() && a.tab().buf.dormant_draft() && a.backup_enabled());
+    assert_eq!(a.tab().buf.message, "正在寫入備份，還不能停用；頁籤與備份都保留，請稍後再試");
+    a.journal.writing = false;
+    a.drop_unrestorable(tab, true);
+    assert!(a.at(tab).is_none() && !a.backup_enabled());
+    write_ends(&mut a);
+}
+
+#[test]
+fn a_draft_being_tried_again_is_not_given_up_by_an_older_answer() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "lost");
+    durable(&mut a);
+    drop(a);
+    let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
+    fs::write(&draft, b"broken").unwrap();
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    let tab = a.id();
+    a.close_tab(tab);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    a.modals.clear();
+    // F5 while the question is still on the screen.
+    a.resume_file();
+    assert!(a.tab().buf.restoring);
+    a.drop_unrestorable(tab, true);
+    assert!(a.at(tab).is_some() && a.tab().buf.dormant_draft() && a.backup_enabled());
+    assert!(a.tab().buf.message.contains("重試"));
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    write_ends(&mut a);
+    assert_eq!(fs::read(&draft).unwrap(), b"broken");
+}
+
+#[test]
+fn signing_out_asks_about_what_the_checkpoint_could_not_protect() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    a.tab_mut().buf.temporary = true;
+    insert(&mut a, "temporary");
+    a.session_ending();
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Dirty(After::Close))));
+}
+
+#[test]
+fn signing_out_during_a_write_makes_another_one() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "a");
+    a.checkpoint(true);
+    insert(&mut a, "b");
+    a.session_ending();
+    run_posted(&mut a, |a| !a.journal.writing && a.tab().buf.protected());
+    assert!(a.modals.is_empty() && !a.quit);
+}
+
+#[test]
+fn a_full_session_takes_no_more_files() {
+    use fastedit_core::session::{MAX_TABS, SPARE_TABS};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = app();
+    insert(&mut a, "x");
+    while a.tabs.len() < MAX_TABS - SPARE_TABS - 1 {
+        a.add_tab();
+    }
+    a.open_now((0..3).map(|n| PathBuf::from(d.entry(n).path.unwrap())).collect());
+    a.new_tab();
+    assert_eq!(a.tabs.len(), MAX_TABS - SPARE_TABS);
+    let said = a.modals.iter().filter(|m| matches!(&m.ask, Ask::Error(t) if t.contains("最多同時開啟"))).count();
+    assert_eq!(said, 1);
+}
+
+#[test]
+fn a_name_the_record_cannot_hold_costs_only_that_tab_its_name() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let odd = PathBuf::from(r"\\?\C:\fe-none\ends.");
+    let mut a = start(&d);
+    a.tab_mut().buf.path = Some(odd.clone());
+    insert(&mut a, "odd");
+    a.recent_files.files.push(odd);
+    a.new_tab();
+    insert(&mut a, "plain");
+    durable(&mut a);
+    let record = a.journal.last.as_ref().unwrap();
+    assert!(record.recent.is_empty());
+    assert!(record.tabs.len() == 2 && record.tabs.iter().all(|e| e.path.is_none() && e.backup.is_some()));
+    assert!(a.tabs.iter().all(|t| t.buf.protected()));
+    // The record's rule is never looser than the one for opening a file.
+    for path in [r"C:\dir\file", r"\\server\share\file", r"\\?\C:\dir\file", r"\\?\UNC\server\share\file"] {
+        assert!(fastedit_core::session::recordable(path) && files::disk_path(Path::new(path)).is_ok(), "{path}");
+    }
 }

@@ -1,6 +1,7 @@
 //! Encodings. The document keeps the file's own bytes; text is decoded only for display.
 use encoding_rs::{DecoderResult, EncoderResult};
 use memchr::{memchr_iter, memrchr_iter};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Enc {
@@ -271,8 +272,9 @@ impl Enc {
         }
     }
 
-    /// The decoder decides how much of an invalid pair to consume. A bad
-    /// Shift-JIS or EUC-KR lead before ASCII must not swallow the ASCII byte.
+    /// The decoder decides how much of an invalid pair to consume, but for a
+    /// second byte in the trail range (see `unassigned`). A bad Shift-JIS or
+    /// EUC-KR lead before other ASCII must not swallow the ASCII byte.
     fn extra_unit(self, b: &[u8]) -> (usize, Option<u16>) {
         let lead = match self {
             Self::ShiftJis => matches!(b[0], 0x81..=0x9F | 0xE0..=0xFC),
@@ -284,8 +286,71 @@ impl Enc {
         let mut decoder = self.rs().new_decoder_without_bom_handling();
         match decoder.decode_to_utf16_without_replacement(&b[..n], &mut units, true) {
             (DecoderResult::InputEmpty, read, 1) if read == n => (n, Some(units[0])),
-            (DecoderResult::Malformed(len, _), ..) => (len as usize, None),
+            (DecoderResult::Malformed(len, _), ..) if n == 1 || !self.unassigned(b[1]) => (len as usize, None),
+            (DecoderResult::Malformed(..), ..) => (n, None),
             _ => (1, None),
+        }
+    }
+
+    /// Whether a lead and this ASCII byte are one two-byte code even when the
+    /// codec has no character for it, as for a user's own characters. The
+    /// decoder would leave the second byte to stand alone, where an edit could
+    /// reach half of the code. GB18030 assigns every such pair.
+    fn unassigned(self, trail: u8) -> bool {
+        match self {
+            Self::Big5 | Self::ShiftJis => matches!(trail, 0x40..=0x7E),
+            Self::EucKr => trail.is_ascii_alphabetic(),
+            _ => false,
+        }
+    }
+
+    /// Every two-byte Big5 or GB18030 sequence as the decoder reads it, indexed
+    /// by lead and trail. Valid: one or two UTF-16 units, else `[0, length]`.
+    fn pairs(self) -> &'static [[u16; 2]] {
+        static BIG5: OnceLock<Box<[[u16; 2]]>> = OnceLock::new();
+        static GB18030: OnceLock<Box<[[u16; 2]]>> = OnceLock::new();
+        let table = if self == Self::Big5 { &BIG5 } else { &GB18030 };
+        table.get_or_init(|| {
+            (0x8100..0xFF00u16)
+                .map(|code| {
+                    let mut units = [0; 2];
+                    let mut decoder = self.rs().new_decoder_without_bom_handling();
+                    match decoder.decode_to_utf16_without_replacement(&code.to_be_bytes(), &mut units, true) {
+                        (DecoderResult::InputEmpty, ..) => units,
+                        (DecoderResult::Malformed(len, _), ..) => [0, if self.unassigned(code as u8) { 2 } else { u16::from(len) }],
+                        (DecoderResult::OutputFull, ..) => unreachable!("two bytes give at most two units"),
+                    }
+                })
+                .collect()
+        })
+    }
+
+    /// The Big5 or GB18030 character at the start of `b`, which is not ASCII:
+    /// its length and, unless it is a four-byte one, its UTF-16 units.
+    /// Zero units mark bytes that are not a character.
+    fn dbcs(self, b: &[u8]) -> (usize, [u16; 2]) {
+        const BAD: [u16; 2] = [0; 2];
+        match b[0] {
+            0x80 if self == Self::Gb18030 => (1, [0x20AC, 0]),
+            0x80 | 0xFF => (1, BAD),
+            _ if b.len() < 2 => (1, BAD),
+            lead if self == Self::Gb18030 && b[1].is_ascii_digit() => {
+                if b.len() < 4 || !(0x81..=0xFE).contains(&b[2]) || !b[3].is_ascii_digit() {
+                    return (1, BAD);
+                }
+                // Only two ranges of the four-byte space are assigned.
+                let pointer = u32::from(lead - 0x81) * 12600
+                    + u32::from(b[1] - b'0') * 1260
+                    + u32::from(b[2] - 0x81) * 10
+                    + u32::from(b[3] - b'0');
+                let assigned = pointer <= 39419 || (189_000..=1_237_575).contains(&pointer);
+                // Any nonzero unit says it is valid; the decoder supplies the text.
+                (4, [u16::from(assigned), 0])
+            }
+            lead => match self.pairs()[usize::from(lead - 0x81) << 8 | usize::from(b[1])] {
+                [0, n] => (usize::from(n), BAD),
+                units => (2, units),
+            },
         }
     }
 
@@ -318,19 +383,8 @@ impl Enc {
                 if c < 0x80 {
                     return (1, true);
                 }
-                if c == 0x80 || c == 0xFF || b.len() < 2 {
-                    return (1, false);
-                }
-                let t = b[1];
-                if self == Enc::Gb18030 && t.is_ascii_digit() {
-                    let four = b.len() >= 4 && (0x81..=0xFE).contains(&b[2]) && b[3].is_ascii_digit();
-                    return if four { (4, true) } else { (1, false) };
-                }
-                let ok = match self {
-                    Enc::Big5 => matches!(t, 0x40..=0x7E | 0xA1..=0xFE),
-                    _ => matches!(t, 0x40..=0x7E | 0x80..=0xFE),
-                };
-                if ok { (2, true) } else { (1, false) }
+                let (n, units) = self.dbcs(b);
+                (n, units[0] != 0)
             }
             _ if c.is_ascii() => (1, true),
             _ => {
@@ -445,11 +499,30 @@ impl Enc {
         let mut tmp = [0u16; 2];
         while i < b.len() {
             let at = i as u32;
-            if !b[i].is_ascii() && self.is_legacy() && !matches!(self, Self::Big5 | Self::Gb18030) {
-                let (n, unit) = self.extra_unit(&b[i..]);
-                d.text.push(unit.unwrap_or(0xFFFD));
-                d.offsets.push(at);
-                i += n;
+            if !b[i].is_ascii() && self.is_legacy() {
+                if matches!(self, Self::Big5 | Self::Gb18030) {
+                    let (n, units) = self.dbcs(&b[i..]);
+                    if units[0] == 0 {
+                        d.text.push(0xFFFD);
+                        d.offsets.push(at);
+                    } else if n == 4 {
+                        for u in self.rs().decode_without_bom_handling(&b[i..i + n]).0.encode_utf16() {
+                            d.text.push(u);
+                            d.offsets.push(at);
+                        }
+                    } else {
+                        for &u in units.iter().take_while(|&&u| u != 0) {
+                            d.text.push(u);
+                            d.offsets.push(at);
+                        }
+                    }
+                    i += n;
+                } else {
+                    let (n, unit) = self.extra_unit(&b[i..]);
+                    d.text.push(unit.unwrap_or(0xFFFD));
+                    d.offsets.push(at);
+                    i += n;
+                }
                 continue;
             }
             let (n, ok) = self.char_len(&b[i..]);
@@ -465,12 +538,9 @@ impl Enc {
                 push(ch[0] as u16);
             } else if self.unit() == 2 {
                 (0..n / 2).for_each(|k| push(self.u16_at(ch, k * 2)));
-            } else if self == Enc::Utf8 {
+            } else {
                 let c = std::str::from_utf8(ch).unwrap().chars().next().unwrap();
                 c.encode_utf16(&mut tmp).iter().for_each(|&u| push(u));
-            } else {
-                let (s, bad) = self.rs().decode_without_bom_handling(ch);
-                if bad { push(0xFFFD) } else { s.encode_utf16().for_each(push) }
             }
         }
         d.offsets.push(end);

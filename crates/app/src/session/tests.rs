@@ -6,15 +6,22 @@ use crate::window::{posted_alone, run_posted};
 use fastedit_core::tabs::Mark;
 use fastedit_core::{Access, EditKind};
 use std::fs;
+use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
 mod backup;
 
+/// Where tests put their files: in the project, never the system's temporary folder.
+pub(crate) fn test_root() -> PathBuf {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
 pub(crate) struct Area(pub(crate) PathBuf);
 impl Area {
     pub(crate) fn new() -> Area {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
-        let base = d.join(format!("fe-session-{}", files::unique()));
+        let base = test_root().join(format!("fe-session-{}", files::unique()));
         fs::create_dir(&base).unwrap();
         Area(base)
     }
@@ -43,6 +50,31 @@ impl Drop for Area {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Shortens the wait for the session lock until dropped, also by a failing test.
+struct ShortLockWait(Duration);
+
+impl ShortLockWait {
+    fn new() -> Self {
+        Self(TEST_LOCK_WAIT.replace(Duration::from_millis(100)))
+    }
+}
+
+impl Drop for ShortLockWait {
+    fn drop(&mut self) {
+        TEST_LOCK_WAIT.set(self.0);
+    }
+}
+
+#[test]
+fn a_shortened_lock_wait_is_put_back_when_a_test_fails() {
+    let before = TEST_LOCK_WAIT.get();
+    let failed = std::panic::catch_unwind(|| {
+        let _wait = ShortLockWait::new();
+        panic!("a failing test");
+    });
+    assert!(failed.is_err() && TEST_LOCK_WAIT.get() == before);
 }
 
 fn app() -> App {
@@ -287,11 +319,163 @@ fn the_launch_file_is_delivered_even_if_the_session_lock_is_busy() {
     let path = PathBuf::from(d.entry(1).path.unwrap());
     let mut a = app();
     a.journal.initial.push(path.clone());
+    let _wait = ShortLockWait::new();
     a.begin_session(Some(d.0.clone()));
     run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
     assert_eq!(a.tab().file(), Some(&path));
     assert!(a.journal.store.is_none());
     watch::unwatch(a.id());
+}
+
+#[test]
+fn a_briefly_held_session_is_waited_for_and_merged_with_what_was_typed() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let s = Session { tabs: vec![d.entry(1), d.entry(2)], ..Default::default() };
+    d.seed(&s);
+    let state = d.0.join("FastEdit").join("state");
+    let files = || {
+        let mut all: Vec<_> = fs::read_dir(&state).unwrap().map(|f| f.unwrap().file_name()).collect();
+        all.sort();
+        all.into_iter().map(|n| (n.clone(), fs::read(state.join(n)).unwrap_or_default())).collect::<Vec<_>>()
+    };
+    let before = files();
+    let held = Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| a.journal.waiting);
+    assert_eq!(a.journal.notice(), Some("正在等候工作階段"));
+    a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+    let typed = a.id();
+    assert!(!a.checkpoint(false) && a.journal.store.is_none());
+    // The lock file is ours and cannot be read, so compare the rest.
+    let after = files();
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().zip(&before).filter(|(x, _)| x.0 != "session.lock").all(|(x, y)| x == y));
+    drop(held);
+    run_posted(&mut a, |a| a.journal.loading.is_none());
+    assert_eq!((a.tabs.len(), a.id()), (3, typed));
+    assert!(a.tab().buf.doc.dirty() && a.journal.store.is_some() && a.journal.notice().is_none());
+    a.checkpoint(true);
+    run_posted(&mut a, |a| !a.journal.writing);
+    assert!(a.tab().buf.protected());
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn giving_up_on_the_session_stays_visible() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let _held = Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    let _wait = ShortLockWait::new();
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| a.journal.loading.is_none());
+    a.kept = Some("另一個訊息".into());
+    a.tab_mut().buf.message = "再一個".into();
+    assert_eq!(a.journal.notice(), Some("⚠ 這次執行沒有備份"));
+}
+
+#[test]
+fn closing_ends_the_wait_and_still_asks_about_what_was_typed() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let s = Session { tabs: vec![d.entry(1)], ..Default::default() };
+    d.seed(&s);
+    let mut held = Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| a.journal.waiting);
+    a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+    let asked = Instant::now();
+    a.quit_asked();
+    assert!(!a.quit);
+    run_posted(&mut a, |a| a.journal.loading.is_none());
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert!(!a.quit && a.journal.store.is_none() && a.journal.notice() == Some("⚠ 這次執行沒有備份"));
+    assert!(a.modals.iter().any(|m| matches!(m.ask, Ask::Dirty(_))));
+    assert_eq!(held.load().session, s);
+}
+
+#[test]
+fn launch_files_do_not_wait_for_a_held_session_and_are_not_opened_twice() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut saved = d.entry(1);
+    saved.mark.color = 3;
+    let path = PathBuf::from(saved.path.clone().unwrap());
+    // Long enough for a position far down, in an encoding that has to be chosen.
+    let bytes = Enc::Big5.encode(&"中文abc\r\n".repeat(200)).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    saved.stamp = Some(Stamp::of_path(&path).unwrap().into());
+    saved.enc = Some(Enc::Big5);
+    (saved.top, saved.caret, saved.anchor) = (900, 904, 900);
+    d.seed(&Session { tabs: vec![saved, d.entry(2)], ..Default::default() });
+    let held = Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.journal.initial.push(path.clone());
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
+    assert!(a.journal.loading.is_some() && a.journal.store.is_none());
+    let opened = a.id();
+    drop(held);
+    run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!(a.tabs.len(), 2);
+    assert!(a.id() != opened && a.at(opened).is_none());
+    assert_eq!(a.tab().file(), Some(&path));
+    assert_eq!(a.tabs.iter().filter(|t| t.file() == Some(&path)).count(), 1);
+    assert_eq!(a.tab().mark.color, 3);
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+    assert_eq!((a.tab().view.top, a.tab().view.caret, a.tab().view.anchor), (900, 904, 900));
+    assert_eq!(a.tab().buf.doc.snapshot().len(), bytes.len() as u64);
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn a_launch_file_used_during_the_wait_is_not_replaced() {
+    let _one = posted_alone();
+    let changes: [fn(&mut App); 2] = [
+        |a| a.tab_mut().view.caret += 3,
+        // As reading it again in a chosen encoding does.
+        |a| {
+            let (doc, source) = (Document::new(a.tab().buf.doc.snapshot().clone()), a.tab().buf.source.clone());
+            a.tab_mut().replace_bytes(doc, source);
+        },
+    ];
+    for change in changes {
+        let d = Area::new();
+        let mut saved = d.entry(1);
+        saved.mark.color = 3;
+        let path = PathBuf::from(saved.path.clone().unwrap());
+        d.seed(&Session { tabs: vec![saved], ..Default::default() });
+        let held = Store::at(d.0.clone()).unwrap();
+        let mut a = app();
+        a.journal.initial.push(path);
+        a.begin_session(Some(d.0.clone()));
+        run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
+        let opened = a.id();
+        change(&mut a);
+        drop(held);
+        run_posted(&mut a, |a| a.journal.loading.is_none());
+        assert_eq!((a.tabs.len(), a.id()), (1, opened));
+        assert_eq!(a.tab().mark.color, 3);
+        watch::unwatch(opened);
+    }
+}
+
+#[test]
+fn many_launch_files_are_still_asked_about_during_the_wait() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let _held = Store::at(d.0.clone()).unwrap();
+    let mut a = app();
+    a.journal.initial = (0..=fastedit_core::tabs::ASK_ABOVE).map(|n| d.0.join(n.to_string())).collect();
+    a.begin_session(Some(d.0.clone()));
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    assert!(a.journal.loading.is_some() && a.tabs.len() == 1);
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::ManyFiles(f)) if f.len() == 101));
+    a.quit_asked();
+    run_posted(&mut a, |a| a.journal.loading.is_none());
 }
 
 #[test]
@@ -340,6 +524,7 @@ fn losing_the_writer_lock_or_thread_does_not_touch_the_session() {
     d.seed(&s);
     let mut held = Store::at(d.0.clone()).unwrap();
     let mut a = app();
+    let _wait = ShortLockWait::new();
     a.begin_session(Some(d.0.clone()));
     run_posted(&mut a, |a| a.journal.loading.is_none());
     assert!(a.kept.as_ref().unwrap().contains("獨立視窗"));
@@ -352,4 +537,43 @@ fn losing_the_writer_lock_or_thread_does_not_touch_the_session() {
     background::FAIL.set(false);
     assert!(b.journal.loading.is_none() && b.journal.store.is_none() && b.kept.is_some());
     assert_eq!(Store::at(d.0.clone()).unwrap().load().session, s);
+}
+
+#[test]
+fn another_reason_a_tab_is_not_recorded_is_said_too() {
+    let mut a = app();
+    let id = a.tab().id;
+    a.say_unrecorded(&[(id, "原因甲")]);
+    assert_eq!(a.tab().buf.message, "原因甲");
+    a.tab_mut().buf.message.clear();
+    a.say_unrecorded(&[(id, "原因甲")]);
+    assert_eq!(a.tab().buf.message, "");
+    a.say_unrecorded(&[(id, "原因乙")]);
+    assert_eq!(a.tab().buf.message, "原因乙");
+}
+
+#[test]
+fn files_opened_before_a_full_session_was_read_give_way_to_it() {
+    use fastedit_core::session::{MAX_TABS, SPARE_TABS};
+    let full = MAX_TABS - SPARE_TABS;
+    let entry = |i| Entry { path: Some(format!(r"C:\saved\{i}.txt")), ..Default::default() };
+    let session = Session { tabs: (0..full - 1).map(entry).collect(), ..Default::default() };
+    let mut a = app();
+    a.tab_mut().buf.path = Some(r"C:\early\first.txt".into());
+    let first = a.id();
+    let open = |a: &mut App, path: &str| {
+        let id = a.add_tab();
+        let n = a.at(id).unwrap();
+        a.tabs[n].buf.path = Some(path.into());
+        id
+    };
+    let edited = open(&mut a, r"C:\early\edited.txt");
+    let n = a.at(edited).unwrap();
+    a.tabs[n].buf.doc.edit(0, 0, b"typed", 0, EditKind::Single);
+    let late = open(&mut a, r"C:\early\late.txt");
+    a.merge_tabs(&session);
+    // The session had room for one more, and what was typed has the first claim on it.
+    assert_eq!(a.tabs.len(), full);
+    assert!(a.at(edited).is_some() && a.at(late).is_none() && a.at(first).is_none());
+    assert_eq!(a.modals.len(), 1);
 }

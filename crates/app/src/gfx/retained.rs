@@ -141,7 +141,7 @@ fn long_row_anchor_changes_match_a_fresh_frame_and_hit_tests() {
         for anchor in [1, 48] {
             let mut text: Vec<_> = "ab字89".encode_utf16().cycle().take(2048).collect();
             text[anchor] = b' ' as u16;
-            let old = g.line(text.clone()).unwrap();
+            let old = g.line(text.clone());
             assert_eq!(old.pieces[0].end, anchor);
             let near = old.start(2) - 90.25;
             let end = old.x_of(text.len()) - 170.0;
@@ -156,8 +156,8 @@ fn long_row_anchor_changes_match_a_fresh_frame_and_hit_tests() {
             removed.remove(anchor);
             text[anchor] = b'!' as u16;
             for (edit, changed) in [("insert", inserted), ("delete", removed), ("overwrite", text)] {
-                let reused = g.line(changed.clone()).unwrap();
-                let fresh = g.line(changed).unwrap();
+                let reused = g.line(changed.clone());
+                let fresh = g.line(changed);
                 reused.reuse(&old);
                 if edit == "insert" {
                     // The space moves out of the anchor window at 48. In
@@ -736,6 +736,108 @@ fn reusing_the_document_matches_a_full_repaint_pixel_for_pixel() {
     a.here().push(Cmd::Insert("X".into(), EditKind::Typing));
     paint(&mut a, false);
     compare(&mut a);
+    drop(a);
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+/// A window-sized editor on a target whose pixels can be read back.
+fn editor(dpi: f32, text: &str) -> (HWND, crate::app::App) {
+    let hwnd = test_window(432, 200);
+    let mut a = crate::app::App::new(hwnd, dpi).unwrap();
+    a.size = (432, 200);
+    a.focused = true;
+    a.tab_mut().buf.doc.edit(0, 0, text.as_bytes(), 0, fastedit_core::EditKind::Single);
+    a.tab_mut().view.reveal = false;
+    readable_target(&mut a.gfx, a.size);
+    (hwnd, a)
+}
+/// The colours between two columns of the row at `top`.
+fn colours(a: &crate::app::App, pixels: &[u32], columns: std::ops::Range<f32>, top: f32) -> std::collections::HashSet<u32> {
+    let width = a.size.0 as usize;
+    let rows = top.ceil() as usize..(top + a.gfx.line_height).floor() as usize;
+    rows.flat_map(|y| (columns.start.ceil() as usize..columns.end.floor() as usize).map(move |x| pixels[y * width + x])).collect()
+}
+
+#[test]
+fn a_caret_scrolled_off_to_the_left_is_not_drawn() {
+    // Only spaces: whatever is dark in the row is the caret.
+    let (hwnd, mut a) = editor(96.0, &" ".repeat(400));
+    let (top, lh) = (a.head(), a.gfx.line_height);
+    a.tab_mut().view.x = 500.0;
+    let at = a.paint().unwrap();
+    let gutter = a.tab().view.gutter;
+    let shown = colours(&a, &read_pixels(&a.gfx), gutter..432.0, top);
+    assert_eq!(shown.len(), 1, "no caret at the edge of the line numbers");
+    assert_eq!(at.0, gutter as i32, "the input method stays in view");
+    assert!(lh > 0.0);
+    a.tab_mut().view.x = 0.0;
+    a.paint();
+    assert!(colours(&a, &read_pixels(&a.gfx), gutter..432.0, top).len() > 1);
+    drop(a);
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
+fn a_row_that_cannot_be_laid_out_says_so_and_the_rows_below_are_shown() {
+    let (hwnd, mut a) = editor(96.0, "first\nbad ¤\nthird");
+    a.focused = false;
+    FAIL_LAYOUT.set(Some(0xa4));
+    a.paint();
+    FAIL_LAYOUT.set(None);
+    assert!(!a.frame_complete);
+    assert_eq!(a.tab().view.rows.len(), 3);
+    let (lh, gutter) = (a.gfx.line_height, a.tab().view.gutter);
+    let pixels = read_pixels(&a.gfx);
+    for row in [1, 2] {
+        assert!(colours(&a, &pixels, gutter..432.0, a.head() + row as f32 * lh).len() > 1, "row {row}");
+    }
+    // The next frame tries again, and succeeds.
+    a.paint();
+    assert!(a.frame_complete);
+    drop(a);
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
+fn stand_ins_are_faint_and_look_alike_spaces_get_a_dot() {
+    // (text, anything drawn, as dark as ordinary text). The real symbol for NUL is
+    // the control: it shows that darkness can be told apart.
+    for (text, drawn, ink) in [
+        ("\u{a0}\u{a0}\u{a0}", true, false),
+        ("\u{3000}\u{3000}", false, false),
+        ("   ", false, false),
+        ("\0\0\0", true, false),
+        ("\u{2400}\u{2400}\u{2400}", true, true),
+    ] {
+        let (hwnd, mut a) = editor(96.0, text);
+        a.focused = false;
+        a.paint();
+        let (top, gutter) = (a.head(), a.tab().view.gutter);
+        let found = colours(&a, &read_pixels(&a.gfx), gutter..432.0, top);
+        assert_eq!(found.len() > 1, drawn, "{text:?}");
+        let dark = |c: &u32| (c & 0xff) + (c >> 8 & 0xff) + (c >> 16 & 0xff) < 0x100;
+        assert_eq!(found.iter().any(dark), ink, "{text:?}: {found:x?}");
+        assert_eq!(a.tab().buf.doc.snapshot().len(), text.len() as u64);
+        drop(a);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}
+
+#[test]
+fn frames_that_fail_are_counted_until_one_succeeds() {
+    use crate::window::{flagged, redraw_delay};
+    let mut a = crate::app::App::new(HWND::default(), 96.0).unwrap();
+    for n in 1..=6 {
+        a.paint();
+        assert_eq!(a.draw_failures, n);
+    }
+    let hwnd = test_window(200, 100);
+    (a.size, a.gfx.hwnd) = ((200, 100), hwnd);
+    a.paint();
+    assert_eq!(a.draw_failures, 0);
+    assert_eq!([1, 2, 3, 40].map(redraw_delay), [50, 100, 200, 5000]);
+    assert_eq!(flagged("a".into(), 4), "a");
+    assert_ne!(flagged("a".into(), 5), "a");
     drop(a);
     unsafe { DestroyWindow(hwnd) }.unwrap();
 }

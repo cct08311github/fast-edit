@@ -131,6 +131,14 @@ fn a_spawn_empty_pipe_wrong_reply_or_timeout_cannot_confirm_a_move() {
 }
 
 #[test]
+fn a_child_without_a_window_is_ended() {
+    let mut child = Command::new("cmd").args(["/c", "pause"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    assert!(main_window(child.id()).is_none());
+    assert!(stop(&mut child));
+    assert!(child.try_wait().unwrap().is_some());
+}
+
+#[test]
 fn a_confirmation_requires_the_exact_saved_bytes_and_an_unchanged_path() {
     let (_area, a) = fixture();
     let t = a.tab();
@@ -138,16 +146,24 @@ fn a_confirmation_requires_the_exact_saved_bytes_and_an_unchanged_path() {
     let snap = t.buf.doc.snapshot();
     let path = t.buf.path.as_ref().unwrap();
     let cancel = AtomicBool::new(false);
-    let pin = origin.checked(snap, &cancel).unwrap();
-    assert!(File::options().write(true).open(path).is_err());
+    // Another program holding the file open for writing is not in the way
+    // of reading and comparing the bytes, and is not held off by it.
+    let writer = File::options().write(true).open(path).unwrap();
+    assert!(crate::instance::same_saved(snap, path, Stamp::of_path(path).unwrap(), &cancel, None).unwrap());
+    // A deadline that has passed ends the reading.
+    assert!(!crate::instance::same_saved(snap, path, Stamp::of_path(path).unwrap(), &cancel, Some(std::time::Instant::now())).unwrap());
+    // The whole check also pins the file, which a writer in it refuses.
+    assert!(origin.checked(snap, &cancel, None).is_err());
+    drop(writer);
+    origin.checked(snap, &cancel, None).unwrap();
+    File::options().write(true).open(path).unwrap();
     let different = Snapshot::from_source(Source::from_bytes(vec![b'x'; TEXT.len()], snap.enc), snap.enc);
-    assert!(origin.checked(&different, &cancel).is_err());
-    drop(pin);
+    assert!(origin.checked(&different, &cancel, None).is_err());
     assert!(!pipe(&File::open(path).unwrap()));
     let other = path.with_extension("txt");
     std::fs::rename(path, other).unwrap();
     File::create_new(path).unwrap().write_all(TEXT).unwrap();
-    assert!(origin.checked(snap, &cancel).is_err());
+    assert!(origin.checked(snap, &cancel, None).is_err());
 }
 
 #[test]
@@ -155,7 +171,7 @@ fn the_actual_scan_restores_encoding_selection_and_read_only_before_replying() {
     let _one = posted_alone();
     let (_area, parent) = fixture();
     let origin = Origin::capture(parent.tab()).unwrap();
-    let pin = origin.checked(parent.tab().buf.doc.snapshot(), &AtomicBool::new(false)).unwrap();
+    origin.checked(parent.tab().buf.doc.snapshot(), &AtomicBool::new(false), None).unwrap();
     let mut child = app();
     let request = decode(&origin.encode().unwrap()).unwrap();
     REPLY.set(false);
@@ -173,7 +189,6 @@ fn the_actual_scan_restores_encoding_selection_and_read_only_before_replying() {
     child.window_loaded(0);
     assert!(!REPLY.get());
     crate::watch::unwatch(child.id());
-    drop(pin);
 }
 
 #[test]

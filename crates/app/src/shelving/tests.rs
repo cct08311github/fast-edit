@@ -102,7 +102,7 @@ fn a_pinned_tab_returns_among_the_pinned() {
 
 #[test]
 fn a_file_that_changed_since_is_not_written_over() {
-    let dir = std::env::temp_dir().join(format!("fastedit-reopen-{}", std::process::id()));
+    let dir = crate::session::tests::test_root().join(format!("fastedit-reopen-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a.txt");
     std::fs::write(&file, "theirs").unwrap();
@@ -271,7 +271,7 @@ fn a_file_that_cannot_be_read_again_stays_to_be_tried() {
 
 #[test]
 fn a_file_brought_back_gets_its_caret_and_scroll_again() {
-    let dir = std::env::temp_dir().join(format!("fastedit-back-{}", std::process::id()));
+    let dir = crate::session::tests::test_root().join(format!("fastedit-back-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a.txt");
     std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
@@ -331,4 +331,72 @@ fn clearing_the_lists_forgets_the_content_too() {
     a.forget();
     a.not_brought_back(0, g.path.as_ref().unwrap(), back, &std::io::ErrorKind::TimedOut.into());
     assert!(a.closed.is_empty() && a.recent_files.files.is_empty() && a.recent_shown.is_empty());
+}
+
+#[test]
+fn reopening_aligns_positions_when_the_bytes_changed_behind_the_same_stamp() {
+    let _one = crate::window::posted_alone();
+    let path = crate::session::tests::test_root()
+        .join(format!("fe-align-{}.txt", crate::files::unique()));
+    std::fs::write(&path, "abcdef\n").unwrap();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.open_file(path.clone());
+    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    (a.tab_mut().view.caret, a.tab_mut().view.anchor) = (1, 1);
+    a.close_tab(a.id());
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, "中文\n").unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    a.reopen();
+    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!((a.tab().view.caret, a.tab().view.anchor), (0, 0));
+    crate::watch::unwatch(a.id());
+    let _ = std::fs::remove_file(path);
+}
+
+/// Takes `bytes` of the room for paths, without any file.
+fn filler(a: &mut App, bytes: usize) {
+    let id = a.add_tab();
+    let i = a.at(id).unwrap();
+    a.tabs[i].buf.path = Some(format!(r"C:\{}", "f".repeat(bytes)).into());
+}
+
+/// Closes a tab that had a file of this name.
+fn shelve_file(a: &mut App, path: &str) {
+    a.new_tab();
+    a.tab_mut().buf.path = Some(path.into());
+    let tab = a.id();
+    a.close_tab(tab);
+    assert!(a.at(tab).is_none());
+}
+
+#[test]
+fn going_to_an_open_tab_takes_no_room() {
+    let mut a = app();
+    a.recent_files.on = false;
+    typed(&mut a, "first");
+    let path = r"C:\there\open.txt";
+    shelve_file(&mut a, path);
+    a.new_tab();
+    a.tab_mut().buf.path = Some(path.into());
+    let held = a.id();
+    filler(&mut a, fastedit_core::session::MAX_BYTES);
+    a.modals.clear();
+    a.reopen();
+    assert!(a.id() == held && a.modals.is_empty() && a.closed.is_empty());
+}
+
+#[test]
+fn a_long_name_is_counted_before_it_is_brought_back() {
+    let mut a = app();
+    a.recent_files.on = false;
+    typed(&mut a, "first");
+    let path = format!(r"C:\{}", "p".repeat(30_000));
+    shelve_file(&mut a, &path);
+    filler(&mut a, fastedit_core::session::MAX_BYTES - 30_000);
+    a.modals.clear();
+    let tabs = a.tabs.len();
+    a.reopen();
+    assert_eq!((a.tabs.len(), a.modals.len()), (tabs, 1));
+    assert!(!a.closed.is_empty());
 }

@@ -25,6 +25,8 @@ mod edit;
 mod files;
 #[cfg(windows)]
 mod find;
+#[cfg(any(windows, test))]
+mod font_files;
 #[cfg(windows)]
 mod gfx;
 #[cfg(all(windows, feature = "bench"))]
@@ -53,6 +55,8 @@ mod separate;
 mod session;
 #[cfg(windows)]
 mod shelving;
+#[cfg(any(test, all(windows, feature = "bench")))]
+mod stall;
 #[cfg(windows)]
 mod switching;
 #[cfg(windows)]

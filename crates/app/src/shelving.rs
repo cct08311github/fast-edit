@@ -1,6 +1,7 @@
 //! Closed tabs that can be brought back, and the files opened lately.
 use crate::app::{App, Ask};
-use crate::files::Stamp;
+use crate::files::{self, Opened, Stamp};
+use crate::session::position;
 use crate::opening::Load;
 use crate::tab::{State, Tab};
 use crate::text::plain;
@@ -8,7 +9,7 @@ use crate::view::UI;
 use crate::watch;
 use fastedit_core::shelf::{fits, Content, Shelf, KEPT_DOC};
 use fastedit_core::tabs::{zone, Mark};
-use fastedit_core::{watchplan, Document, Enc, Snapshot, Source};
+use fastedit_core::{watchplan, Access, Document, Enc, Snapshot, Source};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,21 @@ pub struct Back {
     generation: u64,
 }
 
+impl Back {
+    /// Runs on the opening thread. An unchanged stamp does not prove the
+    /// bytes are the same, so no position may end up inside a character.
+    pub(crate) fn aligned(mut self, o: &Opened) -> Self {
+        if self.stamp == Some(o.stamp) && self.enc == o.enc {
+            let snap = Snapshot::from_source(o.source.clone(), o.enc);
+            let place = (self.top, self.caret, self.anchor);
+            if let Some(place) = files::header(&snap, Access::Block).and_then(|(start, _)| position(&snap, start, place)) {
+                (self.top, self.caret, self.anchor) = place;
+            }
+        }
+        self
+    }
+}
+
 impl Gone {
     fn back(&self, lost: bool, generation: u64) -> Back {
         Back { local_only: self.local_only, top: self.top, caret: self.caret, anchor: self.anchor, stamp: self.stamp, enc: self.enc, lost, generation }
@@ -71,7 +87,8 @@ fn gives_up(t: &Tab) -> bool {
 pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
     let going = || tabs.iter().enumerate().filter(|(_, t)| {
         // Text typed before the requested file arrived is a separate draft.
-        !t.buf.temporary && (t.buf.doc.dirty() || !t.buf.temporary_file()) && gone.contains(&t.id)
+        // A draft that was never read back has only a placeholder to keep.
+        !t.buf.temporary && !t.buf.dormant_draft() && (t.buf.doc.dirty() || !t.buf.temporary_file()) && gone.contains(&t.id)
     });
     // The first in the row is remembered last, and so is kept first.
     let mut keep = fits(going().filter(|(_, t)| gives_up(t)).map(|(_, t)| t.buf.doc.snapshot().len()));
@@ -113,6 +130,18 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
 impl App {
     /// Brings back the tab closed last, where it was.
     pub fn reopen(&mut self) {
+        // Asked before anything is taken off the shelf. Going to a tab that has the
+        // file, or saying that nothing is left, takes no room.
+        if let Some((g, content)) = self.closed.peek() {
+            let kept = matches!(content, Content::Kept(_));
+            let held = g.path.as_ref().is_some_and(|p| self.holder(&p.to_string_lossy()).is_some());
+            let opens = kept || !held && !(g.path.is_none() && *content == Content::Lost);
+            // Kept content whose file is taken comes back unnamed.
+            let path = g.path.as_deref().filter(|_| !held).unwrap_or(Path::new("")).to_path_buf();
+            if opens && !self.room().take(!self.pristine(), &path) {
+                return self.refuse_full();
+            }
+        }
         let Some((g, content)) = self.closed.pop() else { return };
         if content == Content::Lost && g.path.is_none() {
             // Said, rather than passed over for one closed earlier.
@@ -121,6 +150,9 @@ impl App {
         }
         let holder = g.path.as_ref().and_then(|p| self.holder(&p.to_string_lossy()));
         if let (Some(tab), false) = (holder, matches!(content, Content::Kept(_))) {
+            if let Some(path) = &g.path {
+                self.check_spelling(tab, path, g.local_only);
+            }
             self.activate(tab);
             if content == Content::Lost {
                 self.tab_mut().buf.message = "沒有保留關閉時的未存檔修改，顯示的是先前已開啟的頁籤".into();
@@ -129,7 +161,7 @@ impl App {
         }
         // An untouched empty tab, alone, gives way.
         let only = &self.tabs[0];
-        let blank = (self.tabs.len() == 1 && only.buf.is_blank() && !only.mark.pinned && only.view.comp.is_none()).then_some(only.id);
+        let blank = (self.tabs.len() == 1 && only.is_unused() && !only.mark.pinned).then_some(only.id);
         let mut tab = Tab::new();
         tab.mark = g.mark;
         let id = tab.id;

@@ -142,7 +142,7 @@ fn start(p: Plan) {
     }
     std::thread::spawn(move || {
         let dir = p.dir.join(FOLDER);
-        let mut r = Report { text: String::new(), bad: 0 };
+        let mut r = Report::default();
         let out = p.dir.join(format!("FastEdit-量測結果-{}.txt", std::process::id()));
         // An existing folder is left alone: only files made here are ever deleted.
         let made = std::fs::create_dir(&dir).map_err(|e| e.to_string());
@@ -178,7 +178,7 @@ fn start(p: Plan) {
         for l in modules::report(at[boot::At::Main as usize], at[boot::At::Frame as usize]) {
             r.line(&l);
         }
-        r.line(&format!("\r\n未達標或未完成的項目：{}", r.bad));
+        r.text += &crate::key_timing::ending(&r.unmeasured, r.bad);
         let _ = File::create_new(&out).and_then(|mut f| f.write_all(format!("\u{FEFF}{}", r.text).as_bytes()));
         RUNNING.store(false, Ordering::Relaxed);
         let quit = p.quit;
@@ -242,9 +242,12 @@ pub fn frame(a: &mut App, now: Instant, visible: bool) {
     }
 }
 
+#[derive(Default)]
 struct Report {
     text: String,
     bad: usize,
+    /// Items this computer had no means to measure: neither passed nor missed.
+    unmeasured: Vec<String>,
 }
 impl Report {
     fn line(&mut self, s: &str) {
@@ -401,16 +404,22 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
         r.check("第一個畫面，已有快取，10 次中位數", median(warm_ms), "毫秒", warm);
         jumps(r, len, far)?;
         if i < 2 {
+            // The file is the block repeated whole.
+            let block = if i == 0 { text.len() } else { Enc::Big5.encode(&text).unwrap().len() };
             for q in ["不存在的字串", "elapsed=8999ms"] {
+                let expected = text.matches(q).count() as u64 * (len / block as u64);
                 // Three runs, all shown: a single slow one on a busy machine can be told
                 // from the program having become slower.
-                let mut ms = vec![];
+                let (mut ms, mut right) = (vec![], true);
                 for _ in 0..3 {
-                    ms.push(search(q)? * 1e3);
+                    let (seconds, found) = search(q)?;
+                    ms.push(seconds * 1e3);
+                    right &= found == Some(expected);
                 }
                 let each: Vec<String> = ms.iter().map(|v| format!("{v:.0}")).collect();
                 let name = format!("搜尋「{q}」並數完全檔");
                 r.line(&format!("參考  {name}，3 次：{} 毫秒", each.join("、")));
+                r.fact(&format!("{name}，3 次筆數都是 {expected}"), right);
                 let name = format!("{name}，3 次中位數");
                 if far { r.line(&format!("參考  {name}：{:.0} 毫秒", median(ms))) } else { r.check(&name, median(ms), "毫秒", 1000.0) }
             }
@@ -577,8 +586,10 @@ fn child(r: &mut Report, how: &str, file: &Path, out: &Path) -> Result<(), Strin
         return Err("超過 180 秒沒有結束".into());
     }
     let text = text.map_err(|_| "沒有寫出結果")?;
-    let (bad, lines) = text.split_once('\n').ok_or("結果不完整")?;
-    r.bad += bad.parse::<usize>().map_err(|_| "結果不完整")?;
+    let (head, lines) = text.split_once('\n').ok_or("結果不完整")?;
+    let (bad, unmeasured) = crate::key_timing::read_child_head(head).ok_or("結果不完整")?;
+    r.bad += bad;
+    r.unmeasured.extend(unmeasured);
     r.text += lines;
     Ok(())
 }
@@ -611,7 +622,7 @@ pub fn drive(args: &[std::ffi::OsString]) {
     let Some(how) = boot::how(args).filter(|h| boot::driven(h)).map(str::to_string) else { return };
     let out = PathBuf::from(&args[1]);
     std::thread::spawn(move || {
-        let mut r = Report { text: String::new(), bad: 0 };
+        let mut r = Report::default();
         let done = match how.as_str() {
             "switch" => switch_run(&mut r),
             _ => draw_run(&mut r, how == "draw-hardware"),
@@ -620,7 +631,7 @@ pub fn drive(args: &[std::ffi::OsString]) {
             r.line(&format!("    未能量測：{e}"));
             r.bad += 1;
         }
-        let _ = std::fs::write(out, format!("{}\n{}", r.bad, r.text));
+        let _ = std::fs::write(out, format!("{}\n{}", crate::key_timing::child_head(r.bad, &r.unmeasured), r.text));
         post(|a| a.quit = true);
     });
 }
@@ -645,6 +656,9 @@ fn take_stall(a: &mut App) -> (f64, String) {
     (std::mem::take(&mut a.stats.stall) as f64, std::mem::take(&mut a.stats.stall_at))
 }
 
+const AFTER_SWITCH: &str = "換的那一刻到之後 1 秒，畫面最長停頓";
+const SWITCHED: &str = "已換成顯示卡繪圖";
+
 fn switch_run(r: &mut Report) -> Result<(), String> {
     wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.frame_complete)?;
     let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
@@ -663,10 +677,18 @@ fn switch_run(r: &mut Report) -> Result<(), String> {
     r.check("背景準備期間畫面最長停頓", during, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{during_at}"));
     if !ready {
-        r.line(&match error {
-            Some(e) => format!("未切換：這台電腦無法建立顯示卡繪圖目標，錯誤 {e:#010X}；繼續用軟體繪圖"),
-            None => "未切換：背景準備沒有完成".into(),
-        });
+        match error {
+            Some(e) if crate::card::no_card(e) => {
+                r.line(&format!("未切換：這台電腦無法建立顯示卡繪圖目標，錯誤 {e:#010X}；繼續用軟體繪圖"));
+                r.unmeasured.extend([AFTER_SWITCH, SWITCHED].map(String::from));
+            }
+            other => {
+                if let Some(e) = other {
+                    r.line(&format!("參考  顯示卡背景準備的錯誤 {e:#010X}"));
+                }
+                r.fact("顯示卡背景準備有完成", false);
+            }
+        }
         return Ok(());
     }
     wait("切換", Duration::from_secs(10), |a| a.gfx.on_card)?;
@@ -684,9 +706,9 @@ fn switch_run(r: &mut Report) -> Result<(), String> {
     });
     r.line(&format!("參考  第一個完整畫面到換成顯示卡：{moved:.0} 毫秒（含模擬輸入的時間）"));
     r.line(&format!("參考  換後第一個畫面：{frame:.1} 毫秒"));
-    r.check("換的那一刻到之後 1 秒，畫面最長停頓", after, "毫秒", 50.0);
+    r.check(AFTER_SWITCH, after, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{after_at}"));
-    r.fact("已換成顯示卡繪圖", still);
+    r.fact(SWITCHED, still);
     let card = own_usage()?;
     r.line(&format!(
         "參考  記憶體：換之前工作集 {:.1} MB、私有 {:.1} MB；換之後工作集 {:.1} MB、私有 {:.1} MB",
@@ -773,8 +795,8 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             return Err("大視窗打字重繪次數不足".into());
         }
         elapsed.sort_by(f64::total_cmp);
-        r.check("大視窗送出至畫面完成（200 鍵，99%）", upper_p99(&elapsed), "毫秒", 16.0);
-        r.check("大視窗送出至畫面完成最長時間", elapsed[elapsed.len() - 1], "毫秒", 50.0);
+        r.check("大視窗送出至繪圖指令完成（200 鍵，99%）", upper_p99(&elapsed), "毫秒", 16.0);
+        r.check("大視窗送出至繪圖指令完成最長時間", elapsed[elapsed.len() - 1], "毫秒", 50.0);
         r.check("大視窗打字期間單一訊息最長停頓", pause, "毫秒", 50.0);
         r.line(&format!("參考  最長停頓的細節：{detail}"));
         for (what, mut v) in [("捲動", scroll), ("打字", typing)] {
@@ -897,7 +919,10 @@ fn table(r: &mut Report, columns: &[(&str, &[Start])]) {
                     median(v.iter().map(|p| p.0).collect()),
                     median(v.iter().map(|p| p.1).collect())
                 ),
-                None => format!("\t{title} —"),
+                None => {
+                    r.bad += 1;
+                    format!("\t{title} —（未記錄）")
+                }
             };
         }
         r.line(&line);
@@ -912,7 +937,7 @@ fn startup(r: &mut Report, small: &Path, big: &Path, out: &Path) {
     for (name, at) in boot::NAMES.iter().zip(boot::own()) {
         match at.zip(last) {
             Some((t, l)) => r.line(&format!("    {name}：累計 {t:.1}（本段 {:.1}）", t - l)),
-            None => r.line(&format!("    {name}：未記錄")),
+            None => r.fact(&format!("啟動分段「{name}」有記錄"), false),
         }
         last = at;
     }
@@ -962,13 +987,14 @@ fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), S
     Ok(())
 }
 
-fn search(q: &str) -> Result<f64, String> {
+/// Seconds, and the number found: `None` if the search did not finish.
+fn search(q: &str) -> Result<(f64, Option<u64>), String> {
     let q = q.to_string();
     let t = Instant::now();
     let snap = call(|a| a.tab().buf.doc.snapshot().clone());
     let query = fastedit_core::search::Query::new(&q, snap.enc, true).map_err(|c| c.to_string())?;
-    query.count(&snap, files::threads(), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
-    Ok(t.elapsed().as_secs_f64())
+    let found = query.count(&snap, files::threads(), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
+    Ok((t.elapsed().as_secs_f64(), found))
 }
 
 fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), String> {
@@ -1050,8 +1076,8 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
     keys.sort_by(f64::total_cmp);
     frames.sort_by(f64::total_cmp);
     r.check(&format!("{place}輸入 1,000 鍵，99% 的反應時間（{} 個畫面）", frames.len()), upper_p99(&frames), "毫秒", 16.0);
-    r.check(&format!("{place}逐鍵反應時間（送出至畫面完成，1,000 鍵，99%）"), upper_p99(&keys), "毫秒", 16.0);
-    r.check(&format!("{place}逐鍵最長停頓（送出至畫面完成）"), keys[keys.len() - 1], "毫秒", 50.0);
+    r.check(&format!("{place}逐鍵反應時間（送出至繪圖指令完成，1,000 鍵，99%）"), upper_p99(&keys), "毫秒", 16.0);
+    r.check(&format!("{place}逐鍵最長停頓（送出至繪圖指令完成）"), keys[keys.len() - 1], "毫秒", 50.0);
     r.line(&format!("參考  逐鍵反應時間中位數 {:.1} 毫秒", keys[keys.len() / 2]));
     r.check("輸入期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
@@ -1105,10 +1131,12 @@ fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     let p = dir.join(FILES[6]);
     std::fs::write(&p, "原始內容\r\n").map_err(e)?;
     // A permission of its own, so a save that lost it would show.
-    let _ = Command::new(system().join("icacls.exe")).arg(&p).args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
+    let granted = Command::new(system().join("icacls.exe")).arg(&p).args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
     std::thread::sleep(Duration::from_millis(50));
     let look = |p: &Path| std::fs::metadata(p).map(|m| (m.creation_time(), m.file_attributes())).map_err(e);
     let (before, acl) = (look(&p)?, files::access_list(&p).ok());
+    let own = granted.is_ok_and(|o| o.status.success()) && acl.as_deref().is_some_and(crate::key_timing::own_grant);
+    r.fact("測試檔已有自己的存取權限", own);
     open(&p)?;
     wait("載入", LIMIT, |a| a.tab().buf.state == State::Ready)?;
     call(|a| {
@@ -1118,7 +1146,7 @@ fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     wait("存檔", LIMIT, |a| !a.tab().buf.doc.dirty())?;
     r.fact("內容正確", std::fs::read(&p).map_err(e)? == "新增 原始內容\r\n".as_bytes());
     r.fact("建立時間與屬性不變", look(&p)? == before);
-    r.fact("存取權限不變", files::access_list(&p).ok() == acl && acl.is_some());
+    r.fact("存取權限不變", own && files::access_list(&p).ok() == acl);
     let left = std::fs::read_dir(dir).map_err(e)?.flatten().any(|f| f.file_name().to_string_lossy().starts_with('~'));
     r.fact("沒有留下暫存檔", !left);
     Ok(())
@@ -1203,6 +1231,7 @@ fn version(p: &Path) -> String {
 fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) {
     r.head("與其他編輯器比較");
     r.line("量法相同：從啟動程式，到視窗標題出現檔名且能回應為止；各 3 次取中位數。");
+    r.line("但那一刻各程式載入的範圍不同（FastEdit 先顯示第一頁，其餘在背景讀），數字只供參考。");
     let size = std::fs::metadata(big).map_or(0, |m| m.len());
     let mut editors = vec![("FastEdit".to_string(), std::env::current_exe().unwrap_or_default(), vec![])];
     editors.extend(p.editors.iter().cloned());
@@ -1247,4 +1276,5 @@ fn machine(r: &mut Report) {
         std::thread::available_parallelism().map_or(0, |n| n.get()),
         m.ullTotalPhys as f64 / 1073741824.0
     ));
+    r.line("「畫面」的時間都算到繪圖指令完成為止，不含桌面合成與螢幕更新。");
 }

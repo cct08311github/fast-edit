@@ -4,6 +4,7 @@ use crate::encoding::{Enc, Eol};
 use crate::source::{Access, CharacterMap, Source};
 use std::cell::Cell;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -147,8 +148,10 @@ impl EditCost {
 }
 
 impl Piece {
+    /// Runs on the UI thread as part of an edit: a count whose page is not cached
+    /// stays unknown until `Snapshot::resolve`.
     fn split(&self, k: u64, enc: Enc) -> (Piece, Piece) {
-        let left = self.newlines.and_then(|_| self.newlines_in(k, enc, Access::Block));
+        let left = self.newlines.and_then(|_| self.newlines_in(k, enc, Access::Cached));
         let mk = |off, len, newlines| Piece { text: self.text.clone(), off, len, newlines };
         let right = left.and_then(|l| self.newlines?.checked_sub(l));
         (mk(self.off, k, left), mk(self.off + k, self.len - k, right))
@@ -360,20 +363,28 @@ impl Snapshot {
         (Snapshot { root, enc: self.enc, base: self.base.clone(), format: self.format, added_bound }, cost)
     }
 
-    /// Fills in line counts that were unknown while the index was being built.
-    pub(crate) fn resolve(&self) -> Snapshot {
-        fn go(n: &Link, enc: Enc) -> Link {
-            let x = n.as_ref()?;
+    /// Fills in line counts that were unknown while the index was being built,
+    /// or that an edit could not take from cached pages. Reads the disk: for
+    /// background work, whose result goes to `Document::counted`.
+    pub fn resolve(&self, cancel: &AtomicBool) -> io::Result<Snapshot> {
+        fn go(n: &Link, enc: Enc, cancel: &AtomicBool) -> io::Result<Link> {
+            let Some(x) = n else { return Ok(None) };
             if x.newlines.is_some() {
-                return n.clone();
+                return Ok(n.clone());
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
             }
             let mut p = x.piece.clone();
             if p.newlines.is_none() {
                 p.newlines = p.newlines_in(p.len, enc, Access::Block);
+                if p.newlines.is_none() {
+                    return Err(io::Error::other("無法讀取檔案以計算行號"));
+                }
             }
-            node(go(&x.left, enc), p, go(&x.right, enc), x.prio)
+            Ok(node(go(&x.left, enc, cancel)?, p, go(&x.right, enc, cancel)?, x.prio))
         }
-        Snapshot { root: go(&self.root, self.enc), ..self.clone() }
+        Ok(Snapshot { root: go(&self.root, self.enc, cancel)?, ..self.clone() })
     }
 
     fn visit<E>(
@@ -414,7 +425,7 @@ impl Snapshot {
 
     /// `[start, end)` from the page cache, or `None` if a page is missing (it is then requested).
     pub fn read(&self, start: u64, end: u64, access: Access) -> Option<Vec<u8>> {
-        let out = std::cell::RefCell::new(Vec::with_capacity(end.saturating_sub(start) as usize));
+        let out = std::cell::RefCell::new(Vec::with_capacity(end.min(self.len()).saturating_sub(start) as usize));
         // Visit everything even after a miss, so all missing pages are requested together.
         let mut missing = false;
         let _ = self.visit::<()>(

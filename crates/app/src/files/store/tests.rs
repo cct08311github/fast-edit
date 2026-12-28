@@ -509,7 +509,8 @@ fn rotation_rechecks_both_versions_and_falls_back_by_generation() {
     let bad = b.archived();
     assert_eq!(bad.len(), 1);
     assert_eq!(fs::read(&bad[0]).unwrap(), corrupt);
-    assert!(store.generations().is_err());
+    assert_eq!(store.generations().unwrap().len(), 2);
+    assert!(matches!(store.archived().unwrap()[..], [(_, None)]));
 }
 
 #[test]
@@ -535,7 +536,9 @@ fn two_bad_records_are_kept_even_after_resuming_writes() {
     drop(store);
     let mut reopened = b.store();
     assert_eq!(reopened.load().session, session(2));
-    assert!(reopened.generations().is_err());
+    assert_eq!(reopened.generations().unwrap(), [session(1), session(2)]);
+    assert_eq!(reopened.archived().unwrap().len(), 2);
+    assert!(reopened.load().notice.contains("2 份"));
 }
 
 #[test]
@@ -625,7 +628,6 @@ fn lost_reply(alternate: bool) {
     assert!(fail_at(Point::AfterRename, 64, || s.write_settings(&next)).is_err_and(lost));
     // Never overwrite or collect using the unconfirmed in-memory state.
     assert!(s.generations().is_err());
-    assert!(s.write_session(&session(4)).is_err());
     assert!(s.write_settings(&Settings::default()).is_err());
     assert_eq!(snapshot(), [session(3).encode_generation(3).unwrap(), before[1].clone(), next.encode()]);
     assert_eq!(fs::read_dir(b.dir()).unwrap().count(), 4);
@@ -792,4 +794,30 @@ fn private_folders_cannot_redirect_access_or_be_swapped_under_a_writer() {
     assert!(!store.load().warning.is_empty());
     assert!(store.write_session(&session(1)).is_err());
     assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+}
+
+#[test]
+fn only_the_unanswered_publication_itself_is_adopted() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let mut s = b.store();
+    s.write_session(&session(1)).unwrap();
+    s.write_session(&session(2)).unwrap();
+    assert!(fail_at(Point::Published, 64, || s.write_session(&session(3))).is_err());
+    assert!(s.unsure());
+    let slot = b.dir().join(SLOTS[0]);
+    let sent = fs::read(&slot).unwrap();
+    // The next number with other content is somebody else's.
+    fs::write(&slot, session(9).encode_generation(3).unwrap()).unwrap();
+    assert!(s.write_session(&session(4)).is_err());
+    assert!(!s.unsure());
+    // So is the same content under a later number.
+    fs::write(&slot, session(3).encode_generation(4).unwrap()).unwrap();
+    assert!(s.write_session(&session(4)).is_err());
+    fs::write(&slot, sent).unwrap();
+    s.write_session(&session(4)).unwrap();
+    assert_eq!(s.generations().unwrap(), [session(3), session(4)]);
+    // A definite failure says so.
+    assert!(fail_at(Point::BeforeRename, 112, || s.write_session(&session(5))).is_err());
+    assert!(!s.unsure());
 }

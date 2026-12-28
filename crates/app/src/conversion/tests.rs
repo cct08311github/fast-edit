@@ -24,6 +24,7 @@ fn bytes(a: &App) -> Vec<u8> {
     s.read(0, s.len(), Access::Block).unwrap()
 }
 
+#[track_caller]
 fn finish(a: &mut App) {
     run_posted(a, |a| a.tab().buf.changing.is_none());
 }

@@ -6,7 +6,7 @@
 
 | 分支 | 完整 commit | 分出點 | 狀態 |
 |---|---|---|---|
-| `claude/project-thread-6waowu`（主要開發線，草稿 PR 1） | 見 PR 1 | main | 第 1 步待共用介面及獨立審查，最新結果見 [HANDOFF.md](HANDOFF.md) |
+| `claude/project-thread-6waowu`（主要開發線，草稿 PR 1） | 見 PR 1 | main | 第 1 步已完成，最新結果見 [HANDOFF.md](HANDOFF.md) |
 | `wip/core-diff` | `7ff93ce770220f50d9ec3f47008a550eb12fd057` | `f19477d7815d6450efebd1603c29e4ca4444391f` | Fable 已審（提前收尾），3 項必修未修；最後一個提交是審查用的隨機測試，本機通過 |
 | `wip/core-table` | `6f067b6ef4b9559eb0198e4d4aad66f1f38a9016` | `f19477d7815d6450efebd1603c29e4ca4444391f` | 功能完成，未審 |
 | `wip/core-syntax` | `544a97d6a5118fb16b85294a0906a3e5e9787299` | `f19477d7815d6450efebd1603c29e4ca4444391f` | 功能完成，未審 |
@@ -19,7 +19,7 @@
 
 ## 2. 第 1 步的驗證與限制
 
-以下是 [第 1 步](design.md#第-1-步的提交順序) 實作與複驗時用到的資訊。最新驗證版本、數字、待審範圍及共用介面需求見 [HANDOFF.md](HANDOFF.md)。舊版能否讀取新增欄位沒有保證，請勿用舊程式覆蓋新版工作階段。
+以下是 [第 1 步](design.md#第-1-步的提交順序) 實作與複驗時用到的資訊。最新狀態見 [HANDOFF.md](HANDOFF.md)，逐次驗證紀錄見 [step1-history.md](step1-history.md)。舊版能否讀取新增欄位沒有保證，請勿用舊程式覆蓋新版工作階段。
 
 - 回收只動可重建的內容。百檔測試使用 100 個各 3 MiB 加 37 位元組的檔案，包含無效位元組和不整頁的結尾。檢查實際釋放、逐份重讀及逐位元組相同。復原和重做一起計算，整批修改無法復原就不套用。
 - 只有最後成功寫入並記入工作階段的草稿可供還原。大檔副本上限 1 TiB，每份差異新增內容至 512 MiB、262,144 段。草稿輪替前確認舊版是否仍需保留。`previous_backup` 只觸發額外檢查，不可用來開檔。停用備份時，舊記錄的轉碼不能當成磁碟上的編碼。測試包含 100 次隨機強制結束、寫滿錯誤注入、加密變更與損壞後還原。最後成功備份後的新輸入仍有風險。
@@ -117,8 +117,8 @@ cargo deny --locked check
 
 ## 7. CI 注意事項
 - job 名稱 `engine`、`supply-chain`、`build` 不可更改（main 的保護規則會用到）。
-- 只有 PR 和 main 會觸發，`wip/` 分支不會跑。每次約 10 分鐘，成組再推，節省用量。
-- `measure` 由三台 Windows 下載同一建置，先核對下載摘要一致。逐份看 `measurements-1`、`measurements-2`、`measurements-3` 的「未達標或未完成的項目」是否都是 0，另查超長單行的參考值。打開 `ui-gallery` 和各份報告的截圖核對畫面。
+- PR、main 和 `ci.yml` 的 `push` 清單列出的分支會觸發，`wip/` 分支不會跑；沒開 PR 時的做法見 [AGENTS.md](../AGENTS.md)。成組再推，節省用量。
+- `measure` 由三台 Windows 下載同一建置，先核對下載摘要一致。逐份看 `measurements-1`、`measurements-2`、`measurements-3` 的「未達標或未完成的項目」是否都是 0，再搜尋「未量測」，每一項都要核對原因；另查超長單行的參考值。打開 `ui-gallery` 和各份報告的截圖核對畫面。
 - 失敗先找根本原因，不跳過測試、不放寬斷言。
 - 雲端機器的數字不等於使用者電腦；多個編譯同時跑時的本機速度數字不可靠。
 

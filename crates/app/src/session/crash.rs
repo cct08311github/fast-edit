@@ -227,6 +227,10 @@ fn cleanup(root: &Path, stamp: Stamp, ids: [[u8; 16]; 2]) {
             let prefix = name.strip_suffix(".tmp").unwrap();
             assert_eq!(prefix.split('-').count(), 3);
             assert!(prefix.split('-').all(hex));
+            // As for drafts: nothing partial survives a kill. Either the
+            // file was still empty, or it was complete and not yet renamed.
+            let left = fs::read(file.path()).unwrap();
+            assert!(left.is_empty() || Session::decode_generation(&left).is_ok(), "partial {name}");
         }
         remove(&file.path(), None);
     }
@@ -240,7 +244,7 @@ fn cleanup(root: &Path, stamp: Stamp, ids: [[u8; 16]; 2]) {
 
 #[test]
 fn recover_after_100_forced_exits() {
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
+    let target = crate::session::tests::test_root();
     let _target = pin(&target);
     if let Some(mode) = std::env::var_os(WRITER) {
         assert_eq!(mode, "1");

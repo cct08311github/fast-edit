@@ -1,5 +1,7 @@
 use super::*;
-use crate::instance::Listener;
+use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::UI::Shell::DROPFILES;
+use crate::instance::{request, Listener};
 use fast_protocol::{Action, Code, Receiver};
 use std::sync::Arc;
 
@@ -33,6 +35,15 @@ impl Drop for Window {
             let _ = UnregisterClassW(CLASS, Some(self.inst));
         }
     }
+}
+
+#[test]
+fn the_crash_box_is_on_top_and_says_what_happens_next() {
+    for flag in [MB_TASKMODAL, MB_SETFOREGROUND, MB_TOPMOST] {
+        assert_eq!(PANIC_BOX.0 & flag.0, flag.0);
+    }
+    let text = panic_text("here", true);
+    assert!(text.contains("按下「確定」後程式會關閉") && text.contains("若有備份，下次開啟會還原最近一次備份") && text.contains("here"));
 }
 
 #[test]
@@ -152,7 +163,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         DispatchMessageW(&first);
         assert!(early.load(Ordering::Relaxed));
 
-        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
         assert!(IsIconic(h).as_bool());
         let mut message = MSG::default();
         assert!(PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
@@ -193,11 +204,15 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         with(|a| a.tab_mut().view.comp = None);
         assert!(finish_composition(h));
         exercise_completion(h);
+        exercise_no_text(h);
         let _ = ImmAssociateContext(h, old);
+
+        APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
+        exercise_control_characters(h);
 
         // A blank isolated app, so WM_CLOSE has no save questions.
         APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
-        assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
         assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
         assert!(IsWindow(Some(h)).as_bool());
         assert_eq!(with(|a| a.quit), Some(false));
@@ -213,7 +228,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
         resume_after_failed_close(h);
         assert_eq!(MAIN.load(Ordering::Relaxed), 0);
-        assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
         struct Probe;
         impl Drop for Probe {
             fn drop(&mut self) {
@@ -237,12 +252,12 @@ fn exercise_reopening(h: HWND) {
         a.quit_asked();
         assert!(a.may_quit() && Listener::finish(a));
     }).unwrap();
-    assert_eq!(Listener.take(Action::Show {}).code, Code::BUSY);
+    assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
     resume_after_failed_close(h);
     assert_eq!(with(|a| a.quit), Some(false));
 
     let place = Place { file: FileRef::new(r"C:\FastEdit-test\pending.txt"), line: None, column: None, page: None };
-    assert_eq!(Listener.take(Action::Open(Open { files: vec![place], temporary: true })).code, Code::TAKEN);
+    assert_eq!(Listener.take(request(Action::Open(Open { files: vec![place], temporary: true }))).code, Code::TAKEN);
     assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
     assert_eq!(with(|a| a.quit), Some(false));
     // No file access. Model an IME session beginning before the open.
@@ -257,7 +272,7 @@ fn exercise_reopening(h: HWND) {
         a.quit_asked();
         assert!(a.quit);
     }).unwrap();
-    assert_eq!(Listener.take(Action::Show {}).code, Code::TAKEN);
+    assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
     assert_eq!(handle(h, WM_APP, WPARAM(0), LPARAM(0)), Some(0));
     assert_eq!(with(|a| (a.quit, a.front_requested)), Some((false, false)));
     assert!(!pending_jobs());
@@ -352,6 +367,89 @@ fn exercise_completion(h: HWND) {
         end();
     }));
     assert_eq!(bytes(), Enc::Big5.encode("八九十一二三四").unwrap());
+}
+
+// An input method that only ends the composition: saving, closing and dropping
+// do nothing then, and say so.
+fn exercise_no_text(h: HWND) {
+    fn only_end(h: HWND) {
+        assert_eq!(handle(h, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+    }
+    APP.set(Some(App::new(h, unsafe { GetDpiForWindow(h) } as f32).unwrap()));
+    TEST_IME.set(Some(only_end));
+    let start = || with(|a| {
+        a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        a.tab_mut().buf.message.clear();
+    }).unwrap();
+    let told = || with(|a| {
+        assert_eq!(a.tab().buf.message, NOT_SENT);
+        assert!(a.tab().view.comp.is_none() && a.modals.is_empty() && !a.quit && a.round.is_none());
+        assert_eq!((a.tabs.len(), a.tab().buf.wanted.is_none()), (1, true));
+    }).unwrap();
+    start();
+    commands::invoke(h, commands::by_name("file.save").unwrap());
+    told();
+    start();
+    assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
+    told();
+    start();
+    assert_eq!(handle(h, WM_DROPFILES, WPARAM(dropped().0 as usize), LPARAM(0)), Some(0));
+    told();
+    TEST_IME.set(None);
+}
+
+/// What Windows hands over when one file is dropped.
+fn dropped() -> HGLOBAL {
+    let names: Vec<u16> = "C:\\FastEdit-test\\dropped.txt\0\0".encode_utf16().collect();
+    let head = size_of::<DROPFILES>();
+    // SAFETY: the block holds the header and the names; DragFinish frees it.
+    unsafe {
+        let m = GlobalAlloc(GMEM_MOVEABLE, head + names.len() * 2).unwrap();
+        let p = GlobalLock(m) as *mut u8;
+        assert!(!p.is_null());
+        p.cast::<DROPFILES>().write_unaligned(DROPFILES { pFiles: head as u32, fWide: true.into(), ..Default::default() });
+        std::ptr::copy_nonoverlapping(names.as_ptr().cast::<u8>(), p.add(head), names.len() * 2);
+        let _ = GlobalUnlock(m);
+        m
+    }
+}
+
+// Through the window's own messages, with the keys the thread sees as held.
+fn exercise_control_characters(h: HWND) {
+    let hold = |held: &[VIRTUAL_KEY]| {
+        let mut keys = [0u8; 256];
+        for k in held {
+            keys[k.0 as usize] = 0x80;
+        }
+        // SAFETY: a complete key table for this thread only.
+        unsafe { SetKeyboardState(&keys) }.unwrap();
+    };
+    // SAFETY: an ordinary character for this thread's own window.
+    let send = |c: u16| unsafe { SendMessageW(h, WM_CHAR, Some(WPARAM(c as usize)), Some(LPARAM(0))) };
+    let text = || with(|a| {
+        let snap = a.tab().buf.doc.snapshot();
+        String::from_utf8(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap()).unwrap()
+    }).unwrap();
+    hold(&[]);
+    send(b'a' as u16);
+    send(b'b' as u16);
+    with(|a| a.push(Cmd::SelectAll)).unwrap();
+    // Ctrl+H, Ctrl+I, Ctrl+M; then what Ctrl+Backspace and Ctrl+Enter send.
+    hold(&[VK_CONTROL]);
+    for c in [8, 9, 13, 127, 10] {
+        send(c);
+        assert_eq!(text(), "ab", "character {c}");
+    }
+    // AltGr types.
+    with(|a| a.push(Cmd::Select(2, 2))).unwrap();
+    hold(&[VK_CONTROL, VK_MENU]);
+    send(9);
+    send(b'@' as u16);
+    assert_eq!(text(), "ab\t@");
+    hold(&[]);
+    send(8);
+    send(13);
+    assert_eq!(text(), "ab\t\r\n");
 }
 
 // There is no periodic blink timer on this test window: the continuation

@@ -129,6 +129,12 @@ impl App {
                 item.version = Version::Revision(b.token, b.doc.revision());
                 item.draft = None;
             }
+            if b.checking_original {
+                // Saving now would ask about a file that may well be unchanged.
+                batch.todo.push_front(item);
+                self.saves = Some(batch);
+                return;
+            }
             if !t.is(item.version)
                 || item.path != b.path
                 || !b.can_save()

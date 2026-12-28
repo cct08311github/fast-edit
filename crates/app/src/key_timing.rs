@@ -21,6 +21,32 @@ pub fn display_value(value: f64, limit: f64) -> String {
     value.to_string()
 }
 
+/// Whether an access list written as SDDL holds an entry of the file's own letting
+/// everyone in: one handed down by the folder (flag `ID`) does not count.
+pub fn own_grant(sddl: &str) -> bool {
+    sddl.split('(').skip(1).any(|entry| {
+        let part: Vec<_> = entry.trim_end_matches(')').split(';').collect();
+        matches!(part[..], ["A", flags, _, _, _, "WD"] if !flags.contains("ID"))
+    })
+}
+
+/// The first line a measuring child writes: what was missed, then the name of each
+/// item it had no means to measure.
+pub fn child_head(bad: usize, unmeasured: &[String]) -> String {
+    unmeasured.iter().fold(bad.to_string(), |line, name| line + "\t" + name)
+}
+pub fn read_child_head(line: &str) -> Option<(usize, Vec<String>)> {
+    let mut part = line.split('\t');
+    Some((part.next()?.parse().ok()?, part.map(str::to_string).collect()))
+}
+
+/// The end of a report. What was not measured is listed apart from what was missed,
+/// whose count stays the last line.
+pub fn ending(unmeasured: &[String], bad: usize) -> String {
+    let list: String = unmeasured.iter().map(|name| format!("    {name}\r\n")).collect();
+    format!("\r\n未量測：{} 項\r\n{list}未達標或未完成的項目：{bad}\r\n", unmeasured.len())
+}
+
 /// A single action with a known complete frame. A stale timestamp
 /// must not turn into a zero-latency sample.
 pub fn action_ms(sent: Instant, handled: Instant, shown: Instant) -> Option<(f64, f64)> {
@@ -189,6 +215,25 @@ mod tests {
             let times: Vec<_> = (1..=n).map(|i| i as f64).collect();
             assert_eq!(upper_p99(&times), rank as f64);
         }
+    }
+
+    #[test]
+    fn only_the_files_own_entry_counts_as_a_permission_to_keep() {
+        assert!(own_grant("D:(A;;FR;;;WD)(A;ID;FA;;;BA)"));
+        assert!(own_grant("(A;ID;FA;;;SY)(A;;0x120089;;;WD)"));
+        for none in ["D:(A;ID;FA;;;WD)(A;ID;FA;;;BA)", "D:(D;;FR;;;WD)", "D:(A;;FA;;;BA)", "D:", ""] {
+            assert!(!own_grant(none), "{none}");
+        }
+    }
+
+    #[test]
+    fn unmeasured_items_are_listed_apart_and_the_count_stays_last() {
+        let names = vec!["甲".to_string(), "乙 之後".to_string()];
+        assert_eq!(read_child_head(&child_head(2, &names)), Some((2, names.clone())));
+        assert_eq!(read_child_head(&child_head(0, &[])), Some((0, vec![])));
+        assert_eq!(read_child_head("x"), None);
+        assert_eq!(ending(&names, 0), "\r\n未量測：2 項\r\n    甲\r\n    乙 之後\r\n未達標或未完成的項目：0\r\n");
+        assert!(ending(&[], 3).ends_with("\r\n未量測：0 項\r\n未達標或未完成的項目：3\r\n"));
     }
 
     #[test]

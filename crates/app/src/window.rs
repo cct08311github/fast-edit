@@ -18,15 +18,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{s, w, BOOL, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::Dialogs::*;
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -63,8 +63,39 @@ const CARD_TIMER: usize = 2;
 /// Runs while a question waits to be put.
 const ASK_TIMER: usize = 4;
 const JOB_TIMER: usize = 6;
+const REDRAW_TIMER: usize = 7;
 const JOB_BATCH: usize = 16;
 const JOB_TIME: Duration = Duration::from_millis(3);
+
+/// Set once a failure is about to end the program: nothing more is taken in,
+/// for it would be lost.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a message carries something the person did: typed, clicked, chosen
+/// or dropped.
+fn is_input(m: u32) -> bool {
+    matches!(
+        m,
+        WM_KEYFIRST..=WM_KEYLAST
+            | WM_MOUSEFIRST..=WM_MOUSELAST
+            | WM_NCLBUTTONDOWN..=WM_NCMBUTTONDBLCLK
+            | WM_NCXBUTTONDOWN..=WM_NCXBUTTONDBLCLK
+            | WM_IME_CHAR
+            | WM_COMMAND
+            | WM_SYSCOMMAND
+            | WM_CLOSE
+            | WM_DROPFILES
+            | WM_CONTEXTMENU
+            | WM_VSCROLL
+            | WM_HSCROLL
+    )
+}
+
+/// The input method must still be able to finish a composition, but what it
+/// yields is not taken into the text.
+fn is_composition(m: u32) -> bool {
+    matches!(m, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION)
+}
 
 fn note_input(m: u32) {
     if matches!(m, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST | WM_VSCROLL | WM_IME_COMPOSITION) {
@@ -173,16 +204,50 @@ pub fn posted_alone() -> std::sync::MutexGuard<'static, ()> {
 }
 /// Runs what has been posted on `a` until `done`, as the window's messages would.
 #[cfg(test)]
+#[track_caller]
 pub fn run_posted(a: &mut App, done: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !done(a) {
-        assert!(Instant::now() < end, "nothing arrived");
+        if Instant::now() >= end {
+            stuck(a);
+        }
         let job = JOBS.lock().unwrap().as_mut().and_then(VecDeque::pop_front);
         match job {
             Some(job) => job(a),
             None => std::thread::sleep(Duration::from_millis(5)),
         }
     }
+}
+/// Runs queued input to its end, as the window does each time a page arrives.
+#[cfg(test)]
+#[track_caller]
+pub fn pump_queued(a: &mut App) {
+    let end = Instant::now() + Duration::from_secs(20);
+    a.pump();
+    while !a.tab().view.queue.is_empty() {
+        if Instant::now() >= end {
+            stuck(a);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        a.pump();
+    }
+}
+/// Says what a wait that ran out was looking at.
+#[cfg(test)]
+#[track_caller]
+pub fn stuck(a: &App) -> ! {
+    let b = &a.tab().buf;
+    panic!(
+        "nothing arrived: state {:?}, message {:?}, saving {}, restoring {}, comparing {}, wanted {:?}, modals {}, save all {}",
+        b.state,
+        b.message,
+        b.saving,
+        b.restoring,
+        b.comparing,
+        b.wanted,
+        a.modals.len(),
+        a.saves.is_some(),
+    )
 }
 /// `None` while the app is busy, which only happens for messages Windows sends us
 /// in the middle of our own calls.
@@ -331,6 +396,14 @@ fn modals(h: HWND) {
                     }),
                 }
             }
+            Ask::Unrestorable { why, disabling } => {
+                let prompt = format!("{}\n\n{}", name.unwrap_or_default(), unrestorable_question(&why));
+                if message(h, &prompt, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK {
+                    answer(|a| a.drop_unrestorable(tab, disabling));
+                } else {
+                    answer(|_| {});
+                }
+            }
             Ask::Dirty(after) => match message(h, &dirty_question(name, note.filter(|_| matches!(after, After::Close))), MB_YESNOCANCEL | MB_ICONWARNING) {
                 IDYES => {
                     answer(|a| a.save_then(tab, after));
@@ -352,6 +425,11 @@ fn modals(h: HWND) {
                 } else {
                     answer(|a| a.stay(tab));
                 }
+            }
+            Ask::Owner(approval) => {
+                let path = plain(&approval.path.to_string_lossy());
+                let yes = owner_question(h, &path);
+                answer(|a| if yes { a.accept_owner(tab, *approval) } else { a.stay(tab) });
             }
             Ask::Replace(approval) => {
                 let name = plain(&approval.path.to_string_lossy());
@@ -415,9 +493,50 @@ fn resume_after_failed_close(h: HWND) {
         invalidate(h);
     }
 }
+/// Whether to go on although the file becomes the current user's. "Cancel" is
+/// the default. The task dialog is looked up at run time, so that a program
+/// without the v6 common controls still starts.
+fn owner_question(h: HWND, path: &str) -> bool {
+    const GO: i32 = 100;
+    let text = "這個檔案屬於其他使用者。存檔後，擁有者會變成您，其他存取權限不變。要繼續嗎？";
+    // SAFETY: a system library, found through the activation context.
+    let dialog = unsafe { LoadLibraryW(w!("comctl32.dll")).ok().and_then(|library| GetProcAddress(library, s!("TaskDialogIndirect"))) };
+    if let Some(dialog) = dialog {
+        type Dialog = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
+        // SAFETY: this is the documented signature of TaskDialogIndirect.
+        let dialog: Dialog = unsafe { std::mem::transmute(dialog) };
+        let (content, main) = (wide(text), wide(path));
+        let buttons = [
+            TASKDIALOG_BUTTON { nButtonID: GO, pszButtonText: w!("繼續存檔") },
+            TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: w!("取消") },
+        ];
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: h,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+            pszWindowTitle: w!("FastEdit"),
+            pszMainInstruction: PCWSTR(main.as_ptr()),
+            pszContent: PCWSTR(content.as_ptr()),
+            cButtons: buttons.len() as u32,
+            pButtons: buttons.as_ptr(),
+            nDefaultButton: IDCANCEL.0,
+            ..Default::default()
+        };
+        let mut chosen = 0;
+        // SAFETY: the strings and buttons live until the dialog closes.
+        if unsafe { dialog(&config, &mut chosen, std::ptr::null_mut(), std::ptr::null_mut()) }.is_ok() {
+            return chosen == GO;
+        }
+    }
+    let prompt = format!("{path}\n\n{text}\n按「確定」繼續存檔。");
+    message(h, &prompt, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK
+}
 fn dirty_question(name: Option<String>, note: Option<&str>) -> String {
     let note = note.map(|n| format!("\n\n{n}")).unwrap_or_default();
     format!("{}\n\n內容還沒有存檔，要先存檔嗎？{note}", name.unwrap_or_default())
+}
+fn unrestorable_question(why: &str) -> String {
+    format!("無法讀取備份的內容。移除這個頁籤後無法再還原。\n原因：{why}\n（共用違規或加密憑證尚未就緒可能只是暫時的。）\n\n按「確定」移除這個頁籤，按「取消」保留。")
 }
 /// Applies the answer to a question.
 fn answer(f: impl FnOnce(&mut App)) {
@@ -579,7 +698,8 @@ fn offer_text(h: HWND, text: &[u16]) -> bool {
     }
 }
 const PASTE_MAX: usize = 200 * 1024 * 1024;
-pub fn clipboard(h: HWND) -> Option<String> {
+/// The clipboard's UTF-16 units as they are; only copied here, on the screen's thread.
+pub fn clipboard(h: HWND) -> Option<Vec<u16>> {
     unsafe {
         if let Err(e) = OpenClipboard(Some(h)) {
             crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
@@ -598,10 +718,18 @@ pub fn clipboard(h: HWND) -> Option<String> {
                 return None;
             }
             let all = std::slice::from_raw_parts(p, GlobalSize(m) / 2);
-            let n = all.iter().position(|&c| c == 0).unwrap_or(all.len());
-            let s = String::from_utf16_lossy(&all[..n]);
+            let mut units = Vec::new();
+            let room = units.try_reserve_exact(all.len()).is_ok();
+            if room {
+                units.extend_from_slice(all);
+            }
             let _ = GlobalUnlock(m);
-            Some(s)
+            if !room {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+                with(|a| a.tab_mut().buf.message = "記憶體不足，無法貼上".into());
+                return None;
+            }
+            Some(units)
         });
         let _ = CloseClipboard();
         s
@@ -798,25 +926,36 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
 /// result is delivered. Never move the insertion point in either case.
 #[must_use]
 pub fn finish_composition(h: HWND) -> bool {
-    // SAFETY: release the window's input context after the synchronous
-    // call, with no borrow of App across the IME callback.
-    request_completion(h, || unsafe {
-        let c = ImmGetContext(h);
-        if !c.is_invalid() {
-            let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-            let _ = ImmReleaseContext(h, c);
+    request_completion(h, || {
+        #[cfg(test)]
+        if let Some(ime) = TEST_IME.get() {
+            return ime(h);
+        }
+        // SAFETY: release the window's input context after the synchronous
+        // call, with no borrow of App across the IME callback.
+        unsafe {
+            let c = ImmGetContext(h);
+            if !c.is_invalid() {
+                let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+                let _ = ImmReleaseContext(h, c);
+            }
         }
     })
 }
+// Stands in for an input method's answer to a completion request.
+#[cfg(test)]
+thread_local!(static TEST_IME: Cell<Option<fn(HWND)>> = const { Cell::new(None) });
+const NOT_SENT: &str = "輸入法沒有送出文字，操作未執行，請再試一次";
 
 fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
     if COMPLETION.get() != Completion::Idle {
         return false;
     }
-    let target = match with(|a| ((a.id(), a.tab().buf.token), a.tab().view.comp.is_some())) {
-        Some((_, false)) => return true,
+    let seen = |a: &App| (a.tab().buf.doc.revision(), a.tab().buf.message.clone(), a.modals.len());
+    let (target, before) = match with(|a| ((a.id(), a.tab().buf.token), a.tab().view.comp.is_some(), seen(a))) {
+        Some((_, false, _)) => return true,
         None => return false,
-        Some((target, true)) => target,
+        Some((target, true, before)) => (target, before),
     };
     // A dialog must not take focus from inside the IME callback. An
     // invalidation schedules any queued questions after the call.
@@ -832,6 +971,10 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
         if a.tab().view.comp.is_some() {
             a.tab_mut().buf.message = "輸入法仍在組字，請完成選字或取消後再試".into();
             return false;
+        }
+        // Say why nothing happened, unless something else already does.
+        if outcome != Completion::Inserted && seen(a) == before {
+            a.tab_mut().buf.message = NOT_SENT.into();
         }
         outcome == Completion::Inserted && !a.tab().view.pending_edits()
     }) == Some(true);
@@ -855,12 +998,20 @@ fn begin_paint(h: HWND, ps: &mut PAINTSTRUCT) -> bool {
 fn paint(h: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let internal = begin_paint(h, &mut ps);
-    let r = with(|a| (a.paint_window(internal), a.tab().title(), a.tab().view.scroll));
+    let r = with(|a| {
+        let caret = a.paint_window(internal);
+        (caret, flagged(a.tab().title(), a.draw_failures), a.tab().view.scroll, a.draw_failures)
+    });
     if with(|a| a.find_open.is_some() && a.strip.height() as i32 != FIND_BELOW.get()) == Some(true) {
         place_find(h);
     }
     let _ = unsafe { EndPaint(h, &ps) };
-    let Some((caret, title, (pos, page, range))) = r else { return };
+    let Some((caret, title, (pos, page, range), failures)) = r else { return };
+    if failures > 0 {
+        // EndPaint has taken the window as drawn: ask again, ever less often.
+        // SAFETY: our own window; the same timer is only set anew.
+        unsafe { SetTimer(Some(h), REDRAW_TIMER, redraw_delay(failures), None) };
+    }
     thread_local! {
         static TITLE: RefCell<String> = const { RefCell::new(String::new()) };
         static BAR: Cell<(i32, u32)> = const { Cell::new((-1, 0)) };
@@ -891,6 +1042,15 @@ fn paint(h: HWND) {
     modals(h);
 }
 const SCROLL: i32 = 1_000_000;
+
+/// Milliseconds before a frame that failed is tried again.
+pub(crate) fn redraw_delay(failures: u32) -> u32 {
+    (50 << failures.saturating_sub(1).min(7)).min(5000)
+}
+/// The window's title, saying so once drawing keeps failing.
+pub(crate) fn flagged(title: String, failures: u32) -> String {
+    if failures < 5 { title } else { format!("（畫面無法更新）{title}") }
+}
 
 #[cfg(all(test, not(feature = "bench")))]
 mod requests_test;
@@ -968,6 +1128,11 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             invalidate(h);
         }
         WM_TIMER if w.0 == CARD_TIMER => card(h),
+        WM_TIMER if w.0 == REDRAW_TIMER => {
+            // SAFETY: only cancel our own retry timer.
+            let _ = unsafe { KillTimer(Some(h), REDRAW_TIMER) };
+            invalidate(h);
+        }
         WM_TIMER if w.0 == TIP_TIMER => mouse::tip_due(h),
         WM_TIMER if w.0 == mouse::DRAG_TIMER => mouse::drag_due(h),
         WM_TIMER if w.0 == ASK_TIMER => {
@@ -981,6 +1146,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 a.blink = !a.blink || !a.focused;
                 a.in_background(|a| {
                     a.pump();
+                    a.recount_lines(Instant::now());
                     a.checkpoint(false);
                 })
             });
@@ -1043,6 +1209,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 invalidate(h);
                 return Some(0);
             }
+            if vk == VK_ESCAPE && with(|a| a.cancel_paste()) == Some(true) {
+                invalidate(h);
+                return Some(0);
+            }
             // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.
             if !key(h, vk) || (m == WM_SYSKEYDOWN && vk == VK_BACK) {
                 return None;
@@ -1052,9 +1222,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_SYSCHAR if w.0 == 8 => {}
         WM_CHAR => {
             let c = w.0 as u16;
-            // Ctrl+Tab has switched tabs; it must not type one too.
+            // Ctrl+H, Ctrl+I, Ctrl+M and Ctrl+Tab arrive as these too, and are not
+            // typing. AltGr is Ctrl+Alt and is.
             let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-            if c == 9 && down(VK_CONTROL) && down(VK_TAB) {
+            if matches!(c, 8 | 9 | 13) && down(VK_CONTROL) && !down(VK_MENU) {
                 return Some(0);
             }
             match c {
@@ -1237,10 +1408,17 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
 pub mod trace {
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Once, OnceLock};
     use std::time::Instant;
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, GetCurrentThread, GetSystemTimes, GetThreadTimes, SetWaitableTimer,
+        WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+    };
+    use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     use crate::process_usage::{own_usage, Submission, Usage};
+    use crate::stall::{System, Wakes};
     thread_local! {
         static STEPS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(vec![]) };
         static LABELS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
@@ -1272,8 +1450,77 @@ pub mod trace {
         SCANNED.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// About two seconds of wakes, far longer than the stalls looked for.
+    static WAKES: Wakes<1024> = Wakes::new();
+
+    fn micros(at: Instant) -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        // 0 is for any time before the start, which no wake can cover.
+        let epoch = *EPOCH.get_or_init(Instant::now);
+        at.checked_duration_since(epoch).map_or(0, |d| d.as_micros() as u64 + 1)
+    }
+
+    /// A second thread that only wakes every 2 ms. If it too fell silent during a stall,
+    /// the cause was not the UI thread's own work. Started once; ends with the process.
+    fn witness() {
+        static STARTED: Once = Once::new();
+        STARTED.call_once(|| {
+            // Does not change the system timer resolution.
+            // SAFETY: no security attributes and no name; the handle is checked before use.
+            let timer = unsafe {
+                CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+            };
+            let Ok(timer) = timer else {
+                return WAKES.stop();
+            };
+            // A handle is not Send; only the new thread uses it from here on.
+            let raw = timer.0 as usize;
+            let run = move || {
+                let timer = HANDLE(raw as *mut _);
+                // Relative, in units of 100 ns.
+                let due = -20_000i64;
+                loop {
+                    WAKES.record(micros(Instant::now()));
+                    // SAFETY: the timer stays open while this loop runs, due lives across
+                    // the call, and there is no completion routine or argument.
+                    let set = unsafe { SetWaitableTimer(timer, &due, 0, None, None, false) };
+                    // SAFETY: the same open timer handle.
+                    if set.is_err() || unsafe { WaitForSingleObject(timer, INFINITE) } != WAIT_OBJECT_0 {
+                        break;
+                    }
+                }
+                WAKES.stop();
+                // SAFETY: this thread owns the handle and does not use it again.
+                let _ = unsafe { CloseHandle(timer) };
+            };
+            if std::thread::Builder::new().spawn(run).is_err() {
+                WAKES.stop();
+                // SAFETY: the thread never started, so the handle is still ours alone.
+                let _ = unsafe { CloseHandle(timer) };
+            }
+        });
+    }
+
+    fn ticks(t: FILETIME) -> u64 {
+        (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+    }
+    fn cycles() -> Option<u64> {
+        let mut n = 0;
+        // SAFETY: pseudo handle for this thread and a writable output.
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) }.ok().map(|_| n)
+    }
+    fn system() -> Option<System> {
+        let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
+        // SAFETY: three distinct writable outputs.
+        unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+        // Kernel time already includes idle time.
+        Some((ticks(idle), ticks(kernel) + ticks(user)))
+    }
+
     #[derive(Default)]
     pub struct Sample {
+        cycles: Option<u64>,
+        system: Option<System>,
         cpu: Option<u64>,
         memory: Option<Usage>,
         scanned: u64,
@@ -1281,6 +1528,7 @@ pub mod trace {
     }
 
     pub fn start() -> Sample {
+        witness();
         STEPS.with(|s| s.borrow_mut().clear());
         Submission::clear();
         COPY.with(|copy| copy.set(None));
@@ -1289,10 +1537,11 @@ pub mod trace {
     }
     fn now() -> Sample {
         let [mut a, mut b, mut k, mut u] = [FILETIME::default(); 4];
-        let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
         // SAFETY: pseudo handle for this thread, distinct writable outputs.
         let thread = unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
         Sample {
+            cycles: cycles(),
+            system: system(),
             cpu: thread.ok().map(|_| ticks(k) + ticks(u)),
             memory: own_usage().ok(),
             scanned: SCANNED.load(Ordering::Relaxed),
@@ -1300,6 +1549,8 @@ pub mod trace {
         }
     }
     pub fn report(msg: u32, from: Instant, was: Sample) -> String {
+        // Before the other samples, so that their cost is not counted as a gap.
+        let gap = WAKES.longest_gap(micros(from), micros(Instant::now()));
         let is = now();
         let mut last = from;
         let steps = STEPS.with(|s| {
@@ -1327,6 +1578,8 @@ pub mod trace {
         let layout = LONGEST_LABEL.with(Cell::get).map(|d| d.as_secs_f64() * 1e3);
         detail.push_str(&crate::process_usage::copy_detail(COPY.with(Cell::get), layout, was.syncs, is.syncs));
         Submission::describe(&mut detail);
+        let cycles = was.cycles.zip(is.cycles);
+        detail.push_str(&crate::stall::detail(cycles, was.system.zip(is.system), gap));
         detail
     }
 }
@@ -1336,6 +1589,15 @@ pub mod trace {
 }
 
 extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if ENDING.load(Ordering::Relaxed) {
+        if is_input(m) {
+            return LRESULT(0);
+        }
+        if is_composition(m) {
+            // SAFETY: the message is passed on as it came.
+            return unsafe { DefWindowProcW(h, m, w, l) };
+        }
+    }
     #[cfg(feature = "bench")]
     let (outer, t) = (DEPTH.replace(DEPTH.get() + 1) == 0, Instant::now());
     note_input(m);
@@ -1379,21 +1641,30 @@ pub fn tidy_once() {
     }
     // Old copies can wait for another run.
     let _ = background::spawn(|| {
-        if let Some(kept) = crate::files::tidy() {
-            post(move |a| a.kept = Some(format!("先前沒有存成的內容保留在 {}", kept.display())));
-        }
+        crate::files::tidy();
     });
 }
 
 pub fn install_panic_report() {
     std::panic::set_hook(Box::new(|i| {
+        // First, and without waiting for the thread of the window: the dialog
+        // below holds off only the thread that shows it.
+        ENDING.store(true, Ordering::Relaxed);
         let (at, logged) = crate::diagnostics::panic_report(i.location());
-        let note = if logged { r"診斷日誌位於 %LOCALAPPDATA%\FastEdit\Logs" } else { "未能寫入診斷日誌" };
-        let t = wide(format!("程式發生錯誤，必須關閉。請重新開啟 FastEdit 檢查還原的內容。未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}"));
+        let t = wide(panic_text(&at.to_string(), logged));
         // SAFETY: the strings are terminated and live until the dialog closes.
-        unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), MB_ICONERROR) };
+        unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), PANIC_BOX) };
     }));
 }
+/// Over everything else: what is typed into a program about to end is lost.
+const PANIC_BOX: MESSAGEBOX_STYLE = MESSAGEBOX_STYLE(MB_ICONERROR.0 | MB_TASKMODAL.0 | MB_SETFOREGROUND.0 | MB_TOPMOST.0);
+fn panic_text(at: &str, logged: bool) -> String {
+    let note = if logged { r"診斷日誌位於 %LOCALAPPDATA%\FastEdit\Logs" } else { "未能寫入診斷日誌" };
+    format!("程式發生錯誤，必須關閉。按下「確定」後程式會關閉，若有備份，下次開啟會還原最近一次備份。尚未備份的修改可能遺失。\n\n錯誤位置：{at}\n{note}")
+}
+
+/// The main window's, by which a parent finds the window of its child.
+pub(crate) const CLASS: &str = "FastEditMain";
 
 pub fn run(mut startup: crate::instance::Start) {
     #[cfg(feature = "bench")]
@@ -1417,7 +1688,8 @@ pub fn run(mut startup: crate::instance::Start) {
 fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("FastEditMain");
+        let name = crate::files::wide(CLASS);
+        let class = PCWSTR(name.as_ptr());
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
@@ -1493,6 +1765,10 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            // The find box gets its input here and nowhere else.
+            if ENDING.load(Ordering::Relaxed) && is_input(m.message) {
+                continue;
+            }
             // Keys typed in the find box do not reach the main window.
             note_input(m.message);
             // What is done in the find box does not reach the main window either.
@@ -1527,4 +1803,33 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The flag itself is never set here: tests run side by side.
+    #[test]
+    fn what_the_person_does_is_input_and_the_rest_is_not() {
+        for m in [
+            WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_SYSCHAR, WM_UNICHAR, WM_MOUSEMOVE, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_XBUTTONDOWN,
+            WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_IME_CHAR, WM_COMMAND,
+            WM_SYSCOMMAND, WM_CLOSE, WM_DROPFILES, WM_CONTEXTMENU, WM_VSCROLL, WM_HSCROLL,
+        ] {
+            assert!(is_input(m), "{m:#x}");
+        }
+        for m in [
+            WM_PAINT, WM_ERASEBKGND, WM_TIMER, WM_APP, WM_SIZE, WM_SETFOCUS, WM_KILLFOCUS, WM_DESTROY, WM_QUIT,
+            WM_NCHITTEST, WM_NCPAINT, WM_NCMOUSEMOVE, WM_SETCURSOR, WM_QUERYENDSESSION, WM_ENDSESSION,
+            WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_ENTERMENULOOP,
+        ] {
+            assert!(!is_input(m), "{m:#x}");
+        }
+        for m in [WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION] {
+            assert!(is_composition(m));
+        }
+        assert!(!is_composition(WM_IME_CHAR) && !is_composition(WM_CHAR));
+    }
 }

@@ -86,6 +86,16 @@ function Invoke-EditorTest([string] $Fixture) {
 
     $limit = if ($Fixture) { 90000 } else { 360000 }
     $result = Read-PrivateResult $info $limit
+    if (-not $Fixture -and $result.Code -eq 0) {
+        $built = foreach ($line in $result.Text.Split([char]10)) {
+            if (-not $line.StartsWith('{')) { continue }
+            $item = ConvertFrom-Json -InputObject $line -AsHashtable
+            if ($item.reason -ceq 'compiler-artifact' -and $item.executable -and $item.profile.test -and
+                $item.target.name -ceq 'fastedit' -and $item.target.kind -ccontains 'bin') { $item.executable }
+        }
+        if (@($built).Count -ne 1) { throw 'test program' }
+        return $built
+    }
     if ($result.Code -ne 0) {
         if (-not $Fixture) {
             # Compiler diagnostics can include file names and source text.
@@ -155,7 +165,7 @@ try {
             if ($errorCode -notin 5, 6001) { exit $step }
         }
         [Console]::Out.WriteLine($public)
-    } elseif ($phase -cin 'before', 'after') {
+    } elseif ($phase -cin 'before', 'after', 'second') {
         $step = 18
         $bytes = [IO.File]::ReadAllBytes($sample)
         if ([BitConverter]::ToString($bytes) -cne [BitConverter]::ToString([Text.Encoding]::ASCII.GetBytes($phase))) { exit $step }
@@ -186,7 +196,7 @@ function Assert-Readers([string] $Expected) {
 $stage = 'preflight'
 $passed = $false
 $clean = $true
-$madeDirectory = $madeFile = $madeProfile = $false
+$madeDirectory = $madeFile = $madeProfile = $madeProgram = $false
 $account = $sid = $password = $null
 try {
     $self = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -223,7 +233,7 @@ try {
 
     $stage = 'prebuild'
     $cargo = (Get-Command cargo.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    Invoke-EditorTest ''
+    $testProgram = Invoke-EditorTest ''
 
     $stage = 'native setup'
     Add-Type -TypeDefinition @'
@@ -365,6 +375,39 @@ public static class EfsFixture {
     Invoke-EditorTest $sample
     $stage = 'read after'
     Assert-Readers 'after'
+
+    # The second user, who does not own the file, saves it too. That needs
+    # the right to change it and to replace it in its folder.
+    $stage = 'second user rights'
+    $program = [IO.Path]::Combine($directory, 'editor-test.exe')
+    # Set first, so that a copy that fails halfway is removed too.
+    $madeProgram = $true
+    [IO.File]::Copy($testProgram, $program)
+    foreach ($item in @(@($program, 'ReadAndExecute'), @($sample, 'Modify'), @($directory, 'Modify'))) {
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, $item[1], 'Allow')
+        $acl = Get-Acl -LiteralPath $item[0]
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $item[0] -AclObject $acl
+    }
+    if ((Get-Acl -LiteralPath $sample).GetOwner([Security.Principal.SecurityIdentifier]) -eq $sid) { throw 'owner' }
+
+    $stage = 'second user save'
+    $test = 'files::efs::tests::second_account_saves_after_consent'
+    $second = New-SubjectProcess $program
+    $second.Environment['USERPROFILE'] = $profilePath
+    $second.Environment['APPDATA'] = [IO.Path]::Combine($profilePath, 'AppData', 'Roaming')
+    $second.Environment['LOCALAPPDATA'] = [IO.Path]::Combine($profilePath, 'AppData', 'Local')
+    $second.Environment['TEMP'] = $second.Environment['TMP'] = [IO.Path]::Combine($profilePath, 'AppData', 'Local', 'Temp')
+    $second.Environment['FASTEDIT_EFS_ISOLATED'] = '1'
+    $second.Environment['FASTEDIT_EFS_SECOND'] = $sample
+    foreach ($arg in $test, '--exact', '--test-threads=1') { $second.ArgumentList.Add($arg) }
+    $result = Read-PrivateResult $second 90000
+    if ($result.Code -ne 0 -or $result.Text -cnotmatch ('(?m)^test ' + [regex]::Escape($test) + ' \.\.\. ok\r?$')) {
+        throw 'second save'
+    }
+    if ((Get-Acl -LiteralPath $sample).GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) { throw 'owner' }
+    $stage = 'read after second save'
+    Assert-Readers 'second'
     $passed = $true
 } catch {
     $number = $_.InvocationInfo.ScriptLineNumber
@@ -384,6 +427,9 @@ public static class EfsFixture {
             if ([IO.File]::GetAttributes($sample) -band [IO.FileAttributes]::ReparsePoint) { throw 'link' }
             [IO.File]::Delete($sample)
         } catch { $clean = $false }
+    }
+    if ($madeProgram) {
+        try { Assert-LocalDirectory $directory; [IO.File]::Delete($program) } catch { $clean = $false }
     }
     if ($madeDirectory) {
         try { Assert-LocalDirectory $directory; [IO.Directory]::Delete($directory, $false) } catch { $clean = $false }
@@ -413,6 +459,6 @@ public static class EfsFixture {
     }
 }
 if (-not $clean) { [Console]::Error.WriteLine('EFS fixture cleanup failed.'); exit 1 }
-if (-not $passed) { exit $step }
-[Console]::WriteLine('EFS test passed. Both users read the encrypted file before and after saving. Cleanup succeeded.')
+if (-not $passed) { exit 1 }
+[Console]::WriteLine('EFS test passed. Both users read the encrypted file before and after each of them saved it. Cleanup succeeded.')
 exit 0

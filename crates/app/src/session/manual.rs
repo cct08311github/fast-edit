@@ -3,7 +3,7 @@
 use super::*;
 use crate::files::{self, SaveError};
 use crate::instance;
-use fastedit_core::session::{MAX_BYTES, MAX_TABS};
+use fastedit_core::session::{fits, MAX_BYTES, MAX_TABS, SPARE_TABS};
 use std::collections::VecDeque;
 use std::io::Read;
 
@@ -68,7 +68,7 @@ fn write(path: &Path, mut session: Session) -> io::Result<()> {
     match files::save_new_local(&snap, pin, &crate::protection::Protection::new(encrypted)) {
         Ok(_) => Ok(()),
         Err(SaveError::Io(e) | SaveError::NoTemp(e)) => Err(e),
-        Err(SaveError::Unconfirmed(e)) => Err(io::Error::other(format!("請先確認工作階段檔是否已建立（{e}）"))),
+        Err(SaveError::Unconfirmed(e, _)) => Err(io::Error::other(format!("請先確認工作階段檔是否已建立（{e}）"))),
         Err(_) => Err(io::Error::other("請選擇尚未使用的新檔名")),
     }
 }
@@ -225,21 +225,62 @@ impl App {
 
     /// Reserve room for every durable draft, including a draft typed while
     /// a different file is opening. Avoid encoding an 8 MiB journal on the UI
-    /// thread. The format bounds are checked against the encoder in tests.
+    /// thread. The format bounds are checked against the encoder in core.
     fn check_room(&self, session: &Session) -> io::Result<()> {
-        let mut count = self.tabs.len() - usize::from(self.pristine());
+        let room = self.room();
+        check_total(session, room.tabs, room.bytes)
+    }
+
+    /// What the open tabs and the recent list already take of a record.
+    pub(crate) fn room(&self) -> Room {
+        let mut tabs = self.tabs.len() - usize::from(self.pristine()) + SPARE_TABS;
         let mut bytes = 0;
         for t in &self.tabs {
             let b = &t.buf;
             if b.path.is_none() && b.wanted.is_some() && (b.doc.dirty() || t.view.pending_edits()) {
-                count += 1;
+                tabs += 1;
             }
             bytes += b.held_paths().map(|p| p.to_string_lossy().len()).max().unwrap_or(0);
         }
         if self.recent_files.on {
             bytes += self.recent_files.files.iter().map(|p| 4 + p.to_string_lossy().len()).sum::<usize>();
         }
-        check_total(session, count, bytes)
+        Room { tabs, bytes, recent: self.recent_files.on }
+    }
+
+    /// Said once, however many were turned away.
+    pub(crate) fn refuse_full(&mut self) {
+        let why = format!("最多同時開啟 {} 個檔案（檔案路徑很長時會更少），多出的沒有開啟", MAX_TABS - SPARE_TABS);
+        if !self.modals.iter().any(|m| matches!(&m.ask, Ask::Error(said) if *said == why)) {
+            self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Open, None, why));
+        }
+    }
+}
+
+pub(crate) struct Room {
+    tabs: usize,
+    bytes: usize,
+    recent: bool,
+}
+
+impl Room {
+    /// Tabs, with those kept spare, and bytes of names.
+    pub(super) fn used(&self) -> (usize, usize) {
+        (self.tabs, self.bytes)
+    }
+
+    /// Counts one more file in, unless the record could not hold it. `tab`
+    /// is false when the file goes into a tab that is already counted.
+    pub(crate) fn take(&mut self, tab: bool, path: &Path) -> bool {
+        // It will also enter the recent list.
+        let text = path.to_string_lossy().len();
+        let tabs = self.tabs + usize::from(tab);
+        let bytes = self.bytes + text + if self.recent { 4 + text } else { 0 };
+        let fits = fits(tabs, bytes);
+        if fits {
+            (self.tabs, self.bytes) = (tabs, bytes);
+        }
+        fits
     }
 }
 
@@ -247,12 +288,8 @@ impl App {
 fn check_total(session: &Session, existing: usize, previous_bytes: usize) -> io::Result<()> {
     let count = session.tabs.len() + existing;
     let paths = session.tabs.iter().filter_map(|e| e.path.as_ref()).map(String::len).sum::<usize>();
-    if count > MAX_TABS || HEADER_AND_CRC + paths + previous_bytes + count * MAX_ENTRY_OVERHEAD > MAX_BYTES {
+    if !fits(count, paths + previous_bytes) {
         return Err(io::Error::other("超過工作階段容量上限，請先關閉部分頁籤"));
     }
     Ok(())
 }
-
-const HEADER_AND_CRC: usize = 36;
-// Fixed fields, extension flags, full stamp, backup ID, content digest.
-const MAX_ENTRY_OVERHEAD: usize = 39 + 1 + 52 + 16 + 32;

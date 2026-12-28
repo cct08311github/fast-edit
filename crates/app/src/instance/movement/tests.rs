@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::Ask;
 use crate::edit::Cmd;
-use crate::instance::Listener;
+use crate::instance::{request as numbered, Listener};
 use crate::session::tests::Area;
 use crate::watch;
 use crate::window::{posted_alone, run_posted};
@@ -38,9 +38,18 @@ fn plan(a: &App, req: &Moved) -> Vec<Checked> {
 }
 
 fn run(a: &mut App, req: Moved) -> Answer {
-    let worker = std::thread::spawn(move || Listener.take(Action::Moved(req)));
+    let worker = std::thread::spawn(move || Listener.take(numbered(Action::Moved(req))));
     run_posted(a, |_| worker.is_finished());
     worker.join().unwrap()
+}
+
+#[test]
+fn a_late_answer_from_the_window_is_not_reported_as_nothing_done() {
+    use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    assert_eq!(unanswered(Timeout, true).code, Code::NO_ANSWER);
+    for (why, reached) in [(Timeout, false), (Disconnected, false), (Disconnected, true)] {
+        assert_eq!(unanswered(why, reached).code, Code::BUSY);
+    }
 }
 
 #[test]
@@ -296,6 +305,39 @@ fn saves_and_new_owners_are_checked_again_after_the_disk_answer() {
 }
 
 #[test]
+fn a_move_with_changed_content_keeps_saying_so() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let (old, new) = (dir.0.join("before"), dir.0.join("after"));
+    fs::write(&old, b"base").unwrap();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    opened(&mut a, &old);
+    fs::rename(&old, &new).unwrap();
+    fs::write(&new, b"longer text").unwrap();
+    counts(run(&mut a, request(&old, &new)), 1, 0);
+    assert_eq!(a.tab().buf.external, Some("檔案已被其他程式修改"));
+    assert!(a.tab().buf.confirm_original && !a.tab().buf.doc.dirty());
+    // A later move that changes nothing does not make what is shown current.
+    a.tab_mut().buf.external = Some("檔案已被移除或改名");
+    let again = dir.0.join("again");
+    fs::rename(&new, &again).unwrap();
+    a.tab_mut().buf.stamp = Some(Stamp::of_path(&again).unwrap());
+    counts(run(&mut a, request(&new, &again)), 1, 0);
+    assert_eq!(a.tab().buf.external, Some("檔案已被其他程式修改"));
+    // Reading it again does, and such a move then has nothing to report.
+    a.open(a.id(), again.clone(), true);
+    window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!((a.tab().buf.external, a.tab().buf.stale), (None, false));
+    a.tab_mut().buf.external = Some("檔案已被移除或改名");
+    let last = dir.0.join("last");
+    fs::rename(&again, &last).unwrap();
+    a.tab_mut().buf.stamp = Some(Stamp::of_path(&last).unwrap());
+    counts(run(&mut a, request(&again, &last)), 1, 0);
+    assert_eq!(a.tab().buf.external, None);
+    watch::unwatch(a.id());
+}
+
+#[test]
 fn a_cross_volume_save_waits_for_the_saved_revision_not_the_dirty_text() {
     let _one = posted_alone();
     for (mismatch, typing) in [(false, false), (true, false), (false, true)] {
@@ -370,8 +412,8 @@ fn block_comparison_checks_the_last_byte_and_refuses_cancellation() {
     for same in [true, false] {
         let source = Source::from_bytes(original.clone(), Enc::Utf8);
         let snap = Snapshot::from_source(source, Enc::Utf8);
-        assert_eq!(compare::same(&snap, &file, stamp, &AtomicBool::new(false)).unwrap(), same);
-        assert!(!compare::same(&snap, &file, stamp, &AtomicBool::new(true)).unwrap());
+        assert_eq!(compare::same(&snap, &file, stamp, &AtomicBool::new(false), None).unwrap(), same);
+        assert!(!compare::same(&snap, &file, stamp, &AtomicBool::new(true), None).unwrap());
         *original.last_mut().unwrap() = 0;
     }
 }

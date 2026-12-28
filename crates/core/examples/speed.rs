@@ -18,8 +18,7 @@ fn main() {
     time("first screen", &mut || rows(&snap, 0));
     time("last screen", &mut || rows(&snap, snap.row_start(len - 9000, Access::Block).unwrap()));
     time("line index", &mut || assert!(src.build_index(Enc::Utf8, threads, &no, &|_| {})));
-    let mut doc = Document::new(snap);
-    doc.index_ready();
+    let mut doc = Document::new(snap.resolve(&no).unwrap());
     let mid = doc.snapshot().row_start(len / 2, Access::Block).unwrap();
     time("1000 inserts in the middle", &mut || {
         for i in 0..1000 {

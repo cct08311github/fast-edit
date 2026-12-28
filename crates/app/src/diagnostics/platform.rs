@@ -80,6 +80,8 @@ fn writer() -> Option<SyncSender<Task>> {
 #[track_caller]
 pub fn failure(stage: Stage, code: Option<i32>) {
     #[cfg(test)]
+    super::SEEN.with_borrow_mut(|seen| seen.push(stage));
+    #[cfg(test)]
     if store::TEST_LOG_BASE.get().is_none() { return }
     if WRITER.get().is_none() {
         // Resource exhaustion must not permanently disable later logging.

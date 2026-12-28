@@ -177,6 +177,27 @@ fn another_spelling_of_a_path_goes_to_its_tab_without_asking_the_disk() {
 }
 
 #[test]
+fn a_second_file_differing_only_in_case_is_said_to_be_refused() {
+    let _one = crate::window::posted_alone();
+    let dir = std::env::current_dir().unwrap().join(format!("spelling-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (one, two) = (dir.join("one"), dir.join("two"));
+    std::fs::write(&one, b"1").unwrap();
+    std::fs::write(&two, b"2").unwrap();
+    // The same file spelled otherwise, or one that cannot be asked about, is not.
+    for other in [dir.join("ONE"), dir.join("missing")] {
+        assert!(!Probe::new(&one, false).certainly_another(&Probe::new(&other, false)));
+    }
+    let mut a = app();
+    let tab = a.id();
+    // Two names that only a case-sensitive folder can hold are stood in for.
+    a.tell_if_another(tab, Probe::new(&one, false), two, false);
+    crate::window::run_posted(&mut a, |a| !a.modals.is_empty());
+    assert!(matches!(&a.modals[0].ask, Ask::Error(why) if why.contains("大小寫")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_identity_alone_does_not_merge_two_files() {
     // Another file with the same identity, or no answer from whoever has it.
     for (answer, told) in [(Some(false), false), (None, true), (Some(true), true)] {
@@ -271,4 +292,17 @@ fn a_built_in_text_is_read_only_and_never_asks_to_be_saved() {
     assert_eq!(a.tabs.len(), 2);
     a.quit_asked();
     assert!(a.quit && a.modals.is_empty());
+}
+
+#[test]
+fn reading_the_same_file_again_keeps_it_read_only_and_another_document_does_not() {
+    let mut a = app();
+    let tab = a.id();
+    a.open_file("kept.txt".into());
+    arrive(&mut a, tab, file("kept.txt", 1), "kept.txt", ASKED);
+    a.tab_mut().buf.read_only = true;
+    arrive(&mut a, tab, file("kept.txt", 1), "kept.txt", Load::Here);
+    assert!(a.tab().buf.read_only);
+    arrive(&mut a, tab, file("other.txt", 2), "other.txt", Load::Here);
+    assert!(!a.tab().buf.read_only);
 }

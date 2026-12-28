@@ -429,7 +429,11 @@ impl Pane<'_> {
         }
         let dec = e.decode(&b);
         // Control characters get visible stand-ins of the same length.
-        let text = Rc::new(Text { line: self.gfx.line(text::shown(&dec.text))?, dec });
+        let shown = text::shown(&dec.text);
+        let marks = text::marks(&dec.text, &shown);
+        let mut line = self.gfx.line(shown);
+        line.marks = marks;
+        let text = Rc::new(Text { line, dec });
         let deferred = if v.room(text.dec.text.len()) {
             v.cache(b, &text);
             None

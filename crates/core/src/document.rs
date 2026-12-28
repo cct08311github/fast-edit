@@ -120,6 +120,10 @@ impl Document {
     /// Replaces `[start, end)`. `caret` is where the caret was, for undo.
     pub fn edit(&mut self, start: u64, end: u64, text: &[u8], caret: u64, kind: EditKind) {
         debug_assert!(start <= end && end <= self.cur.len());
+        // A release build must not abort, and lose unsaved typing, over a bad range.
+        if start > end || end > self.cur.len() {
+            return;
+        }
         let after = start + text.len() as u64;
         let joins = self.continues_group(start, end, kind);
         let (next, cost) = self.cur.replace(start, end, text);
@@ -230,7 +234,6 @@ impl Document {
         std::mem::swap(&mut self.id, &mut s.id);
         let previous = std::mem::replace(&mut s.caret, caret);
         self.group = None;
-        self.index_ready();
         previous.min(self.cur.len())
     }
 
@@ -264,11 +267,15 @@ impl Document {
         bytes
     }
 
-    /// Call when a line index finishes.
-    pub fn index_ready(&mut self) {
-        if self.cur.newlines().is_none() {
-            self.cur = self.cur.resolve();
+    /// Takes over the line counts that `Snapshot::resolve` found for `expected`,
+    /// if that is still the content. Nothing else changes: no undo step, and
+    /// revision, saved state and history stay as they are.
+    pub fn counted(&mut self, expected: &Snapshot, resolved: Snapshot) -> bool {
+        let same = self.cur.same_as(expected);
+        if same {
+            self.cur = resolved;
         }
+        same
     }
 
     /// The revision `id` was written to disk. The pieces stay valid because an

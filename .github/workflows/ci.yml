@@ -16,6 +16,8 @@ jobs:
         with: { persist-credentials: false }
       - run: cargo test --locked --release -p fastedit-core
         env: { FASTEDIT_EDITS: 300000, FASTEDIT_ROUNDS: 20000 }
+      # Once with debug assertions and overflow checks.
+      - run: cargo test --locked -p fastedit-core --test engine
       - run: cargo test --locked --release -p fast-ui
 
   supply-chain:
@@ -24,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
-      - run: cargo +stable install --locked cargo-deny@0.22.3
+      - run: cargo install --locked cargo-deny@0.22.3
       - run: cargo deny --locked check
       # THIRD-PARTY-LICENSES.txt must be what the dependencies and the toolchain give now.
       - run: cargo fetch --locked
@@ -34,7 +36,7 @@ jobs:
   # Builds what people download. No third-party program runs in this job.
   build:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
@@ -51,13 +53,21 @@ jobs:
       - run: python tools/check_exe.py target/release/fastedit.exe
       - run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/fastedit.exe, target/fastedit-bench.exe, docs/*.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
-          Get-FileHash dist/*.exe | Format-List Path, Hash
+          Copy-Item target/release/fastedit.exe, docs/*.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
+          $programs = @(Get-ChildItem dist -Recurse -Filter *.exe)
+          if ($programs.Count -ne 1 -or $programs[0].Name -ne 'fastedit.exe') { throw "download holds: $($programs.Name -join ', ')" }
+          Get-FileHash dist/*.exe, target/fastedit-bench.exe | Format-List Path, Hash
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fastedit
           if-no-files-found: error
           path: dist/
+      # The measuring build is for the measure job only, not for people to download.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fastedit-bench
+          if-no-files-found: error
+          path: target/fastedit-bench.exe
       # The widgets, and pictures of them to look at. Kept apart from what people download.
       - run: cargo test --locked --release -p fast-ui
       - run: |
@@ -84,6 +94,8 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with: { name: fastedit, path: exe }
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: { name: fastedit-bench, path: exe }
       - shell: pwsh
         run: tools/bench-ci.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

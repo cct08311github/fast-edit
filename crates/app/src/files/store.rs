@@ -2,11 +2,13 @@
 //! may restore, publish or inspect backup references. Other windows skip it.
 pub mod backup;
 
-use super::{delete, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide, PendingFile};
+use super::{delete, spare, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide, PendingFile};
 use fastedit_core::{
     session::{self, Session},
     settings::{self, Settings},
 };
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -19,6 +21,84 @@ pub const FOLDER: &str = "state";
 pub const LOCK: &str = "session.lock";
 pub const SLOTS: [&str; 2] = ["session.0", "session.1"];
 pub const SETTINGS: &str = "settings.txt";
+/// Held by every window that has no part in the session. Nothing is written to it.
+const SEPARATE: &str = "separate.lock";
+
+/// Marks a separate window as running until the handle goes, which Windows
+/// sees to even after a crash.
+pub fn mark_separate() -> io::Result<File> {
+    mark_separate_at(&local_app_data()?)
+}
+
+fn mark_separate_at(base: &Path) -> io::Result<File> {
+    let folder = PrivateFolder::open(&local_base(base)?, FOLDER, true)?;
+    let mut o = options();
+    o.read(true).write(true).create(true).truncate(false).share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
+    let mut tries = 0;
+    let file = loop {
+        match o.open(folder.path.join(SEPARATE)) {
+            // A query holds it alone for an instant.
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) && tries < 40 => tries += 1,
+            r => break r?,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    check_file(&file, &folder.expected.join(SEPARATE))?;
+    Ok(file)
+}
+
+/// Whether a separate window may be running. Creates nothing.
+pub fn separate_running() -> bool {
+    local_app_data().map_or(true, |base| separate_running_at(&base))
+}
+
+fn separate_running_at(base: &Path) -> bool {
+    let absent = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let folder = match local_base(base).and_then(|b| PrivateFolder::open(&b, FOLDER, false)) {
+        Ok(folder) => folder,
+        Err(e) => return !absent(&e),
+    };
+    options().read(true).share_mode(FILE_SHARE_NONE.0).open(folder.path.join(SEPARATE)).is_err_and(|e| !absent(&e))
+}
+
+/// Without a main window: whether files may be open or hold drafts all the
+/// same. The session is not read.
+pub fn may_be_in_use() -> bool {
+    local_app_data().map_or(true, |base| may_be_in_use_at(&base))
+}
+
+fn may_be_in_use_at(base: &Path) -> bool {
+    let state = base.join("FastEdit").join(FOLDER);
+    let saved = SLOTS
+        .iter()
+        .any(|name| fs::symlink_metadata(state.join(name)).map_or_else(|e| e.kind() != io::ErrorKind::NotFound, |_| true));
+    saved || separate_running_at(base)
+}
+
+#[cfg(test)]
+#[test]
+fn closed_is_certain_only_without_a_session_or_a_separate_window() -> io::Result<()> {
+    let base = crate::session::tests::Area::new();
+    let state = base.0.join("FastEdit").join(FOLDER);
+    assert!(!may_be_in_use_at(&base.0));
+    assert!(!state.exists());
+    let first = mark_separate_at(&base.0)?;
+    let second = mark_separate_at(&base.0)?;
+    assert!(may_be_in_use_at(&base.0) && separate_running_at(&base.0));
+    drop(first);
+    assert!(separate_running_at(&base.0));
+    drop(second);
+    assert!(!may_be_in_use_at(&base.0));
+    // The marker does not stand in the way of the session.
+    let _mark = mark_separate_at(&base.0)?;
+    let mut store = Store::at(base.0.clone())?;
+    assert!(store.load().warning.is_empty());
+    store.write_session(&Session::default())?;
+    store.clean_backups()?;
+    drop((store, _mark));
+    assert!(may_be_in_use_at(&base.0) && !separate_running_at(&base.0));
+    Ok(())
+}
 
 pub struct Store {
     _lock: File,
@@ -26,6 +106,11 @@ pub struct Store {
     settings: Option<Vec<u8>>,
     settings_missing: bool,
     generation: Option<u64>,
+    /// The last record whose publication got no usable answer.
+    attempt: Option<(u64, Session)>,
+    unsure: bool,
+    lost: Cell<bool>,
+    since: RefCell<backup::Since>,
 }
 
 #[derive(Default)]
@@ -33,6 +118,8 @@ pub struct Loaded {
     pub session: Session,
     pub settings: Settings,
     pub warning: String,
+    /// Set-aside records that someone should look at.
+    pub notice: String,
 }
 
 // An I/O failure is not evidence of corruption. Only a file we have
@@ -75,7 +162,17 @@ impl Store {
                 }
             })?;
         check_file(&lock, &folder.expected.join(LOCK))?;
-        Ok(Self { _lock: lock, folder, settings: None, settings_missing: false, generation: None })
+        Ok(Self {
+            _lock: lock,
+            folder,
+            settings: None,
+            settings_missing: false,
+            generation: None,
+            attempt: None,
+            unsure: false,
+            lost: Cell::new(false),
+            since: Default::default(),
+        })
     }
 
     /// Defaults should only be saved automatically on a confirmed absence.
@@ -97,6 +194,7 @@ impl Store {
             Err(e) => warnings.push(format!("{e}。已使用預設值，請檢查 {SETTINGS}，原檔已保留。")),
         }
         self.generation = None;
+        self.attempt = None;
         for name in SLOTS {
             match self.slot(name, false).and_then(|slot| slot.map(|s| s.decoded).transpose()) {
                 Ok(Some((n, session))) if Some(n) >= self.generation => {
@@ -108,6 +206,18 @@ impl Store {
             }
         }
         out.warning = warnings.join(" ");
+        // Reading them waits for a cleanup, so the start does not. All of them
+        // were there before this run made anything.
+        match self.set_aside() {
+            Ok(bad) if !bad.is_empty() => {
+                out.notice =
+                    format!("有 {} 份待檢查的舊工作階段（*.bad），位置：{}", bad.len(), self.folder.path.display());
+                let mut since = self.since.borrow_mut();
+                bad.into_iter().for_each(|name| since.saw(name));
+            }
+            Ok(_) => {}
+            Err(e) => out.notice = e.to_string(),
+        }
         out
     }
 
@@ -119,6 +229,7 @@ impl Store {
     pub fn write_checked(&mut self, s: &Session, unverified: &std::collections::HashSet<backup::Id>) -> io::Result<()> {
         // Re-check both generations and keep the best one open throughout
         // publication. Timestamps cannot establish which write came last.
+        self.unsure = false;
         let mut slots = [self.slot(SLOTS[0], true)?, self.slot(SLOTS[1], true)?];
         let latest = slots
             .iter()
@@ -129,7 +240,15 @@ impl Store {
             })
             .max_by_key(|&(n, _, _)| n);
         if latest.map(|(n, _, _)| n) > self.generation {
-            return Err(io::Error::other("工作階段已變動，請重新載入"));
+            // Our own write may have landed although its reply was lost.
+            // Only exactly the next generation with exactly that content.
+            let next = self.generation.unwrap_or(0).checked_add(1);
+            match (latest, &self.attempt) {
+                (Some((n, _, saved)), Some((sent, record))) if Some(n) == next && n == *sent && saved == record => {
+                    self.generation = Some(n);
+                }
+                _ => return Err(io::Error::other("工作階段已變動，請重新載入")),
+            }
         }
         // A retry after a separate preferences failure must not rotate out
         // the preceding generation in favour of a duplicate.
@@ -140,7 +259,7 @@ impl Store {
         let next = n.checked_add(1).ok_or_else(|| io::Error::other("工作階段版本號已達上限"))?;
         let bytes = s.encode_generation(next)?;
         check_paths(s)?;
-        self.publish(
+        let sent = self.publish(
             SLOTS[target],
             |f| f.write_all(&bytes),
             || {
@@ -158,14 +277,26 @@ impl Store {
                     let Some(slot) = slot else { continue };
                     if slot.decoded.is_err() || (i == target && archive) {
                         let name = format!("{}.{}.bad", SLOTS[i], unique());
-                        rename(&slot.file, &self.folder.path.join(name), false)?;
+                        rename(&slot.file, &self.folder.path.join(&name), false)?;
+                        if slot.decoded.is_err() {
+                            self.since.borrow_mut().saw(name.into());
+                        }
                     }
                 }
                 Ok(slots[target].take().is_some_and(|s| s.decoded.is_ok() && !archive))
             },
-        )?;
+        );
+        self.unsure = sent.is_err() && self.lost.get();
+        self.attempt = self.unsure.then(|| (next, s.clone()));
+        sent?;
         self.generation = Some(next);
         Ok(())
+    }
+
+    /// Whether the record of the last `write_checked` that failed may
+    /// have been published all the same. Its files must then stay.
+    pub fn unsure(&self) -> bool {
+        self.unsure
     }
 
     /// Once the new generation is safe, honour a clear request in the
@@ -269,19 +400,47 @@ impl Store {
         Ok(())
     }
 
-    /// Cleanup needs every reference, including the previous generation.
-    /// If a damaged file was preserved, its references are still unknown.
-    /// No published record means no basis for discarding backup files.
-    pub fn generations(&self) -> io::Result<Vec<Session>> {
+    /// The names of the records set aside as `.bad`, without opening them.
+    fn set_aside(&self) -> io::Result<Vec<OsString>> {
+        let mut found = Vec::new();
         for (n, entry) in fs::read_dir(&self.folder.path)?.enumerate() {
             if n >= 4096 {
                 return Err(io::Error::other("工作階段資料夾的檔案過多，已暫停清理備份"));
             }
             let name = entry?.file_name();
             if Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bad")) {
-                return Err(io::Error::other("仍有待檢查的工作階段檔，已暫停清理備份"));
+                found.push(name);
             }
         }
+        Ok(found)
+    }
+
+    /// Those records, with what can still be read of each. One that cannot
+    /// be read has references nobody knows.
+    pub(super) fn archived(&self) -> io::Result<Vec<(OsString, Option<Session>)>> {
+        let mut found = Vec::new();
+        for name in self.set_aside()? {
+            let Some(text) = name.to_str() else {
+                self.since.borrow_mut().saw(name.clone());
+                found.push((name, None));
+                continue;
+            };
+            let read = self.open(text, false).and_then(|file| {
+                let Some(file) = file else { return Ok(None) };
+                let bytes = read_bounded(&file, session::MAX_BYTES)?;
+                Session::decode_generation(&bytes).map(|(_, s)| Some(s))
+            });
+            if read.is_err() {
+                self.since.borrow_mut().saw(name.clone());
+            }
+            found.push((name, read.ok().flatten()));
+        }
+        Ok(found)
+    }
+
+    /// Cleanup needs every reference, including the previous generation.
+    /// No published record means no basis for discarding backup files.
+    pub fn generations(&self) -> io::Result<Vec<Session>> {
         let mut sessions = Vec::new();
         let mut latest = None;
         for name in SLOTS {
@@ -331,6 +490,7 @@ impl Store {
         write: impl FnOnce(&mut File) -> io::Result<()>,
         prepare: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<()> {
+        self.lost.set(false);
         let tmp = format!("{}.tmp", unique());
         let mut opts = options();
         opts.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0)
@@ -339,10 +499,19 @@ impl Store {
             .share_mode(FILE_SHARE_NONE.0);
         let mut pending = PendingFile::created(super::create(&mut opts, &self.folder.path.join(&tmp), false)?);
         let staged = check_file(&pending.file, &self.folder.expected.join(&tmp))?;
+        delete(&pending.file)?;
         write(&mut pending.file)?;
         pending.sync()?;
+        // Only a complete, flushed file may survive the gap before its rename.
+        spare(&pending.file)?;
         let replace = prepare()?;
-        pending.rename(&staged, &self.folder.path.join(name), replace)
+        let renamed = pending.rename(&staged, &self.folder.path.join(name), replace);
+        #[cfg(test)]
+        let renamed =
+            renamed.and_then(|()| crate::files::interruption::at(crate::files::interruption::Point::Published));
+        // Cleanup stays off only if the file may have moved.
+        self.lost.set(renamed.is_err() && !pending.cleanup);
+        renamed
     }
 }
 

@@ -243,7 +243,14 @@ impl App {
                 Cmd::Insert(text, _) => input.push_str(&text),
                 Cmd::Paste(units) | Cmd::Pasting(crate::edit::Pasting { units, .. }) => match crate::text::pasted(&units) {
                     Some(text) => input.push_str(&text),
-                    None => buf.message = "剪貼簿文字含有不成對的代理字元，沒有貼上".into(),
+                    None => {
+                        const LOST: &str = "剪貼簿文字含有不成對的代理字元，沒有貼上";
+                        if buf.message.is_empty() {
+                            buf.message = LOST.into();
+                        } else if !buf.message.contains(LOST) {
+                            buf.message = format!("{}；{LOST}", buf.message);
+                        }
+                    }
                 },
                 _ => {}
             }

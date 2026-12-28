@@ -377,3 +377,13 @@ fn only_a_clean_checked_unused_file_is_reclaimable() {
     assert!(!a.tabs[0].reclaimable());
     watch::unwatch(id);
 }
+
+#[test]
+fn rescuing_keeps_the_failure_and_adds_the_paste_that_was_lost() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let t = a.tab_mut();
+    t.buf.message = "讀取失敗".into();
+    t.view.queue.push_back(Cmd::Paste(std::sync::Arc::new(vec![0xd800])));
+    a.rescue_typing(0);
+    assert_eq!(a.tab().buf.message, "讀取失敗；剪貼簿文字含有不成對的代理字元，沒有貼上");
+}

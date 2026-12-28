@@ -469,8 +469,104 @@ fn refused_and_cleaned(target: &Path, staged: Option<&Path>) {
     assert_eq!(fs::read(target).unwrap(), before);
 }
 
+/// Create only. The competing file appears after writing, or the server
+/// changes the name successfully and the response never reaches the writer.
+fn new_name_on_share(dir: &Path) {
+    #[derive(Clone, Copy)]
+    enum Case {
+        Occupied,
+        Unknown,
+        WrongSpelling,
+        WrongFolder,
+        OwnName,
+        LostReply(i32),
+    }
+    use Case::*;
+    let mine = b"new\r\n\0\xff";
+    let theirs = b"other\r\n\0\xfe";
+    let other = dir.join("other");
+    fs::create_dir(&other).unwrap();
+    let temp = dir.join("writing");
+    for case in [
+        Occupied,
+        Unknown,
+        WrongSpelling,
+        WrongFolder,
+        OwnName,
+        LostReply(64),
+        LostReply(183),
+    ] {
+        let name = if matches!(case, WrongFolder) {
+            other.join("result")
+        } else {
+            dir.join("result")
+        };
+        let mut pending = PendingFile::new(&temp, false).unwrap();
+        pending.file.write_all(mine).unwrap();
+        let mut staged = store::single_name(&pending.file).unwrap();
+        assert!(!crate::instance::local_disk_name(&staged));
+        // The writer still has share_mode(0). The second handle asks only
+        // for attributes, as in the existing share refusal checks.
+        let ours = identity(&pending.file).expect("file identity on the loopback share");
+        assert_eq!(holder(&temp), Some(Some(ours)));
+        if matches!(case, WrongSpelling) {
+            let alternate = staged.with_file_name("WRITING");
+            assert!(same_path(&staged, &alternate));
+            assert_ne!(staged.as_os_str(), alternate.as_os_str());
+            staged = alternate;
+        }
+        let checks = Cell::new(0);
+        let target = if matches!(case, OwnName) {
+            &temp
+        } else {
+            &name
+        };
+        let publish = || {
+            pending.publish(&staged, target, None, None, &Protection::new(false), |_| {
+                checks.set(checks.get() + 1);
+                if matches!(case, Occupied | Unknown | WrongSpelling | WrongFolder) {
+                    File::create_new(target)?.write_all(theirs)?;
+                }
+                Ok(())
+            })
+        };
+        let result = match case {
+            Unknown => fail_at(Point::Verify, 5, publish),
+            LostReply(code) => fail_at(Point::AfterRename, code, publish),
+            _ => publish(),
+        };
+        assert_eq!(checks.get(), 1);
+        if matches!(case, Occupied) {
+            assert!(
+                matches!(result, Err(SaveError::Io(e)) if e.to_string().contains("目標已存在"))
+            );
+        } else {
+            assert!(matches!(result, Err(SaveError::Unconfirmed(..))));
+        }
+        match case {
+            OwnName => assert!(!name.try_exists().unwrap()),
+            LostReply(_) => assert_eq!(fs::read(&name).unwrap(), mine),
+            _ => assert_eq!(fs::read(&name).unwrap(), theirs),
+        }
+        if matches!(case, Unknown | WrongSpelling | WrongFolder | OwnName) {
+            assert_eq!(fs::read(&temp).unwrap(), mine);
+            fs::remove_file(&temp).unwrap();
+        } else {
+            assert!(!temp.try_exists().unwrap());
+        }
+        if !matches!(case, OwnName) {
+            fs::remove_file(&name).unwrap();
+        }
+    }
+    fs::remove_dir(other).unwrap();
+}
+
 /// Use the existing loopback share fixture.
 pub(super) fn locked_share(target: &Path) {
+    let dir = target.with_extension("new");
+    fs::create_dir(&dir).unwrap();
+    new_name_on_share(&dir);
+    fs::remove_dir(dir).unwrap();
     for retry in [false, true] {
         let dir = target.with_extension(if retry { "retry" } else { "first" });
         fs::create_dir(&dir).unwrap();

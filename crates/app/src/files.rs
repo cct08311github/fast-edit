@@ -71,6 +71,15 @@ impl Stamp {
     pub(crate) fn probe(p: &Path, local_only: bool) -> io::Result<Stamp> {
         Stamp::of(&open_to_ask(p, local_only)?)
     }
+
+    /// A reason to check two names, never proof they refer to one file.
+    pub(crate) fn identity_hint(&self, other: &Self) -> bool {
+        (self.id.1 != 0 && self.id == other.id)
+            || (self.identity == other.identity
+                && self
+                    .identity
+                    .is_some_and(|(volume, id)| usable_long_id(volume, id).is_some()))
+    }
 }
 
 fn is_encrypted(m: &std::fs::Metadata) -> bool {
@@ -597,8 +606,12 @@ pub enum Elsewhere {
 /// and nothing is written: the person can choose another name. A file still being opened
 /// with no answer does not count, or one dead share would stop every "save as".
 pub fn open_elsewhere(path: &Path, open: &[(Stamp, Probe)], loading: Vec<Probe>) -> Elsewhere {
-    let target = Stamp::peek(path).ok().map(|s| s.id).filter(|id| id.1 != 0);
-    let mut others: Vec<Probe> = open.iter().filter(|(s, _)| Some(s.id) == target).map(|(_, p)| p.clone()).collect();
+    let target = Stamp::peek(path).ok();
+    let mut others: Vec<Probe> = open
+        .iter()
+        .filter(|(s, _)| target.is_some_and(|t| t.identity_hint(s)))
+        .map(|(_, p)| p.clone())
+        .collect();
     let hinted = others.len();
     others.extend(loading);
     if others.is_empty() {
@@ -735,7 +748,7 @@ pub fn access_list(p: &Path) -> io::Result<String> {
 
 type Identity = ((u32, u64), Option<(u64, [u8; 16])>);
 fn identity(f: &File) -> Option<Identity> {
-    Stamp::of(f).ok().filter(|s| s.id.1 != 0).map(|s| (s.id, s.identity))
+    replacement_identity(Stamp::of(f).ok()?).ok()
 }
 
 /// `long_id` already discards placeholder fields. A legacy index alone
@@ -798,8 +811,21 @@ fn holder(p: &Path) -> Option<Option<Identity>> {
     if interruption::at(interruption::Point::Verify).is_err() {
         return None;
     }
-    match open_to_ask(p, false) {
-        Ok(f) => identity(&f).map(Some),
+    // A link's target cannot vouch for the name of a temporary file.
+    match attribute_options()
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(disk_path(p).ok()?)
+    {
+        Ok(f) => {
+            let m = f.metadata().ok()?;
+            if !disk_handle(&f)
+                || !m.is_file()
+                || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            {
+                return None;
+            }
+            identity(&f).map(Some)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable) => Some(None),
         Err(_) => None,
     }
@@ -844,6 +870,24 @@ impl PendingFile {
         self.rename_checked(staged, path, replace, None)
     }
 
+    /// A separate destination exists and the only name on our original
+    /// handle is still exactly the staged name beside it.
+    fn separate_from(&self, staged: &Path, path: &Path, occupied: Identity) -> bool {
+        let Some(ours) = identity(&self.file) else {
+            return false;
+        };
+        let distinct = match (ours.1, occupied.1) {
+            (Some(a), Some(b)) => a != b,
+            (None, None) => ours.0 != occupied.0,
+            _ => false,
+        };
+        distinct
+            && store::single_name(&self.file).is_ok_and(|now| now.as_os_str() == staged.as_os_str())
+            && staged
+                .file_name()
+                .is_some_and(|name| holder(&path.with_file_name(name)) == Some(Some(ours)))
+    }
+
     fn rename_checked(
         &mut self,
         staged: &Path,
@@ -864,6 +908,12 @@ impl PendingFile {
         } else {
             None
         };
+        // A new name is already taken. Stop before asking the server to
+        // rename: even an "already exists" reply can follow a lost success.
+        if let (false, Some(Some(occupied))) = (replace, before) {
+            self.cleanup = self.separate_from(staged, path, occupied);
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         self.cleanup = false;
         let result = store::rename(&self.file, path, replace);
         #[cfg(test)]
@@ -1690,6 +1740,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_long_identity_can_suggest_an_alias_without_a_legacy_index() {
+        let stamp = Stamp {
+            id: (0, 0),
+            identity: Some((7, [9; 16])),
+            len: 4,
+            modified: 1,
+            encrypted: false,
+        };
+        assert!(stamp.identity_hint(&Stamp {
+            modified: 2,
+            ..stamp
+        }));
+        assert!(!stamp.identity_hint(&Stamp {
+            identity: Some((8, [9; 16])),
+            ..stamp
+        }));
+        assert!(!stamp.identity_hint(&Stamp {
+            identity: Some((7, [8; 16])),
+            ..stamp
+        }));
+        for identity in [
+            None,
+            Some((0, [9; 16])),
+            Some((u64::MAX, [9; 16])),
+            Some((7, [0; 16])),
+            Some((7, [255; 16])),
+        ] {
+            let unknown = Stamp { identity, ..stamp };
+            assert!(!unknown.identity_hint(&unknown));
+        }
+    }
+
+    #[test]
     fn another_name_for_an_open_file_is_recognised_before_writing() {
         let probe = |p: &Path| Probe::new(p, false);
         let d = folder("elsewhere");
@@ -1703,8 +1786,36 @@ pub(crate) mod tests {
         assert_eq!(open_elsewhere(&link, &[], vec![probe(&d.join("missing")), probe(&a)]), Elsewhere::Yes);
         assert_eq!(open_elsewhere(&other, &held, vec![probe(&a)]), Elsewhere::No);
         assert_eq!(open_elsewhere(&new, &held, vec![probe(&a)]), Elsewhere::No);
+        let legacy = [(
+            Stamp {
+                identity: None,
+                ..held[0].0
+            },
+            probe(&a),
+        )];
+        assert_eq!(open_elsewhere(&link, &legacy, vec![]), Elsewhere::Yes);
+        let long = Stamp {
+            id: (0, 0),
+            ..held[0].0
+        };
+        assert!(long.identity.is_some());
+        assert_eq!(
+            open_elsewhere(&link, &[(long, probe(&a))], vec![]),
+            Elsewhere::Yes
+        );
+        // A stale hint alone must not classify a different file as the same.
+        assert_eq!(
+            open_elsewhere(&link, &[(long, probe(&other))], vec![]),
+            Elsewhere::No
+        );
         // No identity, no hint.
-        let unknown = [(Stamp { id: (0, 0), ..held[0].0 }, probe(&a))];
+        let unknown = [(
+            Stamp {
+                identity: None,
+                ..long
+            },
+            probe(&a),
+        )];
         assert_eq!(open_elsewhere(&link, &unknown, vec![]), Elsewhere::No);
         // The identity matches but the files differ, as when FAT gives a new file the
         // identity of a deleted one, or two file systems happen to agree.

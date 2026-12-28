@@ -111,6 +111,26 @@ thread_local! {
     pub(crate) static TEST_LOCK_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(LOCK_WAIT) };
 }
 
+/// Nothing of the person's in how this tab shows its file: position, encoding
+/// and mark are as opening left them, so `saved` may take its place. A changed
+/// file stays, as the saved entry could not be restored from it.
+fn as_opened(t: &Tab, saved: &Entry) -> bool {
+    let (b, v) = (&t.buf, &t.view);
+    v.caret == b.start
+        && v.anchor == b.start
+        && v.top <= b.start
+        && v.queue.is_empty()
+        // Every other reading of the bytes, so also one in a chosen encoding,
+        // replaces the document after the first.
+        && b.token <= 1
+        && t.mark == Default::default()
+        && !b.temporary_file()
+        && !b.local_only
+        && !b.destination.local_only
+        && b.destination.at.is_none()
+        && b.stamp.zip(saved.stamp).is_none_or(|(now, then)| now == then.into())
+}
+
 fn spelling(path: &Path) -> io::Result<String> {
     path.to_str().map(String::from).ok_or_else(|| io::Error::other("檔名無法無損轉成文字，未更新工作階段"))
 }
@@ -491,8 +511,8 @@ impl App {
             let mut in_front = false;
             if let Some(n) = untouched.and_then(|key| self.untouched(&key)) {
                 let id = self.tabs[n].id;
-                if e.backup.is_some() && !replaced.contains(&id) {
-                    // Its draft takes this place, as it would have at startup.
+                if (e.backup.is_some() || as_opened(&self.tabs[n], e)) && !replaced.contains(&id) {
+                    // The session's entry takes this place, as it would have at startup.
                     replaced.push(id);
                     in_front = id == current;
                     duplicate = false;

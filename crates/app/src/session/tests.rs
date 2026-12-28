@@ -404,6 +404,12 @@ fn launch_files_do_not_wait_for_a_held_session_and_are_not_opened_twice() {
     let mut saved = d.entry(1);
     saved.mark.color = 3;
     let path = PathBuf::from(saved.path.clone().unwrap());
+    // Long enough for a position far down, in an encoding that has to be chosen.
+    let bytes = Enc::Big5.encode(&"中文abc\r\n".repeat(200)).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    saved.stamp = Some(Stamp::of_path(&path).unwrap().into());
+    saved.enc = Some(Enc::Big5);
+    (saved.top, saved.caret, saved.anchor) = (900, 904, 900);
     d.seed(&Session { tabs: vec![saved, d.entry(2)], ..Default::default() });
     let held = Store::at(d.0.clone()).unwrap();
     let mut a = app();
@@ -413,11 +419,48 @@ fn launch_files_do_not_wait_for_a_held_session_and_are_not_opened_twice() {
     assert!(a.journal.loading.is_some() && a.journal.store.is_none());
     let opened = a.id();
     drop(held);
-    run_posted(&mut a, |a| a.journal.loading.is_none());
-    assert_eq!((a.tabs.len(), a.id()), (2, opened));
+    run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!(a.tabs.len(), 2);
+    assert!(a.id() != opened && a.at(opened).is_none());
+    assert_eq!(a.tab().file(), Some(&path));
     assert_eq!(a.tabs.iter().filter(|t| t.file() == Some(&path)).count(), 1);
     assert_eq!(a.tab().mark.color, 3);
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+    assert_eq!((a.tab().view.top, a.tab().view.caret, a.tab().view.anchor), (900, 904, 900));
+    assert_eq!(a.tab().buf.doc.snapshot().len(), bytes.len() as u64);
     watch::unwatch(a.id());
+}
+
+#[test]
+fn a_launch_file_used_during_the_wait_is_not_replaced() {
+    let _one = posted_alone();
+    let changes: [fn(&mut App); 2] = [
+        |a| a.tab_mut().view.caret += 3,
+        // As reading it again in a chosen encoding does.
+        |a| {
+            let (doc, source) = (Document::new(a.tab().buf.doc.snapshot().clone()), a.tab().buf.source.clone());
+            a.tab_mut().replace_bytes(doc, source);
+        },
+    ];
+    for change in changes {
+        let d = Area::new();
+        let mut saved = d.entry(1);
+        saved.mark.color = 3;
+        let path = PathBuf::from(saved.path.clone().unwrap());
+        d.seed(&Session { tabs: vec![saved], ..Default::default() });
+        let held = Store::at(d.0.clone()).unwrap();
+        let mut a = app();
+        a.journal.initial.push(path);
+        a.begin_session(Some(d.0.clone()));
+        run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
+        let opened = a.id();
+        change(&mut a);
+        drop(held);
+        run_posted(&mut a, |a| a.journal.loading.is_none());
+        assert_eq!((a.tabs.len(), a.id()), (1, opened));
+        assert_eq!(a.tab().mark.color, 3);
+        watch::unwatch(opened);
+    }
 }
 
 #[test]

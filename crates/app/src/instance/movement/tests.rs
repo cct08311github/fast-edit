@@ -574,6 +574,11 @@ fn the_cold_writer_must_claim_the_deadline_before_changing_any_generation() {
     dir.seed(&session);
     fs::rename(&old, &new).unwrap();
     let mut store = Store::at(dir.0.clone()).unwrap();
+    // A fresh lease has not yet observed the generation written by seed.
+    assert!(store.generations().is_err());
+    let initial = store.load();
+    assert!(initial.warning.is_empty());
+    assert_eq!(initial.session, session);
     let before = store.generations().unwrap();
     let req = request(&old, &new);
     let timed_out = AtomicBool::new(true);

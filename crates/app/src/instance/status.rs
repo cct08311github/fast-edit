@@ -90,6 +90,13 @@ impl Inventory {
         }
     }
 
+    /// Neither the main window nor a cold request can see independent
+    /// windows. Keep positive matches, but never infer absence from a miss.
+    pub(super) fn answer_partial(mut self, files: &[FileRef]) -> Answer {
+        self.uncertain();
+        self.answer(files)
+    }
+
     pub(super) fn answer(&self, files: &[FileRef]) -> Answer {
         let states = files.iter().map(|file| Value::from(self.state(file))).collect();
         Answer::with(Map::from_iter([("states".into(), Value::Array(states))]))
@@ -147,6 +154,33 @@ mod tests {
             inventory.add(None, Some(id), true);
             assert_eq!(inventory.state(&other), "unknown");
         }
+    }
+
+    #[test]
+    fn a_partial_inventory_never_proves_a_file_closed() {
+        let mut known = Inventory::default();
+        let mut other = alias(r"D:\other");
+        other.volume = Some("223456789abcdef0".into());
+        let files = [
+            other,
+            alias(r"Z:\alias"),
+            FileRef::new(r"C:\folder"),
+            FileRef::new(r"C:\folder\clean"),
+        ];
+        assert_eq!(
+            Inventory::default().answer_partial(&files).result["states"],
+            json!(["unknown", "unknown", "unknown", "unknown"])
+        );
+        known.add(Some(r"C:\folder\clean"), Some((7, [1; 16])), false);
+        known.add(Some(r"C:\folder\edited"), Some(ID), true);
+        assert_eq!(
+            known.answer(&files).result["states"],
+            json!(["closed", "dirty", "dirty", "open"])
+        );
+        assert_eq!(
+            known.answer_partial(&files).result["states"],
+            json!(["unknown", "dirty", "dirty", "open"])
+        );
     }
 
     #[test]

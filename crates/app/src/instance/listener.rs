@@ -206,13 +206,7 @@ impl Receiver for Listener {
                     }
                 });
                 match recv.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(mut inv) => {
-                        // What a separate window has open cannot be seen from here.
-                        if crate::files::store::separate_running() {
-                            inv.uncertain();
-                        }
-                        inv.answer(&query.files)
-                    }
+                    Ok(inv) => inv.answer_partial(&query.files),
                     Err(_) => Code::BUSY.into(),
                 }
             }
@@ -280,6 +274,20 @@ mod tests {
         assert_eq!(Pending::checked(open, Instant::now()).err(), Some(Code::BUSY));
     }
 
+    fn query_window(app: &mut App, query: Files) -> Answer {
+        let before = crate::files::APP_DATA_LOOKUPS.get();
+        let thread = std::thread::spawn(move || {
+            let answer = Listener.take(request(Action::Status(query)));
+            assert_eq!(crate::files::APP_DATA_LOOKUPS.get(), 0);
+            answer
+        });
+        run_posted(app, |_| thread.is_finished());
+        let answer = thread.join().unwrap();
+        assert_eq!(crate::files::APP_DATA_LOOKUPS.get(), before);
+        Permit::assert_empty();
+        answer
+    }
+
     #[test]
     fn status_only_uses_the_window_even_for_unavailable_paths() {
         let _one = posted_alone();
@@ -290,16 +298,30 @@ mod tests {
         app.new_tab();
         app.tab_mut().buf.wanted = Some(names[2].into());
         let query = Files { files: names.into_iter().map(FileRef::new).collect() };
-        let thread = std::thread::spawn(move || Listener.take(request(Action::Status(query))));
-        // Process the posted call without waiting for the worker to
-        // finish serializing its answer.
-        run_posted(&mut app, |_| thread.is_finished());
-        let answer = thread.join().unwrap();
+        let answer = query_window(&mut app, query);
         assert_eq!(answer.code, Code::TAKEN);
         assert_eq!(answer.result["states"], serde_json::json!(["dirty", "dirty", "open", "unknown"]));
         assert!(app.modals.is_empty() && app.requests.is_empty());
         assert!(app.tabs[0].buf.doc.dirty() && app.tabs[1].buf.wanted.is_some());
         assert!(app.recent_files.files.is_empty());
+    }
+
+    #[test]
+    fn a_live_window_cannot_exclude_files_in_independent_windows() {
+        let _one = posted_alone();
+        let mut app = App::new(Default::default(), 96.0).unwrap();
+        let b = &mut app.tab_mut().buf;
+        b.path = Some(PathBuf::from(r"C:\known"));
+        b.stamp = Some(stamp(1));
+        let query = Files {
+            files: vec![alias(r"D:\alias", 1), alias(r"D:\other", 2)],
+        };
+        let answer = query_window(&mut app, query);
+        assert_eq!(answer.code, Code::TAKEN);
+        assert_eq!(
+            answer.result["states"],
+            serde_json::json!(["open", "unknown"])
+        );
     }
 
     #[test]

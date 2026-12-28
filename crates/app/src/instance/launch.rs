@@ -24,8 +24,6 @@ pub(crate) struct Start {
     pub window_request: Option<crate::separate::Request>,
     // Keep the listener alive until after the window is gone.
     server: Option<Server>,
-    // Says, for as long as this lives, that a separate window is running.
-    _separate: Option<std::fs::File>,
 }
 
 impl Start {
@@ -205,13 +203,7 @@ fn cold(request: Request, until: Instant, serving: &AtomicBool) -> (Option<Start
     let answer = match request.action {
         // No instance was available to ask. Never open a window or read
         // session files just to answer a status query.
-        Action::Status(query) => {
-            let mut inventory = status::Inventory::default();
-            if files::store::may_be_in_use() {
-                inventory.uncertain();
-            }
-            inventory.answer(&query.files)
-        }
+        Action::Status(query) => status::Inventory::default().answer_partial(&query.files),
         action @ (Action::Moved(_) | Action::Open(_) | Action::Show {}) => {
             once(Request { id, action }, by, |action| match action {
                 Action::Moved(_) if Instant::now() >= by => Code::BUSY.into(),
@@ -269,19 +261,7 @@ pub(crate) fn launch() -> Option<Start> {
         }
         return input().unwrap_or_else(|code| std::process::exit(code));
     }
-    let start = chosen(args);
-    start.map(|mut s| {
-        if !s.primary() {
-            // Without the marker `status` could miss this window. Nothing
-            // else depends on it, so the window opens all the same.
-            s._separate = separate_mark(files::store::mark_separate());
-        }
-        s
-    })
-}
-
-fn separate_mark(mark: io::Result<std::fs::File>) -> Option<std::fs::File> {
-    mark.map_err(|e| crate::diagnostics::failure(crate::diagnostics::Stage::Start, e.raw_os_error())).ok()
+    chosen(args)
 }
 
 fn chosen(args: Vec<std::ffi::OsString>) -> Option<Start> {
@@ -312,6 +292,22 @@ mod tests {
 
     fn cold_now(action: Action) -> (Option<Start>, Answer) {
         cold(crate::instance::request(action), Instant::now() + Duration::from_secs(30), &AtomicBool::default())
+    }
+
+    #[test]
+    fn cold_status_never_looks_for_a_session_or_starts_a_window() {
+        let files = [r"C:\sample", r"\\offline\share\other", r"C:\sample"]
+            .map(FileRef::new)
+            .to_vec();
+        let before = files::APP_DATA_LOOKUPS.get();
+        let (start, answer) = cold_now(Action::Status(fast_protocol::Files { files }));
+        assert_eq!(files::APP_DATA_LOOKUPS.get(), before);
+        assert!(start.is_none());
+        assert_eq!(answer.code, Code::TAKEN);
+        assert_eq!(
+            answer.result["states"],
+            serde_json::json!(["unknown", "unknown", "unknown"])
+        );
     }
 
     #[test]
@@ -527,10 +523,14 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_cannot_be_marked_is_recorded() {
-        crate::diagnostics::SEEN.take();
-        assert!(separate_mark(Err(io::ErrorKind::PermissionDenied.into())).is_none());
-        assert_eq!(crate::diagnostics::SEEN.take(), [crate::diagnostics::Stage::Start]);
+    fn independent_windows_need_no_state_folder() {
+        let before = files::APP_DATA_LOOKUPS.get();
+        let first = chosen(vec!["--new-window".into(), r"C:\sample".into()]).unwrap();
+        let second = chosen(vec!["--new-window".into()]).unwrap();
+        assert!(!first.primary() && !second.primary());
+        assert_eq!(first.files, [PathBuf::from(r"C:\sample")]);
+        assert!(second.files.is_empty());
+        assert_eq!(files::APP_DATA_LOOKUPS.get(), before);
     }
 
     #[test]

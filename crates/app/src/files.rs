@@ -298,7 +298,14 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
     Scan::Done { enc, stray: enc == Enc::Utf8 }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static APP_DATA_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn local_app_data() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    APP_DATA_LOOKUPS.set(APP_DATA_LOOKUPS.get() + 1);
     #[cfg(feature = "test-hooks")]
     if let Some(base) = std::env::var_os("FASTEDIT_TEST_APPDATA") {
         return Ok(base.into());

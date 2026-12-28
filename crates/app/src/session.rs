@@ -585,7 +585,7 @@ impl App {
     fn settings_error(&mut self, e: io::Error, held: bool) {
         crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
         let why = if held {
-            format!("無法儲存設定，停用備份尚未完成：原有的備份仍保留，下次啟動仍會照舊設定備份（{e}）")
+            format!("無法儲存設定，停用備份尚未完成。若清除最近檔案，磁碟上的紀錄也會延後清除。原有的備份仍保留，下次啟動仍會照舊設定備份（{e}）")
         } else {
             format!("無法儲存設定，未儲存內容的備份不受影響（{e}）")
         };

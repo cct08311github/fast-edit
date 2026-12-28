@@ -1830,7 +1830,11 @@ fn a_broken_preferences_file_does_not_unprotect_anything() {
     a.checkpoint(true);
     write_ends(&mut a);
     assert!(a.tab().buf.protected() && a.tab().buf.backup_warning.is_none() && !a.journal.failed);
-    assert!(a.kept.as_ref().unwrap().contains("設定"));
+    let said = a.kept.as_ref().unwrap();
+    assert!(
+        said.contains("設定") && said.contains("不受影響") && !said.contains("清除最近檔案"),
+        "{said}"
+    );
     // Held back on its own interval, without delaying any draft.
     assert!(a.journal.prefs_retry.blocked(Instant::now()) && !a.journal.retry.blocked(Instant::now()));
 }
@@ -1869,6 +1873,63 @@ fn drafts_stay_until_switching_backup_off_is_on_disk() {
 }
 
 #[test]
+fn clearing_recent_waits_on_disk_until_disabling_backup_succeeds() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "kept");
+    for n in 0..2 {
+        a.recent_files.add(Path::new(&d.entry(n).path.unwrap()));
+        durable(&mut a);
+    }
+    let records = |a: &App| {
+        a.journal
+            .store
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .generations()
+            .unwrap()
+    };
+    let before = records(&a);
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|s| !s.recent.is_empty()));
+    let prefs =
+        d.0.join("FastEdit")
+            .join(files::store::FOLDER)
+            .join(files::store::SETTINGS);
+    let good = fs::read(&prefs).unwrap();
+    fs::write(&prefs, b"not settings").unwrap();
+    a.set_backup(false);
+    write_ends(&mut a);
+    // A clear can be requested after the warning, while preferences are waiting.
+    let said = a.kept.as_ref().unwrap();
+    assert!(
+        said.contains("尚未完成") && said.contains("清除最近檔案") && said.contains("延後"),
+        "{said}"
+    );
+    a.forget();
+    assert!(a.recent_files.files.is_empty());
+    a.checkpoint(true);
+    write_ends(&mut a);
+    assert!(a.journal.failed && a.journal.purge_recent && a.journal.purge_backups);
+    assert_eq!(records(&a), before);
+    assert_eq!(count(&d), 1);
+    assert_eq!(bytes(&a), b"kept");
+
+    fs::write(&prefs, good).unwrap();
+    durable(&mut a);
+    assert!(!a.journal.purge_recent && !a.journal.purge_backups);
+    let after = records(&a);
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().all(|s| s.recent.is_empty()));
+    assert_eq!(count(&d), 0);
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(bytes(&a), b"kept");
+}
+
+#[test]
 fn leaving_is_possible_when_backup_cannot_be_switched_off() {
     let _one = posted_alone();
     let d = Area::new();
@@ -1888,6 +1949,11 @@ fn leaving_is_possible_when_backup_cannot_be_switched_off() {
     // Asked once, and the answer is enough.
     let asked = a.modals.iter().filter(|m| matches!(m.ask, Ask::SessionError(_))).count();
     assert_eq!(asked, 1);
+    assert!(a
+        .modals
+        .iter()
+        .any(|m| matches!(&m.ask, Ask::SessionError(s)
+        if s.contains("清除最近檔案") && s.contains("磁碟") && s.contains("延後"))));
     a.allow_failed_exit();
     a.modals.clear();
     assert!(a.may_quit());

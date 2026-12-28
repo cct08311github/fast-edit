@@ -8,6 +8,8 @@ mod replay;
 mod network;
 #[cfg(any(windows, test))]
 mod reparse;
+#[cfg(windows)]
+pub(crate) use reparse::read as link_target;
 mod resolve;
 mod status;
 

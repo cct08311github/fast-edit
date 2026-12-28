@@ -3,6 +3,7 @@ pub mod store;
 pub mod operations;
 mod access;
 mod efs;
+mod save_link;
 mod streams;
 mod transform;
 pub use transform::{converted, local_copy};
@@ -651,6 +652,9 @@ pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, 
     if cancelled() || saved.len() != stamp.len || Stamp::of(file)? != stamp {
         return Ok(false);
     }
+    // Each comparison owns a newly opened reader in production, but a
+    // previous read on this handle must never skip the start of the file.
+    std::io::Seek::rewind(&mut file)?;
     let mut disk = vec![0; BLOCK];
     let mut original = Vec::with_capacity(BLOCK);
     let mut at = 0;
@@ -661,7 +665,12 @@ pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, 
         let end = (at + BLOCK as u64).min(saved.len());
         let block = &mut disk[..(end - at) as usize];
         saved.read_into(at, end, &mut original)?;
-        file.read_exact(block)?;
+        if let Err(e) = file.read_exact(block) {
+            if e.kind() == io::ErrorKind::UnexpectedEof && Stamp::of(file)? != stamp {
+                return Ok(false);
+            }
+            return Err(e);
+        }
         if original != block {
             return Ok(false);
         }
@@ -710,7 +719,15 @@ impl FileVersion {
             return Ok(false);
         }
         let Some(expected) = self.digest else { return Ok(true) };
-        Ok(Self::hash(file, self.stamp.len, cancel)? == expected && Stamp::of(file)? == self.stamp)
+        match Self::hash(file, self.stamp.len, cancel) {
+            Ok(digest) => Ok(digest == expected && Stamp::of(file)? == self.stamp),
+            Err(e)
+                if e.kind() == io::ErrorKind::UnexpectedEof && Stamp::of(file)? != self.stamp =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn matches_original(&self, path: &Path, local_only: bool, cancel: &AtomicBool) -> io::Result<bool> {
@@ -1056,14 +1073,11 @@ fn save_to(
     let keep_encrypted = protection.required();
     // Never follow links on behalf of a local-only open. Do not inspect
     // the leaf at all when publication will require a new name.
-    if !new_only && local.is_none() {
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => path = std::fs::canonicalize(&path)?,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
+    let links = if !new_only && local.is_none() {
+        save_link::resolve(&mut path)?
+    } else {
+        Vec::new()
+    };
     let path = path.as_path();
     let current = |pin: Option<&crate::instance::local::Parent>| match pin.map_or_else(|| open_regular(path), |pin| pin.existing()) {
         Ok(f) => Ok(Some(f)),
@@ -1155,6 +1169,7 @@ fn save_to(
                 assert_eq!(delete_pending(pending), Some(true));
             }
         }
+        save_link::verify(&links, path)?;
         // Ordinary files need only the handle for the access check. Keep
         // the deletion mark until that check is over. Count links after the
         // mark is gone, before reopening the destination for the last time.
@@ -1277,6 +1292,8 @@ pub(crate) mod tests {
         /// Armed with `Some`: whether another program could write the original
         /// while the new file was complete but not yet published.
         static WRITABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// Switch an existing link after the new data has been written.
+        static REDIRECT: Cell<Option<(PathBuf, PathBuf)>> = const { Cell::new(None) };
         pub(super) static IGNORE_ENCRYPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Stands in for a system that leaves the deletion mark in place.
         pub(super) static KEEP_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1335,6 +1352,10 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
     pub(super) fn try_writing(path: &Path) {
+        if let Some((link, other)) = REDIRECT.take() {
+            std::fs::remove_file(&link).unwrap();
+            std::os::windows::fs::symlink_file(other, link).unwrap();
+        }
         if WRITABLE.get().is_some() {
             WRITABLE.set(Some(OpenOptions::new().write(true).open(path).is_ok()));
         }
@@ -2195,6 +2216,107 @@ pub(crate) mod tests {
         assert!(result.is_ok());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_save_through_links_verifies_the_original_destination_on_each_attempt() {
+        use std::fs;
+        use std::os::windows::fs::symlink_file;
+
+        let area = crate::session::tests::Area::new();
+        let root = &area.0;
+        let (a, b) = (root.join("first.txt"), root.join("second.txt"));
+        let (alias, next) = (root.join("alias"), root.join("next"));
+        fs::write(&a, b"first").unwrap();
+        fs::write(&b, b"second").unwrap();
+        symlink_file(&a, &next).unwrap();
+        symlink_file("next", &alias).unwrap();
+        let before = FileVersion::capture(&alias, false).unwrap().unwrap();
+        let other = Stamp::of_path(&b).unwrap();
+        let edit = snap(b"updated".to_vec());
+        assert!(save_local(&edit, &alias, Some(before), false).is_err());
+        assert!(save_new(&edit, &alias, &Protection::new(false)).is_err());
+        assert_eq!(Stamp::of_path(&a).unwrap(), before.stamp);
+        assert!(REDIRECT.replace(Some((next.clone(), b.clone()))).is_none());
+        let result = save(&edit, &alias, Some(before), false);
+        assert!(REDIRECT.take().is_none());
+        assert!(matches!(result, Err(SaveError::Changed)));
+        assert_eq!(Stamp::of_path(&a).unwrap(), before.stamp);
+        assert_eq!(Stamp::of_path(&b).unwrap(), other);
+        assert_eq!(fs::read(&a).unwrap(), b"first");
+        assert_eq!(fs::read(&alias).unwrap(), b"second");
+        assert_eq!(files_in(root).len(), 4);
+
+        // The person has now confirmed the new destination.
+        let current = FileVersion::capture(&alias, false).unwrap().unwrap();
+        let saved = save(&edit, &alias, Some(current), false).ok().unwrap();
+        assert_eq!(Stamp::of_path(&alias).unwrap(), saved.stamp);
+        assert_eq!(fs::read(&a).unwrap(), b"first");
+        assert_eq!(fs::read(&b).unwrap(), b"updated");
+        assert!(fs::symlink_metadata(alias).unwrap().is_symlink());
+        assert!(fs::symlink_metadata(next).unwrap().is_symlink());
+        assert_eq!(files_in(root).len(), 4);
+    }
+
+    #[test]
+    fn a_save_rejects_an_indirect_stream_pipe_or_link_cycle() {
+        use std::fs;
+        use std::os::windows::fs::symlink_file;
+
+        let area = crate::session::tests::Area::new();
+        let alias = area.0.join("alias");
+        let next = area.0.join("next");
+        let base = area.0.join("base.txt");
+        fs::write(&base, b"kept").unwrap();
+        symlink_file(&next, &alias).unwrap();
+        let edit = snap(b"edited".to_vec());
+        for target in [
+            area.0.join("base.txt:stream"),
+            PathBuf::from(r"\\localhost\pipe\fastedit-invalid-target"),
+            alias.clone(),
+        ] {
+            symlink_file(target, &next).unwrap();
+            let result = save(&edit, &alias, None, false);
+            assert!(
+                matches!(result, Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+            );
+            assert_eq!(fs::read(&base).unwrap(), b"kept");
+            assert_eq!(files_in(&area.0).len(), 3);
+            fs::remove_file(&next).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_snapshot_check_starts_at_zero_and_requires_the_entire_saved_version() {
+        use std::io::{Seek, SeekFrom};
+
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("source");
+        for bytes in [Vec::new(), vec![b'x'; (256 << 10) + 3]] {
+            std::fs::write(&path, &bytes).unwrap();
+            let before = FileVersion::capture(&path, false).unwrap().unwrap();
+            let saved = snap(bytes.clone());
+            let mut handle = open_shared(&path).unwrap();
+            handle.seek(SeekFrom::Start(2)).unwrap();
+            let compare = |cancel, until| {
+                matches_snapshot(&handle, before.stamp, &saved, cancel, until).unwrap()
+            };
+            assert!(compare(None, None));
+            assert!(compare(None, None));
+            assert!(!compare(None, Some(Instant::now())));
+            let stop = AtomicBool::new(true);
+            assert!(!compare(Some(&stop), None));
+            let mut longer = bytes;
+            longer.push(b'y');
+            std::fs::write(&path, &longer).unwrap();
+            assert!(!compare(None, None));
+            assert!(!before.matches(&handle, None).unwrap());
+            if !saved.is_empty() {
+                std::fs::write(&path, b"short").unwrap();
+                assert!(!compare(None, None));
+                assert!(!before.matches(&handle, None).unwrap());
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ const JUNCTION: u32 = 0xa000_0003;
 const SYMLINK: u32 = 0xa000_000c;
 
 #[cfg(windows)]
-pub(super) fn read(file: &std::fs::File) -> Option<String> {
+pub(crate) fn read(file: &std::fs::File) -> Option<String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::MAXIMUM_REPARSE_DATA_BUFFER_SIZE;

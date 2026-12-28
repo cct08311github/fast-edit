@@ -18,7 +18,6 @@ pub mod search;
 pub mod session;
 pub mod settings;
 pub mod shelf;
-pub mod showing;
 pub mod source;
 pub mod tabs;
 pub mod tabstrip;
@@ -29,6 +28,5 @@ pub mod watchplan;
 
 pub use document::{Document, EditKind};
 pub use encoding::Enc;
-pub use showing::Showing;
 pub use source::{Access, LineIndex, Source, SMALL_FILE};
 pub use tree::Snapshot;

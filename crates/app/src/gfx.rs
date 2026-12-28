@@ -32,8 +32,6 @@ pub struct Gfx {
     pub line_height: f32,
     pub char_width: f32,
     pub font_size: f32,
-    #[cfg(feature = "bench")]
-    pub log: crate::paint_log::Log,
 }
 
 pub fn rgb(c: u32) -> D2D1_COLOR_F {
@@ -61,8 +59,6 @@ impl Gfx {
             Ok(Gfx {
                 d2d, shaper, hwnd, target: None, base, card, on_card: false,
                 ui, labels: vec![], line_height, char_width, font_size,
-                #[cfg(feature = "bench")]
-                log: crate::paint_log::Log::new(),
             })
         }
     }
@@ -110,8 +106,6 @@ impl Gfx {
     pub fn resize(&mut self, w: u32, h: u32) {
         // Even a successful Resize to the *same* size invalidates the pixels.
         if let Some(t) = &mut self.target {
-            #[cfg(feature = "bench")]
-            self.log.event(crate::paint_log::RESIZED);
             t.buffer.invalidate();
             if unsafe { t.rt.Resize(&pixels((w, h))) }.is_err() {
                 self.target = None;
@@ -131,7 +125,6 @@ impl Gfx {
     /// Draws with the graphics card from the next frame, or no longer does.
     #[cfg(feature = "bench")]
     pub fn set_card(&mut self, on: bool) {
-        self.log.event(crate::paint_log::SWITCHED);
         (self.on_card, self.target) = (on, None);
     }
 
@@ -160,14 +153,10 @@ impl Gfx {
         self.d2d = set.factory;
         self.on_card = true;
         self.card.active();
-        #[cfg(feature = "bench")]
-        self.log.event(crate::paint_log::SWITCHED);
         true
     }
 
     fn leave_card(&mut self) {
-        #[cfg(feature = "bench")]
-        self.log.event(crate::paint_log::SWITCHED);
         (self.on_card, self.target) = (false, None);
         self.card.lost();
     }
@@ -189,7 +178,6 @@ impl Gfx {
                     }
                     #[cfg(feature = "bench")]
                     if let Some(t) = &self.target {
-                        self.log.event(crate::paint_log::CREATED);
                         crate::boot::mark(crate::boot::At::Target);
                         crate::boot::drawn_by(&t.rt);
                     }
@@ -213,15 +201,10 @@ impl Gfx {
                 self.labels.truncate(used);
                 #[cfg(feature = "bench")]
                 let trimmed = Instant::now();
-                let end = {
-                    // Loads that would fault in much memory wait meanwhile.
-                    let _showing = fastedit_core::Showing::start();
-                    t.EndDraw(None, None)
-                };
+                let end = t.EndDraw(None, None);
                 #[cfg(feature = "bench")]
                 {
                     let finished = Instant::now();
-                    self.log.frame(trimmed, finished);
                     let kind = if self.on_card { self.card.kind } else { self.base };
                     let target = match kind {
                         D2D1_RENDER_TARGET_TYPE_HARDWARE => "顯示卡",

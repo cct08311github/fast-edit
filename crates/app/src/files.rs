@@ -3,6 +3,7 @@ pub mod store;
 pub mod operations;
 mod access;
 mod efs;
+mod streams;
 mod transform;
 pub use transform::{converted, local_copy};
 
@@ -25,7 +26,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
@@ -713,59 +713,6 @@ pub fn access_list(p: &Path) -> io::Result<String> {
     access::Descriptor::of(&file)?.text()
 }
 
-/// Copy the named streams, including the download zone. A partial
-/// enumeration or a short copy is not evidence that all streams survived.
-fn copy_streams(original: &File, from: &Path, to: &Path, before: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-    use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER};
-    let w = wide(from);
-    let mut d = WIN32_FIND_STREAM_DATA::default();
-    // SAFETY: both the input name and the output structure live through each call.
-    let h = match unsafe { FindFirstStreamW(PCWSTR(w.as_ptr()), FindStreamInfoStandard, &mut d as *mut _ as _, None) } {
-        Ok(h) => h,
-        Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(()),
-        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
-            let mut flags = 0;
-            // SAFETY: the handle is live and only the flags result is requested.
-            unsafe { GetVolumeInformationByHandleW(HANDLE(original.as_raw_handle()), None, None, None, Some(&mut flags), None) }?;
-            return if flags & FILE_NAMED_STREAMS == 0 { Ok(()) } else { Err(e.into()) };
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let copy = |d: &WIN32_FIND_STREAM_DATA| -> io::Result<()> {
-        let n = d.cStreamName.iter().position(|&c| c == 0).ok_or(io::ErrorKind::InvalidData)?;
-        let name = &d.cStreamName[..n];
-        if name.iter().copied().eq("::$DATA".encode_utf16()) {
-            return Ok(());
-        }
-        if name.first() != Some(&58) || name.iter().any(|&c| matches!(c, 47 | 92)) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let of = |p: &Path| {
-            let mut s = p.as_os_str().to_owned();
-            s.push(std::ffi::OsString::from_wide(name));
-            s
-        };
-        let mut src = open_shared(Path::new(&of(from)))?;
-        before()?;
-        let mut dest = OpenOptions::new().create_new(true).write(true).open(of(to))?;
-        let size = u64::try_from(d.StreamSize).map_err(|_| io::ErrorKind::InvalidData)?;
-        if io::copy(&mut src, &mut dest)? != size {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        dest.sync_all()
-    };
-    let result = loop {
-        if let Err(e) = copy(&d) {
-            break Err(e);
-        }
-        if let Err(e) = unsafe { FindNextStreamW(h, &mut d as *mut _ as _) } {
-            break if e.code() == ERROR_HANDLE_EOF.to_hresult() { Ok(()) } else { Err(e.into()) };
-        }
-    };
-    let _ = unsafe { FindClose(h) };
-    result
-}
-
 type Identity = ((u32, u64), Option<(u64, [u8; 16])>);
 fn identity(f: &File) -> Option<Identity> {
     Stamp::of(f).ok().filter(|s| s.id.1 != 0).map(|s| (s.id, s.identity))
@@ -925,6 +872,15 @@ pub fn save_checked(
     }
 }
 
+/// Run a call that takes only a name. In a restricted save the name is kept on
+/// the file already open for as long as the call runs.
+fn by_name<T>(pin: Option<&crate::instance::local::Parent>, seen: &File, call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    match pin {
+        Some(pin) => pin.while_held(seen, call),
+        None => call(),
+    }
+}
+
 /// What a save may do to the name it writes.
 #[derive(Clone, Copy, PartialEq)]
 enum Publish {
@@ -981,7 +937,10 @@ fn save_to(
         return Err(SaveError::Changed);
     }
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
-    let grants = meta.as_ref().filter(|m| is_encrypted(m)).map(|_| efs::Grants::read(path)).transpose()?;
+    let grants = match old.as_ref().zip(meta.as_ref()) {
+        Some((f, m)) if is_encrypted(m) => Some(by_name(local.as_deref(), f, || efs::Grants::read(path))?),
+        _ => None,
+    };
     // A UUID also covers the handoff from the path-based EFS creation API.
     let nonce = u128::from_be_bytes(new_id()?);
     let tmp = path.with_file_name(format!("~{nonce:032x}.fastedit-tmp"));
@@ -1016,6 +975,7 @@ fn save_to(
             }
             checked = Some(f);
         }
+        let mut seen = None;
         if let Some(original) = &rights {
             let now = current(local)?.ok_or(SaveError::Changed)?;
             // The original keeps its own owner, whoever owns the new file.
@@ -1026,14 +986,17 @@ fn save_to(
             {
                 return Err(SaveError::Changed);
             }
+            seen = Some(now);
         }
         // The long comparison is over. What follows needs the temporary file
         // by name, and then the rename.
         persist(pending)?;
         if let Some(g) = &grants {
             // A change in authorization may not change the write time.
-            g.verify(path, &tmp)?;
+            let seen = seen.as_ref().ok_or(SaveError::Changed)?;
+            by_name(local, seen, || g.verify(path, &tmp))?;
         }
+        drop(seen);
         if information(pending)?.nNumberOfLinks != 1 {
             return Err(SaveError::Io(std::io::Error::other("無法確認暫存檔只有一個名稱")));
         }
@@ -1053,8 +1016,8 @@ fn save_to(
         }
     }
     let encrypted = keep_encrypted || grants.is_some();
-    let prepared = match (&grants, opened) {
-        (Some(g), Some(stamp)) => g.duplicate(path, &tmp, stamp),
+    let prepared = match (&grants, opened.zip(old.as_ref())) {
+        (Some(g), Some((stamp, f))) => by_name(local.as_deref(), f, || g.duplicate(path, &tmp, stamp)),
         _ => PendingFile::new(&tmp, encrypted),
     };
     let mut pending = match prepared {
@@ -1080,7 +1043,11 @@ fn save_to(
     doomed.set(delete(f).is_ok());
     let digest = write_all(s, f)?;
     if let (Some(m), Some(original)) = (&meta, &old) {
-        copy_streams(original, path, &tmp, &|| persist(f))?;
+        if local.is_some() {
+            streams::copy_held(original, f, &|| persist(f))?;
+        } else {
+            streams::copy_named(original, path, &tmp, &|| persist(f))?;
+        }
         let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
         let flags = m.file_attributes() & keep.0;
         let info = FILE_BASIC_INFO {
@@ -1119,6 +1086,11 @@ fn save_to(
 
 #[cfg(test)]
 pub(crate) mod interruption;
+
+#[cfg(test)]
+pub(crate) fn copy_held_streams(original: &File, to: &File) -> io::Result<()> {
+    streams::copy_held(original, to, &|| Ok(()))
+}
 
 /// Dispatch a save or a checkpoint, carrying a one-shot test fault only
 /// into the selected writer, never into another worker or window.
@@ -1317,6 +1289,15 @@ pub(crate) mod tests {
         let mark = d.join(format!("{name}:mark"));
         std::fs::write(&mark, "stream").unwrap();
         save(&snap(b"in place".to_vec()), &p, None, false).ok().unwrap();
+        assert_eq!(std::fs::read(&mark).unwrap(), b"stream");
+        assert!(encrypted(&p));
+
+        // A restricted save, which keeps the name on the file while it asks about it.
+        let now = Stamp::of_path(&p).unwrap();
+        let written = save_local(&snap(b"in place".to_vec()), &p, Some(now.into()), true).ok().unwrap();
+        assert_ne!(now.id, written.stamp.id);
+        assert!(grants == efs::Grants::read(&p).unwrap());
+        assert_eq!(std::fs::read(&p).unwrap(), b"in place");
         assert_eq!(std::fs::read(&mark).unwrap(), b"stream");
         assert!(encrypted(&p));
 
@@ -1713,6 +1694,88 @@ pub(crate) mod tests {
         assert_ne!(access_list(&path).unwrap(), before);
         assert_eq!(files_in(&d), [path]);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn stream(p: &Path, name: &str) -> PathBuf {
+        let mut s = p.as_os_str().to_owned();
+        s.push(":");
+        s.push(name);
+        s.into()
+    }
+
+    #[test]
+    fn a_restricted_save_keeps_every_stream() {
+        // Under Wine there are no streams.
+        if wine() {
+            return;
+        }
+        let d = folder("streams");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "old").unwrap();
+        // Without any stream first.
+        assert!(save_local(&snap(b"one".to_vec()), &p, None, false).is_ok());
+        assert_eq!(std::fs::read(&p).unwrap(), b"one");
+
+        let streams = [
+            ("Zone.Identifier", b"[ZoneTransfer]\r\nZoneId=3\r\n".to_vec()),
+            ("with space", b"spaced".to_vec()),
+            ("中文 名稱", "內容".into()),
+            ("empty", Vec::new()),
+            ("long", (0..200_000u32).map(|i| (i % 251) as u8).collect()),
+        ];
+        for (name, content) in &streams {
+            std::fs::write(stream(&p, name), content).unwrap();
+        }
+        assert!(save_local(&snap(b"two".to_vec()), &p, None, false).is_ok());
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        for (name, content) in &streams {
+            assert_eq!(&std::fs::read(stream(&p, name)).unwrap(), content, "{name}");
+        }
+        assert_eq!(files_in(&d), std::slice::from_ref(&p));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The list of these is longer than the first buffer asked with.
+    #[test]
+    fn a_restricted_save_keeps_a_long_list_of_streams() {
+        if wine() {
+            return;
+        }
+        let d = folder("many-streams");
+        let p = d.join("a.txt");
+        std::fs::write(&p, "old").unwrap();
+        let names: Vec<String> = (0..400).map(|i| format!("{}{i:03}", "s".repeat(197))).collect();
+        for name in &names {
+            std::fs::write(stream(&p, name), &name[190..]).unwrap();
+        }
+        assert!(save_local(&snap(b"new".to_vec()), &p, None, false).is_ok());
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        for name in &names {
+            assert_eq!(std::fs::read(stream(&p, name)).unwrap(), &name.as_bytes()[190..]);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn streams_are_read_from_the_open_file_not_its_name() {
+        if wine() {
+            return;
+        }
+        let d = folder("by-handle");
+        let (p, moved, to) = (d.join("a.txt"), d.join("moved.txt"), d.join("to.txt"));
+        std::fs::write(&p, "old").unwrap();
+        std::fs::write(stream(&p, "mark"), "original").unwrap();
+        let original = File::open(&p).unwrap();
+        std::fs::rename(&p, &moved).unwrap();
+        std::fs::write(&p, "another").unwrap();
+        std::fs::write(stream(&p, "mark"), "another").unwrap();
+        std::fs::write(stream(&p, "extra"), "another").unwrap();
+
+        copy_held_streams(&original, &File::create_new(&to).unwrap()).unwrap();
+        assert_eq!(std::fs::read(stream(&to, "mark")).unwrap(), b"original");
+        assert!(!stream(&to, "extra").exists());
+        drop(original);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

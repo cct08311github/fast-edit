@@ -10,7 +10,9 @@ use std::path::Path;
 use std::time::Instant;
 use windows::core::PWSTR;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows::Wdk::Storage::FileSystem::{NtCreateFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT};
+use windows::Wdk::Storage::FileSystem::{
+    NtCreateFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
+};
 use windows::Win32::Foundation::{
     RtlNtStatusToDosError, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
 };
@@ -77,6 +79,18 @@ impl Parent {
     /// The same leaf without keeping anyone else from writing it.
     pub(crate) fn shared(&self) -> io::Result<File> {
         self.leaf(FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    }
+
+    /// Keeps this name on the file `seen` while `call` runs, for a system call
+    /// that accepts only a name. What it returns counts only if the name still
+    /// stands for that file and no other.
+    pub(crate) fn while_held<T>(&self, seen: &File, call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let held = hold(&self.path, seen)?;
+        let result = call();
+        if names_another(&held)? {
+            return Err(denied("重新導向點在開啟時已被換掉"));
+        }
+        result
     }
 
     fn leaf(&self, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<File> {
@@ -248,7 +262,20 @@ fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, direc
 /// filters do not serve themselves, any link included, fails the open.
 fn open_unlinked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<File> {
     let device_name = name.strip_prefix(r"\\?\GLOBALROOT").filter(|n| n.starts_with(r"\Device\"));
-    let mut wide: Vec<u16> = device_name.ok_or(io::ErrorKind::InvalidInput)?.encode_utf16().collect();
+    let wide: Vec<u16> = device_name.ok_or(io::ErrorKind::InvalidInput)?.encode_utf16().collect();
+    nt_open(None, &wide, access, share, FILE_OPEN)
+}
+
+/// `NtCreateFile` for a file or one of its streams, refusing links as above.
+/// With `root`, the name is relative to that open file: `:stream:$DATA`.
+pub(crate) fn nt_open(
+    root: Option<&File>,
+    name: &[u16],
+    access: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+) -> io::Result<File> {
+    let mut wide = name.to_vec();
     let length = u16::try_from(wide.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
     let text = UNICODE_STRING { Length: length, MaximumLength: length, Buffer: PWSTR(wide.as_mut_ptr()) };
     // The same service quality as `open_as` asks for.
@@ -260,6 +287,7 @@ fn open_unlinked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE)
     };
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: root.map_or_else(HANDLE::default, |f| HANDLE(f.as_raw_handle())),
         ObjectName: &text,
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         SecurityQualityOfService: &quality,
@@ -267,8 +295,9 @@ fn open_unlinked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE)
     };
     let mut handle = HANDLE::default();
     let mut done = IO_STATUS_BLOCK::default();
-    // SAFETY: the name, its buffer, the attributes and the outputs outlive this
-    // synchronous call, and both lengths are those of what they describe.
+    // SAFETY: the name, its buffer, the attributes, the borrowed root handle and
+    // the outputs outlive this synchronous call, and both lengths are those of
+    // what they describe.
     let status = unsafe {
         NtCreateFile(
             &mut handle,
@@ -278,7 +307,7 @@ fn open_unlinked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE)
             None,
             FILE_FLAGS_AND_ATTRIBUTES(0),
             share,
-            FILE_OPEN,
+            disposition,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
             0,
@@ -398,6 +427,32 @@ mod tests {
         File::create_new(&path)?;
         assert!(hold(name, &seen).is_err());
         drop(seen);
+        fs::remove_file(path)?;
+        fs::remove_file(other)?;
+        fs::remove_dir(root)
+    }
+
+    #[test]
+    fn a_name_stays_on_its_file_while_a_call_by_name_runs() -> io::Result<()> {
+        let root = area()?;
+        let (path, other) = (root.join("file"), root.join("other"));
+        File::create_new(&path)?.write_all(b"sample")?;
+        let pin = pin_for_save(&path)?;
+        let seen = pin.shared()?;
+        pin.while_held(&seen, || {
+            assert!(fs::rename(&path, &other).is_err());
+            assert!(fs::remove_file(&path).is_err());
+            Ok(())
+        })?;
+        fs::rename(&path, &other)?;
+        // Another file, and then a link, under the name: the call is not made.
+        let refused = || pin.while_held(&seen, || -> io::Result<()> { panic!("the call was made") });
+        File::create_new(&path)?;
+        assert!(refused().is_err());
+        fs::remove_file(&path)?;
+        std::os::windows::fs::symlink_file(&other, &path)?;
+        assert!(refused().is_err());
+        drop((seen, pin));
         fs::remove_file(path)?;
         fs::remove_file(other)?;
         fs::remove_dir(root)
@@ -615,6 +670,9 @@ mod tests {
         fs::create_dir(&dir)?;
         let path = dir.join("file");
         File::create_new(&path)?.write_all(b"sample")?;
+        let mut mark = path.clone().into_os_string();
+        mark.push(":mark");
+        fs::write(&mark, "stream")?;
         to_placeholder(&path)?;
         to_placeholder(&dir)?;
 
@@ -627,7 +685,19 @@ mod tests {
         let parent = pin_for_save(&path)?;
         read("Parent::shared", parent.shared());
         read("Parent::existing", parent.existing());
+        // Its streams are listed and read through that handle, and a save keeps them.
+        let copy = root.join("copy");
+        files::copy_held_streams(&parent.shared()?, &File::create_new(&copy)?)?;
+        let mut copied = copy.clone().into_os_string();
+        copied.push(":mark");
+        assert_eq!(fs::read(&copied)?, b"stream");
         drop(parent);
+        let text = fastedit_core::Source::from_bytes(b"saved".to_vec(), fastedit_core::Enc::Utf8);
+        let text = fastedit_core::Snapshot::from_source(text, fastedit_core::Enc::Utf8);
+        assert!(files::save_local(&text, &path, None, false).is_ok(), "the cloud file could not be saved");
+        assert_eq!(fs::read(&path)?, b"saved");
+        assert_eq!(fs::read(&mark)?, b"stream");
+        fs::remove_file(copy)?;
 
         sync.unregister().expect("CfUnregisterSyncRoot failed");
         drop(sync);

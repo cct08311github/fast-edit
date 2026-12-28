@@ -94,7 +94,10 @@ impl App {
         }
         p.view.find_note = match hit {
             Ok(Some(at)) => {
-                p.push(Cmd::Select(at, at + n));
+                if matches!(p.submit(Cmd::Select(at, at + n)), crate::edit::Input::Rescue) {
+                    p.view.invalidate_find();
+                    return self.rescue_typing(i);
+                }
                 "計算筆數…".into()
             }
             Err(_) => "讀取失敗".into(),
@@ -160,6 +163,7 @@ fn a_match_cannot_select_over_pending_typing_or_composition() {
     assert!(!cancel.load(Ordering::Relaxed));
     a.found(0, Ok(Some(1)), 2);
     assert!(cancel.load(Ordering::Relaxed));
+    assert_eq!(a.tab().view.find_note, "仍有待處理的操作，請稍後再搜尋");
     assert_eq!(a.tab().view.queue.len(), 1);
     a.tab_mut().buf.state = crate::tab::State::Ready;
     a.pump();

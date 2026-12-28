@@ -14,11 +14,17 @@ use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 const ROW_FAILED: &str = "這一列無法顯示";
 const PAGE: u64 = fastedit_core::source::PAGE as u64;
 
+pub(crate) struct Painted {
+    body: Body,
+    strip: crate::tabs::Frame,
+    status: Option<(String, String)>,
+}
+
 /// The text identities are checked by View::visible_rows without
 /// retaining an extra copy of any row. Everything else inside the
 /// document rectangle, including line numbers, must also match.
 #[derive(PartialEq)]
-pub(crate) struct Body {
+struct Body {
     page: Page,
     revision: u64,
     caret: Option<(f32, f32)>,
@@ -125,9 +131,15 @@ pub(crate) fn copy_status(percent: u64) -> String {
 }
 
 impl App {
-    /// Returns the caret rectangle in pixels, for the input method window.
+    #[cfg(test)]
     pub fn paint(&mut self) -> Option<(i32, i32, i32)> {
-        mark("開始");
+        self.paint_window(false)
+    }
+
+    /// Returns the caret rectangle in pixels, for the input method window.
+    /// Only an internal refresh with no invalidated pixels can be redundant.
+    pub(crate) fn paint_window(&mut self, internal: bool) -> Option<(i32, i32, i32)> {
+        mark(if internal { "背景更新" } else { "開始" });
         #[cfg(feature = "bench")]
         {
             self.stats.paints += 1;
@@ -176,13 +188,13 @@ impl App {
             out.push(Line { y, number, row });
             y += lh;
         }
-        let changes = p.view.visible_rows(out.iter_mut().map(|l| (&mut l.row, l.y)));
+        let changes = p.view.visible_rows(p.dpi, out.iter_mut().map(|l| (&mut l.row, l.y)));
         let len = p.snap().len();
         let bottom = at.unwrap_or(len);
         p.view.scroll = (p.view.top, bottom.saturating_sub(p.view.top).max(1), len.max(1));
 
         let (a, b) = p.view.selection();
-        let tx = p.view.gutter + PAD - p.view.x;
+        let tx = p.view.text_origin();
         let mut caret = None;
         // Text being composed is drawn in place, inside a copy of its row.
         let mut composing = None;
@@ -235,13 +247,43 @@ impl App {
             revision: p.buf.doc.revision(),
             caret: caret.filter(|_| show_caret),
         }).filter(|_| self.strip.tip_for.is_none());
-        let same = matches!(changes, RowChanges::Same) && page.is_some() && page == self.painted;
-        let bands = self.painted.as_ref().zip(page.as_ref())
+        let previous = self.painted.as_ref().map(|p| &p.body);
+        let same = matches!(changes, RowChanges::Same) && page.is_some() && page.as_ref() == previous;
+        let bands = previous.zip(page.as_ref())
             .and_then(|(old, new)| repaint_bands(old, new, &changes, &out, w));
+        let strip = &self.strip;
+        let tabs = strip.frame(&self.tabs, self.active, focused);
+        // Both reuse paths require a positive body between tabs and
+        // status, whole pixel edges and no overlays. Bands start at
+        // or below page.top. A full repaint always clears the strip.
+        let keep_strip = (same || bands.is_some()) && self.painted.as_ref().is_some_and(|p| p.strip == tabs);
         #[cfg(any(test, feature = "bench"))]
         let retained = std::cell::Cell::new(false);
-        let (strip, tabs, active) = (&self.strip, &self.tabs, self.active);
         mark("排版");
+        let px = |v: f32| (v * dpi / 96.0) as i32;
+        // The input method's window stays where it can be seen.
+        let caret_rect = caret.map(|(x, y)| (px(x.clamp(gutter, w.max(gutter))), px(y), px(lh)));
+        // Still run the commands, layout, caret and scrollbar updates. Only
+        // avoid presenting the identical frame after background callbacks.
+        // "same" requires a complete, unobscured page on both paints.
+        // A timing sample always needs a new successful EndDraw.
+        #[cfg(feature = "bench")]
+        let internal = internal && !self.stats.awaiting_frame();
+        let status = self.painted.as_ref().and_then(|p| p.status.as_ref());
+        let same_left = status.is_some_and(|(l, _)| l == &left);
+        let same_right = status.is_some_and(|(_, r)| r == &right);
+        let layout_failed = || out.iter().any(|l| l.row.text.line.layout_failed());
+        if internal && same && keep_strip && same_left && same_right
+            && self.frame_complete && self.gfx.has_frame() && !layout_failed()
+        {
+            #[cfg(any(test, feature = "bench"))]
+            {
+                self.unchanged_refreshes += 1;
+            }
+            mark("畫面相同");
+            self.after_paint(bottom, len);
+            return caret_rect;
+        }
         let ok = self.gfx.frame(self.size, dpi, |c| {
             #[cfg(any(test, feature = "bench"))]
             retained.set(c.retained);
@@ -304,17 +346,19 @@ impl App {
             }
             c.rect(0.0, h - STATUS_H, w, STATUS_H, rgb(COLOR.bar));
             c.text(&left, PAD, h - STATUS_H, w - 380.0, STATUS_H, ink);
-            mark("狀態列左");
+            mark(if same_left { "狀態列左同" } else { "狀態列左" });
             c.text(&right, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
-            mark("狀態列右");
-            strip.draw(c, tabs, active, focused);
+            mark(if same_right { "狀態列右同" } else { "狀態列右" });
+            if !keep_strip || !c.retained {
+                strip.draw(c, &tabs);
+            }
             strip.draw_tip(c);
-            mark("頁籤");
+            mark(if keep_strip && c.retained { "沿用頁籤" } else { "頁籤" });
         });
         #[cfg(feature = "bench")]
         let now = Instant::now();
         mark("顯示");
-        if out.iter().any(|l| l.row.text.line.layout_failed()) {
+        if layout_failed() {
             // A failed piece is cached in its Line. Do not credit this
             // frame or keep returning the same failure on later paints.
             complete = false;
@@ -322,10 +366,14 @@ impl App {
         }
         self.draw_failures = if ok { 0 } else { self.draw_failures.saturating_add(1) };
         self.frame_complete = complete && ok;
-        self.painted = page.filter(|_| self.frame_complete);
+        self.painted = page.filter(|_| self.frame_complete).map(|body| {
+            let status = (left.len() <= gfx::LABEL_BYTES && right.len() <= gfx::LABEL_BYTES).then_some((left, right));
+            Painted { body, strip: tabs, status }
+        });
         #[cfg(any(test, feature = "bench"))]
         if self.frame_complete && retained.get() {
             self.body_reuses += u64::from(same);
+            self.strip_reuses += u64::from(keep_strip);
             self.row_repaints += u64::from(bands.is_some());
         }
         if self.frame_complete {
@@ -333,24 +381,27 @@ impl App {
             if crate::boot::frame(self.tab().buf.path.is_some(), self.tab().view.pending()) {
                 self.quit = true;
             }
-            // Not while the first file is still being opened.
-            if self.tab().buf.opening == 0 || self.tab().buf.path.is_some() {
-                crate::window::tidy_once();
-            }
             #[cfg(feature = "bench")]
             crate::bench::frame(self, now, crate::key_timing::in_view(caret, gutter, w, y0, body, lh));
-            // Fetch the neighbouring pages now, so scrolling or typing into them
-            // does not wait for a busy disk.
-            let tab = self.tab();
-            for p in [tab.view.top.checked_sub(PAGE), Some(bottom + PAGE), Some(bottom + 2 * PAGE)].into_iter().flatten() {
-                if p < len {
-                    let _ = tab.buf.doc.snapshot().read(p, p + 1, UI);
-                }
+            self.after_paint(bottom, len);
+        }
+        caret_rect
+    }
+
+    /// Also run when the previous frame is still current.
+    fn after_paint(&self, bottom: u64, len: u64) {
+        let tab = self.tab();
+        // Not while the first file is still being opened.
+        if tab.buf.opening == 0 || tab.buf.path.is_some() {
+            crate::window::tidy_once();
+        }
+        // Fetch the neighbouring pages now, so scrolling or typing into them
+        // does not wait for a busy disk.
+        for p in [tab.view.top.checked_sub(PAGE), Some(bottom + PAGE), Some(bottom + 2 * PAGE)].into_iter().flatten() {
+            if p < len {
+                let _ = tab.buf.doc.snapshot().read(p, p + 1, UI);
             }
         }
-        let px = |v: f32| (v * dpi / 96.0) as i32;
-        // The input method's window stays where it can be seen.
-        caret.map(|(x, y)| (px(x.clamp(gutter, w.max(gutter))), px(y), px(lh)))
     }
 }
 

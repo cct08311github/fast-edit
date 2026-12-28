@@ -161,6 +161,10 @@ impl Gfx {
         self.card.lost();
     }
 
+    pub(crate) fn has_frame(&self) -> bool {
+        self.target.as_ref().is_some_and(|t| matches!(t.buffer, BackBuffer::Ready))
+    }
+
     /// Draws one frame. If the graphics card is lost, it is drawn again in software at
     /// once; a lost software target is rebuilt on the next frame.
     pub fn frame(&mut self, size: (u32, u32), dpi: f32, draw: impl Fn(&Canvas)) -> bool {
@@ -644,7 +648,7 @@ impl Line {
 // DirectWrite layouts are independent of the Direct2D target. Keep only
 // short, single-line UI labels from the last frame, once per window.
 const LABELS: usize = 256;
-const LABEL_BYTES: usize = 512;
+pub(crate) const LABEL_BYTES: usize = 512;
 struct Label {
     text: String,
     size: (f32, f32),
@@ -785,8 +789,12 @@ impl Canvas<'_> {
         }
     }
     pub fn clip(&self, x: f32, y: f32, w: f32, h: f32, f: impl FnOnce()) {
+        // The window can shrink past the gutter during a tab drag.
+        let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        if !(r.right > x && r.bottom > y && [x, y, r.right, r.bottom].into_iter().all(f32::is_finite)) {
+            return;
+        }
         unsafe {
-            let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
             self.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
             f();
             self.rt.PopAxisAlignedClip();
@@ -800,6 +808,23 @@ pub fn test_window(w: i32, h: i32) -> HWND {
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
     let (ex, class) = (WINDOW_EX_STYLE(0), w!("STATIC"));
     unsafe { CreateWindowExW(ex, class, None, WS_POPUP, 0, 0, w, h, None, None, None, None) }.unwrap()
+}
+
+/// Keep the owner alive until the target is dropped, also on test failure.
+#[cfg(test)]
+pub(crate) fn owned_test_window(w: i32, h: i32) -> (HWND, impl Drop) {
+    struct Window(HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: the test owns this STATIC window on its creating thread.
+            let result = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+    let hwnd = test_window(w, h);
+    (hwnd, Window(hwnd))
 }
 
 #[cfg(test)]

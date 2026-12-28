@@ -195,7 +195,7 @@ fn visit(tabs: &Batch, n: usize, most: &mut u64) -> Result<(f64, u64, Weak<Sourc
     Ok((ms, token, source))
 }
 
-fn measure(r: &mut Report, start: Instant, tabs: Batch, before: (u64, u64)) -> Result<(), String> {
+fn measure(r: &mut Report, start: Instant, tabs: Batch, before: super::Activity) -> Result<(), String> {
     if tabs.len() != COUNT {
         return Err(format!("只建立了 {} 個頁籤", tabs.len()));
     }

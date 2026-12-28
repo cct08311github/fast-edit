@@ -167,3 +167,46 @@ fn a_paste_that_cannot_be_prepared_does_not_hold_the_queue() {
     assert!(a.tab().view.queue.is_empty());
     assert!(a.tab().buf.message.contains("沒有貼上"));
 }
+
+fn click(start: u64, x: f32) -> Cmd {
+    Cmd::Click { point: crate::view::Point::Row { start, x }, extend: false }
+}
+
+#[test]
+fn a_click_behind_a_large_paste_stays_with_the_text_it_pointed_at() {
+    let _one = posted_alone();
+    let mut a = app("abc");
+    let x = a.here().row(0).unwrap().x(2);
+    paste(&mut a, large());
+    a.push(click(0, x));
+    typing(&mut a, "!");
+    run_posted(&mut a, settled);
+    assert_eq!(bytes(&a), format!("{}ab!c", pasted_text()).as_bytes());
+}
+
+#[test]
+fn typing_is_rescued_when_a_click_cannot_be_followed_after_a_large_paste() {
+    use fastedit_core::{convert::Eol, tree::Format, Snapshot, Source};
+
+    let _one = posted_alone();
+    let mut a = app("abc");
+    // A conversion whose positions cannot be proved: undoing it loses the click.
+    let next = Snapshot::from_source(Source::from_bytes(b"x\n\n".to_vec(), Enc::Utf8), Enc::Utf8);
+    let format = Format { start: 0, eol: Eol::Lf };
+    let t = a.tab_mut();
+    let current = t.buf.doc.snapshot().clone();
+    t.buf.doc.converted(&current, next, format, format, 0).unwrap();
+    t.buf.follow_format(&mut t.view);
+    let original = a.id();
+    paste(&mut a, large());
+    for c in [Cmd::Undo, Cmd::Undo, click(0, 0.0)] {
+        a.push(c);
+    }
+    typing(&mut a, "kept");
+    run_posted(&mut a, settled);
+    let old = &a.tabs[a.at(original).unwrap()];
+    let snap = old.buf.doc.snapshot();
+    assert_eq!(snap.read(0, snap.len(), Access::Block).unwrap(), b"x\n\n");
+    assert_ne!(a.id(), original);
+    assert_eq!(bytes(&a), b"kept");
+}

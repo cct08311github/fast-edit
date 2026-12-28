@@ -1,10 +1,10 @@
 //! The row of tabs. Text is measured and laid out only when a name, the set of tabs or
-//! the width changes, never for typing; marks and states are read while drawing.
+//! the width changes, never for typing. Marks and states are captured per frame.
 use crate::gfx::{self, rgb, Canvas, Gfx};
 use crate::tab::{State, Tab};
 use crate::text::plain;
 use fastedit_core::drag::Drag;
-use fastedit_core::tabs::zone;
+use fastedit_core::tabs::{zone, Mark};
 use fastedit_core::tabstrip::{self, Gap, Place, Press};
 use fastedit_core::theme::LIGHT as COLOR;
 use std::collections::HashMap;
@@ -52,6 +52,32 @@ struct Item {
     /// `None` if the name could not be laid out; the tab keeps its place all the same.
     text: Option<IDWriteTextLayout>,
 }
+
+/// Layout version covers names, order, width and positions. Keep only
+/// the other drawing inputs, never a second set of names or layouts.
+#[derive(PartialEq)]
+pub(crate) struct Frame {
+    version: u64,
+    first: usize,
+    offset: f32,
+    shown: usize,
+    single: bool,
+    active: usize,
+    focused: bool,
+    hover: Option<Hit>,
+    held: Option<Hit>,
+    marker: Option<(f32, f32)>,
+    badges: Vec<Badges>,
+}
+
+#[derive(PartialEq)]
+struct Badges {
+    mark: Mark,
+    dirty: bool,
+    warning: bool,
+    locked: bool,
+}
+
 /// The full path of the tab the pointer rests on.
 struct Tip {
     text: String,
@@ -237,6 +263,16 @@ impl Strip {
     pub fn has_drop(&self) -> bool {
         self.drop.is_some()
     }
+
+    /// A resize during a drag can leave less room than the two margins.
+    /// Centre the marker then, without moving the drop itself.
+    fn drop_marker(&self) -> Option<(f32, f32)> {
+        let gap = self.drop?;
+        let row = gap.row.checked_sub(self.first).filter(|&r| r < self.shown())?;
+        let width = if self.single { self.view() } else { self.width.max(1.0) };
+        let margin = (width * 0.5).min(2.0);
+        Some(((gap.x - self.offset).clamp(margin, width - margin), row as f32 * ROW))
+    }
     /// Gives a drag up. True if a tab was being dragged.
     pub fn cancel_drag(&mut self) -> bool {
         (self.drop, self.edge) = (None, 0);
@@ -306,24 +342,42 @@ impl Strip {
         self.tip = gfx.wrapped(&text, room).map(|(layout, size)| Tip { text, room, layout, size });
     }
 
-    pub fn draw(&self, c: &Canvas, tabs: &[Tab], active: usize, focused: bool) {
+    pub(crate) fn frame(&self, tabs: &[Tab], active: usize, focused: bool) -> Frame {
+        Frame {
+            version: self.version,
+            first: self.first,
+            offset: self.offset,
+            shown: self.shown(),
+            single: self.single,
+            active,
+            focused,
+            hover: self.hover,
+            held: self.pressed.held(),
+            marker: self.drop_marker(),
+            badges: tabs.iter().map(|tab| Badges {
+                mark: tab.mark,
+                dirty: tab.buf.doc.dirty(),
+                warning: tab.buf.external.is_some(),
+                locked: tab.buf.locked || matches!(tab.buf.state, State::ReadOnly | State::Incomplete),
+            }).collect(),
+        }
+    }
+
+    pub(crate) fn draw(&self, c: &Canvas, frame: &Frame) {
         let (width, height) = (self.width.max(1.0), self.height());
         c.rect(0.0, 0.0, width + MORE, height, rgb(COLOR.strip));
         c.rect(0.0, height - 1.0, width + MORE, 1.0, rgb(COLOR.border));
         let view = if self.single { self.view() } else { width + MORE };
-        c.clip(0.0, 0.0, view, height, || self.draw_tabs(c, tabs, active, focused));
+        c.clip(0.0, 0.0, view, height, || self.draw_tabs(c, frame));
         if self.single {
-            self.draw_list_button(c);
+            self.draw_list_button(c, frame.hover == Some(Hit::List));
         }
-        if let Some(g) = self.drop {
-            if let Some(row) = g.row.checked_sub(self.first).filter(|&r| r < self.shown()) {
-                // A line between the two tabs, with a head at each end.
-                let (x, y) = ((g.x - self.offset).clamp(2.0, view.min(width) - 2.0), row as f32 * ROW);
-                let color = rgb(COLOR.ink);
-                c.rect(x - 1.0, y, 2.0, ROW, color);
-                c.rect(x - 4.0, y, 8.0, 3.0, color);
-                c.rect(x - 4.0, y + ROW - 3.0, 8.0, 3.0, color);
-            }
+        if let Some((x, y)) = frame.marker {
+            // A line between the two tabs, with a head at each end.
+            let color = rgb(COLOR.ink);
+            c.rect(x - 1.0, y, 2.0, ROW, color);
+            c.rect(x - 4.0, y, 8.0, 3.0, color);
+            c.rect(x - 4.0, y + ROW - 3.0, 8.0, 3.0, color);
         }
         // Where the view is among what there is.
         let rows = self.rows();
@@ -337,9 +391,8 @@ impl Strip {
         }
     }
 
-    fn draw_list_button(&self, c: &Canvas) {
+    fn draw_list_button(&self, c: &Canvas, over: bool) {
         let x = self.view();
-        let over = self.hover == Some(Hit::List);
         c.rect(x, 0.0, LIST, ROW - 1.0, rgb(if over { COLOR.tab_hover } else { COLOR.tab }));
         c.rect(x, 0.0, 1.0, ROW, rgb(COLOR.border));
         // A triangle pointing down.
@@ -349,16 +402,16 @@ impl Strip {
         }
     }
 
-    fn draw_tabs(&self, c: &Canvas, tabs: &[Tab], active: usize, focused: bool) {
-        for (i, (item, tab)) in self.items.iter().zip(tabs).enumerate() {
+    fn draw_tabs(&self, c: &Canvas, frame: &Frame) {
+        for (i, (item, tab)) in self.items.iter().zip(&frame.badges).enumerate() {
             let Some(row) = item.place.row.checked_sub(self.first).filter(|&r| r < self.shown()) else { continue };
             let (x, y, w) = (item.place.x - self.offset, row as f32 * ROW, item.place.width);
             if self.single && (x + w <= 0.0 || x >= self.view()) {
                 continue;
             }
-            let shown = i == active;
-            let over = self.hover.and_then(Hit::tab) == Some(item.id);
-            let held = self.pressed.held() == Some(Hit::Tab(item.id));
+            let shown = i == frame.active;
+            let over = frame.hover.and_then(Hit::tab) == Some(item.id);
+            let held = frame.held == Some(Hit::Tab(item.id));
             let back = match () {
                 _ if shown => COLOR.tab_shown,
                 _ if held => COLOR.tab_pressed,
@@ -368,24 +421,24 @@ impl Strip {
             c.rect(x, y, w, ROW, rgb(back));
             c.rect(x + w - 1.0, y, 1.0, ROW, rgb(COLOR.border));
             if shown {
-                c.rect(x, y, w, 4.0, rgb(if focused { COLOR.accent } else { COLOR.accent_idle }));
+                c.rect(x, y, w, 4.0, rgb(if frame.focused { COLOR.accent } else { COLOR.accent_idle }));
             } else {
                 c.rect(x, y + ROW - 1.0, w, 1.0, rgb(COLOR.border));
             }
             let ink = rgb(if shown { COLOR.tab_ink_shown } else { COLOR.tab_ink });
             if let Some(text) = &item.text {
-                c.clip(x + PAD, y, (w - AROUND).max(0.0), ROW, || c.layout(x + PAD, y, text, ink));
+                c.clip(x + PAD, y, w - AROUND, ROW, || c.layout(x + PAD, y, text, ink));
             }
             let right = x + w - 4.0 - CLOSE;
             let (mx, my) = (right - 2.0 * SLOT + 2.0, y + 10.0);
-            if tab.buf.external.is_some() {
+            if tab.warning {
                 // A warning triangle.
                 let color = rgb(COLOR.alert);
                 c.stroke((mx + 4.0, my), (mx + 8.5, my + 8.0), color, 1.2);
                 c.stroke((mx + 8.5, my + 8.0), (mx - 0.5, my + 8.0), color, 1.2);
                 c.stroke((mx - 0.5, my + 8.0), (mx + 4.0, my), color, 1.2);
                 c.stroke((mx + 4.0, my + 3.0), (mx + 4.0, my + 5.5), color, 1.2);
-            } else if tab.buf.locked || matches!(tab.buf.state, State::ReadOnly | State::Incomplete) {
+            } else if tab.locked {
                 // A padlock: shackle, then body.
                 let color = rgb(COLOR.mark);
                 c.stroke((mx + 2.0, my + 4.0), (mx + 2.0, my), color, 1.2);
@@ -393,7 +446,7 @@ impl Strip {
                 c.stroke((mx + 6.0, my), (mx + 6.0, my + 4.0), color, 1.2);
                 c.rect(mx, my + 3.5, 8.0, 5.5, color);
             }
-            if tab.buf.doc.dirty() {
+            if tab.dirty {
                 c.dot(right - SLOT / 2.0, y + ROW / 2.0, 3.5, rgb(COLOR.unsaved));
             }
             if tab.mark.color != 0 {
@@ -404,8 +457,8 @@ impl Strip {
             }
             if shown || over || tab.mark.pinned {
                 let close = Hit::Close(item.id);
-                if self.hover == Some(close) {
-                    let held = self.pressed.held() == Some(close);
+                if frame.hover == Some(close) {
+                    let held = frame.held == Some(close);
                     c.rect(right, y + 4.0, CLOSE, CLOSE, rgb(if held { COLOR.close_pressed } else { COLOR.close_hover }));
                 }
                 let (cx, cy, r) = (right + CLOSE / 2.0, y + ROW / 2.0, 4.0);

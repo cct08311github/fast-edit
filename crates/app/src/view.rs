@@ -8,7 +8,7 @@ use crate::tab::Buffer;
 use crate::text;
 use fastedit_core::encoding::Decoded;
 use fastedit_core::{Access, Enc, Snapshot};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +18,59 @@ pub const UI: Access = Access::Cached;
 pub const STATUS_H: f32 = 26.0;
 pub const FIND_H: f32 = 38.0;
 pub const PAD: f32 = 8.0;
+
+/// [start, end) becomes [start, after).
+pub(crate) type Span = (u64, u64, u64);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Shift {
+    pub revision: u64,
+    pub span: Span,
+    /// A grouped edit can only undo to the start of the group. At
+    /// that point the earlier deletions in this group are undone too.
+    pub group: Option<(u64, Span)>,
+}
+
+fn shifted(old: u64, (start, end, after): Span) -> u64 {
+    if old >= end { after + (old - end) } else { old.min(start) }
+}
+
+/// A mouse position starts in the displayed layout. Before a queued
+/// edit changes that layout we resolve the exact byte it points at.
+pub enum Point {
+    Row { start: u64, x: f32 },
+    /// Remember offsets lost in a deletion and verified conversions
+    /// only until this command runs. Revision IDs are never recycled.
+    Tracked { at: u64, known: BTreeMap<u64, u64> },
+}
+
+impl Point {
+    pub(crate) fn tracked(at: u64) -> Self {
+        Self::Tracked { at, known: BTreeMap::new() }
+    }
+
+    pub(crate) fn offset(&self, current: u64) -> Option<u64> {
+        match self {
+            Point::Row { .. } => None,
+            Point::Tracked { at, known } => Some(*known.get(&current).unwrap_or(at)),
+        }
+    }
+
+    pub(crate) fn shift(&mut self, Shift { revision, span, group }: Shift) {
+        if let Point::Tracked { at, known } = self {
+            let old = *known.get(&revision).unwrap_or(at);
+            let (start, end, _) = span;
+            if (start..end).contains(&old) {
+                let (id, offset) = group.map_or((revision, old), |(id, undo)| (id, shifted(old, undo)));
+                // A later Delete at the same boundary must not replace
+                // the first character the user actually pointed to.
+                known.entry(id).or_insert(offset);
+            }
+            *at = shifted(old, span);
+        }
+    }
+}
+
 /// Rows kept laid out, in number and in UTF-16 units.
 const TEXT_ROWS: usize = 1500;
 const TEXT_UNITS: usize = 400_000;
@@ -25,6 +78,22 @@ const TEXT_UNITS: usize = 400_000;
 pub struct Text {
     pub dec: Decoded,
     pub line: gfx::Line,
+}
+
+impl Text {
+    fn at_x(&self, from: u64, cut: bool, x: f32) -> u64 {
+        let n = self.dec.text.len();
+        // The end of a cut row is drawn on the next row, so stay before it.
+        let last = if cut { n.saturating_sub(1) } else { n };
+        from + self.dec.offsets[self.line.unit_at(x).min(last)] as u64
+    }
+}
+
+struct PaintedRow {
+    text: Weak<Text>,
+    y: f32,
+    from: u64,
+    cut: bool,
 }
 
 /// Compare immutable text identities without keeping old rows alive.
@@ -56,9 +125,7 @@ impl Row {
         self.from + self.text.dec.offsets[unit.min(self.text.dec.text.len())] as u64
     }
     pub fn at_x(&self, x: f32) -> u64 {
-        let o = self.offset(self.text.line.unit_at(x));
-        // The end of a cut row is drawn on the next row, so stay before it.
-        if self.next == Some(o) && o > self.from { self.offset(self.text.dec.text.len() - 1) } else { o }
+        self.text.at_x(self.from, self.next == Some(self.to), x)
     }
 }
 
@@ -78,9 +145,12 @@ pub struct View {
     pub read_warning: crate::diagnostics::ReadWarning,
     /// The rows on screen: where each starts, and its y.
     pub rows: Vec<(u64, f32)>,
-    // Unlike hit-test positions, these hints can survive edits. A hint
-    // must never keep evicted content or a background tab's layouts alive.
-    previous: Vec<Weak<Text>>,
+    // Keep the displayed geometry, but never pin an evicted layout.
+    previous: Vec<PaintedRow>,
+    // A horizontal wheel or DPI message may precede the next paint.
+    displayed: Option<(f32, f32)>,
+    // Splices since the last paint, for mouse messages before WM_PAINT.
+    changes: Vec<Shift>,
     trimmed: Option<u64>,
     pub gutter: f32,
     pub comp: Option<(Vec<u16>, usize)>,
@@ -106,6 +176,8 @@ impl Default for View {
             read_warning: Default::default(),
             rows: vec![],
             previous: vec![],
+            displayed: None,
+            changes: vec![],
             trimmed: None,
             gutter: 50.0,
             comp: None,
@@ -130,14 +202,20 @@ impl View {
         // Layouts are keyed by bytes alone, and the encoding may differ now.
         self.forget_texts();
         (self.top, self.x, self.caret, self.anchor) = (0, 0.0, 0, 0);
+        self.rows.clear();
         self.queue.clear();
         self.goal_x = None;
         self.reveal = false;
         self.comp = None;
     }
+    pub(crate) fn forget_frame(&mut self) {
+        self.previous.clear();
+        self.displayed = None;
+        self.changes.clear();
+    }
     pub fn forget_texts(&mut self) {
         self.texts.clear();
-        self.previous.clear();
+        self.forget_frame();
         self.trimmed = None;
         self.units = 0;
     }
@@ -159,25 +237,32 @@ impl View {
         self.forget_texts();
         self.texts.shrink_to_fit();
         self.previous.shrink_to_fit();
+        self.changes.shrink_to_fit();
+    }
+
+    pub(crate) fn text_origin(&self) -> f32 {
+        self.gutter + PAD - self.x
     }
 
     /// A newly decoded row must be painted even if it reuses some layouts.
-    pub(crate) fn visible_rows<'a>(&mut self, rows: impl Iterator<Item = (&'a mut Row, f32)>) -> RowChanges {
+    pub(crate) fn visible_rows<'a>(&mut self, dpi: f32, rows: impl Iterator<Item = (&'a mut Row, f32)>) -> RowChanges {
         let mut changes = RowChanges::Same;
+        self.displayed = Some((self.text_origin(), dpi));
         self.rows.clear();
+        self.changes.clear();
         let mut deferred = Vec::new();
         for (i, (row, y)) in rows.enumerate() {
             self.rows.push((row.start, y));
-            let hint = Rc::downgrade(&row.text);
+            let hint = PaintedRow { text: Rc::downgrade(&row.text), y, from: row.from, cut: row.next == Some(row.to) };
             if let Some(last) = self.previous.get_mut(i) {
-                if !last.ptr_eq(&hint) {
+                if !last.text.ptr_eq(&hint.text) {
                     match &mut changes {
-                        RowChanges::Same => changes = RowChanges::Edited(vec![(i, last.clone())]),
-                        RowChanges::Edited(rows) => rows.push((i, last.clone())),
+                        RowChanges::Same => changes = RowChanges::Edited(vec![(i, last.text.clone())]),
+                        RowChanges::Edited(rows) => rows.push((i, last.text.clone())),
                         RowChanges::Resized => {}
                     }
                 }
-                if let Some(text) = last.upgrade() {
+                if let Some(text) = last.text.upgrade() {
                     row.text.line.reuse(&text.line);
                 }
                 *last = hint;
@@ -201,7 +286,7 @@ impl View {
                 if let Some((_, first)) = self.texts.get(&bytes) {
                     // Another deferred row with identical bytes got here first.
                     *text = first.clone();
-                    self.previous[i] = Rc::downgrade(text);
+                    self.previous[i].text = Rc::downgrade(text);
                 } else if self.fits(text.dec.text.len()) {
                     self.cache(bytes, text);
                 }
@@ -226,7 +311,17 @@ impl View {
 
     pub fn forget_failed_texts(&mut self) {
         self.retain_texts(|_, row| !row.line.layout_failed());
-        self.previous.clear();
+        self.forget_frame();
+    }
+
+    pub(crate) fn before_splice(&mut self, shift: Shift) {
+        // A hidden window can go arbitrarily long without painting.
+        // Discard obsolete geometry rather than grow an edit log.
+        if self.changes.len() >= 1024 {
+            self.forget_frame();
+        } else if !self.previous.is_empty() && (!self.rows.is_empty() || !self.changes.is_empty()) {
+            self.changes.push(shift);
+        }
     }
 
     fn trim(&mut self, oldest: u64) {
@@ -290,6 +385,8 @@ pub struct Pane<'a> {
     pub head: f32,
     pub blink: &'a mut bool,
     pub modals: &'a mut VecDeque<Modal>,
+    /// Mouse commands counted from the back of the current queue drain.
+    pub(crate) clicks: Option<Vec<usize>>,
 }
 
 impl Pane<'_> {
@@ -346,27 +443,79 @@ impl Pane<'_> {
         Some(Row { start, from, to, next, text, deferred })
     }
 
-    /// Whether the last row already fits on screen.
-    pub fn shows_end(&self) -> Option<bool> {
+    pub(crate) fn hit_byte(&mut self, point: &Point) -> Option<u64> {
+        let &Point::Row { start, x } = point else {
+            return Some(point.offset(self.buf.doc.revision())?.min(self.snap().len()));
+        };
+        let start = start.min(self.snap().len());
+        let row = self.row(self.snap().row_start(start, UI)?)?;
+        // If the cut has moved, x was measured from the old
+        // start. The gutter still belongs to the original row.
+        let origin = if row.start == start { 0.0 } else { row.x(start) };
+        Some(row.at_x(origin + x.max(0.0)))
+    }
+
+    /// An edit since the last paint can move a word cut past the old top.
+    /// Keep the old byte visible without inventing a short first row.
+    pub(crate) fn align_top(&mut self) -> Option<()> {
+        let top = self.view.top;
+        if top > 0 && self.view.reveal {
+            self.view.top = self.snap().row_start(top, UI)?;
+        }
+        Some(())
+    }
+
+    /// First row below the viewport, or Some(None) when the end fits.
+    fn below(&self) -> Option<Option<u64>> {
         let mut at = self.view.top;
         for _ in 0..self.visible() {
             match self.snap().next_row(at, UI)? {
                 Some(n) => at = n,
-                None => return Some(true),
+                None => return Some(None),
             }
         }
-        Some(false)
+        Some(Some(at))
+    }
+
+    pub(crate) fn scroll(&mut self, steps: &mut i64) -> Option<()> {
+        if *steps == 0 {
+            return Some(());
+        }
+        self.align_top()?;
+        self.view.reveal = false;
+        *steps = (*steps).clamp(-10_000, 10_000);
+        let direction = steps.signum();
+        // Walk the bottom edge with the top instead of rescanning the
+        // entire screen for each step of a wheel gesture.
+        let mut below = if direction > 0 { self.below()? } else { None };
+        while *steps != 0 {
+            let next = if direction < 0 {
+                self.snap().prev_row(self.view.top, UI)?
+            } else if below.is_some() {
+                self.snap().next_row(self.view.top, UI)?
+            } else {
+                break;
+            };
+            let Some(next) = next else { break };
+            // A cache miss returns to the command queue. Commit the step
+            // and its count together before requesting another page.
+            self.view.top = next;
+            *steps -= direction;
+            if *steps != 0 {
+                if let Some(at) = below {
+                    below = self.snap().next_row(at, UI)?;
+                }
+            }
+        }
+        Some(())
     }
 
     /// Scrolls so the caret can be seen. `None` while its page is being read.
     pub fn show_caret(&mut self) -> Option<()> {
         let row = self.snap().row_start(self.view.caret, UI)?;
         let n = self.visible().max(1);
-        // Editing the first visible word can move its cut to the right.
-        // Keep the old top byte visible without inventing a short row.
-        let top = self.view.top;
-        if self.enc() == Enc::Utf8 && top > 0 && row > top {
-            self.view.top = self.snap().row_start(top, UI)?;
+        if row > self.view.top {
+            self.align_top()?;
         }
         if row < self.view.top {
             let near = (0..3).try_fold(row, |at, _| self.snap().next_row(at, UI)?.or(Some(at)))? >= self.view.top;
@@ -382,7 +531,7 @@ impl Pane<'_> {
             }
             if at != row {
                 self.view.top = self.up(row, n / 2)?;
-                if self.view.top > 0 && self.shows_end()? {
+                if self.view.top > 0 && self.below()?.is_none() {
                     // Near the end, fill the screen instead of centering.
                     let last = self.snap().row_start(self.snap().len(), UI)?;
                     self.view.top = self.up(last, n - 1)?;
@@ -413,10 +562,20 @@ impl Pane<'_> {
     }
 
     /// The row under a point given in pixels, and the x position inside it.
-    pub fn hit(&self, px: i32, py: i32) -> Option<(u64, f32)> {
-        let (x, y) = (px as f32 * 96.0 / self.dpi, py as f32 * 96.0 / self.dpi);
+    pub fn hit(&self, px: i32, py: i32) -> Option<Point> {
+        let (origin, dpi) = self.view.displayed.unwrap_or((self.view.text_origin(), self.dpi));
+        let (x, y) = (px as f32 * 96.0 / dpi - origin, py as f32 * 96.0 / dpi);
+        if self.view.rows.is_empty() && !self.view.changes.is_empty() {
+            let i = self.view.previous.partition_point(|r| r.y <= y).saturating_sub(1);
+            let row = self.view.previous.get(i)?;
+            let mut point = Point::tracked(row.text.upgrade()?.at_x(row.from, row.cut, x));
+            for &shift in &self.view.changes {
+                point.shift(shift);
+            }
+            return Some(point);
+        }
         let i = self.view.rows.partition_point(|r| r.1 <= y).max(1) - 1;
-        Some((self.view.rows.get(i)?.0, x - self.view.gutter - PAD + self.view.x))
+        Some(Point::Row { start: self.view.rows.get(i)?.0, x })
     }
     /// -1 above the text, 1 below it.
     pub fn beyond(&self, py: i32) -> i64 {
@@ -520,14 +679,14 @@ mod tests {
             if frame == 1 {
                 assert!(rows[count - 2..].iter().all(|r| r.deferred.is_some()));
             }
-            p.view.visible_rows(rows.iter_mut().map(|row| (row, 0.0)));
+            p.view.visible_rows(p.dpi, rows.iter_mut().map(|row| (row, 0.0)));
             if frame == 1 {
                 assert!(Rc::ptr_eq(&rows[count - 2].text, &rows[count - 1].text));
                 assert_eq!(p.view.texts.len(), count - 1);
                 assert_eq!(p.view.units, (count - 1) * 8);
             }
             drop(rows);
-            assert!(p.view.previous.iter().all(|hint| hint.upgrade().is_some()));
+            assert!(p.view.previous.iter().all(|hint| hint.text.upgrade().is_some()));
         }
     }
 
@@ -545,7 +704,7 @@ mod tests {
         for frame in 1..=5 {
             p.view.frame = frame;
             let mut rows: Vec<_> = (0..count).map(|i| p.row(i as u64 * 2048).unwrap()).collect();
-            p.view.visible_rows(rows.iter_mut().map(|row| (row, 0.0)));
+            p.view.visible_rows(p.dpi, rows.iter_mut().map(|row| (row, 0.0)));
             assert!(p.view.units <= TEXT_UNITS);
             for row in &rows {
                 if frame > 1 {
@@ -554,11 +713,11 @@ mod tests {
                 row.x(row.start + 400);
             }
             drop(rows);
-            assert!(p.view.previous.iter().all(|hint| hint.upgrade().is_some()));
+            assert!(p.view.previous.iter().all(|hint| hint.text.upgrade().is_some()));
             p.push(Cmd::Insert("x".into(), fastedit_core::EditKind::Typing));
         }
         let mut row = p.row(2048).unwrap();
-        p.view.visible_rows([(&mut row, 0.0)].into_iter());
+        p.view.visible_rows(p.dpi, [(&mut row, 0.0)].into_iter());
         assert_eq!(p.view.previous.len(), 1);
         assert_eq!(p.view.rows, [(2048, 0.0)]);
     }
@@ -576,7 +735,7 @@ mod tests {
             let mut first = p.row(0).unwrap();
             let mut row = p.row(first.next.unwrap()).unwrap();
             assert_eq!(row.start, 2048);
-            p.view.visible_rows([(&mut first, 0.0), (&mut row, 21.0)].into_iter());
+            p.view.visible_rows(p.dpi, [(&mut first, 0.0), (&mut row, 21.0)].into_iter());
             reused += usize::from(row.text.line.laid_out() > 0);
             let cursor = row.start + 407;
             let x = row.x(cursor);
@@ -589,7 +748,7 @@ mod tests {
             assert_eq!(p.snap().read(0, p.snap().len(), UI).unwrap(), bytes);
         }
         assert!(reused > 0);
-        let weak = p.view.previous[1].clone();
+        let weak = p.view.previous[1].text.clone();
         p.view.drop_layouts();
         assert!(weak.upgrade().is_none() && p.view.previous.is_empty());
     }

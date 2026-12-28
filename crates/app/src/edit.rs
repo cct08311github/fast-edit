@@ -8,8 +8,8 @@ use crate::app::{deliver, App, Ask, Modal};
 use crate::background;
 use crate::tab::{State, Version};
 use crate::text::{self, class};
-use crate::view::{Pane, UI};
-use fastedit_core::{EditKind, Enc};
+use crate::view::{Pane, Point, Shift, Span, UI};
+use fastedit_core::{EditKind, Enc, Snapshot};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -42,6 +42,30 @@ pub struct Pasting {
     enc: Enc,
     eol: &'static str,
     ready: Option<Result<Vec<u8>, String>>,
+}
+
+/// Map a click through a conversion by matching the text before it on
+/// the same line. Never scan a whole long line on the window thread.
+/// None requests a page retry, Err means we cannot prove the position.
+fn converted_point(from: &Snapshot, to: &Snapshot, at: u64) -> Option<Result<u64, ()>> {
+    let (Some(old), Some(new)) = (from.format(), to.format()) else { return Some(Err(())) };
+    if from.newlines() != to.newlines() || from.newlines().is_none()
+        || from.base().zip(to.base()).is_none_or(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
+        return Some(Err(()));
+    }
+    let line = from.line_of(at, UI)?;
+    let first = from.line_start(line, UI)?.max(old.start);
+    let next = to.line_start(line, UI)?.max(new.start);
+    if at < first || at - first > 4 * fastedit_core::rows::CUT {
+        return Some(Err(()));
+    }
+    let prefix = from.enc.decode(&from.read(first, at, UI)?).text;
+    let end = next.saturating_add(4 * prefix.len() as u64).min(to.len());
+    let dest = to.enc.decode(&to.read(next, end, UI)?);
+    if !dest.text.starts_with(&prefix) {
+        return Some(Err(()));
+    }
+    Some(Ok(next + dest.offsets[prefix.len()] as u64))
 }
 
 /// CF_UNICODETEXT ends at the first NUL. Cutting is destructive, so
@@ -95,14 +119,21 @@ pub enum Cmd {
     Select(u64, u64),
     SelectAll,
     GotoLine(u64),
-    Click { row: u64, x: f32, extend: bool },
-    Word { row: u64, x: f32 },
+    Click { point: Point, extend: bool },
+    Word(Point),
     Scroll(i64),
     ScrollTo(f64),
     Copy { cut: bool },
 }
 
 impl Cmd {
+    fn point(&mut self) -> Option<&mut Point> {
+        match self {
+            Cmd::Click { point, .. } | Cmd::Word(point) => Some(point),
+            _ => None,
+        }
+    }
+
     pub(crate) fn changes_text(&self) -> bool {
         matches!(self, Cmd::Insert(..) | Cmd::Paste(_) | Cmd::Pasting(_) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo)
     }
@@ -132,6 +163,14 @@ pub fn editing_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Cmd> {
     Some(Cmd::Move(m, shift))
 }
 
+/// If a queued click has no reliable destination, the window must
+/// rescue pending text before any more commands can run in this tab.
+#[must_use = "rescue pending text if the destination is unknown"]
+pub(crate) enum Input {
+    Normal,
+    Rescue,
+}
+
 impl App {
     /// The text of a large paste has been converted. The command it belongs to is gone
     /// if the paste was cancelled or the document replaced.
@@ -143,7 +182,9 @@ impl App {
         match waiting {
             Some(p) => {
                 p.ready = Some(ready);
-                self.pane(i).pump();
+                if matches!(self.pane(i).drain(), Input::Rescue) {
+                    self.rescue_typing(i);
+                }
             }
             None => background::release(ready),
         }
@@ -161,15 +202,35 @@ impl App {
 }
 
 impl Pane<'_> {
-    pub fn push(&mut self, c: Cmd) {
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, c: Cmd) {
+        assert!(matches!(self.submit(c), Input::Normal));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pump(&mut self) {
+        assert!(matches!(self.drain(), Input::Normal));
+    }
+
+    pub(crate) fn submit(&mut self, c: Cmd) -> Input {
         if self.buf.changing_attribute && c.changes_text() {
             self.buf.message = "正在切換 Windows 唯讀屬性，暫時不能編輯".into();
-            return;
+            return Input::Normal;
         }
         // Only the latest drag position matters; wheel steps add up.
         match (self.view.queue.back_mut(), &c) {
-            (Some(Cmd::ScrollTo(old)), Cmd::ScrollTo(new)) => return *old = *new,
-            (Some(Cmd::Scroll(old)), Cmd::Scroll(new)) => return *old += new,
+            (Some(last @ Cmd::Click { extend: true, .. }), Cmd::Click { extend: true, .. }) => {
+                *last = c;
+                return Input::Normal;
+            }
+            (Some(Cmd::ScrollTo(old)), Cmd::ScrollTo(new)) => {
+                *old = *new;
+                return Input::Normal;
+            }
+            (Some(Cmd::Scroll(old)), Cmd::Scroll(new)) => {
+                *old = old.saturating_add(*new);
+                return Input::Normal;
+            }
             _ => {}
         }
         if self.view.queue.len() >= 64 && !self.view.pending_edits() && self.buf.state != State::Ready {
@@ -178,20 +239,25 @@ impl Pane<'_> {
             self.view.queue.clear();
         }
         self.view.queue.push_back(c);
-        self.pump();
+        self.drain()
     }
     /// Runs queued commands until one needs a page that is still being read.
-    pub fn pump(&mut self) {
+    pub(crate) fn drain(&mut self) -> Input {
+        self.clicks = None;
         if self.buf.parked.is_some() {
-            return;
+            return Input::Normal;
         }
-        while let Some(c) = self.view.queue.pop_front() {
-            if self.run(&c).is_none() {
-                self.view.queue.push_front(c);
-                return;
+        while let Some(mut c) = self.view.queue.pop_front() {
+            match self.run(&mut c) {
+                Some(Input::Normal) => *self.blink = true,
+                Some(Input::Rescue) => return Input::Rescue,
+                None => {
+                    self.view.queue.push_front(c);
+                    break;
+                }
             }
-            *self.blink = true;
         }
+        Input::Normal
     }
 
     fn go(&mut self, to: u64, extend: bool) {
@@ -229,11 +295,90 @@ impl Pane<'_> {
             }
         }
     }
+    /// Resolve every position before shifting any. A cache miss must
+    /// leave both the edit and all clicks in the old coordinate system.
+    fn resolve_clicks(&mut self) -> Option<()> {
+        // Each pump only pops from the front. Scan once, even when a
+        // lengthy load has left thousands of keys queued before a click.
+        if self.clicks.is_none() {
+            let n = self.view.queue.len();
+            let mut clicks = Vec::new();
+            for i in 0..n {
+                if let Some(point) = self.view.queue[i].point() {
+                    if let Point::Row { start, x } = *point {
+                        let at = self.hit_byte(&Point::Row { start, x })?;
+                        *self.view.queue[i].point()? = Point::tracked(at);
+                    }
+                    clicks.push(n - i);
+                }
+            }
+            self.clicks = Some(clicks);
+        }
+        Some(())
+    }
+
+    fn shift_clicks(&mut self, span: Span, kind: EditKind) -> Option<()> {
+        let doc = &self.buf.doc;
+        let group = if span.0 < span.1 && doc.continues_group(span.0, span.1, kind) {
+            Some((doc.history_target(true)?.0, doc.history_span(true)?))
+        } else {
+            None
+        };
+        let shift = Shift { revision: doc.revision(), span, group };
+        if !self.view.queue.is_empty() {
+            self.resolve_clicks()?;
+            let n = self.view.queue.len();
+            for &back in self.clicks.as_ref()? {
+                if let Some(i) = n.checked_sub(back) {
+                    self.view.queue[i].point()?.shift(shift);
+                }
+            }
+        }
+        self.view.before_splice(shift);
+        Some(())
+    }
+
+    fn history_clicks(&mut self, undo: bool) -> Option<bool> {
+        if let Some(span) = self.buf.doc.history_span(undo) {
+            self.shift_clicks(span, EditKind::Single)?;
+            return Some(true);
+        }
+        let n = self.view.queue.len();
+        if self.buf.doc.history_target(undo).is_none() {
+            return Some(true);
+        }
+        self.resolve_clicks()?;
+        let doc = &self.buf.doc;
+        let (id, target) = doc.history_target(undo)?;
+        for &back in self.clicks.as_ref()? {
+            let Some(i) = n.checked_sub(back) else { continue };
+            let point = self.view.queue[i].point()?;
+            let old = point.offset(doc.revision())?;
+            let Point::Tracked { known, .. } = point else { return None };
+            // Cache by destination without moving the current position.
+            // Earlier pages may be evicted before the last one arrives.
+            if known.contains_key(&id) {
+                continue;
+            }
+            let Ok(at) = converted_point(doc.snapshot(), target, old)? else {
+                self.buf.message = "無法核對點選位置，已取消這次復原或重做及後續操作，未變更文件".into();
+                return Some(false);
+            };
+            known.insert(doc.revision(), old);
+            known.insert(id, at);
+        }
+        // No splice can describe this change, even if it kept the
+        // encoding. Retire the displayed geometry before swapping.
+        self.view.forget_frame();
+        Some(true)
+    }
+
     fn edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<()> {
         if !self.snap().can_splice(a, b, text, UI)? {
             self.buf.message = "此修改會切斷或合併相鄰字元或換行，已保留原文".into();
             return Some(());
         }
+        self.shift_clicks((a, b, a + text.len() as u64), kind)?;
         self.buf.cancel_change();
         self.buf.doc.edit(a, b, text, self.view.caret, kind);
         self.view.invalidate_find();
@@ -250,7 +395,7 @@ impl Pane<'_> {
         self.view.shrunk(len);
     }
 
-    fn run(&mut self, c: &Cmd) -> Option<()> {
+    fn run(&mut self, c: &mut Cmd) -> Option<Input> {
         if !matches!(c, Cmd::Move(Move::Up | Move::Down | Move::PageUp | Move::PageDown, _) | Cmd::Scroll(_) | Cmd::ScrollTo(_)) {
             self.view.goal_x = None;
         }
@@ -259,7 +404,7 @@ impl Pane<'_> {
             Cmd::Move(m, extend) => self.travel(*m, *extend)?,
             Cmd::Insert(s, kind) => {
                 if !self.may_edit()? {
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 match encoded(self.enc(), self.eol(), s) {
                     Ok(t) => self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?,
@@ -268,13 +413,13 @@ impl Pane<'_> {
             }
             Cmd::Paste(units) => {
                 if !self.may_edit()? {
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 if units.len() * 2 > PASTE_NOW {
                     self.prepare_paste(units.clone());
                 } else {
                     match text::pasted(units) {
-                        Some(s) => return self.run(&Cmd::Insert(s, EditKind::Single)),
+                        Some(s) => return self.run(&mut Cmd::Insert(s, EditKind::Single)),
                         None => self.buf.message = UNPAIRED.into(),
                     }
                 }
@@ -282,11 +427,11 @@ impl Pane<'_> {
             Cmd::Pasting(p) => {
                 let ready = p.ready.as_ref()?;
                 if !self.may_edit()? {
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 if (p.enc, p.eol) != (self.enc(), self.eol()) {
                     self.not_pasted("貼上期間編碼或換行已改變，沒有貼上".into());
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 match ready {
                     Ok(t) => self.edit(a, b, t, EditKind::Single)?,
@@ -295,7 +440,7 @@ impl Pane<'_> {
             }
             Cmd::Backspace | Cmd::Delete => {
                 if !self.may_edit()? {
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 if a != b {
                     self.edit(a, b, b"", EditKind::Single)?;
@@ -314,16 +459,19 @@ impl Pane<'_> {
             Cmd::Undo | Cmd::Redo => {
                 if self.buf.read_only || self.buf.locked {
                     self.buf.message = "唯讀文件不能復原或重做".into();
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 self.buf.cancel_change();
                 let undo = matches!(c, Cmd::Undo);
+                if !self.history_clicks(undo)? {
+                    return Some(Input::Rescue);
+                }
                 let to = if undo { self.buf.doc.undo(self.view.caret) } else { self.buf.doc.redo(self.view.caret) };
                 if to.is_some() {
                     self.view.invalidate_find();
                     self.buf.follow_format(self.view);
+                    self.shrunk();
                 }
-                self.shrunk();
                 match to {
                     Some(to) => self.go(to, false),
                     None => self.buf.message = if undo { "沒有可復原的步驟" } else { "沒有可重做的步驟" }.into(),
@@ -342,55 +490,49 @@ impl Pane<'_> {
                 let Some(total) = self.snap().newlines() else {
                     self.buf.message = "行號計算中…".into();
                     // Stays queued while the count is on its way.
-                    return if self.buf.state == State::Loading || self.buf.lines_pending() { None } else { Some(()) };
+                    return if self.buf.state == State::Loading || self.buf.lines_pending() { None } else { Some(Input::Normal) };
                 };
-                let to = self.snap().line_start((n.max(&1) - 1).min(total), UI)?;
+                let to = self.snap().line_start(n.saturating_sub(1).min(total), UI)?;
                 self.buf.message.clear();
                 self.go(to, false);
             }
-            Cmd::Click { row, x, extend } => {
-                let to = self.row(*row)?.at_x(*x);
+            Cmd::Click { point, extend } => {
+                self.align_top()?;
+                let to = self.hit_byte(point)?;
                 self.go(to, *extend);
                 self.view.reveal = false;
             }
-            Cmd::Word { row, x } => {
-                let r = self.row(*row)?;
+            Cmd::Word(point) => {
+                self.align_top()?;
+                let at = self.hit_byte(point)?;
+                let r = self.row(self.snap().row_start(at, UI)?)?;
                 let t = &r.text.dec.text;
                 if !t.is_empty() {
-                    let u = r.unit(r.at_x(*x)).min(t.len() - 1);
+                    let u = r.unit(at).min(t.len() - 1);
                     let k = class(t[u]);
                     let from = t[..u].iter().rposition(|&c| class(c) != k).map_or(0, |i| i + 1);
                     let to = t[u..].iter().position(|&c| class(c) != k).map_or(t.len(), |i| u + i);
                     (self.view.anchor, self.view.caret) = (r.offset(from), r.offset(to));
                 }
             }
-            Cmd::Scroll(n) => {
-                for _ in 0..n.unsigned_abs().min(10_000) {
-                    let next = if *n < 0 { self.snap().prev_row(self.view.top, UI)? } else { self.snap().next_row(self.view.top, UI)? };
-                    match next {
-                        Some(t) if *n < 0 || !self.shows_end()? => self.view.top = t,
-                        _ => break,
-                    }
-                }
-                self.view.reveal = false;
-            }
+            Cmd::Scroll(n) => self.scroll(n)?,
             Cmd::ScrollTo(f) => {
                 let u = self.enc().unit() as u64;
-                let p = (self.snap().len() as f64 * f) as u64 / u * u;
+                let p = (self.snap().len() as f64 * *f) as u64 / u * u;
                 self.view.top = self.snap().row_start(p.min(self.snap().len()), UI)?;
                 self.view.reveal = false;
             }
             Cmd::Copy { cut } => {
                 if a == b {
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 if b - a > COPY_MAX {
                     crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
                     self.buf.message = "選取範圍超過 100 MB，無法複製到剪貼簿".into();
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 if *cut && !self.may_edit()? {
-                    return Some(());
+                    return Some(Input::Normal);
                 }
                 let (snap, enc) = (self.snap().clone(), self.enc());
                 let cut = *cut;
@@ -426,7 +568,7 @@ impl Pane<'_> {
                 }
             }
         }
-        Some(())
+        Some(Input::Normal)
     }
 
     fn eol(&self) -> &'static str {
@@ -553,6 +695,9 @@ impl Pane<'_> {
             Move::Up | Move::Down | Move::PageUp | Move::PageDown => {
                 let up = matches!(m, Move::Up | Move::PageUp);
                 let page = matches!(m, Move::PageUp | Move::PageDown);
+                if page {
+                    self.align_top()?;
+                }
                 let n = if page { self.visible().saturating_sub(1).max(1) } else { 1 };
                 let mut row = self.snap().row_start(self.view.caret, UI)?;
                 let r = self.row(row)?;

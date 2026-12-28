@@ -1,12 +1,416 @@
 //! Exercise the same DirectWrite rows, byte mapping and commands used by the window.
 use super::{Cmd, Move};
 use crate::app::App;
+use crate::view::Point;
 use fastedit_core::{Access, Document, Enc, Snapshot, Source};
 use windows::Win32::Foundation::HWND;
 
 fn bytes(a: &App) -> Vec<u8> {
     let s = a.tab().buf.doc.snapshot();
     s.read(0, s.len(), Access::Block).unwrap()
+}
+
+#[test]
+fn mouse_commands_before_paint_keep_a_real_row_at_the_top() {
+    use fastedit_core::{rows::CUT, EditKind};
+
+    let mut text = vec![b'a'; 3 * CUT as usize];
+    text[1700] = b' ';
+    text[1740] = b'0';
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.size = (500, 540);
+    // A small wheel delta can round to zero. Scrolling down is also
+    // a no-op here because the whole file fits in the window.
+    for (scroll, selection) in [
+        (Some(0), (1711, 1711)),
+        (Some(1), (1711, 1711)),
+        (Some(-1), (1711, 1711)),
+        (None, (1701, 1701)),
+        (None, (1701, 1710)),
+    ] {
+        let source = Source::from_bytes(text.clone(), Enc::Utf8);
+        a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let mut row = a.here().row(1701).unwrap();
+        let v = &mut a.tab_mut().view;
+        (v.top, v.anchor, v.caret) = (1701, 1710, 1710);
+        v.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+        drop(row);
+        assert!(matches!(a.here().hit(0, 30), Some(Point::Row { start: 1701, .. })));
+        assert_eq!(a.here().snap().row_start(1710, Access::Cached), Some(1701));
+        a.here().push(Cmd::Insert(" ".into(), EditKind::Single));
+        assert!(a.tab().view.rows.is_empty());
+        assert_eq!(a.here().snap().row_start(1711, Access::Cached), Some(1711));
+        // The old cut is now inside a row. A click in the gutter
+        // must still stop at the start that was on screen.
+        assert_eq!(a.here().hit_byte(&Point::Row { start: 1701, x: -20.0 }), Some(1701));
+        let command = if let Some(n) = scroll {
+            Cmd::Scroll(n)
+        } else {
+            let point = a.here().hit(58, 30).unwrap();
+            if selection.0 == selection.1 { Cmd::Click { point, extend: false } } else { Cmd::Word(point) }
+        };
+        a.here().push(command);
+        if a.tab().view.reveal {
+            a.here().show_caret().unwrap();
+        }
+        assert_eq!(a.tab().view.top, 0, "selection={selection:?}");
+        assert_eq!(a.tab().view.selection(), selection);
+        a.here().push(Cmd::Undo);
+        assert_eq!(bytes(&a), text);
+    }
+}
+
+fn paged(text: &[u8]) -> (App, std::sync::Arc<Source>) {
+    use std::{io::Write, os::windows::fs::OpenOptionsExt, sync::Arc};
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let path = std::env::temp_dir().join(format!("fastedit-mouse-{}-{}", std::process::id(), a.id()));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(&path)
+        .unwrap();
+    file.write_all(text).unwrap();
+    let source = Source::from_pinned(&path, file, text.len() as u64, Arc::new(|| {}));
+    assert!(source.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source.clone());
+    (a, source)
+}
+
+#[test]
+fn queued_clicks_follow_the_original_line_across_a_page_miss() {
+    use fastedit_core::EditKind;
+
+    let text = b"aaa\nbbb\nccc\nddd";
+    for word in [false, true] {
+        for (from, to, insert, target, width) in [(1, 1, "中", 11, 3), (0, 4, "", 4, 3), (0, 15, "", 0, 0)] {
+            let (mut a, source) = paged(text);
+            let v = &mut a.tab_mut().view;
+            (v.anchor, v.caret) = (from, to);
+            v.rows.extend([(0, 28.0), (4, 48.0), (8, 68.0), (12, 88.0)]);
+            let point = a.here().hit(58, 70).unwrap();
+            assert!(matches!(point, Point::Row { start: 8, x: 0.0 }));
+            let edit = if insert.is_empty() { Cmd::Delete } else { Cmd::Insert(insert.into(), EditKind::Single) };
+            let click = if word { Cmd::Word(point) } else { Cmd::Click { point, extend: false } };
+            // Queue both before pumping so that even an immediate read
+            // completion cannot race the test's inspection of the queue.
+            a.tab_mut().view.queue.extend([edit, click]);
+            a.here().pump();
+            assert_eq!(a.tab().view.queue.len(), 2);
+            source.chunk(0, Access::Block).unwrap();
+            a.here().pump();
+            assert!(a.tab().view.queue.is_empty());
+            assert_eq!(a.tab().view.selection(), (target, target + if word { width } else { 0 }));
+            a.here().push(Cmd::Undo);
+            assert_eq!(bytes(&a), text);
+        }
+    }
+}
+
+#[test]
+fn queued_points_keep_the_clicked_character_across_a_join_or_new_prefix() {
+    use fastedit_core::EditKind;
+
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Big5] {
+        for (text, prefix) in [("aaa\nbbb", ""), ("###\nbbb", ""), ("aaa\nbbb", "中 ")] {
+            let before = enc.encode(text).unwrap();
+            let start = enc.encode(&text[..4]).unwrap().len() as u64;
+            let unit = enc.unit() as u64;
+            let target = if prefix.is_empty() { start - unit } else { start + enc.encode(prefix).unwrap().len() as u64 };
+            for word in [false, true] {
+                for col in [0, 1] {
+                    let mut a = App::new(HWND::default(), 96.0).unwrap();
+                    let source = Source::from_bytes(before.clone(), enc);
+                    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), enc)), source);
+                    let x = a.here().row(start).unwrap().x(start + col * unit);
+                    let point = Point::Row { start, x };
+                    let v = &mut a.tab_mut().view;
+                    v.caret = start;
+                    v.anchor = if prefix.is_empty() { start - unit } else { start };
+                    let edit = if prefix.is_empty() { Cmd::Delete } else { Cmd::Insert(prefix.into(), EditKind::Single) };
+                    let click = if word { Cmd::Word(point) } else { Cmd::Click { point, extend: false } };
+                    v.queue.extend([edit, click]);
+                    a.here().pump();
+                    assert!(a.tab().view.queue.is_empty());
+                    let at = target + col * unit;
+                    let first = if prefix.is_empty() && text.starts_with("aaa") { 0 } else { target };
+                    let expected = if word { (first, target + 3 * unit) } else { (at, at) };
+                    assert_eq!(a.tab().view.selection(), expected, "{enc:?} {text:?} {prefix:?} {word} {col}");
+                    a.here().push(Cmd::Undo);
+                    assert_eq!(bytes(&a), before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_and_redo_move_queued_clicks_with_the_text() {
+    use fastedit_core::EditKind;
+
+    let text = b"aaa\nbbb\nccc\nddd";
+    let prefix = "long prefix ";
+    let shift = prefix.len() as u64;
+    let insert = || Cmd::Insert(prefix.into(), EditKind::Single);
+    for word in [false, true] {
+        let click = |start| {
+            let point = Point::Row { start, x: 0.0 };
+            if word { Cmd::Word(point) } else { Cmd::Click { point, extend: false } }
+        };
+        let check = |a: &mut App, target| {
+            a.here().pump();
+            assert!(a.tab().view.queue.is_empty());
+            assert_eq!(a.tab().view.selection(), (target, target + if word { 3 } else { 0 }));
+        };
+        let (mut a, source) = paged(text);
+        a.tab_mut().view.queue.extend([insert(), Cmd::Undo, click(8)]);
+        a.here().pump();
+        assert_eq!(a.tab().view.queue.len(), 3);
+        source.chunk(0, Access::Block).unwrap();
+        check(&mut a, 8);
+        assert_eq!(bytes(&a), text);
+        a.tab_mut().view.queue.extend([Cmd::Redo, click(8)]);
+        check(&mut a, 8 + shift);
+        a.tab_mut().view.queue.extend([Cmd::Undo, click(8 + shift)]);
+        check(&mut a, 8);
+        assert_eq!(bytes(&a), text);
+        a.tab_mut().view.queue.extend([Cmd::SelectAll, Cmd::Delete, Cmd::Undo, click(8)]);
+        check(&mut a, 8);
+        assert_eq!(bytes(&a), text);
+        a.tab_mut().view.queue.extend([Cmd::Move(Move::DocHome, false), insert(), Cmd::SelectAll, Cmd::Delete, Cmd::Undo, click(8)]);
+        check(&mut a, 8 + shift);
+        a.here().push(Cmd::Undo);
+        assert_eq!(bytes(&a), text);
+    }
+}
+
+#[test]
+fn grouped_deletion_tracks_queued_and_unpainted_hits_even_after_a_mid_group_paint() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let text = b"abcdefgh";
+    let source = Source::from_bytes(text.to_vec(), Enc::Utf8);
+    // Low bit first. Exercise both directions alone and alternating
+    // directions within a single undo step.
+    for (start, mask) in [(2, 0_u32), (7, 15), (4, 5), (4, 10)] {
+        let delete = |i: u64| if mask & (1 << i) != 0 { Cmd::Backspace } else { Cmd::Delete };
+        let boundary = |done: u64| start - (mask & ((1 << done) - 1)).count_ones() as u64;
+        for done in 0..=2 {
+            for pos in 0..=8 - done {
+                a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source.clone());
+                a.push(Cmd::Select(start, start));
+                for i in 0..done {
+                    a.push(delete(i));
+                }
+                let mut row = a.here().row(0).unwrap();
+                let x = row.x(pos);
+                let pixel = (a.tab().view.text_origin() + x).round() as i32;
+                let v = &mut a.tab_mut().view;
+                v.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+                v.queue.extend((done..4).map(delete));
+                v.queue.extend([Cmd::Undo, Cmd::Click { point: Point::Row { start: 0, x }, extend: false }]);
+                a.pump();
+                assert!(a.tab().view.queue.is_empty());
+                let restored = if pos >= boundary(done) { pos + done } else { pos };
+                assert_eq!(bytes(&a), text);
+                assert_eq!(a.tab().view.selection(), (restored, restored), "mask={mask}, done={done}, pos={pos}");
+                let hit = a.here().hit(pixel, 30).unwrap();
+                assert_eq!(a.here().hit_byte(&hit), Some(restored));
+                a.push(Cmd::Redo);
+                let first = boundary(4);
+                let deleted = if restored >= first + 4 { restored - 4 } else { restored.min(first) };
+                let hit = a.here().hit(pixel, 30).unwrap();
+                assert_eq!(a.here().hit_byte(&hit), Some(deleted));
+                a.push(Cmd::Undo);
+                assert_eq!(bytes(&a), text);
+            }
+        }
+    }
+}
+
+#[test]
+fn clicks_between_edits_and_the_next_paint_follow_the_last_visible_text() {
+    use fastedit_core::EditKind;
+
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let text = b"aaa\nbbb\nccc\nddd";
+    let source = Source::from_bytes(text.to_vec(), Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    let mut row = a.here().row(8).unwrap();
+    a.tab_mut().view.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+    drop(row);
+    for c in [Cmd::Insert("long prefix ".into(), EditKind::Single), Cmd::SelectAll, Cmd::Delete, Cmd::Undo] {
+        a.here().push(c);
+    }
+    let point = a.here().hit(58, 30).unwrap();
+    a.here().push(Cmd::Word(point));
+    assert_eq!(a.tab().view.selection(), (20, 23));
+    a.here().push(Cmd::Undo);
+    let point = a.here().hit(58, 30).unwrap();
+    a.here().push(Cmd::Click { point, extend: false });
+    assert_eq!(a.tab().view.selection(), (8, 8));
+    assert_eq!(bytes(&a), text);
+    a.tab_mut().view.drop_layouts();
+    assert!(a.here().hit(58, 30).is_none());
+}
+
+#[test]
+fn conversion_positions_respect_the_bom_multibyte_units_and_read_limit() {
+    use fastedit_core::{convert::Eol, tree::Format};
+
+    let lf = |start| Format { start, eol: Eol::Lf };
+    for (enc, text, points) in [
+        (Enc::Utf8, "😀b".to_string(), vec![(0, 2), (4, 6), (5, 8)]),
+        (Enc::Big5, "中文".to_string(), vec![(0, 2), (2, 4), (4, 6)]),
+        (Enc::Utf8, "a".repeat(8193), vec![(8192, 16386)]),
+    ] {
+        let before = Snapshot::from_source(Source::from_bytes(enc.encode(&text).unwrap(), enc), enc);
+        let bytes = Enc::Utf16Le.encode(&format!("\u{feff}{text}")).unwrap();
+        let after = Snapshot::from_source(Source::from_bytes(bytes, Enc::Utf16Le), Enc::Utf16Le);
+        let mut doc = Document::new(before.clone());
+        doc.converted(&before, after, lf(0), lf(2), 0).unwrap();
+        let (_, from) = doc.history_target(true).unwrap();
+        let to = doc.snapshot();
+        assert_eq!(super::converted_point(to, from, 0), Some(Err(())));
+        let mut changed = Document::new(to.clone());
+        changed.edit(to.len(), to.len(), b"\n\0", to.len(), fastedit_core::EditKind::Single);
+        assert_ne!(from.newlines(), changed.snapshot().newlines());
+        assert_eq!(super::converted_point(from, changed.snapshot(), 0), Some(Err(())));
+        for (old, new) in points {
+            assert_eq!(super::converted_point(from, to, old), Some(Ok(new)));
+            if new <= 8194 {
+                assert_eq!(super::converted_point(to, from, new), Some(Ok(old)));
+            }
+        }
+        if text.len() == 8193 {
+            assert_eq!(super::converted_point(from, to, 8193), Some(Err(())));
+            assert_eq!(super::converted_point(to, from, 16386), Some(Err(())));
+        }
+    }
+}
+
+#[test]
+fn a_conversion_waits_for_each_target_page_only_once() {
+    use crate::conversion::Action;
+    use fastedit_core::{convert::{Eol, Target}, source::PAGE, tree::Format};
+
+    let _one = crate::window::posted_alone();
+    let text = "abc\n".repeat(3 * PAGE / 4);
+    let (mut a, original) = paged(text.as_bytes());
+    let converted = Source::from_bytes(Enc::Utf16Le.encode(&text).unwrap(), Enc::Utf16Le);
+    let current = a.here().snap().clone();
+    let next = Snapshot::from_source(converted, Enc::Utf16Le);
+    let format = Format { start: 0, eol: Eol::Lf };
+    let t = a.tab_mut();
+    t.buf.doc.converted(&current, next, format, format, 0).unwrap();
+    t.buf.follow_format(&mut t.view);
+    let far = (2 * PAGE + 32) as u64;
+    let x = a.here().row(0).unwrap().x(2);
+    let click = |start, extend| Cmd::Click { point: Point::Row { start, x }, extend };
+    original.chunk(0, Access::Block).unwrap();
+    a.change_format(Action::Rewrite(Target::Newlines(Eol::CrLf)));
+    assert!(a.tab().buf.changing.is_some());
+    a.tab_mut().view.queue.extend([Cmd::Undo, click(0, false), click(2 * far, true)]);
+    a.pump();
+    assert!(a.tab().buf.changing.is_none());
+    assert_eq!(a.tab().view.queue.len(), 3);
+    assert_eq!(a.here().enc(), Enc::Utf16Le);
+    // Evict the first page while the second click is waiting. The
+    // first point was verified; forcing a reread would stall the queue.
+    original.drop_pages();
+    original.chunk(far, Access::Block).unwrap();
+    a.pump();
+    assert!(a.tab().view.queue.is_empty());
+    assert_eq!(a.tab().view.selection(), (1, far + 1));
+    assert_eq!(bytes(&a), text.as_bytes());
+}
+
+#[test]
+fn a_pan_or_scale_change_does_not_move_the_text_until_paint() {
+    use fastedit_core::EditKind;
+
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let src = Source::from_bytes(vec![b'a'; 4096], Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
+    let mut row = a.here().row(0).unwrap();
+    a.tab_mut().view.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+    a.tab_mut().view.pan(60.0);
+    let point = a.here().hit(58, 30).unwrap();
+    assert_eq!(a.here().hit_byte(&point), Some(0));
+    a.push(Cmd::Insert("X".into(), EditKind::Typing));
+    a.dpi = 144.0;
+    a.tab_mut().view.pan(60.0);
+    let point = a.here().hit(58, 30).unwrap();
+    a.push(Cmd::Click { point, extend: false });
+    assert_eq!(a.tab().view.selection(), (1, 1));
+    let mut row = a.here().row(0).unwrap();
+    a.tab_mut().view.visible_rows(144.0, [(&mut row, 28.0)].into_iter());
+    let point = a.here().hit(87, 45).unwrap();
+    assert_eq!(a.here().hit_byte(&point), Some(row.at_x(120.0)));
+    assert!(row.at_x(120.0) > 1);
+}
+
+#[test]
+fn the_next_paint_restores_hits_after_many_unpainted_edits() {
+    use fastedit_core::EditKind;
+
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let mut row = a.here().row(0).unwrap();
+    a.tab_mut().view.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+    for _ in 0..1024 {
+        a.here().push(Cmd::Insert("a".into(), EditKind::Typing));
+    }
+    let p = a.here().hit(58, 30).unwrap();
+    assert_eq!(a.here().hit_byte(&p), Some(1024));
+    a.here().push(Cmd::Insert("b".into(), EditKind::Typing));
+    assert!(a.here().hit(58, 30).is_none());
+    let mut row = a.here().row(0).unwrap();
+    a.tab_mut().view.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+    let p = a.here().hit(58, 30).unwrap();
+    assert_eq!(a.here().hit_byte(&p), Some(0));
+    a.here().push(Cmd::Undo);
+    assert!(bytes(&a).is_empty());
+}
+
+#[test]
+fn a_page_miss_mid_scroll_requeues_only_the_remaining_steps() {
+    use fastedit_core::{rows::CUT, source::PAGE};
+
+    let text = vec![b'a'; 3 * PAGE];
+    let (mut a, source) = paged(&text);
+    let page = PAGE as u64;
+    source.chunk(page, Access::Block).unwrap();
+    a.tab_mut().view.top = page + 4 * CUT;
+    a.here().push(Cmd::Scroll(-2));
+    assert_eq!(a.tab().view.top, page + 3 * CUT);
+    assert!(matches!(a.tab().view.queue.front(), Some(Cmd::Scroll(-1))));
+    source.chunk(0, Access::Block).unwrap();
+    a.here().pump();
+    assert!(a.tab().view.queue.is_empty());
+    assert_eq!(a.tab().view.top, page + 2 * CUT);
+
+    // Going down, it is the bottom of the viewport that first needs
+    // the next page. The third page has not been read yet.
+    a.size = (500, 200);
+    let height = a.here().visible() as u64;
+    assert!((1..64).contains(&height));
+    let top = 2 * page - (height + 2) * CUT;
+    a.tab_mut().view.top = top;
+    a.here().push(Cmd::Scroll(3));
+    assert_eq!(a.tab().view.top, top + CUT);
+    assert!(matches!(a.tab().view.queue.front(), Some(Cmd::Scroll(2))));
+    source.chunk(2 * page, Access::Block).unwrap();
+    a.here().pump();
+    assert!(a.tab().view.queue.is_empty());
+    assert_eq!(a.tab().view.top, top + 3 * CUT);
+
+    let last = text.len() as u64 - height * CUT;
+    a.tab_mut().view.top = last - 2 * CUT;
+    a.here().push(Cmd::Scroll(30));
+    assert_eq!(a.tab().view.top, last);
+    assert_eq!(bytes(&a), text);
 }
 
 fn check(a: &mut App, enc: Enc, before: &[u8], ch: char, after: &[u8], tag: bool) {

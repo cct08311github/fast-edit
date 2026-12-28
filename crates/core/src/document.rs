@@ -25,6 +25,9 @@ struct State {
     snap: Snapshot,
     caret: u64,
     id: u64,
+    /// Lengths left untouched at either end by a contiguous edit. They
+    /// stay the same when the snapshots swap places on Undo and Redo.
+    edges: Option<(u64, u64)>,
 }
 
 impl State {
@@ -105,6 +108,15 @@ impl Document {
         self.group = None;
     }
 
+    /// Whether a new edit will share the previous step's undo target.
+    pub fn continues_group(&self, start: u64, end: u64, kind: EditKind) -> bool {
+        match (self.group, kind) {
+            (_, EditKind::Single) => false,
+            (Some((k, at)), _) => k == kind && (start == at || end == at) && self.id != self.saved_id,
+            _ => false,
+        }
+    }
+
     /// Replaces `[start, end)`. `caret` is where the caret was, for undo.
     pub fn edit(&mut self, start: u64, end: u64, text: &[u8], caret: u64, kind: EditKind) {
         debug_assert!(start <= end && end <= self.cur.len());
@@ -113,13 +125,10 @@ impl Document {
             return;
         }
         let after = start + text.len() as u64;
-        let joins = match (self.group, kind) {
-            (_, EditKind::Single) => false,
-            (Some((k, at)), _) => k == kind && (start == at || end == at) && self.id != self.saved_id,
-            _ => false,
-        };
+        let joins = self.continues_group(start, end, kind);
         let (next, cost) = self.cur.replace(start, end, text);
-        self.record(next, cost, caret, joins, (kind != EditKind::Single).then_some((kind, after)));
+        let edges = Some((start, self.cur.len() - end));
+        self.record(next, cost, caret, joins, (kind != EditKind::Single).then_some((kind, after)), edges);
     }
 
     /// Install a verified conversion as a single undoable revision. The
@@ -148,11 +157,11 @@ impl Document {
         if cost.bytes().saturating_add(2 * size_of::<State>() as u64) > HISTORY_BYTES {
             return Err(std::io::Error::other("整批修改超過可復原的容量，未套用"));
         }
-        self.record(next, cost, caret, false, None);
+        self.record(next, cost, caret, false, None, None);
         Ok(())
     }
 
-    fn record(&mut self, next: Snapshot, cost: EditCost, caret: u64, joins: bool, group: Option<(EditKind, u64)>) {
+    fn record(&mut self, next: Snapshot, cost: EditCost, caret: u64, joins: bool, group: Option<(EditKind, u64)>, edges: Option<(u64, u64)>) {
         if self.cursor < self.history.len() {
             for s in self.history.drain(self.cursor..) {
                 self.held -= s.bytes();
@@ -163,6 +172,7 @@ impl Document {
             let step = &mut self.history[self.cursor - 1];
             self.held -= step.bytes();
             step.cost.extend(cost);
+            step.edges = step.edges.zip(edges).map(|((l, r), (a, b))| (l.min(a), r.min(b)));
         } else {
             self.history.push_back(State {
                 snap: self.cur.clone(),
@@ -170,6 +180,7 @@ impl Document {
                 id: self.id,
                 cost,
                 order: NEXT_STEP.fetch_add(1, Ordering::Relaxed),
+                edges,
             });
             self.cursor += 1;
         }
@@ -184,6 +195,25 @@ impl Document {
             self.forget();
             self.trimmed = self.trimmed.saturating_add(1);
         }
+    }
+
+    fn neighbour(&self, undo: bool) -> Option<&State> {
+        let index = if undo { self.cursor.checked_sub(1)? } else { self.cursor };
+        self.history.get(index)
+    }
+
+    /// Inspect the destination revision without moving the history cursor.
+    pub fn history_target(&self, undo: bool) -> Option<(u64, &Snapshot)> {
+        let step = self.neighbour(undo)?;
+        Some((step.id, &step.snap))
+    }
+
+    /// (start, old end, new end) for the next Undo or Redo. A conversion
+    /// or a batch is not one contiguous edit; do not guess its offsets.
+    pub fn history_span(&self, undo: bool) -> Option<(u64, u64, u64)> {
+        let step = self.neighbour(undo)?;
+        let (start, suffix) = step.edges?;
+        Some((start, self.cur.len() - suffix, step.snap.len() - suffix))
     }
 
     /// Returns where to put the caret.

@@ -59,6 +59,10 @@ impl App {
             b.message = "正在重試還原，頁籤與備份都保留".into();
             return;
         }
+        if disabling && !self.can_change_backup() {
+            self.tabs[i].buf.message = "正在寫入備份，還不能停用；頁籤與備份都保留，請稍後再試".into();
+            return;
+        }
         self.remove_tabs(&[tab], self.id());
         if disabling {
             self.set_backup(false);

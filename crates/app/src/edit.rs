@@ -11,7 +11,7 @@ use crate::text::{self, class};
 use crate::view::{Pane, Point, Shift, Span, UI};
 use fastedit_core::{EditKind, Enc, Snapshot};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -42,6 +42,17 @@ pub struct Pasting {
     enc: Enc,
     eol: &'static str,
     ready: Option<Result<Vec<u8>, String>>,
+    stop: Stop,
+}
+
+/// Set once the paste is given up, however its command goes.
+#[derive(Default)]
+struct Stop(Arc<AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Map a click through a conversion by matching the text before it on
@@ -163,6 +174,15 @@ pub fn editing_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<Cmd> {
     Some(Cmd::Move(m, shift))
 }
 
+/// Lets go of a command that is done with. A large paste stops being made ready
+/// at once, and its buffers are freed away from the screen.
+fn discard(c: Cmd) {
+    if let Cmd::Pasting(p) = &c {
+        p.stop.0.store(true, Ordering::Relaxed);
+        background::release(c);
+    }
+}
+
 /// If a queued click has no reliable destination, the window must
 /// rescue pending text before any more commands can run in this tab.
 #[must_use = "rescue pending text if the destination is unknown"]
@@ -194,7 +214,9 @@ impl App {
     pub fn cancel_paste(&mut self) -> bool {
         let t = self.tab_mut();
         let Some(at) = t.view.queue.iter().position(|c| matches!(c, Cmd::Pasting(_))) else { return false };
-        t.view.queue.remove(at);
+        if let Some(c) = t.view.queue.remove(at) {
+            discard(c);
+        }
         t.buf.message = "已取消貼上".into();
         self.pump();
         true
@@ -248,13 +270,14 @@ impl Pane<'_> {
             return Input::Normal;
         }
         while let Some(mut c) = self.view.queue.pop_front() {
-            match self.run(&mut c) {
-                Some(Input::Normal) => *self.blink = true,
-                Some(Input::Rescue) => return Input::Rescue,
-                None => {
-                    self.view.queue.push_front(c);
-                    break;
-                }
+            let Some(done) = self.run(&mut c) else {
+                self.view.queue.push_front(c);
+                break;
+            };
+            discard(c);
+            match done {
+                Input::Normal => *self.blink = true,
+                Input::Rescue => return Input::Rescue,
             }
         }
         Input::Normal
@@ -580,17 +603,29 @@ impl Pane<'_> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (ticket, tab) = (NEXT.fetch_add(1, Ordering::Relaxed), self.tab);
         let (enc, eol, text) = (self.enc(), self.eol(), units.clone());
+        let stop = Stop::default();
+        let given_up = stop.0.clone();
         let started = background::spawn(move || {
-            let ready = match text::pasted(&text) {
+            if given_up.load(Ordering::Relaxed) {
+                return;
+            }
+            let s = text::pasted(&text);
+            if given_up.load(Ordering::Relaxed) {
+                return;
+            }
+            let ready = match s {
                 Some(s) => encoded(enc, eol, &s),
                 None => Err("剪貼簿文字含有不成對的代理字元".into()),
             };
             drop(text);
+            if given_up.load(Ordering::Relaxed) {
+                return;
+            }
             deliver(tab, Version::Any, move |app, i| app.pasted(i, ticket, ready));
         });
         match started {
             Ok(()) => {
-                self.view.queue.push_front(Cmd::Pasting(Pasting { ticket, units, enc, eol, ready: None }));
+                self.view.queue.push_front(Cmd::Pasting(Pasting { ticket, units, enc, eol, ready: None, stop }));
                 self.buf.message = "正在貼上…（按 Esc 取消）".into();
             }
             Err(e) => {

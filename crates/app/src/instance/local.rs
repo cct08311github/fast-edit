@@ -410,8 +410,7 @@ mod tests {
     }
 
     fn area() -> io::Result<std::path::PathBuf> {
-        let project = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-        let area = project.join("target").join(format!("move-{}", files::unique()));
+        let area = crate::session::tests::test_root().join(format!("move-{}", files::unique()));
         fs::create_dir(&area)?;
         Ok(area)
     }

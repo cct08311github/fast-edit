@@ -336,7 +336,7 @@ fn clearing_the_lists_forgets_the_content_too() {
 #[test]
 fn reopening_aligns_positions_when_the_bytes_changed_behind_the_same_stamp() {
     let _one = crate::window::posted_alone();
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target")
+    let path = crate::session::tests::test_root()
         .join(format!("fe-align-{}.txt", crate::files::unique()));
     std::fs::write(&path, "abcdef\n").unwrap();
     let mut a = App::new(HWND::default(), 96.0).unwrap();

@@ -173,6 +173,8 @@ fn input() -> Result<Option<Start>, i32> {
 fn cold(request: Request, until: Instant) -> (Option<Start>, Answer) {
     // Registered before the pipe is served: the sender may send it again there.
     let (mut server, id) = (None, request.id.clone());
+    // One MARGIN is for `settle`, the other for starting the listener.
+    let by = until.checked_sub(2 * MARGIN).unwrap_or_else(Instant::now);
     let answer = match request.action {
         // No instance was available to ask. Never open a window or read
         // session files just to answer a status query.
@@ -184,13 +186,18 @@ fn cold(request: Request, until: Instant) -> (Option<Start>, Answer) {
             inventory.answer(&query.files)
         }
         action @ (Action::Moved(_) | Action::Open(_) | Action::Show {}) => {
-            once(Request { id, action }, until, |action| match action {
+            once(Request { id, action }, by, |action| match action {
+                Action::Moved(_) if Instant::now() >= by => Code::BUSY.into(),
                 Action::Moved(moved) => super::movement::cold(moved),
                 action => {
-                    let pending = match Pending::checked(action, until) {
+                    let pending = match Pending::checked(action, by) {
                         Ok(pending) => pending,
                         Err(code) => return code.into(),
                     };
+                    // Not looked at again once serving: others may have queued by then.
+                    if Instant::now() >= by {
+                        return Code::BUSY.into();
+                    }
                     let Ok(started) = Server::start(EDITOR, Arc::new(Listener)) else {
                         // Another start won the race. The shared API has already
                         // consumed the id. Do not create a second owner or resend.
@@ -319,6 +326,26 @@ mod tests {
         assert!(app.front_requested && app.requests.len() == 1);
         drop(app);
         Permit::assert_empty();
+    }
+
+    #[test]
+    fn a_cold_start_too_late_to_answer_takes_nothing() {
+        use super::super::listener::Permit;
+
+        let _pipe = race::PIPE.lock().unwrap();
+        let _one = window::posted_alone();
+        Permit::assert_empty();
+        let open = Action::Open(Open {
+            files: vec![Place { file: FileRef::new(r"C:\FastEdit-test\late.txt"), line: None, column: None, page: None }],
+            temporary: true,
+        });
+        for action in [Action::Show {}, open] {
+            // Still time to answer, but not to start serving first.
+            let (start, answer) = cold(crate::instance::request(action), Instant::now() + MARGIN + MARGIN / 2);
+            assert_eq!(answer.code, Code::BUSY);
+            assert!(start.is_none());
+            Permit::assert_empty();
+        }
     }
 
     #[test]

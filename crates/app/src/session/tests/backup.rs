@@ -1924,6 +1924,30 @@ fn a_draft_that_cannot_be_read_can_be_given_up() {
 }
 
 #[test]
+fn a_draft_is_kept_while_backups_cannot_be_switched_off() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "lost");
+    durable(&mut a);
+    drop(a);
+    let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
+    fs::write(&draft, b"broken").unwrap();
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    write_ends(&mut a);
+    let tab = a.id();
+    a.journal.writing = true;
+    a.drop_unrestorable(tab, true);
+    assert!(a.at(tab).is_some() && a.tab().buf.dormant_draft() && a.backup_enabled());
+    assert_eq!(a.tab().buf.message, "正在寫入備份，還不能停用；頁籤與備份都保留，請稍後再試");
+    a.journal.writing = false;
+    a.drop_unrestorable(tab, true);
+    assert!(a.at(tab).is_none() && !a.backup_enabled());
+    write_ends(&mut a);
+}
+
+#[test]
 fn a_draft_being_tried_again_is_not_given_up_by_an_older_answer() {
     let _one = posted_alone();
     let d = Area::new();

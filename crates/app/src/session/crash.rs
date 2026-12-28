@@ -244,7 +244,7 @@ fn cleanup(root: &Path, stamp: Stamp, ids: [[u8; 16]; 2]) {
 
 #[test]
 fn recover_after_100_forced_exits() {
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
+    let target = crate::session::tests::test_root();
     let _target = pin(&target);
     if let Some(mode) = std::env::var_os(WRITER) {
         assert_eq!(mode, "1");

@@ -57,6 +57,10 @@ fn substitute(path: &str, end: usize, target: &str, volume: &impl Fn(&str) -> Op
     let drive = path.get(..2)?;
     let prefixed = target.strip_prefix(r"\\?\").or_else(|| target.strip_prefix(r"\??\"));
     let plain = prefixed.unwrap_or(target);
+    // `/` also separates: it could make a server's name look like a local one.
+    if plain.contains('/') {
+        return None;
+    }
     let target = if plain.starts_with("Volume{") {
         let (name, below) = plain.split_once('\\').unwrap_or((plain, ""));
         format!(r"{}:\{below}", char::from(volume(name)?))
@@ -84,7 +88,7 @@ fn substitute(path: &str, end: usize, target: &str, volume: &impl Fn(&str) -> Op
         (drive.to_owned(), format!(r"{parent}\{target}"))
     };
     let mut parts = Vec::new();
-    for part in below.split(['\\', '/']).chain(rest.split('\\')) {
+    for part in below.split('\\').chain(rest.split('\\')) {
         match part {
             "" | "." => {}
             ".." => drop(parts.pop()?),
@@ -154,7 +158,7 @@ mod tests {
 
     #[test]
     fn whatever_cannot_be_told_is_left_to_the_person() {
-        for target in [r"\\?\GLOBALROOT\Device\x", r"\Device\Mup\host\share", r"\\?\Volume{b}\", r"D:relative", r"..\..\..\out", r"\\.\pipe\x"] {
+        for target in [r"\\?\GLOBALROOT\Device\x", r"\Device\Mup\host\share", r"\\?\Volume{b}\", r"D:relative", r"..\..\..\out", r"\\.\pipe\x", "/top", "//host/share", r"\/host\share", "../x", r"\\?\D:/x"] {
             assert!(matches!(follow(r"C:\a\link", &[(r"C:\a\link", target)]), Resolved::Unsure(_)), "{target}");
         }
         let blocked = resolve(r"C:\a", &mut drives(), |_, _| Walk::Unsure("看不到"), |_| None);

@@ -3,6 +3,7 @@ use super::{Cmd, PASTE_NOW, UNPAIRED};
 use crate::app::{App, Ask};
 use crate::window::{posted_alone, run_posted};
 use fastedit_core::{Access, Enc};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
@@ -136,6 +137,32 @@ fn a_cancelled_paste_lets_what_follows_run() {
     assert!(a.cancel_paste());
     assert!(a.tab().view.queue.is_empty());
     assert_eq!(bytes(&a), b"!abc");
+}
+
+fn stop_flag(a: &App) -> Arc<AtomicBool> {
+    match a.tab().view.queue.front() {
+        Some(Cmd::Pasting(p)) => p.stop.0.clone(),
+        _ => panic!("no paste on the way"),
+    }
+}
+
+#[test]
+fn a_paste_given_up_is_told_to_stop_and_only_the_next_one_goes_in() {
+    let _one = posted_alone();
+    let mut a = app("abc");
+    paste(&mut a, large());
+    let first = stop_flag(&a);
+    assert!(!first.load(Ordering::Relaxed));
+    assert!(a.cancel_paste());
+    assert!(first.load(Ordering::Relaxed));
+    paste(&mut a, large());
+    run_posted(&mut a, settled);
+    assert_eq!(bytes(&a), [pasted_text().as_bytes(), b"abc"].concat());
+    // Dropped with its command, as when the document is replaced or the tab goes.
+    paste(&mut a, large());
+    let dropped = stop_flag(&a);
+    a.tab_mut().view.queue.clear();
+    assert!(dropped.load(Ordering::Relaxed));
 }
 
 #[test]

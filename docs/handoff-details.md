@@ -118,7 +118,7 @@ cargo deny --locked check
 ## 7. CI 注意事項
 - job 名稱 `engine`、`supply-chain`、`build` 不可更改（main 的保護規則會用到）。
 - PR、main 和 `ci.yml` 的 `push` 清單列出的分支會觸發，`wip/` 分支不會跑；沒開 PR 時的做法見 [AGENTS.md](../AGENTS.md)。成組再推，節省用量。
-- `measure` 由三台 Windows 下載同一建置，先核對下載摘要一致。逐份看 `measurements-1`、`measurements-2`、`measurements-3` 的「未達標或未完成的項目」是否都是 0，另查超長單行的參考值。打開 `ui-gallery` 和各份報告的截圖核對畫面。
+- `measure` 由三台 Windows 下載同一建置，先核對下載摘要一致。逐份看 `measurements-1`、`measurements-2`、`measurements-3` 的「未達標或未完成的項目」是否都是 0，再搜尋「未量測」，每一項都要核對原因；另查超長單行的參考值。打開 `ui-gallery` 和各份報告的截圖核對畫面。
 - 失敗先找根本原因，不跳過測試、不放寬斷言。
 - 雲端機器的數字不等於使用者電腦；多個編譯同時跑時的本機速度數字不可靠。
 

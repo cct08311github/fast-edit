@@ -437,14 +437,17 @@ mod tests {
         let root = area()?;
         let (path, other) = (root.join("file"), root.join("other"));
         File::create_new(&path)?.write_all(b"sample")?;
+        File::create_new(&other)?;
         let pin = pin_for_save(&path)?;
         let seen = pin.shared()?;
         pin.while_held(&seen, || {
-            assert!(fs::rename(&path, &other).is_err());
+            // The pin on the folder refuses a rename too, so only the removal
+            // shows what the hold on the file adds.
+            assert!(fs::rename(&path, root.join("renamed")).is_err());
             assert!(fs::remove_file(&path).is_err());
             Ok(())
         })?;
-        fs::rename(&path, &other)?;
+        fs::remove_file(&path)?;
         // Another file, and then a link, under the name: the call is not made.
         let refused = || pin.while_held(&seen, || -> io::Result<()> { panic!("the call was made") });
         File::create_new(&path)?;

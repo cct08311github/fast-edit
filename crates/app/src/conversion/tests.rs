@@ -38,6 +38,148 @@ fn change(a: &mut App, target: Target) {
 const UTF16: Target = Target::Encoding { enc: Enc::Utf16Be, bom: true };
 
 #[test]
+fn queued_clicks_cross_encoding_and_line_ending_history_by_text_position() {
+    use crate::view::Point;
+    let _one = posted_alone();
+    let original = "a中\r\nxyz😀b".as_bytes();
+    let mut a = document(Enc::Utf8, original.to_vec());
+    change(&mut a, UTF16);
+    change(&mut a, Target::Newlines(Eol::Lf));
+    let converted = bytes(&a);
+    for word in [false, true] {
+        for (undo, start, offset, target) in [(true, 8, 18, 13), (false, 6, 13, 18)] {
+            let x = a.here().row(start).unwrap().x(offset);
+            let step = || if undo { Cmd::Undo } else { Cmd::Redo };
+            let point = Point::Row { start, x };
+            let click = if word { Cmd::Word(point) } else { Cmd::Click { point, extend: false } };
+            a.tab_mut().view.queue.extend([step(), step(), click]);
+            a.here().pump();
+            assert!(a.tab().view.queue.is_empty());
+            let end = if word { target + a.here().enc().unit() as u64 } else { target };
+            assert_eq!(a.tab().view.selection(), (target, end));
+            assert_eq!(bytes(&a), if undo { original } else { &converted });
+        }
+    }
+}
+
+#[test]
+fn uncertain_clicks_never_apply_later_edits_or_destroy_redo() {
+    use crate::view::Point;
+    let _one = posted_alone();
+    let original = vec![b'a'; 20_000];
+    for undo in [true, false] {
+        let mut a = document(Enc::Utf8, original.clone());
+        let tab = a.id();
+        change(&mut a, UTF16);
+        let converted = bytes(&a);
+        if !undo {
+            a.push(Cmd::Undo);
+        }
+        let step = || if undo { Cmd::Undo } else { Cmd::Redo };
+        let point = || Point::Row { start: 10_240, x: 0.0 };
+        a.tab_mut().view.queue.extend([step(), Cmd::Click { point: point(), extend: false }]);
+        if !undo {
+            a.tab_mut().view.queue.push_back(Cmd::Backspace);
+        }
+        a.pump();
+        assert_eq!(a.tabs.len(), 1);
+        assert!(a.tab().view.queue.is_empty());
+        assert_eq!(&bytes(&a), if undo { &converted } else { &original });
+        assert!(a.tab().buf.doc.history_target(undo).is_some());
+        a.tab_mut().view.queue.extend([
+            step(), Cmd::Word(point()), Cmd::Insert("字\r\n".into(), EditKind::Single),
+            Cmd::SelectAll, Cmd::Delete, Cmd::Insert("abc".into(), EditKind::Typing),
+        ]);
+        if undo {
+            a.pump();
+        } else {
+            a.push(Cmd::Backspace);
+        }
+        assert_ne!(a.id(), tab);
+        assert_eq!(bytes(&a), "字\r\nabc".as_bytes());
+        assert!(a.tab().buf.doc.dirty());
+        a.activate(tab);
+        assert!(a.tab().view.queue.is_empty());
+        assert_eq!(&bytes(&a), if undo { &converted } else { &original });
+        assert!(a.tab().buf.message.contains("未變更"));
+        assert!(a.tab().buf.doc.history_target(undo).is_some());
+        a.push(step());
+        assert_eq!(&bytes(&a), if undo { &original } else { &converted });
+    }
+}
+
+#[test]
+fn drag_coalescing_stops_at_each_new_anchor_before_a_conversion_undo() {
+    use crate::view::Point;
+    let _one = posted_alone();
+    let original = b"abcdefgh";
+    let mut a = document(Enc::Utf8, original.to_vec());
+    change(&mut a, UTF16);
+    let row = a.here().row(0).unwrap();
+    let click = |i, extend| Cmd::Click { point: Point::Row { start: 0, x: row.x(2 + i * 2) }, extend };
+    a.tab_mut().view.queue.push_back(Cmd::Undo);
+    for anchor in [0, 2] {
+        a.tab_mut().view.queue.extend([click(anchor, false), click(1, true)]);
+        for i in 0..512u64 {
+            a.push(click(i % 8, true));
+        }
+    }
+    assert_eq!(a.tab().view.queue.len(), 5);
+    a.pump();
+    assert!(a.tab().view.queue.is_empty());
+    assert_eq!(a.tab().view.selection(), (2, 7));
+    assert_eq!(bytes(&a), original);
+}
+
+#[test]
+fn a_queued_point_cannot_move_across_an_arbitrary_batch() {
+    use crate::view::Point;
+    use fastedit_core::batch::Change;
+    let mut a = document(Enc::Utf8, b"abc def".to_vec());
+    let edits = [Change { start: 0, end: 1, text: "hi" }, Change { start: 5, end: 6, text: "" }];
+    assert!(a.tab_mut().buf.doc.edit_many(&edits, 0).unwrap());
+    for undo in [true, false] {
+        let step = || if undo { Cmd::Undo } else { Cmd::Redo };
+        let before = bytes(&a);
+        let target = a.tab().buf.doc.history_target(undo).unwrap().0;
+        a.tab_mut().view.queue.extend([step(), Cmd::Word(Point::Row { start: 0, x: 0.0 }), Cmd::Delete]);
+        a.pump();
+        assert_eq!(a.tabs.len(), 1);
+        assert!(a.tab().view.queue.is_empty());
+        assert!(a.tab().buf.message.contains("未變更"));
+        assert_eq!(bytes(&a), before);
+        assert_eq!(a.tab().buf.doc.history_target(undo).unwrap().0, target);
+        a.push(step());
+        assert_eq!(a.tab().buf.doc.revision(), target);
+        assert_eq!(bytes(&a), if undo { b"abc def" } else { b"hibc df" });
+    }
+}
+
+#[test]
+fn history_without_a_splice_retires_the_last_painted_positions() {
+    use fastedit_core::batch::Change;
+    let _one = posted_alone();
+    let text = b"abc\r\ndef";
+    for change_to in [Some(UTF16), Some(Target::Newlines(Eol::Lf)), None] {
+        let mut a = document(Enc::Utf8, text.to_vec());
+        if let Some(target) = change_to {
+            change(&mut a, target);
+        } else {
+            let edits = [Change { start: 0, end: 1, text: "hi" }, Change { start: 6, end: 7, text: "" }];
+            assert!(a.tab_mut().buf.doc.edit_many(&edits, 0).unwrap());
+        }
+        let mut row = a.here().row(0).unwrap();
+        a.tab_mut().view.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+        a.push(Cmd::Insert("x".into(), EditKind::Single));
+        a.push(Cmd::Undo);
+        assert!(a.here().hit(58, 30).is_some());
+        a.push(Cmd::Undo);
+        assert!(a.here().hit(58, 30).is_none());
+        assert_eq!(bytes(&a), text);
+    }
+}
+
+#[test]
 fn conversion_maps_selection_and_undo_redo_restore_encoding_bom_and_inserted_breaks() {
     let _one = posted_alone();
     let original = "a中\r\nb".as_bytes();

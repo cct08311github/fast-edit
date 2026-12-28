@@ -174,13 +174,13 @@ impl App {
             out.push(Line { y, number, row });
             y += lh;
         }
-        let changes = p.view.visible_rows(out.iter_mut().map(|l| (&mut l.row, l.y)));
+        let changes = p.view.visible_rows(p.dpi, out.iter_mut().map(|l| (&mut l.row, l.y)));
         let len = p.snap().len();
         let bottom = at.unwrap_or(len);
         p.view.scroll = (p.view.top, bottom.saturating_sub(p.view.top).max(1), len.max(1));
 
         let (a, b) = p.view.selection();
-        let tx = p.view.gutter + PAD - p.view.x;
+        let tx = p.view.text_origin();
         let mut caret = None;
         // Text being composed is drawn in place, inside a copy of its row.
         let mut composing = None;

@@ -285,6 +285,45 @@ fn undecodable_bytes_survive() {
 }
 
 #[test]
+fn history_spans_follow_grouped_typing_deletion_and_replacement() {
+    let src = Source::from_bytes(b"abcdef".to_vec(), Enc::Utf8);
+    let mut d = Document::new(Snapshot::from_source(src, Enc::Utf8));
+    assert_eq!(d.history_span(true), None);
+    d.edit(2, 2, b"1", 2, EditKind::Typing);
+    assert!(d.continues_group(3, 3, EditKind::Typing));
+    d.edit(3, 3, b"23", 3, EditKind::Typing);
+    assert!(!d.continues_group(3, 5, EditKind::Deleting));
+    d.edit(3, 5, b"", 5, EditKind::Deleting);
+    assert!(d.continues_group(2, 3, EditKind::Deleting));
+    d.edit(2, 3, b"", 3, EditKind::Deleting);
+    assert!(d.continues_group(2, 3, EditKind::Deleting));
+    d.edit(2, 3, b"", 2, EditKind::Deleting);
+    assert!(!d.continues_group(0, 2, EditKind::Single));
+    d.edit(0, 2, b"xyz", 2, EditKind::Single);
+    let edits = [(2, 2, 5), (2, 6, 2), (0, 2, 3)];
+    assert_eq!(all(d.snapshot()), b"xyzdef");
+    assert_eq!(d.history_span(false), None);
+    for (start, before, after) in edits.into_iter().rev() {
+        assert_eq!(d.history_span(true), Some((start, after, before)));
+        let (id, target) = d.history_target(true).unwrap();
+        let target = all(target);
+        d.undo(0).unwrap();
+        assert_eq!(d.revision(), id);
+        assert_eq!(all(d.snapshot()), target);
+    }
+    assert_eq!(all(d.snapshot()), b"abcdef");
+    for span in edits {
+        assert_eq!(d.history_span(false), Some(span));
+        let (id, target) = d.history_target(false).unwrap();
+        let target = all(target);
+        d.redo(0).unwrap();
+        assert_eq!(d.revision(), id);
+        assert_eq!(all(d.snapshot()), target);
+    }
+    assert_eq!(all(d.snapshot()), b"xyzdef");
+}
+
+#[test]
 fn typing_is_one_undo_step_and_dirty_tracks_saves() {
     let mut d = Document::new(Snapshot::from_source(Source::from_bytes(vec![], Enc::Utf8), Enc::Utf8));
     for (i, c) in "hello".bytes().enumerate() {

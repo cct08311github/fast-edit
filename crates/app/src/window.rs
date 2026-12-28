@@ -1090,8 +1090,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
             act(h, |a| {
                 a.selecting = Some(a.id());
-                if let Some((row, x)) = a.here().hit(x, y) {
-                    a.push(if m == WM_LBUTTONDOWN { Cmd::Click { row, x, extend: shift() } } else { Cmd::Word { row, x } });
+                if let Some(point) = a.here().hit(x, y) {
+                    a.push(if m == WM_LBUTTONDOWN { Cmd::Click { point, extend: shift() } } else { Cmd::Word(point) });
                 }
             });
         }
@@ -1108,8 +1108,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 if d != 0 {
                     a.push(Cmd::Scroll(d));
                 }
-                if let Some((row, x)) = a.here().hit(x, y) {
-                    a.push(Cmd::Click { row, x, extend: true });
+                if let Some(point) = a.here().hit(x, y) {
+                    a.push(Cmd::Click { point, extend: true });
                 }
             });
         }

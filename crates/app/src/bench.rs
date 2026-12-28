@@ -690,8 +690,8 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
         }
         // Puts the caret on screen, between two characters.
         let click = |a: &mut App| {
-            if let Some((row, x)) = a.here().hit(300, 300) {
-                a.push(Cmd::Click { row, x, extend: false });
+            if let Some(point) = a.here().hit(300, 300) {
+                a.push(Cmd::Click { point, extend: false });
             }
         };
         timed(click, located)?;

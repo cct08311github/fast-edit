@@ -6,7 +6,7 @@ use crate::card;
 use crate::closing::Round;
 use fastedit_core::tabs::Closing;
 use fastedit_core::timing::{self, Waiting};
-use crate::edit::Cmd;
+use crate::edit::{Cmd, Input};
 use crate::gfx::Gfx;
 use crate::tabs::{self, Strip};
 use crate::view::STATUS_H;
@@ -271,7 +271,7 @@ impl App {
         let head = self.head();
         let Tab { id, buf, view, .. } = &mut self.tabs[i];
         let (gfx, blink, modals) = (&self.gfx, &mut self.blink, &mut self.modals);
-        Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head, blink, modals }
+        Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head, blink, modals, clicks: None }
     }
     /// The one on screen.
     pub fn here(&mut self) -> Pane<'_> {
@@ -287,15 +287,18 @@ impl App {
             self.tab_mut().view.queue.push_back(c);
             return self.rescue_typing(self.active);
         }
-        self.here().push(c);
-        if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() && !self.tab().buf.restoring {
+        let input = self.here().submit(c);
+        if matches!(input, Input::Rescue)
+            || (self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() && !self.tab().buf.restoring) {
             self.rescue_typing(self.active);
         }
         self.trim_undo();
     }
     pub fn pump(&mut self) {
         if !self.tab().view.queue.is_empty() {
-            self.here().pump();
+            if matches!(self.here().drain(), Input::Rescue) {
+                self.rescue_typing(self.active);
+            }
             self.trim_undo();
         }
     }

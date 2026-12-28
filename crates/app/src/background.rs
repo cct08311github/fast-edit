@@ -5,6 +5,7 @@ use fastedit_core::pool::{Job, Pool};
 use fastedit_core::{watchplan, Document, Source};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -34,10 +35,45 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) -> io::Result<()> {
     allowed().and_then(|_| std::thread::Builder::new().spawn(f).map(|_| ())).map_err(explain)
 }
 
-/// Lets go of something that may take a while, such as the last handle of a file on a
-/// share, away from the screen. Without a thread, it is dropped here and now.
+/// Stale replies may own the last handle of a share, without a path by
+/// which to group them. Keep them off the opener and local release queues.
 pub fn release(t: impl Send + 'static) {
-    let _ = spawn(move || drop(t));
+    static STALE: OnceLock<Releases> = OnceLock::new();
+    STALE.get_or_init(|| Releases::new(Pool::with_spawner(2, 2, LINGER, start), 256)).submit(t);
+}
+
+struct Releases {
+    pool: Pool,
+    pending: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+struct Slot(Arc<AtomicUsize>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Releases {
+    fn new(pool: Pool, limit: usize) -> Self {
+        Self { pool, pending: Arc::default(), limit }
+    }
+
+    fn submit(&self, value: impl Send + 'static) {
+        // Count running drops too. An exhausted queue or a rejected job
+        // releases the value here without starting an extra thread.
+        if allowed().is_err() ||
+            self.pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < self.limit).then(|| n + 1)).is_err()
+        {
+            return;
+        }
+        let slot = Slot(self.pending.clone());
+        let _ = self.pool.submit("", 0, move || {
+            drop(value);
+            drop(slot);
+        });
+    }
 }
 
 fn start(f: Job) -> io::Result<()> {
@@ -199,5 +235,52 @@ mod tests {
         FAIL.set(false);
         assert_eq!(rx.try_recv().unwrap(), (1, current().id()));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_rejected_stale_result_releases_its_slot_and_drops_once_here() {
+        let q = Releases::new(Pool::with_spawner(1, 1, LINGER, |_| Err(io::ErrorKind::WouldBlock.into())), 1);
+        let (tx, rx) = channel();
+        for n in 0..3 {
+            q.submit(Ticket(n, tx.clone()));
+            assert_eq!(rx.try_recv().unwrap(), (n, current().id()));
+            assert_eq!(q.pending.load(Ordering::Relaxed), 0);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_results_have_bounded_backlog_even_when_a_drop_blocks() {
+        struct Blocked(Sender<ThreadId>, Receiver<()>, ThreadId);
+        impl Drop for Blocked {
+            fn drop(&mut self) {
+                let id = current().id();
+                if self.0.send(id).is_ok() && id != self.2 {
+                    let _ = self.1.recv();
+                }
+            }
+        }
+
+        let q = Releases::new(Pool::new(1, 1, LINGER), 2);
+        let (started, ready) = channel();
+        let (resume, hold) = channel();
+        let (tx, rx) = channel();
+        let caller = current().id();
+        q.submit(Blocked(started, hold, caller));
+        let worker = ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(worker, caller);
+        q.submit(Ticket(1, tx.clone()));
+        q.submit(Ticket(2, tx));
+        assert_eq!(q.pending.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.try_recv().unwrap(), (2, caller));
+        assert_eq!(q.pool.threads(), 1);
+        drop(resume);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), (1, worker));
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err());
+        // No release is still in flight after the next job on this worker.
+        let (done, end) = channel();
+        q.pool.submit("", 0, move || done.send(()).unwrap()).unwrap();
+        end.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(q.pending.load(Ordering::Relaxed), 0);
     }
 }

@@ -1,6 +1,6 @@
 # FastEdit 交接
 
-**接力棒：** 進行中：Codex（2026-12-28 21:39 UTC+8）。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。確認 PR 已併入主線後，接力棒改為「可接手」，從最新的 `origin/main` 接續。
+**接力棒：** 進行中：Codex（2026-12-28 21:39 UTC+8 接手）。目前為進行中（送審凍結）。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。確認 PR 已併入主線且已記錄完工後，接力棒改為「可接手」，從最新的 `origin/main` 接續。
 
 先讀[工作方式](workflow.md)，再照 [AGENTS.md](../AGENTS.md) 接手。測試、`wip/` 分支與 CI 注意事項見 [handoff-details.md](handoff-details.md)，歷次驗證見 [step1-history.md](step1-history.md)。每一步的變更須經 ai-review 審完才往下走。任務驗收與審查通過後主動併入 `main` 並清理分支。1.0 發佈前另審全部程式（含安全），完成實機驗收並取得發佈同意。不發預覽版。
 

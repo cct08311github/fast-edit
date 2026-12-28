@@ -43,6 +43,9 @@ impl From<FileState> for Stamp {
     }
 }
 
+/// Keep both consequences together at the start of the single-line warning.
+pub(crate) const DELAYED_CLEAR: &str = "備份仍保留，清除最近檔案會延後。";
+
 #[derive(Default)]
 pub struct Journal {
     /// None in a separate window, during startup and outside a normal run.
@@ -585,7 +588,7 @@ impl App {
     fn settings_error(&mut self, e: io::Error, held: bool) {
         crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
         let why = if held {
-            format!("無法儲存設定，停用備份尚未完成。若清除最近檔案，磁碟上的紀錄也會延後清除。原有的備份仍保留，下次啟動仍會照舊設定備份（{e}）")
+            format!("{DELAYED_CLEAR}無法儲存設定，停用備份尚未完成。清除要求要等設定寫入後才會從磁碟移除紀錄，下次啟動仍會照舊設定備份（{e}）")
         } else {
             format!("無法儲存設定，未儲存內容的備份不受影響（{e}）")
         };

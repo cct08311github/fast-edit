@@ -476,6 +476,39 @@ fn only_an_unchanged_internal_refresh_can_keep_the_entire_frame() {
 }
 
 #[test]
+fn a_narrow_window_keeps_the_backup_and_recent_files_warning_visible() {
+    use crate::session::DELAYED_CLEAR;
+    for dpi in [96.0, 144.0, 192.0] {
+        let (hwnd, mut a) = editor(dpi, "a");
+        a.tab_mut().buf.message = "頁籤提示".into();
+        a.kept = Some(format!("{DELAYED_CLEAR}無法儲存設定。"));
+        a.paint();
+        let warning = a
+            .gfx
+            .labels
+            .iter()
+            .find(|label| label.text.starts_with(DELAYED_CLEAR))
+            .expect("missing warning");
+        let needed = width(&a.gfx.ui_layout(DELAYED_CLEAR).unwrap());
+        assert!(
+            warning.size.0 >= needed,
+            "{dpi}: {} < {needed}",
+            warning.size.0
+        );
+        assert!(warning.size.0 + crate::view::PAD <= a.size.0 as f32 * 96.0 / dpi);
+        a.kept = Some("已停用備份".into());
+        a.paint();
+        assert!(a
+            .gfx
+            .labels
+            .iter()
+            .any(|label| label.text.contains("UTF-8")));
+        drop(a);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}
+
+#[test]
 fn retained_tabs_match_the_first_frame_after_status_and_pointer_changes() {
     use crate::{app::App, tab::State, tabs::Hit};
     use fastedit_core::{Document, EditKind, Enc, Snapshot, Source};

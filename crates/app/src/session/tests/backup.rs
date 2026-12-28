@@ -1909,6 +1909,7 @@ fn clearing_recent_waits_on_disk_until_disabling_backup_succeeds() {
         said.contains("尚未完成") && said.contains("清除最近檔案") && said.contains("延後"),
         "{said}"
     );
+    assert!(said.starts_with(crate::session::DELAYED_CLEAR));
     a.forget();
     assert!(a.recent_files.files.is_empty());
     a.checkpoint(true);
@@ -1924,6 +1925,11 @@ fn clearing_recent_waits_on_disk_until_disabling_backup_succeeds() {
     let after = records(&a);
     assert_eq!(after.len(), 2);
     assert!(after.iter().all(|s| s.recent.is_empty()));
+    assert!(!a
+        .kept
+        .as_deref()
+        .unwrap()
+        .contains(crate::session::DELAYED_CLEAR));
     assert_eq!(count(&d), 0);
     assert!(a.tab().buf.doc.dirty());
     assert_eq!(bytes(&a), b"kept");

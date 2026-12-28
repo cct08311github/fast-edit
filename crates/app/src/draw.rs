@@ -152,7 +152,11 @@ impl App {
         let (focused, blink, find_open, match_case) = (self.focused, self.blink, self.find_open, self.match_case);
         let kept = self.kept.clone();
         let closing = self.closing_after_save();
-        let notice = self.journal.notice();
+        // A tab's own message must not hide the pending clear.
+        let (notice, kept) = match (self.journal.notice(), kept.as_deref()) {
+            (None, Some(s)) if s.starts_with(crate::session::DELAYED_CLEAR) => (Some(s), None),
+            pair => pair,
+        };
         let mut p = self.here();
         p.view.frame += 1;
         let loaded = p.buf.parked.is_none();
@@ -216,7 +220,18 @@ impl App {
                 .find(|l| l.row.start <= p.view.caret && l.row.next.map_or(p.view.caret <= len, |n| p.view.caret < n))
                 .map(|l| (tx + l.row.x(p.view.caret), l.y));
         }
-        let (left, right) = p.status(notice, kept.as_deref(), closing);
+        let (left, mut right) = p.status(notice, kept, closing);
+        // Reserve at least 200 DIPs for a session warning before showing
+        // the position and encoding. All widths here already account for DPI.
+        const RIGHT: f32 = 380.0;
+        if w < RIGHT + 200.0 && notice.is_some() {
+            right.clear();
+        }
+        let status_width = if right.is_empty() {
+            w - PAD * 2.0
+        } else {
+            w - RIGHT
+        };
         if p.view.read_warning.update(unreadable.then_some(p.buf.source.id())) {
             crate::diagnostics::failure(crate::diagnostics::Stage::Read, None);
         }
@@ -345,7 +360,7 @@ impl App {
                 c.text(t, 330.0, top, w - 330.0, FIND_H, ink);
             }
             c.rect(0.0, h - STATUS_H, w, STATUS_H, rgb(COLOR.bar));
-            c.text(&left, PAD, h - STATUS_H, w - 380.0, STATUS_H, ink);
+            c.text(&left, PAD, h - STATUS_H, status_width, STATUS_H, ink);
             mark(if same_left { "狀態列左同" } else { "狀態列左" });
             c.text(&right, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
             mark(if same_right { "狀態列右同" } else { "狀態列右" });

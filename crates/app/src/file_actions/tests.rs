@@ -151,6 +151,31 @@ fn undo_during_an_unconfirmed_save_cannot_make_the_document_look_saved() {
 }
 
 #[test]
+fn an_unreadable_final_identity_preserves_the_original_and_the_edits() {
+    use crate::files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let path = named(&mut a, &dir, "original.txt");
+    let before = a.tab().buf.stamp.unwrap();
+    fail_at(Point::Recheck, 5, || {
+        a.save(a.id(), None, false);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+    });
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.saving_to.is_none());
+    assert_eq!(bytes(a.tab()), b"edited");
+    assert_eq!(fs::read(&path).unwrap(), b"initial");
+    assert_eq!(Stamp::of_path(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    a.save(a.id(), None, false);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
+    assert_eq!(fs::read(path).unwrap(), b"edited");
+    watch::unwatch(a.id());
+}
+
+#[test]
 fn a_cancelled_or_failed_write_releases_the_pending_revision() {
     use crate::files::interruption::{before_reply, fail_at, Point};
     let _one = posted_alone();

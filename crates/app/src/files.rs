@@ -190,10 +190,13 @@ fn open_to_ask(p: &Path, local_only: bool) -> io::Result<File> {
     if local_only {
         return crate::instance::local::shared(p, false);
     }
+    regular(attribute_options().open(disk_path(p)?)?)
+}
+fn attribute_options() -> OpenOptions {
     let mut o = OpenOptions::new();
     // SECURITY_IDENTIFICATION, as for `open_shared`.
     o.access_mode(FILE_READ_ATTRIBUTES.0).share_mode(1 | 2 | 4).security_qos_flags(1 << 16);
-    regular(o.open(disk_path(p)?)?)
+    o
 }
 pub(crate) fn regular(f: File) -> io::Result<File> {
     if unsafe { GetFileType(HANDLE(f.as_raw_handle())) } != FILE_TYPE_DISK || !f.metadata()?.is_file() {
@@ -724,6 +727,44 @@ type Identity = ((u32, u64), Option<(u64, [u8; 16])>);
 fn identity(f: &File) -> Option<Identity> {
     Stamp::of(f).ok().filter(|s| s.id.1 != 0).map(|s| (s.id, s.identity))
 }
+
+/// The last full check may have released the original while checking the
+/// staged file. Ask about the destination name itself, not a new link's target.
+fn recheck_target(
+    path: &Path,
+    pin: Option<&crate::instance::local::Parent>,
+    original: Stamp,
+) -> Result<Identity, SaveError> {
+    #[cfg(test)]
+    interruption::at(interruption::Point::Recheck)?;
+    let opened = match pin {
+        Some(pin) => pin.attributes(),
+        None => attribute_options()
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .and_then(regular),
+    };
+    let file = match opened {
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && !e.raw_os_error().is_some_and(watchplan::unreachable) =>
+        {
+            return Err(SaveError::Changed);
+        }
+        result => result?,
+    };
+    let now = Stamp::of(&file)?;
+    if now != original {
+        return Err(SaveError::Changed);
+    }
+    if now.identity.is_none()
+        && (matches!(now.id.0, 0 | u32::MAX) || matches!(now.id.1, 0 | u64::MAX))
+    {
+        return Err(io::Error::other("無法確認目的檔的識別碼，請另存新檔").into());
+    }
+    Ok((now.id, now.identity))
+}
+
 /// The file a name leads to now, asking for attributes only, which no sharing
 /// mode refuses. `Some(None)`: there is none. `None`: that cannot be told.
 fn holder(p: &Path) -> Option<Option<Identity>> {
@@ -774,13 +815,29 @@ impl PendingFile {
     /// An error is not proof the rename did not happen. Keep the handle
     /// open. Never reopen a name to decide what may be removed.
     fn rename(&mut self, staged: &Path, path: &Path, replace: bool) -> io::Result<()> {
+        self.rename_checked(staged, path, replace, None)
+    }
+
+    fn rename_checked(
+        &mut self,
+        staged: &Path,
+        path: &Path,
+        replace: bool,
+        verified: Option<Identity>,
+    ) -> io::Result<()> {
         if !self.cleanup {
             return Err(io::Error::other("無法確認暫存檔狀態"));
         }
         #[cfg(test)]
         interruption::at(interruption::Point::BeforeRename)?;
         let shared = !crate::instance::local_disk_name(staged);
-        let before = if shared { holder(path) } else { None };
+        // A document replacement already has a fresh observation. Don't
+        // add another round trip between that check and the rename.
+        let before = if shared {
+            verified.map(Some).or_else(|| holder(path))
+        } else {
+            None
+        };
         self.cleanup = false;
         let result = store::rename(&self.file, path, replace);
         #[cfg(test)]
@@ -801,15 +858,24 @@ impl PendingFile {
     }
 
     fn publish(
-        mut self, staged: &Path, path: &Path, replace: bool, protection: &Protection,
+        mut self,
+        staged: &Path,
+        path: &Path,
+        opened: Option<Stamp>,
+        pin: Option<&crate::instance::local::Parent>,
+        protection: &Protection,
         check: impl Fn(&File) -> Result<(), SaveError>,
     ) -> Result<Stamp, SaveError> {
+        let replace = opened.is_some();
         self.sync()?;
         let stamp = Stamp::of(&self.file)?;
         protection.before_rename(stamp.encrypted)?;
         for attempt in 0..10 {
             check(&self.file)?;
-            match self.rename(staged, path, replace) {
+            let verified = opened
+                .map(|original| recheck_target(path, pin, original))
+                .transpose()?;
+            match self.rename_checked(staged, path, replace, verified) {
                 Ok(()) => {
                     // A disconnected share after the switch cannot turn a
                     // successful replacement into an apparent failed save.
@@ -1082,12 +1148,15 @@ fn save_to(
         let file = OpenOptions::new().access_mode((READ_CONTROL | WRITE_DAC).0).open(path)?;
         access::Descriptor::private()?.copy_to(&file, false)?;
     }
-    let stamp = if let Some(pin) = local {
+    let pin = if let Some(pin) = local {
         pin.prepare_rename()?;
-        pending.publish(&staged, path, opened.is_some(), protection, |file| unchanged(Some(pin), file, mine.as_ref()))
+        Some(&*pin)
     } else {
-        pending.publish(&staged, path, opened.is_some(), protection, |file| unchanged(None, file, mine.as_ref()))
-    }?;
+        None
+    };
+    let stamp = pending.publish(&staged, path, opened, pin, protection, |file| {
+        unchanged(pin, file, mine.as_ref())
+    })?;
     Ok(FileVersion { stamp, digest })
 }
 
@@ -1988,10 +2057,12 @@ pub(crate) mod tests {
         let mut pending = PendingFile::new(&temp, false).unwrap();
         pending.file.write_all(b"mine").unwrap();
         let staged = real_path(&pending.file).unwrap();
-        assert!(pending.publish(&staged, &name, false, &Protection::new(false), |_| {
-            std::fs::write(&name, b"theirs")?;
-            Ok(())
-        }).is_err());
+        assert!(pending
+            .publish(&staged, &name, None, None, &Protection::new(false), |_| {
+                std::fs::write(&name, b"theirs")?;
+                Ok(())
+            })
+            .is_err());
         assert_eq!(std::fs::read(&name).unwrap(), b"theirs");
         assert!(!temp.exists());
         std::fs::remove_dir_all(d).unwrap();

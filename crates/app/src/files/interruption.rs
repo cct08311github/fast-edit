@@ -10,6 +10,8 @@ use std::sync::mpsc;
 pub(crate) enum Point {
     AfterBlock,
     Sync,
+    /// The last attribute query before replacing an existing document.
+    Recheck,
     BeforeRename,
     AfterRename,
     /// A session or preferences file renamed, but not the drafts.
@@ -151,7 +153,7 @@ fn a_required_but_missing_efs_attribute_stops_publication_before_rename() {
     }
     let required = Protection::new(true);
     let checked = Cell::new(false);
-    let result = pending.publish(&staged, &target, true, &required, |_| {
+    let result = pending.publish(&staged, &target, Some(before), None, &required, |_| {
         checked.set(true);
         Err(SaveError::Changed)
     });
@@ -169,6 +171,84 @@ fn a_required_but_missing_efs_attribute_stops_publication_before_rename() {
 }
 
 #[test]
+fn replacing_the_target_after_the_last_check_stops_even_a_retry() {
+    for restricted in [false, true] {
+        for retry in [false, true] {
+            replace_after_check(restricted, retry, true);
+        }
+        replace_after_check(restricted, false, false);
+    }
+}
+
+fn replace_after_check(restricted: bool, retry: bool, substitute: bool) {
+    let d = Area::new();
+    let path = d.0.join("original");
+    let moved = d.0.join("moved");
+    let other = d.0.join("replacement");
+    let temp = d.0.join("staged");
+    fs::write(&path, b"same").unwrap();
+    let original = Stamp::of_path(&path).unwrap();
+    fs::write(&other, b"same").unwrap();
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&other)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let replacement = Stamp::of_path(&other).unwrap();
+    assert_ne!(original.id, replacement.id);
+    assert_eq!(
+        (original.len, original.modified),
+        (replacement.len, replacement.modified)
+    );
+
+    let mut pending = PendingFile::new(&temp, false).unwrap();
+    pending.file.write_all(b"edits").unwrap();
+    let staged = real_path(&pending.file).unwrap();
+    let mut pin = restricted.then(|| crate::instance::local::pin_for_save(&path).unwrap());
+    if let Some(pin) = &mut pin {
+        pin.prepare_rename().unwrap();
+    }
+    let dest = pin.as_ref().map_or(path.as_path(), |p| p.path());
+    let checks = Cell::new(0);
+    let publish = || {
+        pending.publish(
+            &staged,
+            dest,
+            Some(original),
+            pin.as_ref(),
+            &Protection::new(false),
+            |_| {
+                checks.set(checks.get() + 1);
+                assert_eq!(Stamp::of_path(&path).unwrap(), original);
+                if checks.get() == 1 + usize::from(retry) {
+                    fs::rename(&path, &moved)?;
+                    if substitute {
+                        fs::rename(&other, &path)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    };
+    let result = if retry {
+        fail_at(Point::BeforeRename, 32, publish)
+    } else {
+        publish()
+    };
+    assert!(matches!(result, Err(SaveError::Changed)));
+    assert_eq!(checks.get(), 1 + usize::from(retry));
+    assert_eq!(Stamp::of_path(&moved).unwrap(), original);
+    assert_eq!(fs::read(&moved).unwrap(), b"same");
+    let kept = if substitute { &path } else { &other };
+    assert_eq!(Stamp::of_path(kept).unwrap(), replacement);
+    assert_eq!(fs::read(kept).unwrap(), b"same");
+    assert_eq!(path.try_exists().unwrap(), substitute);
+    assert!(!temp.try_exists().unwrap());
+}
+
+#[test]
 fn a_local_sharing_conflict_rechecks_the_target_before_retrying() {
     for changed in [false, true] {
         local_conflict(changed);
@@ -179,23 +259,31 @@ fn local_conflict(changed: bool) {
     let d = Area::new();
     let path = d.0.join("locked.txt");
     fs::write(&path, b"original").unwrap();
+    let original = Stamp::of_path(&path).unwrap();
     let lock = Cell::new(Some(OpenOptions::new().read(true).share_mode(0).open(&path).unwrap()));
     let temp = d.0.join("writing");
     let mut pending = PendingFile::new(&temp, false).unwrap();
     pending.file.write_all(b"complete").unwrap();
     let staged = real_path(&pending.file).unwrap();
     let checks = Cell::new(0);
-    let result = pending.publish(&staged, &path, true, &Protection::new(false), |_| {
-        checks.set(checks.get() + 1);
-        if checks.get() == 2 {
-            drop(lock.take());
-            assert_eq!(fs::read(&path).unwrap(), b"original");
-            if changed {
-                return Err(SaveError::Changed);
+    let result = pending.publish(
+        &staged,
+        &path,
+        Some(original),
+        None,
+        &Protection::new(false),
+        |_| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                drop(lock.take());
+                assert_eq!(fs::read(&path).unwrap(), b"original");
+                if changed {
+                    return Err(SaveError::Changed);
+                }
             }
-        }
-        Ok(())
-    });
+            Ok(())
+        },
+    );
     if changed {
         assert!(matches!(result, Err(SaveError::Changed)));
         assert_eq!(checks.get(), 2);
@@ -233,12 +321,22 @@ fn unconfirmed(staged: Option<&Path>, locked: bool) {
     assert!(same_path(&observed, &alternate));
     assert_ne!(observed.as_os_str(), alternate.as_os_str());
     let staged = staged.unwrap_or(&alternate);
+    let original = locked.then(|| Stamp::of_path(&path).unwrap());
     let lock = locked.then(|| OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
     let checks = Cell::new(0);
-    let publish = || pending.publish(staged, &path, locked, &Protection::new(false), |_| {
-        checks.set(checks.get() + 1);
-        Ok(())
-    });
+    let publish = || {
+        pending.publish(
+            staged,
+            &path,
+            original,
+            None,
+            &Protection::new(false),
+            |_| {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+        )
+    };
     // A refusal from anything but a local disk is asked about again. Here
     // that cannot be answered.
     let result = if locked && !crate::instance::local_disk_name(staged) {
@@ -258,17 +356,27 @@ fn unconfirmed(staged: Option<&Path>, locked: bool) {
 fn refused_and_cleaned(target: &Path, staged: Option<&Path>) {
     let temp = target.with_extension("staged");
     let before = fs::read(target).unwrap();
+    let original = Stamp::of_path(target).unwrap();
     let lock = OpenOptions::new().read(true).share_mode(0).open(target).unwrap();
     let mut pending = PendingFile::new(&temp, false).unwrap();
     pending.file.write_all(b"complete").unwrap();
     let staged = staged.map_or_else(|| store::single_name(&pending.file).unwrap(), Path::to_owned);
     assert!(!crate::instance::local_disk_name(&staged));
     let checks = Cell::new(0);
-    let result = pending.publish(&staged, target, true, &Protection::new(false), |_| {
-        checks.set(checks.get() + 1);
-        Ok(())
-    });
-    assert!(matches!(result, Err(SaveError::Io(e)) if matches!(e.raw_os_error(), Some(5 | 32 | 33))));
+    let result = pending.publish(
+        &staged,
+        target,
+        Some(original),
+        None,
+        &Protection::new(false),
+        |_| {
+            checks.set(checks.get() + 1);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(SaveError::Io(e)) if matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+    );
     assert_eq!(checks.get(), 10);
     assert!(!temp.try_exists().unwrap());
     drop(lock);

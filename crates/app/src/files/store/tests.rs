@@ -478,6 +478,42 @@ fn an_unreadable_current_generation_leaves_the_older_draft_intact() {
 }
 
 #[test]
+fn a_disappearing_generation_cannot_be_acknowledged_as_a_duplicate_or_overwritten() {
+    for remove_both in [false, true] {
+        let b = Sandbox::new();
+        let mut store = b.store();
+        store.write_session(&session(1)).unwrap();
+        store.write_session(&session(2)).unwrap();
+        let [old, latest] = SLOTS.map(|name| b.dir().join(name));
+        fs::remove_file(&latest).unwrap();
+        if remove_both {
+            fs::remove_file(&old).unwrap();
+        }
+        let before = fs::read(&old).ok();
+        assert!(store.write_session(&session(1)).is_err());
+        assert!(store.write_session(&session(3)).is_err());
+        assert_eq!(store.generation, Some(2));
+        assert_eq!(fs::read(&old).ok(), before);
+        assert!(!latest.try_exists().unwrap());
+        assert!(b.archived().is_empty());
+        // An explicit reload establishes a new observation.
+        store.load();
+        store.write_session(&session(3)).unwrap();
+        assert_eq!(store.load().session, session(3));
+    }
+}
+
+#[test]
+fn the_log_budget_includes_the_initial_header_and_cannot_wrap() {
+    assert!(fits_log(0, 17, LOG_LIMIT - 17));
+    assert!(!fits_log(0, 17, LOG_LIMIT - 16));
+    assert!(fits_log(LOG_LIMIT - 1, 0, 1));
+    assert!(!fits_log(0, 0, LOG_LIMIT + 1));
+    assert!(!fits_log(u64::MAX, 1, 1));
+    assert!(!fits_log(0, u64::MAX, 1));
+}
+
+#[test]
 fn rotation_rechecks_both_versions_and_falls_back_by_generation() {
     let b = Sandbox::new();
     let mut store = b.store();

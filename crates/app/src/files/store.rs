@@ -172,7 +172,13 @@ impl Store {
                 Some((*n, i, saved))
             })
             .max_by_key(|&(n, _, _)| n);
-        if latest.map(|(n, _, _)| n) > self.generation {
+        let observed = latest.map(|(n, _, _)| n);
+        if observed < self.generation {
+            // Absence or a rollback is not an acknowledgement, even when
+            // the older record happens to contain exactly what we want.
+            return Err(io::Error::other("工作階段已變動，請重新載入"));
+        }
+        if observed > self.generation {
             // Our own write may have landed although its reply was lost.
             // Only exactly the next generation with exactly that content.
             let next = self.generation.unwrap_or(0).checked_add(1);
@@ -473,6 +479,12 @@ fn options() -> OpenOptions {
 
 const LOG_LIMIT: u64 = 64 << 10;
 
+fn fits_log(used: u64, header: u64, event: u64) -> bool {
+    used.checked_add(header)
+        .and_then(|n| n.checked_add(event))
+        .is_some_and(|n| n <= LOG_LIMIT)
+}
+
 #[cfg(test)]
 pub(crate) static TEST_LOG_BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -507,7 +519,8 @@ fn diagnostic_at(base: &Path, record: &crate::diagnostics::Record) -> io::Result
         check_file(&f, &folder.expected.join(name))?;
         let meta = f.metadata()?;
         let tag = format!("FastEdit log v1 {name} {:016X}\n", meta.creation_time());
-        if meta.len() > LOG_LIMIT.saturating_sub(line.len() as u64) {
+        let header = if fresh { tag.len() as u64 } else { 0 };
+        if !fits_log(meta.len(), header, line.len() as u64) {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         if fresh {

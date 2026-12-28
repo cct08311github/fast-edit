@@ -3,6 +3,17 @@ use std::cell::Cell;
 
 thread_local! { static CHANGE: Cell<u8> = const { Cell::new(0) }; }
 
+#[test]
+fn failures_keep_the_windows_error_category_and_explanation() {
+    assert!(status("test", 0).is_ok());
+    for code in [5, 32, 80, 183] {
+        let err = status("test", code).unwrap_err();
+        assert_eq!(err.kind(), io::Error::from_raw_os_error(code as i32).kind());
+        let detail = err.to_string();
+        assert!(detail.contains("EFS") && detail.contains("test") && detail.contains(&code.to_string()));
+    }
+}
+
 /// A second empty, encrypted sibling can have exactly the same grants
 /// and effective permissions. Only the matching creation may claim it.
 pub(in crate::files) fn check_swapped_file(grants: &Grants, source: &Path, stamp: Stamp) {

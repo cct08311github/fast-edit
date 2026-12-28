@@ -22,7 +22,8 @@ fn status(stage: &str, code: u32) -> io::Result<()> {
     if code == 0 {
         Ok(())
     } else {
-        Err(io::Error::other(format!("{}（{stage}，Windows 錯誤 {code}）", refused())))
+        let kind = io::Error::from_raw_os_error(code as i32).kind();
+        Err(io::Error::new(kind, format!("{}（{stage}，Windows 錯誤 {code}）", refused())))
     }
 }
 

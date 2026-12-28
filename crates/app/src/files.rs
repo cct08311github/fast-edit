@@ -1103,6 +1103,9 @@ fn save_to(
         replacement_identity(stamp)?;
     }
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
+    if keep_encrypted && meta.as_ref().is_some_and(|m| !is_encrypted(m)) {
+        return Err(SaveError::Io(std::io::Error::other("目標檔案沒有加密，請另存至新檔案以保留加密保護")));
+    }
     let grants = match old.as_ref().zip(meta.as_ref()) {
         Some((f, m)) if is_encrypted(m) => Some(by_name(local.as_deref(), f, || efs::Grants::read(path))?),
         _ => None,
@@ -1201,9 +1204,6 @@ fn save_to(
         Err(e) if meta.is_some() && e.kind() == io::ErrorKind::PermissionDenied => return Err(SaveError::NoTemp(e)),
         Err(e) => return Err(e.into()),
     };
-    if keep_encrypted && meta.as_ref().is_some_and(|m| !is_encrypted(m)) {
-        return Err(SaveError::Io(std::io::Error::other("目標檔案沒有加密，請另存至新檔案以保留加密保護")));
-    }
     let f = &mut pending.file;
     let staged = outside_private(f)?;
     let mut mine = None;
@@ -1416,7 +1416,10 @@ pub(crate) mod tests {
         // The reason must be this one, not some other failure.
         let why = "無法建立加密的檔案";
         assert!(copy.err().is_some_and(|e| e.to_string().contains(why)));
-        for r in [beside, recovery, elsewhere] {
+        // An existing plain file must be refused even before an encrypted
+        // temporary file is attempted. New names still test creation itself.
+        assert!(matches!(beside, Err(SaveError::Io(e)) if e.to_string().contains("目標檔案沒有加密")));
+        for r in [recovery, elsewhere] {
             assert!(matches!(r, Err(SaveError::Io(e)) if e.to_string().contains(why)));
         }
         assert_eq!(std::fs::read(&p).unwrap(), b"old");

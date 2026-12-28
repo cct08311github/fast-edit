@@ -5,7 +5,7 @@ use super::wide;
 use crate::instance::local::nt_open;
 use fastedit_core::source::open_shared;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::mem::offset_of;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
@@ -13,7 +13,8 @@ use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_OPEN};
 use windows::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE,
+    ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
@@ -45,7 +46,7 @@ pub(super) fn copy_named(original: &File, from: &Path, to: &Path, before: &dyn F
     let h = match unsafe { FindFirstStreamW(PCWSTR(w.as_ptr()), FindStreamInfoStandard, &mut d as *mut _ as _, None) } {
         Ok(h) => h,
         Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(()),
-        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return without_streams(original, e),
+        Err(e) if unsupported(&e) => return without_streams(original, e),
         Err(e) => return Err(e.into()),
     };
     let one = |d: &WIN32_FIND_STREAM_DATA| -> io::Result<()> {
@@ -75,11 +76,14 @@ pub(super) fn copy_named(original: &File, from: &Path, to: &Path, before: &dyn F
 }
 
 fn copy(mut from: File, size: i64, before: &dyn Fn() -> io::Result<()>, to: impl FnOnce() -> io::Result<File>) -> io::Result<()> {
+    let size = u64::try_from(size).map_err(|_| io::ErrorKind::InvalidData)?;
     before()?;
     let mut to = to()?;
-    let size = u64::try_from(size).map_err(|_| io::ErrorKind::InvalidData)?;
-    if io::copy(&mut from, &mut to)? != size {
+    if io::copy(&mut (&mut from).take(size), &mut to)? != size {
         return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    if from.read(&mut [0])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     to.sync_all()
 }
@@ -93,6 +97,11 @@ fn is_named(name: &[u16]) -> io::Result<bool> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(true)
+}
+
+fn unsupported(error: &windows::core::Error) -> bool {
+    [ERROR_INVALID_PARAMETER, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED]
+        .iter().any(|code| code.to_hresult() == error.code())
 }
 
 /// A file system that cannot list streams must be one that has none.
@@ -124,7 +133,7 @@ fn list(file: &File) -> io::Result<Vec<(Vec<u16>, i64)>> {
         if code == ERROR_HANDLE_EOF.to_hresult() {
             return Ok(Vec::new());
         }
-        if code == ERROR_INVALID_PARAMETER.to_hresult() {
+        if unsupported(&e) {
             return without_streams(file, e).map(|()| Vec::new());
         }
         let short = code == ERROR_MORE_DATA.to_hresult() || code == ERROR_INSUFFICIENT_BUFFER.to_hresult();
@@ -147,6 +156,9 @@ fn parse(mut entry: &[u8]) -> io::Result<Vec<(Vec<u16>, i64)>> {
         let length = number(offset_of!(FILE_STREAM_INFO, StreamNameLength));
         let at = offset_of!(FILE_STREAM_INFO, StreamSize);
         let size = i64::from_le_bytes(std::array::from_fn(|i| header[at + i]));
+        if size < 0 {
+            return Err(bad());
+        }
         let name = entry[HEADER..].get(..length).filter(|_| length % 2 == 0).ok_or_else(bad)?;
         found.push((name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(), size));
         if next == 0 {
@@ -179,6 +191,37 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_checks_the_length_before_creating_and_never_copies_an_extra_byte() {
+        let area = crate::session::tests::Area::new();
+        let original = area.0.join("original");
+        let target = area.0.join("new");
+        std::fs::write(&original, b"abc").unwrap();
+        let result = copy(File::open(&original).unwrap(), -1, &|| panic!("made persistent"), || panic!("created"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        for (size, expected, bytes) in [
+            (0, Some(io::ErrorKind::InvalidData), &b""[..]),
+            (2, Some(io::ErrorKind::InvalidData), b"ab"),
+            (3, None, b"abc"),
+            (4, Some(io::ErrorKind::UnexpectedEof), b"abc"),
+        ] {
+            let result = copy(File::open(&original).unwrap(), size, &|| Ok(()), || File::create(&target));
+            assert_eq!(result.err().map(|e| e.kind()), expected);
+            assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn only_unsupported_list_operations_can_fall_back_to_volume_flags() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        for code in [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER] {
+            assert!(unsupported(&code.to_hresult().into()));
+        }
+        for code in [ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_MORE_DATA] {
+            assert!(!unsupported(&code.to_hresult().into()));
+        }
+    }
+
+    #[test]
     fn a_stream_list_is_read_entry_by_entry() {
         let mut list = entry(40, 14, 3, "::$DATA");
         list.resize(40, 0);
@@ -188,6 +231,7 @@ mod tests {
 
     #[test]
     fn a_malformed_stream_list_is_refused() {
+        assert!(parse(&entry(0, 4, -1, ":a")).is_err());
         let good = entry(0, 4, 1, ":a");
         for cut in 0..good.len() {
             assert!(parse(&good[..cut]).is_err(), "cut at {cut}");

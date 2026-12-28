@@ -87,6 +87,9 @@ impl Descriptor {
     /// Ignore only flags recording how inheritance was performed. Keep
     /// the protected bit, every ACE and the order in which Windows uses them.
     pub(super) fn text(&self) -> io::Result<String> {
+        // Null and empty DACLs have opposite meanings. A string without
+        // entries cannot establish which one we were given.
+        self.dacl()?;
         let mut t = PWSTR::null();
         // SAFETY: the descriptor is owned and the returned allocation is
         // freed once, even if decoding its string fails.
@@ -100,10 +103,9 @@ impl Descriptor {
         if !flags.starts_with("D:") {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if list.is_empty() {
-            return Ok(s); // Null and empty DACLs have opposite meanings.
-        }
-        Ok(format!("{}{list}", if flags.contains('P') { "P" } else { "" }))
+        let prefix = if list.is_empty() { "D:" } else { "" };
+        let protection = if self.control()? & SE_DACL_PROTECTED.0 != 0 { "P" } else { "" };
+        Ok(format!("{prefix}{protection}{list}"))
     }
 
     // The owning SID can have implicit rights as well as explicit
@@ -194,11 +196,23 @@ impl Descriptor {
         Ok(())
     }
 
-    fn auto_inherited(&self) -> io::Result<bool> {
+    fn control(&self) -> io::Result<u16> {
         let (mut control, mut revision) = (0, 0);
         // SAFETY: the descriptor is owned and both outputs are live.
         unsafe { GetSecurityDescriptorControl(self.0, &mut control, &mut revision) }?;
-        Ok(control & SE_DACL_AUTO_INHERITED.0 != 0)
+        Ok(control)
+    }
+
+    // The returned pointer borrows the descriptor; never free it separately.
+    fn dacl(&self) -> io::Result<*mut ACL> {
+        let mut acl = std::ptr::null_mut();
+        let (mut present, mut defaulted) = (false.into(), false.into());
+        // SAFETY: the descriptor owns the list and all outputs are live.
+        unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted) }?;
+        if !present.as_bool() || acl.is_null() {
+            return Err(io::Error::other("無法確認原檔的存取權限"));
+        }
+        Ok(acl)
     }
 
     /// Writes this access list as it is, inherited entries included.
@@ -208,10 +222,10 @@ impl Descriptor {
     /// inheritance; the auto-inherited mark is kept only when requested
     /// with SE_DACL_AUTO_INHERIT_REQ (SECURITY_DESCRIPTOR_CONTROL).
     fn write_list(&self, file: &File) -> io::Result<()> {
-        let mut acl = std::ptr::null_mut();
-        let (mut present, mut defaulted) = (false.into(), false.into());
-        let protected = if self.text()?.starts_with('P') { SE_DACL_PROTECTED } else { SECURITY_DESCRIPTOR_CONTROL(0) };
-        let inherited = if self.auto_inherited()? {
+        let acl = self.dacl()?;
+        let control = self.control()?;
+        let protected = SECURITY_DESCRIPTOR_CONTROL(control & SE_DACL_PROTECTED.0);
+        let inherited = if control & SE_DACL_AUTO_INHERITED.0 != 0 {
             SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ
         } else {
             SECURITY_DESCRIPTOR_CONTROL(0)
@@ -221,10 +235,6 @@ impl Descriptor {
         // SAFETY: `built` and the ACL, which `self` owns, outlive the
         // synchronous calls. The file is open with WRITE_DAC.
         unsafe {
-            GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted)?;
-            if !present.as_bool() || acl.is_null() {
-                return Err(io::Error::other("無法確認原檔的存取權限"));
-            }
             InitializeSecurityDescriptor(built, SECURITY_DESCRIPTOR_REVISION)?;
             SetSecurityDescriptorDacl(built, true, Some(acl), false)?;
             SetSecurityDescriptorControl(built, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ, protected | inherited)?;
@@ -258,7 +268,7 @@ impl Descriptor {
         let same = actual.text()? == self.text()?;
         if !same {
             self.write_list(file)?;
-        } else if actual.auto_inherited()? != self.auto_inherited()? {
+        } else if (actual.control()? ^ self.control()?) & SE_DACL_AUTO_INHERITED.0 != 0 {
             // Only the mark differs, which must not stop a save.
             let _ = self.write_list(file);
         }
@@ -297,6 +307,37 @@ pub(super) fn sddl(p: &std::path::Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_acl_keeps_protection_but_not_inheritance_history() {
+        for (source, normalized) in [
+            ("D:", "D:"), ("D:AI", "D:"), ("D:P", "D:P"), ("D:PAI", "D:P"),
+        ] {
+            assert_eq!(Descriptor::parse(source).unwrap().text().unwrap(), normalized);
+        }
+        // The absence of a list must never pass for zero entries.
+        let absent = Descriptor::parse("O:SY").unwrap();
+        assert!(absent.text().is_err());
+        let null = Descriptor::parse("D:NO_ACCESS_CONTROL").unwrap();
+        assert!(null.text().is_err());
+    }
+
+    #[test]
+    fn copying_an_empty_protected_acl_preserves_the_control_bit() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_WRITE, READ_CONTROL, WRITE_DAC};
+        let area = crate::session::tests::Area::new();
+        let file = std::fs::OpenOptions::new()
+            .create_new(true).write(true)
+            .access_mode((FILE_GENERIC_WRITE | READ_CONTROL | WRITE_DAC | DELETE).0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(area.0.join("empty-acl")).unwrap();
+        let empty = Descriptor::parse("D:P").unwrap();
+        assert!(matches!(empty.copy_to(&file, false).unwrap(), Owned::Original));
+        assert_eq!(Descriptor::of(&file).unwrap().text().unwrap(), "D:P");
+        assert!(Descriptor::parse("D:").unwrap().require(&file).is_err());
+        empty.require(&file).unwrap();
+    }
 
     #[test]
     fn owner_rights_entries_are_found_wherever_they_stand() {

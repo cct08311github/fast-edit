@@ -1936,6 +1936,69 @@ fn clearing_recent_waits_on_disk_until_disabling_backup_succeeds() {
 }
 
 #[test]
+fn a_lost_reply_after_disabling_backup_keeps_the_clear_pending() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "kept");
+    for n in 0..2 {
+        a.recent_files.add(Path::new(&d.entry(n).path.unwrap()));
+        durable(&mut a);
+    }
+    let state = d.0.join("FastEdit").join(files::store::FOLDER);
+    let prefs = state.join(files::store::SETTINGS);
+    let previous = Settings::decode(&fs::read(&prefs).unwrap()).unwrap();
+    assert!(previous.backup);
+    let records = || files::store::SLOTS.map(|name| fs::read(state.join(name)).unwrap());
+    let before = records();
+    for slot in &before {
+        let record = Session::decode(slot).unwrap();
+        assert!(!record.recent.is_empty() && record.tabs[0].backup.is_some());
+    }
+    let draft = fs::read_dir(draft_dir(&d))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved = fs::read(&draft).unwrap();
+
+    a.forget();
+    fail_at(Point::Published, 64, || {
+        a.set_backup(false);
+        write_ends(&mut a);
+    });
+    // The preferences were renamed, but the writer did not acknowledge them.
+    let actual = Settings::decode(&fs::read(&prefs).unwrap()).unwrap();
+    assert_eq!(
+        actual,
+        Settings {
+            backup: false,
+            ..previous
+        }
+    );
+    assert_eq!(a.journal.settings, Some(previous));
+    assert!(a.journal.failed && a.journal.purge_recent && a.journal.purge_backups);
+    assert!(a.recent_files.files.is_empty());
+    assert_eq!(records(), before);
+    assert_eq!(count(&d), 1);
+    assert_eq!(fs::read(&draft).unwrap(), saved);
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(bytes(&a), b"kept");
+    let said = a.kept.as_deref().unwrap();
+    assert!(said.starts_with(crate::session::DELAYED_CLEAR), "{said}");
+    assert!(
+        said.contains("停用備份尚未完成") && said.contains("磁碟"),
+        "{said}"
+    );
+    assert!(
+        said.contains("請在下次啟動時確認備份設定") && !said.contains("照舊"),
+        "{said}"
+    );
+}
+
+#[test]
 fn leaving_is_possible_when_backup_cannot_be_switched_off() {
     let _one = posted_alone();
     let d = Area::new();

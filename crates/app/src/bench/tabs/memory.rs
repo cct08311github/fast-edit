@@ -70,6 +70,20 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
         paths.push(path);
     }
 
+    // A person's window has long been idle by the time so much is opened in it, and the
+    // fonts read. Only the start of this measurement waits for that.
+    let waited = Instant::now();
+    wait("字型預讀", LIMIT, |_| crate::font_files::done().is_some())?;
+    let waited = waited.elapsed().as_secs_f64() * 1e3;
+    if let Some((read, took)) = crate::font_files::done() {
+        r.line(&format!(
+            "參考  字型預讀：{} 個檔案、{:.1} MiB、{:.0} 毫秒（量測前等了 {waited:.0} 毫秒）",
+            read.files,
+            read.bytes as f64 / MIB,
+            took.as_secs_f64() * 1e3
+        ));
+    }
+
     // The process-wide high-water mark includes previous measurements of large files.
     // Sample this phase independently, including while the window is busy.
     let (stop, done) = channel::<()>();

@@ -139,7 +139,7 @@ impl Opened {
     }
 }
 
-fn fixed_drive(path: &Path) -> bool {
+pub(crate) fn fixed_drive(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     let Some(root) = path.ancestors().last() else { return false };
     let drive = matches!(root.components().next(), Some(Component::Prefix(p))

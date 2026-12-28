@@ -386,6 +386,9 @@ impl App {
         let tab = &self.tabs[self.active];
         let shown = self.frame_complete && (tab.buf.opening == 0 || tab.buf.path.is_some());
         if !self.quit && (shown || self.born.elapsed() > Duration::from_secs(5)) {
+            // Beside the card's preparation rather than before it, which would put off the
+            // move to the card; that warm-up is off the screen's thread however long it takes.
+            crate::font_files::start();
             self.gfx.prepare_card(self.size, self.dpi, Instant::now());
         }
         self.gfx.card.poll();

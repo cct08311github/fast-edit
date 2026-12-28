@@ -25,6 +25,8 @@ mod edit;
 mod files;
 #[cfg(windows)]
 mod find;
+#[cfg(any(windows, test))]
+mod font_files;
 #[cfg(windows)]
 mod gfx;
 #[cfg(all(windows, feature = "bench"))]

@@ -236,7 +236,10 @@ pub(crate) fn warm_up(t: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, f
         }
         off.DrawTextLayout(Vector2 { X: LEFT, Y: 0.0 }, &status, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         // The tab strip's lines, dots and clips.
-        gfx::warm_marks(shared, brush, &dw, &ui);
+        // Temporary experiment: the measuring build can leave them out.
+        if !cfg!(feature = "bench") || std::env::var_os("FE_TRY_WARM").is_none_or(|v| v != "off") {
+            gfx::warm_marks(shared, brush, &dw, &ui);
+        }
         off.EndDraw(None, None)?;
         Ok(off)
     }

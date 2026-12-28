@@ -1,0 +1,46 @@
+# Temporary experiment, to be reverted: are the slow frames of a first run the cost of
+# first using what the warm-up did not draw?
+name: stall-try
+on:
+  push:
+    branches: [claude/project-thread-0ofbvr]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  try:
+    # Twelve machines, as the first process on each is what matters: odd off, even on.
+    strategy: { fail-fast: false, matrix: { run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] } }
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: cargo build --locked --release -p fastedit --features bench
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          $exe = (Resolve-Path target/release/fastedit.exe).Path
+          $mode = if (${{ matrix.run }} % 2) { 'off' } else { 'on' }
+          $env:FE_TRY_WARM = $mode
+          $failed = @()
+          foreach ($i in 1..3) {
+              # A new process in a new, empty folder.
+              $dir = (New-Item -ItemType Directory "out/$i").FullName
+              $p = Start-Process $exe "--bench `"$dir`" 1" -PassThru
+              $done = $p.WaitForExit(240000)
+              if (-not $done) { $p.Kill(); $p.WaitForExit() }
+              "===== machine ${{ matrix.run }} process $i $mode"
+              $report = Join-Path $dir "FastEdit-量測結果-$($p.Id).txt"
+              $t = if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report -Raw -Encoding UTF8 } else { '' }
+              if ($i -eq 1) { $t = $t -replace '(?m)^TRY ', 'TRY 第1個程序 ' }
+              $t
+              if (-not $done -or $p.ExitCode -ne 0 -or $t -cnotmatch '(?m)^TRY ' -or
+                  $t -cnotmatch '(?m)^未達標或未完成的項目：0\r?$') {
+                  $failed += $i
+                  "::warning::process $i $mode failed"
+              }
+          }
+          if ($failed) { throw "processes failed: $($failed -join ', ')" }

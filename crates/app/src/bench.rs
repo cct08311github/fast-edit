@@ -351,6 +351,11 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
     r.line(&format!("視窗客戶區：{w}×{h} 像素，縮放 {:.0}%", dpi / 96.0 * 100.0));
     r.line(&format!("測試位置：{}，檔案大小比例 {}", if far { "網路磁碟" } else { "本機磁碟" }, p.scale));
 
+    // Temporary experiment: nothing else is measured.
+    if let Some(v) = std::env::var_os("FE_TRY_WARM").filter(|v| v == "on" || v == "off") {
+        return tabs::try_warm(r, dir, v == "on");
+    }
+
     let gb = 1073741824.0 * p.scale;
     let text = log_text();
     let f = |i: usize| dir.join(FILES[i]);
@@ -630,7 +635,13 @@ fn stall() -> (f64, String) {
 }
 
 fn take_stall(a: &mut App) -> (f64, String) {
-    (std::mem::take(&mut a.stats.stall) as f64, std::mem::take(&mut a.stats.stall_at))
+    let (ms, mut detail) = (std::mem::take(&mut a.stats.stall) as f64, std::mem::take(&mut a.stats.stall_at));
+    // Temporary experiment: the frames of the same stretch. No stall, no detail, as before.
+    let frames = a.gfx.log.take();
+    if !detail.is_empty() {
+        detail += &frames;
+    }
+    (ms, detail)
 }
 
 const AFTER_SWITCH: &str = "換的那一刻到之後 1 秒，畫面最長停頓";

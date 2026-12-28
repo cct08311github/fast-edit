@@ -1,19 +1,19 @@
 # 接手須知（細節）
 
-由 [HANDOFF.md](HANDOFF.md) 連到這裡。更新於 2026-12-27。後續請保留未完成的檢查與審查範圍。
+由 [HANDOFF.md](HANDOFF.md) 連到這裡。更新於 2026-12-28。後續請保留未完成的檢查與審查範圍。
 
 ## 1. 分支與 commit（fast-edit，公開）
 
 | 分支 | 完整 commit | 分出點 | 狀態 |
 |---|---|---|---|
-| `claude/project-thread-6waowu`（主要開發線，草稿 PR 1） | 見 PR 1 | main | 第 1 步已完成，最新結果見 [HANDOFF.md](HANDOFF.md) |
+| 第 0、1 步的[整合 PR #1](https://github.com/cct08311github/fast-edit/pull/1) | 見 PR 的提交紀錄 | main | 合併後從最新 `origin/main` 開新分支。驗證結果見 [HANDOFF.md](HANDOFF.md) |
 | `wip/core-diff` | `7ff93ce770220f50d9ec3f47008a550eb12fd057` | `f19477d7815d6450efebd1603c29e4ca4444391f` | Fable 已審（提前收尾），3 項必修未修；最後一個提交是審查用的隨機測試，本機通過 |
 | `wip/core-table` | `6f067b6ef4b9559eb0198e4d4aad66f1f38a9016` | `f19477d7815d6450efebd1603c29e4ca4444391f` | 功能完成，未審 |
 | `wip/core-syntax` | `544a97d6a5118fb16b85294a0906a3e5e9787299` | `f19477d7815d6450efebd1603c29e4ca4444391f` | 功能完成，未審 |
 | `wip/core-folding` | `bc8b81f9c3bfdda9d69576f17a05a1bb4296b953` | `b0c07423aaf1b19b6413cb65c35d44d5db3bed57` | 功能完成，未審 |
 | `wip/ui-crate` | `149f0b50b861cd978d960ca478e27d1b2d1e1a64` | `a6c47146d9325d37b2c4d643c670b9fb454f06c2` | **只供查歷史，不要接著改**，已由 fast-common 的版本取代 |
 
-- fast-common（公開）：`claude/fast-ui`，`e427e46250297fc8c85bba638f40404439ce7be1`，草稿 PR 4，從 `8d2e342` 分出。
+- fast-common 的畫面元件由 [PR #4](https://github.com/cct08311github/fast-common/pull/4)（`e427e46250297fc8c85bba638f40404439ce7be1`）合併至當時的整合分支，合併提交為 `be90ddb`。採用前仍要查該庫最新的全版審查結果。
 - 2026-12-27 核對 fast-common 草稿 PR 1（`e7a3eed`）與 PR 4。兩邊的 Rust、C# 檢查通過，`readers` 仍失敗。PR 1 的 Rust 收件介面沒有改變。
 - `wip/` 分支都沒在 Windows 跑過，各只在 Mac 測過核心。
 
@@ -67,7 +67,7 @@
 
 **繁簡／全半形搜尋**：只用於尋找，取代預設不可用。重測 2 GB 搜尋（範例程式 `speed`，目標 1 GB/s，優化後未重測）。併入時：`.gitattributes` 兩邊都要保留；重跑 `python3 tools/licences.py`（多兩份資料授權）；`Query` 的 `next`／`prev` 改回傳範圍、`len()` 已移除。版本檔名判斷還沒開始：以最新的 `version-names.json` 案例為準，兩個檔名都沒有版本記號、且差別不只大小寫或全半形時，最多判 `possible`。
 
-**共用元件**：Fable 兩輪已審；最後一批修正（含 `d2d.rs` 的 unsafe 與輸入法模組）未複查；Gemini 未審；`look` 未審。不支援螢幕閱讀器。編輯器改引用 fast-common 後要刪掉 `crates/ui`，不留兩份。PR 4 的 `readers` 紅燈是文字辨識測試 `ContainerTests.Reads(Strict)`，在 `8d2e342` 就失敗，與元件無關。深色的 `edge` 不可放在選取列上，對比只有 2.61。
+**共用元件（2026-12-27 紀錄）**：Fable 兩輪已審；最後一批修正（含 `d2d.rs` 的 unsafe 與輸入法模組）未複查；Gemini 未審；`look` 未審。不支援螢幕閱讀器。編輯器改引用 fast-common 後要刪掉 `crates/ui`，不留兩份。PR 4 的 `readers` 紅燈是文字辨識測試 `ContainerTests.Reads(Strict)`，在 `8d2e342` 就失敗，與元件無關。深色的 `edge` 不可放在選取列上，對比只有 2.61。
 
 ## 4. 編輯器換用輸入法模組的作法（依兩輪審查定案）
 1. `IME` 放在 `APP` 旁的 `thread_local`，不放進 `App`，因為 commit 期間會重入視窗程序。

@@ -1,14 +1,14 @@
 # FastEdit 交接
 
-**接力棒：** 進行中：Codex（2026-12-28 21:39 UTC+8）。工作分支：claude/project-thread-6waowu，沿用[草稿 PR #1](https://github.com/cct08311github/fast-edit/pull/1)。
+**接力棒：** 進行中：Codex（2026-12-28 21:39 UTC+8）。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。確認 PR 已併入主線後，接力棒改為「可接手」，從最新的 `origin/main` 接續。
 
-先讀[工作方式](workflow.md)，再照 [AGENTS.md](../AGENTS.md) 接手。測試、`wip/` 分支與 CI 注意事項見 [handoff-details.md](handoff-details.md)，歷次驗證見 [step1-history.md](step1-history.md)。每一步的變更須經 ai-review 審完才往下走。1.0 發佈前另審全部程式（含安全）。全部驗收、實機確認與審查通過且使用者同意後，才合併到 `main` 並發佈，不發預覽版。
+先讀[工作方式](workflow.md)，再照 [AGENTS.md](../AGENTS.md) 接手。測試、`wip/` 分支與 CI 注意事項見 [handoff-details.md](handoff-details.md)，歷次驗證見 [step1-history.md](step1-history.md)。每一步的變更須經 ai-review 審完才往下走。任務驗收與審查通過後主動併入 `main` 並清理分支。1.0 發佈前另審全部程式（含安全），完成實機驗收並取得發佈同意。不發預覽版。
 
 ## 現況
 
-- 第 0 步與第 1 步已併入工作分支。#11 按多檔案、內容保護與單一視窗的整合範圍結案。#7、#28、#32 已結案，#30 仍待修正。本輪只處理結案和交接，未改程式。fast-protocol 仍釘在 fast-common 的 `f3ffb6d`。共用元件全版審查定案後，若有程式變更，須同步更新釘選提交。
-- [併回後](https://github.com/cct08311github/fast-edit/actions/runs/52291872903)與[接棒後](https://github.com/cct08311github/fast-edit/actions/runs/52294325450)的程式都與 `4139a0a` 相同。兩批的 Windows 程式測試（615 項）、要求與視窗移交、工作階段競爭、管道、雙使用者 EFS、元件與繪圖測試均通過。#28 已分開核對錯誤注入與程序強制結束，實機驗收留給 #16。
-- 量測均在 GitHub Actions 的 Windows 測試機上執行，公司電腦仍待實測。接棒提交 `32525eb` 的三台測試機使用同一建置，各 110 項達標，未量測 0 項。大視窗打字從送出至繪圖指令完成的 p99，超長單行檔最高 7.0 毫秒，一般記錄檔最高 4.9 毫秒。開 100 或 200 檔最長停頓 7.8 毫秒，百檔重讀逐位元組相同。還原 200 頁最久 7.1 毫秒，期間最長停頓 2.3 毫秒。
+- 第 0、1 步由 PR #1 整合。#11 按多檔案、內容保護與單一視窗的整合範圍結案。#7、#28、#32 已結案。#30、#35、#36 已修正，驗收與結案進度以各議題及 PR 的最終紀錄為準。fast-protocol 仍釘在 `f3ffb6d`，fast-common 的 `main`（`1b4d7cf`）尚未完成全版審查。
+- `be26eb8` 讓 #30 的兩條 `status` 路徑只讀記憶體，無法確定時回 `unknown`。`357325e` 讓 #35 每次改名前重驗目的檔身分。`b65bcc2` 讓 #36 明示停用備份設定寫入失敗時，清除最近檔案紀錄也會延後。三項均已補回歸測試。[Windows 檢查](https://github.com/cct08311github/fast-edit/actions/runs/52310950019)的程式測試 620 項、共用路徑、雙使用者 EFS、元件、繪圖與供應鏈檢查通過。
+- `b65bcc2` 的 GitHub Actions 三台 Windows 測試機使用同一建置，各 110 項達標，未量測 0 項。大視窗打字從送出至繪圖指令完成的 p99，超長單行檔最高 7.3 毫秒，一般記錄檔最高 4.6 毫秒。開 100、200 檔最長停頓分別為 18.2、16.9 毫秒，百檔重讀逐位元組相同。還原 200 頁最久 9.0 毫秒，期間最長停頓 3.3 毫秒。實機待測。
 - [早一批量測](https://github.com/cct08311github/fast-edit/actions/runs/52276944776)的第 1 組使用大視窗、軟體繪圖，從送出按鍵起算，#7 超長單行檔的 p99 為 16.9 毫秒（目標 16），同一建置重跑為 5.4 毫秒。兩次處理器型號不同，超時原因未證實。若再超過 16 毫秒，須查明原因。#32 一般記錄檔同兩次為 9.7、7.0 毫秒。
 - 先前偶發的 50 毫秒以上停頓，原因已證實：開機後第一次畫到某些字形時，DirectWrite 在 `EndDraw` 內從硬碟讀字型檔。16 台測試機對照，先讀過字型檔的 4 台最長 5.6 毫秒，其他 12 台 35.4～59.2 毫秒。現在視窗閒置後在背景把會用到的字型檔讀一次（`crates/app/src/font_files.rs`）。已試過且無效的做法有背景載入在 `EndDraw` 期間讓步、顯示卡暖機補畫線段與圓點、預讀系統的繪圖 DLL，請勿重做。
 
@@ -53,7 +53,7 @@
 
 ## 下一步
 
-1. **#30 尚未結案。** [設計](design.md#支援的動作)要求 `status` 只讀記憶體。待開檔、別名、修改與復原、資料夾移動計數測試已通過。有主視窗時 `instance/listener.rs` 仍查本機鎖檔，無主視窗時 `instance/launch.rs` 還會查工作階段檔是否存在。下次修正兩條路徑並補測，無法確認時維持 `unknown`，再複驗結案。
+1. 先確認 PR #1 凍結提交的 Windows 驗收、三台量測、保護規則、安全與獨立審查結果。全部通過才結案並合併，核對合併結果後清理任務分支。合併後從 `origin/main` 開 #12 的工作分支。
 2. **第 2 步（#12）：新介面。** 改用 fast-common 的畫面元件與輸入法並刪掉 `crates/ui`，作法已定案，見 [handoff-details.md 第 4 節](handoff-details.md)；之後照[設計的後續步驟](design.md#後續步驟)第 1 項做選單、頁籤列、狀態列等。開工前先看 fast-common 的 `docs/HANDOFF.md`：全版審查定案後才換用元件並換 fast-protocol 的釘選提交；還沒定案時先做不依賴它的部分。
 3. **還沒審的程式：** `wip/core-table`、`wip/core-syntax`、`wip/core-folding` 沒審過，`wip/core-diff` 有 3 項必修未修；併入前都要處理並審查，見 [handoff-details.md 第 3 節](handoff-details.md)。
 4. `hide_results`、`quick_note` 只給 FastNotes，FastEdit 不宣告，收到回代碼 4。
@@ -71,9 +71,7 @@
 
 ## 未解決與待確認
 
-- 下次改程式時一起做以下兩項，本輪僅記錄待辦。與 #30 分開追蹤、分開提交，動手前先核對各自的開放議題，缺少時先徵得同意再開單。
-  1. 存檔最後核對後、改名前，再比對一次檔案識別碼（`crates/app/src/files.rs` 的 `PendingFile::publish`）。
-  2. 停用備份但設定寫不進去時，提示「清除最近檔案」也會延後（`crates/app/src/session.rs` 的 `settings_error`）。
+- Claude Opus 5.6 審查 `4429226..b65bcc2` 的三項存檔意見已於 `b3bfb05` 修正並補測。`8325ae0` 另補窄視窗提示及三種縮放比例的測試。本機工作區 329 項、工具 18 項通過，Windows 四種組態交叉檢查通過。這兩筆後續修正的 Windows 驗收與整批複審，請核對 PR #1 凍結提交的紀錄。
 - #25 維持結案。任一台開啟 100 檔、開啟 200 檔或還原 200 頁時停頓超過 50 毫秒，或發生還原超過 500 毫秒、重讀內容不符、畫面漏更新，均須重開。
 - #6：啟動、縮放與繪圖切換要在有實體顯示卡的電腦複測。
 - 1.0 前要驗收：未存檔內容在當機與斷電後的還原；存檔中斷電、斷線與磁碟寫滿；由右至左文字標示；實體磁碟間移動；組織的 EFS 憑證；各種輸入法的實機選字。

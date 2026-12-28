@@ -5,12 +5,13 @@ use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Files, Receiver,
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 // The protocol reserves one name per user, session and integrity level.
+// When testing the window queue as well, take PIPE before posted_alone().
 pub(super) static PIPE: Mutex<()> = Mutex::new(());
 const COUNT: usize = 50;
 const CONTENDER: &str = "FASTEDIT_TEST_CONTENDER";
@@ -180,17 +181,31 @@ fn another_program_image_gets_no_request() {
 
 struct Slow {
     calls: AtomicUsize,
+    finished: AtomicBool,
     release: Mutex<mpsc::Receiver<()>>,
+    limit: Duration,
+}
+
+impl Slow {
+    // Bind the sender after the server so a failed assertion also
+    // disconnects the receiver before the server joins its threads.
+    fn start(limit: Duration) -> (Server, mpsc::Sender<()>, Arc<Self>) {
+        let (release, wait) = mpsc::channel();
+        let slow = Arc::new(Self { calls: 0.into(), finished: false.into(), release: Mutex::new(wait), limit });
+        let server = Server::start(EDITOR, slow.clone()).unwrap();
+        (server, release, slow)
+    }
 }
 
 impl Receiver for Slow {
     fn offers(&self, action: &str) -> bool {
-        action == "status"
+        matches!(action, "status" | "show")
     }
 
     fn take(&self, _: Action) -> Answer {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(4));
+        self.calls.fetch_add(1, Ordering::Release);
+        let _ = self.release.lock().unwrap().recv_timeout(self.limit);
+        self.finished.store(true, Ordering::Release);
         Code::BUSY.into()
     }
 }
@@ -198,9 +213,7 @@ impl Receiver for Slow {
 #[test]
 fn status_times_out_after_one_second_without_resending() {
     let _pipe = PIPE.lock().unwrap();
-    let (release, wait) = mpsc::channel();
-    let slow = Arc::new(Slow { calls: 0.into(), release: Mutex::new(wait) });
-    let server = Server::start(EDITOR, slow.clone()).unwrap();
+    let (server, release, slow) = Slow::start(Duration::from_secs(4));
     let exe = std::env::current_exe().unwrap();
     let request = Request { id: "slow".into(), action: Action::Status(Files { files: vec![FileRef::new(name(0))] }) };
     let start = Instant::now();
@@ -211,5 +224,68 @@ fn status_times_out_after_one_second_without_resending() {
     assert!(matches!(result, Election::NoAnswer));
     // Allow scheduling jitter, but reject both the 2 s and 5 s deadlines.
     assert!((Duration::from_millis(900)..Duration::from_millis(1800)).contains(&elapsed), "{elapsed:?}");
-    assert_eq!(slow.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(slow.calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn a_forwarded_input_without_an_answer_returns_busy_once() {
+    const CHILD: &str = "FASTEDIT_TEST_SLOW_INPUT";
+    const ARGS: [&str; 3] =
+        ["--exact", "instance::launch::race::a_forwarded_input_without_an_answer_returns_busy_once", "--test-threads=1"];
+    if std::env::var_os(CHILD).is_some() {
+        assert!(std::env::args_os().skip(1).eq(ARGS));
+        // Separate libtest's heading from the protocol stream. input()
+        // takes both standard handles and closes the reply pipe.
+        io::stdout().write_all(&[0]).unwrap();
+        io::stdout().flush().unwrap();
+        std::process::exit(if matches!(super::input(), Err(0)) { 0 } else { 1 });
+    }
+    let _pipe = PIPE.lock().unwrap();
+    let status = Action::Status(Files { files: vec![FileRef::new(name(0))] });
+    for (id, action) in [("status-wait", status), ("show-wait", Action::Show {})] {
+        let request = Request { id: id.into(), action };
+        // The server's 30 s watchdog outlasts both the 14 s startup guard
+        // and the parent's 15 s wait for the child.
+        let (server, release, slow) = Slow::start(DEADLINE);
+        let reply = std::thread::scope(|scope| {
+            // On failure reap the child before the scope joins the pipe reader.
+            let mut child = Contender(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(ARGS)
+                    .env(CHILD, "1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let stdout = child.0.stdout.take().unwrap();
+            let reader = scope.spawn(move || {
+                let mut reply = Vec::new();
+                stdout.take(4097).read_to_end(&mut reply).unwrap();
+                reply
+            });
+            child.0.stdin.take().unwrap().write_all(&request.to_text().unwrap()).unwrap();
+            let end = Instant::now() + Duration::from_secs(15);
+            while child.0.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < end, "no answer to forwarded input");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let reply = reader.join().unwrap();
+            assert!(reply.len() <= 4096, "oversized reply");
+            assert!(child.0.wait().unwrap().success());
+            reply
+        });
+        // The caller must have timed out, not received the server's own BUSY.
+        assert_eq!(slow.calls.load(Ordering::Acquire), 1);
+        assert!(!slow.finished.load(Ordering::Acquire));
+        drop(release);
+        drop(server);
+        assert_eq!(slow.calls.load(Ordering::Acquire), 1);
+        assert!(slow.finished.load(Ordering::Acquire));
+        let start = reply.iter().position(|&b| b == 0).unwrap() + 1;
+        let response = &reply[start..];
+        assert_eq!(Answer::read(response, &request.id).unwrap().code, Code::BUSY);
+        let fields: serde_json::Value = serde_json::from_slice(response).unwrap();
+        assert_eq!(fields["request_id"], request.id);
+    }
 }

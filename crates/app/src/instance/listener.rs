@@ -28,6 +28,11 @@ const BYTES: usize = 8 << 20;
 static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, files: 0, bytes: 0, posted: 0, closed: false });
 
 impl Listener {
+    #[cfg(test)]
+    pub(crate) fn queue_usage() -> (usize, usize, usize, usize) {
+        Permit::counts()
+    }
+
     /// Only the window thread may finish closing. A request that has
     /// already received TAKEN must reach that thread first.
     pub(crate) fn finish(a: &mut App) -> bool {

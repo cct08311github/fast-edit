@@ -1366,6 +1366,137 @@ fn undo_after_save(retire: bool) {
 }
 
 #[test]
+fn temporary_pipe_requests_release_capacity_on_cancel_and_after_the_last_slice() {
+    use crate::instance::Listener;
+    use fast_protocol::{Action, Code, FileRef, Open, Place, Receiver};
+
+    // All in-process Listener tests sharing the window queue take this lock.
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    let path = d.0.join("requested.txt");
+    let original = "first\r\n字🙂b";
+    fs::write(&path, original).unwrap();
+    let place = Place { file: FileRef::new(path.to_str().unwrap().to_owned()), line: Some(2), column: Some(2), page: None };
+    // Jobs, files, path bytes and jobs still in transit to the window.
+    let path_bytes = 101 * place.file.path.len();
+    let held = (1, 101, path_bytes, 0);
+    let empty = (0, 0, 0, 0);
+    for consent in [false, true] {
+        assert_eq!(Listener::queue_usage(), empty);
+        // Repeating one local file crosses the prompt threshold without
+        // needing network access or opening a hundred distinct files.
+        let request = Open { files: vec![place.clone(); 101], temporary: true };
+        assert_eq!(Listener.take(Action::Open(request)).code, Code::TAKEN);
+        assert_eq!(Listener::queue_usage(), (1, 101, path_bytes, 1));
+        run_posted(&mut a, |a| !a.requests.is_empty());
+        assert_eq!(Listener::queue_usage(), held);
+        assert!(a.front_requested);
+        a.front_requested = false;
+        assert!(!a.open_requests(None));
+        let m = a.next_question(None).ok().unwrap();
+        let Ask::Requested(batch, text) = m.ask else { panic!() };
+        assert_eq!(Listener::queue_usage(), held);
+        assert!(text.contains("101"));
+        assert!(a.tab().buf.is_blank() && a.tab().buf.wanted.is_none());
+        if consent {
+            a.answer(|a| a.requests.push_front(batch));
+        } else {
+            drop(batch);
+        }
+        // The window finishes every dialog, including cancellations.
+        a.answer(|_| {});
+        if !consent {
+            assert!(a.requests.is_empty() && a.modals.is_empty());
+            assert_eq!(Listener::queue_usage(), empty);
+            assert!(a.tab().buf.is_blank() && a.tab().buf.wanted.is_none());
+            continue;
+        }
+        assert!(a.open_requests(None));
+        for _ in 0..101 {
+            assert_eq!(Listener::queue_usage(), held);
+            if !a.open_requests(None) {
+                break;
+            }
+        }
+        assert_eq!(Listener::queue_usage(), empty);
+        assert!(a.requests.is_empty() && a.modals.is_empty());
+    }
+    // Ready precedes the background line/column reply, which consumes at.
+    run_posted(&mut a, |a| {
+        let b = &a.tab().buf;
+        b.wanted.is_none() && b.state == State::Ready && b.destination.at.is_none()
+    });
+    assert_eq!((a.tab().view.caret, a.tab().view.anchor), (10, 10));
+    assert_eq!(a.tabs.len(), 1);
+    assert!(a.tab().buf.temporary && a.tab().buf.local_only);
+    assert_eq!(bytes(&a), original.as_bytes());
+    insert(&mut a, "edit");
+    durable(&mut a);
+    assert!(a.tab().buf.doc.dirty() && !a.tab().buf.protected());
+    assert!(a.journal.last.as_ref().unwrap().tabs.is_empty());
+    assert!(a.recent_files.files.is_empty() && !draft_dir(&d).exists());
+    let tab = a.id();
+    let token = a.tab().buf.token;
+    assert!(watch::registered(tab, token, &path));
+    a.close_tab(tab);
+    let m = a.next_question(None).ok().unwrap();
+    assert!(a.present(tab, &m.ask));
+    assert!(matches!(m.ask, Ask::Dirty(After::Close)));
+    a.answer(|a| a.discard_then(tab, After::Close));
+    assert!(a.at(tab).is_none() && !watch::registered(tab, token, &path));
+    assert!(a.closed.is_empty() && a.recent_files.files.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    assert_eq!(Listener::queue_usage(), empty);
+}
+
+#[test]
+fn temporary_requests_open_distinct_tabs_without_retaining_paths() {
+    use crate::instance::Listener;
+    use fast_protocol::{Action, Code, FileRef, Open, Place, Receiver};
+
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    // One more than the maximum per slice.
+    let paths: Vec<_> = (0..9).map(|n| d.0.join(format!("temp-{n}.txt"))).collect();
+    let files = paths
+        .iter()
+        .enumerate()
+        .map(|(n, p)| {
+            fs::write(p, format!("temporary-{n}")).unwrap();
+            Place { file: FileRef::new(p.to_str().unwrap()), line: None, column: None, page: None }
+        })
+        .collect();
+    assert_eq!(Listener.take(Action::Open(Open { files, temporary: true })).code, Code::TAKEN);
+    run_posted(&mut a, |a| !a.requests.is_empty());
+    assert!(a.open_requests(None));
+    for _ in 0..paths.len() {
+        if !a.open_requests(None) {
+            break;
+        }
+    }
+    assert!(a.requests.is_empty() && a.modals.is_empty());
+    assert_eq!(Listener::queue_usage(), (0, 0, 0, 0));
+    assert_eq!(a.tabs.len(), paths.len());
+    run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted.is_none() && t.buf.state == State::Ready));
+    durable(&mut a);
+    assert!(a.journal.last.as_ref().unwrap().tabs.is_empty());
+    for (n, path) in paths.iter().enumerate() {
+        let t = a.tabs.iter().find(|t| t.buf.path.as_ref() == Some(path)).unwrap();
+        assert!(t.buf.temporary && t.buf.local_only);
+        let (id, token) = (t.id, t.buf.token);
+        assert!(watch::registered(id, token, path));
+        a.close_tab(id);
+        assert!(a.at(id).is_none() && !watch::registered(id, token, path));
+        assert_eq!(fs::read(path).unwrap(), format!("temporary-{n}").as_bytes());
+    }
+    assert!(a.tabs.len() == 1 && a.tab().buf.is_blank());
+    assert!(a.closed.is_empty() && a.recent_files.files.is_empty() && !draft_dir(&d).exists());
+    assert_eq!(Listener::queue_usage(), (0, 0, 0, 0));
+}
+
+#[test]
 fn temporary_files_never_enter_the_session_recents_backups_or_closed_history() {
     use crate::instance::Destination;
 

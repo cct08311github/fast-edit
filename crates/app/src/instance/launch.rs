@@ -219,6 +219,77 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_cold_requests_only_queue_the_winners_file() {
+        use super::super::listener::Permit;
+        use crate::session::tests::Area;
+        use std::sync::RwLock;
+
+        let _pipe = race::PIPE.lock().unwrap();
+        let _one = window::posted_alone();
+        Permit::assert_empty();
+        let d = Area::new();
+        let paths: Vec<_> = (0..8).map(|i| d.0.join(format!("cold-{i}.txt"))).collect();
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::write(path, format!("owner-{i}")).unwrap();
+        }
+        let results = std::thread::scope(|s| {
+            // Keep every successful Start alive until all decisions are
+            // in. A failed thread creation must not strand a barrier.
+            let gate = Arc::new(RwLock::new(()));
+            let ready = gate.write().unwrap();
+            let (arrive, waiting) = mpsc::channel();
+            let jobs: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    let mut request = direct(std::slice::from_ref(path)).unwrap();
+                    let Action::Open(open) = &mut request.action else { panic!() };
+                    open.temporary = true;
+                    let gate = gate.clone();
+                    let arrive = arrive.clone();
+                    s.spawn(move || {
+                        arrive.send(()).unwrap();
+                        let _go = gate.read().unwrap();
+                        cold(request.action)
+                    })
+                })
+                .collect();
+            drop(arrive);
+            for _ in &jobs {
+                waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            drop(ready);
+            jobs.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+        });
+        let mut winner = None;
+        for (i, (start, answer)) in results.iter().enumerate() {
+            if let Some(owner) = start {
+                assert!(owner.primary() && winner.replace(i).is_none());
+                assert_eq!(answer.code, Code::TAKEN);
+            } else {
+                assert_eq!(answer.code, Code::BUSY);
+            }
+        }
+        let winner = winner.unwrap();
+        let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        window::post(move |_| tx.send(()).unwrap());
+        window::run_posted(&mut app, |_| rx.try_recv().is_ok());
+        assert!(app.front_requested && app.requests.len() == 1);
+        assert!(!app.open_requests(None));
+        assert!(app.requests.is_empty() && app.modals.is_empty());
+        Permit::assert_empty();
+        window::run_posted(&mut app, |a| a.tab().buf.path.is_some() && a.tab().buf.state == crate::tab::State::Ready);
+        crate::watch::unwatch(app.id());
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tab().buf.path.as_ref(), Some(&paths[winner]));
+        assert!(app.tab().buf.temporary && app.tab().buf.local_only);
+        let snap = app.tab().buf.doc.snapshot();
+        assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap(), format!("owner-{winner}").as_bytes());
+        drop(results);
+        Permit::assert_empty();
+    }
+
+    #[test]
     fn forwarding_resolves_in_the_callers_directory_and_never_repairs_device_names() {
         assert!(matches!(direct(&[]).unwrap().action, Action::Show {}));
         let request = direct(&[PathBuf::from("example.txt")]).unwrap();

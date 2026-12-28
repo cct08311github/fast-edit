@@ -116,14 +116,39 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
     }
 }
 
+/// The result of `cold`. Without a listener, the reply is all that was done, and
+/// it has to reach the caller. A listener that was started may already have told
+/// others "taken", so its window opens whatever becomes of our own reply: a
+/// caller that got none does not know the result.
+///
+/// `serving` is set by whichever comes first: `cold` about to start a listener,
+/// or this giving up, after which none is started. A start under way at the
+/// deadline is waited for a little longer.
+fn settle<R: FnOnce(&Answer) + Send + 'static>(
+    ready: &mpsc::Receiver<(Option<Start>, Answer, R)>,
+    until: Instant,
+    serving: &AtomicBool,
+) -> Result<Option<Start>, i32> {
+    let (start, answer, reply) = match ready.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(done) => done,
+        Err(_) if serving.swap(true, Ordering::SeqCst) => ready.recv_timeout(SEND).map_err(|_| 2)?,
+        Err(_) => return Err(2),
+    };
+    let told = tell(answer, reply, until);
+    if start.is_none() {
+        told?;
+    }
+    Ok(start)
+}
+
 /// Code 0 is only ever given in time: after the deadline this program ends,
-/// and the caller must not have been told that a window took the request.
-/// So "taken" is begun with time to spare or not at all, and once begun is
-/// waited for until the deadline. Sending gives up only after `SEND`, which may
-/// be past the deadline, so it has a thread of its own. A "taken" that took
-/// that long to send may not have been written and does not count.
-fn settle<R: FnOnce(&Answer) + Send + 'static>(ready: &mpsc::Receiver<(Option<Start>, Answer, R)>, until: Instant) -> Result<Option<Start>, i32> {
-    let (start, answer, reply) = ready.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| 2)?;
+/// unless it has a window to open, and the caller must not have been told that a
+/// window took the request. So "taken" is begun with time to spare or not at
+/// all, and once begun is waited for until the deadline. Sending gives up only
+/// after `SEND`, which may be past the deadline, so it has a thread of its own.
+/// A "taken" that took that long to send may not have been written and does not
+/// count.
+fn tell<R: FnOnce(&Answer) + Send + 'static>(answer: Answer, reply: R, until: Instant) -> Result<(), i32> {
     let taken = answer.code == Code::TAKEN;
     let (done, written) = mpsc::sync_channel(1);
     // Set by whichever comes first: the writer beginning, or this thread giving up.
@@ -146,7 +171,7 @@ fn settle<R: FnOnce(&Answer) + Send + 'static>(ready: &mpsc::Receiver<(Option<St
         // It may have finished just now.
         written.try_recv().map_err(|_| 2)?;
     }
-    Ok(start)
+    Ok(())
 }
 
 /// The protocol bounds reading, passing on and replying one by one. This
@@ -155,22 +180,24 @@ fn input() -> Result<Option<Start>, i32> {
     let until = Instant::now() + Duration::from_secs(14);
     let (tx, rx) = mpsc::sync_channel(1);
     let (done, ended) = mpsc::sync_channel(1);
+    let serving = Arc::new(AtomicBool::new(false));
+    let theirs = serving.clone();
     background::spawn(move || match fast_protocol::from_input(EDITOR, |name| ACTIONS.contains(&name)) {
         Incoming::Done(code) => {
             let _ = done.send(code);
         }
         Incoming::Mine(request, reply) => {
-            let (start, answer) = cold(request, until);
+            let (start, answer) = cold(request, until, &theirs);
             let _ = tx.send((start, answer, move |answer: &Answer| reply.send(answer)));
         }
     })
     .map_err(|_| 2)?;
     // Without a request of our own the sender of it is dropped, and the exit
     // code of the pass-on arrives on the other channel.
-    settle(&rx, until).map_err(|code| ended.try_recv().unwrap_or(code))
+    settle(&rx, until, &serving).map_err(|code| ended.try_recv().unwrap_or(code))
 }
 
-fn cold(request: Request, until: Instant) -> (Option<Start>, Answer) {
+fn cold(request: Request, until: Instant, serving: &AtomicBool) -> (Option<Start>, Answer) {
     // Registered before the pipe is served: the sender may send it again there.
     let (mut server, id) = (None, request.id.clone());
     // One MARGIN is for `settle`, the other for starting the listener.
@@ -195,7 +222,8 @@ fn cold(request: Request, until: Instant) -> (Option<Start>, Answer) {
                         Err(code) => return code.into(),
                     };
                     // Not looked at again once serving: others may have queued by then.
-                    if Instant::now() >= by {
+                    // Nor once `settle` has given up.
+                    if Instant::now() >= by || serving.swap(true, Ordering::SeqCst) {
                         return Code::BUSY.into();
                     }
                     let Ok(started) = Server::start(EDITOR, Arc::new(Listener)) else {
@@ -283,7 +311,7 @@ mod tests {
     use super::*;
 
     fn cold_now(action: Action) -> (Option<Start>, Answer) {
-        cold(crate::instance::request(action), Instant::now() + Duration::from_secs(30))
+        cold(crate::instance::request(action), Instant::now() + Duration::from_secs(30), &AtomicBool::default())
     }
 
     #[test]
@@ -341,7 +369,7 @@ mod tests {
         });
         for action in [Action::Show {}, open] {
             // Still time to answer, but not to start serving first.
-            let (start, answer) = cold(crate::instance::request(action), Instant::now() + MARGIN + MARGIN / 2);
+            let (start, answer) = cold(crate::instance::request(action), Instant::now() + MARGIN + MARGIN / 2, &AtomicBool::default());
             assert_eq!(answer.code, Code::BUSY);
             assert!(start.is_none());
             Permit::assert_empty();
@@ -353,7 +381,7 @@ mod tests {
         let _pipe = race::PIPE.lock().unwrap();
         let _one = window::posted_alone();
         let request = crate::instance::request(Action::Show {});
-        let (owner, answer) = cold(request.clone(), Instant::now() + Duration::from_secs(30));
+        let (owner, answer) = cold(request.clone(), Instant::now() + Duration::from_secs(30), &AtomicBool::default());
         assert_eq!(answer.code, Code::TAKEN);
         assert!(owner.is_some());
         let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
@@ -396,7 +424,7 @@ mod tests {
             let (tx, rx) = mpsc::sync_channel(1);
             let (said, heard) = mpsc::channel();
             tx.send((None, code.into(), move |a: &Answer| said.send(a.code).unwrap())).unwrap();
-            (settle(&rx, until).map(|_| ()), heard.try_iter().next())
+            (settle(&rx, until, &AtomicBool::default()).map(|_| ()), heard.try_iter().next())
         };
         let soon = Instant::now() + Duration::from_secs(30);
         assert_eq!(run(Code::TAKEN, soon), (Ok(()), Some(Code::TAKEN)));
@@ -412,7 +440,7 @@ mod tests {
             tx.send((None, code.into(), move |_: &Answer| { let _ = held.recv(); })).unwrap();
             let from = Instant::now();
             // Long enough for "taken" to be begun.
-            assert_eq!(settle(&rx, from + MARGIN + Duration::from_millis(300)).map(|_| ()), Err(2));
+            assert_eq!(settle(&rx, from + MARGIN + Duration::from_millis(300), &AtomicBool::default()).map(|_| ()), Err(2));
             assert!(from.elapsed() < Duration::from_secs(10));
             drop(release);
         }
@@ -423,7 +451,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         // As the protocol does when nobody reads: returns after its limit.
         tx.send((None, Code::TAKEN.into(), |_: &Answer| std::thread::sleep(SEND))).unwrap();
-        assert_eq!(settle(&rx, Instant::now() + Duration::from_secs(30)).map(|_| ()), Err(2));
+        assert_eq!(settle(&rx, Instant::now() + Duration::from_secs(30), &AtomicBool::default()).map(|_| ()), Err(2));
     }
 
     #[test]
@@ -436,13 +464,66 @@ mod tests {
                 said.send(a.code).unwrap();
             }))
             .unwrap();
-            (settle(&rx, Instant::now() + left).map(|_| ()), heard.try_iter().next())
+            (settle(&rx, Instant::now() + left, &AtomicBool::default()).map(|_| ()), heard.try_iter().next())
         };
         // Begun at once, it returns after the last moment it could have begun.
         let takes = Duration::from_millis(1500);
         assert_eq!(run(MARGIN + Duration::from_secs(1), takes), (Ok(()), Some(Code::TAKEN)));
         // Too late to begin, though the deadline has not passed.
         assert_eq!(run(MARGIN / 2, Duration::ZERO), (Err(2), None));
+    }
+
+    #[test]
+    fn a_window_that_serves_opens_whatever_becomes_of_the_reply() {
+        let run = |left: Duration, reply: Box<dyn FnOnce(&Answer) + Send>| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send((Some(Start::default()), Code::TAKEN.into(), reply)).unwrap();
+            settle(&rx, Instant::now() + left, &AtomicBool::default()).map(|s| s.is_some())
+        };
+        // Sent too slowly to count.
+        assert_eq!(run(Duration::from_secs(30), Box::new(|_| std::thread::sleep(SEND))), Ok(true));
+        // Too late to begin.
+        assert_eq!(run(MARGIN / 2, Box::new(|_| panic!("begun too late"))), Ok(true));
+        // Never read.
+        let (release, held) = mpsc::channel::<()>();
+        assert_eq!(run(MARGIN + Duration::from_millis(300), Box::new(move |_| { let _ = held.recv(); })), Ok(true));
+        drop(release);
+        // No thread to send it with.
+        background::FAIL.set(true);
+        let result = run(Duration::from_secs(30), Box::new(|_| {}));
+        background::FAIL.set(false);
+        assert_eq!(result, Ok(true));
+    }
+
+    #[test]
+    fn no_listener_is_started_after_the_wait_for_it_was_given_up() {
+        use super::super::listener::Permit;
+
+        let _pipe = race::PIPE.lock().unwrap();
+        let _one = window::posted_alone();
+        Permit::assert_empty();
+        let serving = AtomicBool::default();
+        let (_tx, rx) = mpsc::sync_channel::<(Option<Start>, Answer, fn(&Answer))>(1);
+        assert_eq!(settle(&rx, Instant::now(), &serving).map(|_| ()), Err(2));
+        let until = Instant::now() + Duration::from_secs(30);
+        let (start, answer) = cold(crate::instance::request(Action::Show {}), until, &serving);
+        assert_eq!(answer.code, Code::BUSY);
+        assert!(start.is_none());
+        Permit::assert_empty();
+    }
+
+    #[test]
+    fn a_listener_being_started_at_the_deadline_is_waited_for() {
+        for (start, code) in [(true, Code::TAKEN), (false, Code::BUSY)] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                tx.send((start.then(Start::default), code.into(), |_: &Answer| {})).unwrap();
+            });
+            let serving = AtomicBool::new(true);
+            assert_eq!(settle(&rx, Instant::now(), &serving).map(|s| s.is_some()), Ok(start));
+            late.join().unwrap();
+        }
     }
 
     #[test]
@@ -483,7 +564,7 @@ mod tests {
                     s.spawn(move || {
                         arrive.send(()).unwrap();
                         let _go = gate.read().unwrap();
-                        cold(request, Instant::now() + Duration::from_secs(30))
+                        cold(request, Instant::now() + Duration::from_secs(30), &AtomicBool::default())
                     })
                 })
                 .collect();

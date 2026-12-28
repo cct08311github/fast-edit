@@ -96,6 +96,40 @@ fn read_pixels(g: &Gfx) -> Vec<u32> {
     image
 }
 
+#[test]
+fn the_warm_up_draws_every_kind_of_tab_mark() {
+    let size = (200, 100);
+    let hwnd = test_window(size.0 as i32, size.1 as i32);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    readable_target(&mut g, size);
+    let t = g.target.as_ref().unwrap();
+    // SAFETY: the target and its brush are live; the off-screen one is compatible with it.
+    unsafe {
+        t.rt.SetDpi(96.0, 96.0);
+        let off = crate::card::warm_up(&t.rt, &t.brush, 15.0).unwrap();
+        // Copy what was drawn off screen onto the target that can be read.
+        let drawn = off.GetBitmap().unwrap();
+        t.rt.BeginDraw();
+        t.rt.DrawBitmap(&drawn, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        t.rt.EndDraw(None, None).unwrap();
+    }
+    let image = read_pixels(&g);
+    let at = |x: usize, y: usize| image[y * size.0 as usize + x];
+    // GetPixel gives blue, green, red.
+    let colour = |c: u32| c.swap_bytes() >> 8;
+    for x in [0, 20] {
+        assert_eq!(at(x + 8, 2), colour(COLOR.alert), "horizontal at {x}");
+        assert_eq!(at(x + 2, 9), colour(COLOR.alert), "vertical at {x}");
+        // Thinner than a pixel is wide across, so only partly covered.
+        assert_ne!(at(x + 9, 9), colour(COLOR.page), "diagonal at {x}");
+    }
+    for x in [64, 74, 82] {
+        assert_eq!(at(x, 8), colour(COLOR.alert), "dot at {x}");
+    }
+    drop(g);
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
 // Sample the very first edited frame. Painting the unchanged view before
 // reading it back could hide a stale row or a doubled caret.
 fn compare_edit(a: &mut crate::app::App, cmd: crate::edit::Cmd, partial: bool) {

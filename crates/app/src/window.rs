@@ -57,6 +57,7 @@ thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
     /// Whether the timer that waits for the graphics card runs.
     static CARD_WAIT: Cell<bool> = const { Cell::new(false) };
+    static INTERNAL_PAINT: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 const CARD_TIMER: usize = 2;
 /// Runs while a question waits to be put.
@@ -239,7 +240,24 @@ fn jobs(h: HWND) {
     }
 }
 pub fn invalidate(h: HWND) {
+    INTERNAL_PAINT.set(None);
     let _ = unsafe { InvalidateRect(Some(h), None, false) };
+}
+
+/// Ask Windows to run the usual paint pass without invalidating undamaged
+/// pixels. Any actual update region still takes priority in paint().
+fn background_refresh(h: HWND) {
+    // SAFETY: the current window on its own thread, no region pointers or
+    // synchronous update. Leave child controls to their own invalidations.
+    let requested = unsafe {
+        IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+            && RedrawWindow(Some(h), None, None, RDW_INTERNALPAINT | RDW_NOCHILDREN).as_bool()
+    };
+    if requested {
+        INTERNAL_PAINT.set(Some(h));
+    } else {
+        invalidate(h);
+    }
 }
 pub fn act(h: HWND, f: impl FnOnce(&mut App)) {
     with(f);
@@ -825,10 +843,19 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
 
 // ---- Messages --------------------------------------------------------------------------
 
+fn begin_paint(h: HWND, ps: &mut PAINTSTRUCT) -> bool {
+    // WM_PAINT may combine our internal request with a real invalidation.
+    // SAFETY: same thread and window, ps is writable through BeginPaint
+    // and remains live until the matching EndPaint below.
+    let internal = INTERNAL_PAINT.take() == Some(h) && !unsafe { GetUpdateRect(h, None, false) }.as_bool();
+    let dc = unsafe { BeginPaint(h, ps) };
+    internal && !dc.is_invalid() && ps.rcPaint == RECT::default() && !ps.fErase.as_bool()
+}
+
 fn paint(h: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    unsafe { BeginPaint(h, &mut ps) };
-    let r = with(|a| (a.paint(), a.tab().title(), a.tab().view.scroll));
+    let internal = begin_paint(h, &mut ps);
+    let r = with(|a| (a.paint_window(internal), a.tab().title(), a.tab().view.scroll));
     if with(|a| a.find_open.is_some() && a.strip.height() as i32 != FIND_BELOW.get()) == Some(true) {
         place_find(h);
     }
@@ -912,7 +939,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             jobs(h);
             // What these were waiting for has only just been read.
             with(|a| a.in_background(|a| a.pump()));
-            invalidate(h);
+            background_refresh(h);
             modals(h);
         }
         WM_PAINT => paint(h),

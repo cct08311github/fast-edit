@@ -140,6 +140,8 @@ pub struct App {
     pub strip_reuses: u64,
     #[cfg(any(test, feature = "bench"))]
     pub row_repaints: u64,
+    #[cfg(any(test, feature = "bench"))]
+    pub unchanged_refreshes: u64,
     #[cfg(feature = "bench")]
     pub stats: crate::bench::Stats,
     born: Instant,
@@ -189,6 +191,8 @@ impl App {
             strip_reuses: 0,
             #[cfg(any(test, feature = "bench"))]
             row_repaints: 0,
+            #[cfg(any(test, feature = "bench"))]
+            unchanged_refreshes: 0,
             #[cfg(feature = "bench")]
             stats: Default::default(),
             born: Instant::now(),

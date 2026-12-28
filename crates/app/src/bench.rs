@@ -207,14 +207,27 @@ pub struct Stats {
     pub job_timers: u64,
 }
 
+impl Stats {
+    pub(crate) fn awaiting_frame(&self) -> bool {
+        self.want.is_some() || self.typing.is_some() || boot::awaiting_frame()
+    }
+}
+
 struct Activity {
     paints: u64,
+    unchanged: u64,
     timers: u64,
     strips: u64,
 }
 
+impl Activity {
+    fn refreshes_since(&self, before: &Self) -> (u64, u64) {
+        (self.paints - before.paints, self.unchanged - before.unchanged)
+    }
+}
+
 fn activity(a: &App) -> Activity {
-    Activity { paints: a.stats.paints, timers: a.stats.job_timers, strips: a.strip_reuses }
+    Activity { paints: a.stats.paints, unchanged: a.unchanged_refreshes, timers: a.stats.job_timers, strips: a.strip_reuses }
 }
 
 pub fn frame(a: &mut App, now: Instant, visible: bool) {
@@ -974,7 +987,9 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), St
     let ms = timed(move |a| a.push(Cmd::GotoLine(line)), located)?;
     let ((pause, detail), after, [made, reused, direct]) =
         call(|a| (take_stall(a), activity(a), crate::window::trace::take_labels()));
-    r.line(&format!("參考  建立本機副本至跳到中段的繪製次數：{}", after.paints - before.paints));
+    let (paints, unchanged) = after.refreshes_since(&before);
+    r.line(&format!("參考  建立本機副本至跳到中段的繪製次數：{}", paints - unchanged));
+    r.line(&format!("參考  同期畫面更新要求 {paints} 次、畫面相同免送出 {unchanged} 次"));
     r.line(&format!("參考  同期沿用完整頁籤列的次數：{}", after.strips - before.strips));
     r.line(&format!("參考  同期介面文字排版：新建 {made} 次，重用 {reused} 次，直接繪製 {direct} 次"));
     r.check("建立本機副本至跳到中段的畫面最長停頓", pause, "毫秒", 50.0);

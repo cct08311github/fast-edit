@@ -36,6 +36,64 @@ impl Drop for Window {
 }
 
 #[test]
+fn internal_refresh_never_consumes_an_invalidated_region_as_unchanged() {
+    // Use a separate native control and an in-memory editor. No other
+    // jobs or timers share this window. Leave private-copy cleanup off.
+    let (h, _window) = crate::gfx::owned_test_window(320, 128);
+    struct ResetPaint;
+    impl Drop for ResetPaint {
+        fn drop(&mut self) {
+            INTERNAL_PAINT.set(None);
+        }
+    }
+    let _reset = ResetPaint;
+    let mut a = App::new(h, 96.0).unwrap();
+    a.size = (320, 128);
+    a.here().push(crate::edit::Cmd::Insert("test".into(), fastedit_core::EditKind::Typing));
+    a.tab_mut().buf.opening = 1;
+    // SAFETY: all calls use this thread's test window. Pair BeginPaint with
+    // EndPaint before assertions and remove only this window's paint messages.
+    unsafe {
+        background_refresh(h);
+        assert!(INTERNAL_PAINT.get().is_none(), "hidden window");
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(h);
+        let at = a.paint();
+        assert!(at.is_some() && a.frame_complete && a.gfx.has_frame());
+        let mut next = || {
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, Some(h), WM_PAINT, WM_PAINT, PM_REMOVE).as_bool());
+            let before = a.unchanged_refreshes;
+            let mut ps = PAINTSTRUCT::default();
+            let internal = begin_paint(h, &mut ps);
+            let caret = a.paint_window(internal);
+            let _ = EndPaint(h, &ps);
+            assert!(INTERNAL_PAINT.get().is_none());
+            assert!(a.frame_complete);
+            assert_eq!(caret, at);
+            assert_eq!(a.unchanged_refreshes - before, u64::from(internal));
+            internal
+        };
+        background_refresh(h);
+        assert!(next());
+        // An ordinary expose may be combined with an internal request.
+        background_refresh(h);
+        let area = RECT { left: 2, top: 5, right: 80, bottom: 60 };
+        assert!(InvalidateRect(Some(h), Some(&area), false).as_bool());
+        assert!(!next());
+        invalidate(h);
+        background_refresh(h);
+        assert!(!next());
+        background_refresh(h);
+        invalidate(h);
+        assert!(!next());
+        background_refresh(h);
+        assert!(next());
+        assert_eq!(a.unchanged_refreshes, 2);
+    }
+}
+
+#[test]
 fn show_restores_the_minimized_window_and_updates_the_editor() {
     // Other tests have background workers that can still post to the global
     // queue after their assertions. Give this window its own queue and timer.
@@ -81,6 +139,8 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
         assert!(IsIconic(h).as_bool());
+        background_refresh(h);
+        assert!(INTERNAL_PAINT.get().is_none(), "minimized window");
         let minimized = with(|a| a.size).unwrap();
 
         let early = Arc::new(AtomicBool::new(false));

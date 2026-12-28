@@ -124,10 +124,14 @@ pub fn renderer() -> &'static str {
     RENDERER.get().copied().unwrap_or("未記錄")
 }
 
+pub fn awaiting_frame() -> bool {
+    TIMES[At::Frame as usize].load(Ordering::Relaxed) == 0
+}
+
 /// Called for every complete frame. True when this run has nothing left to do.
 pub fn frame(has_file: bool, pending: usize) -> bool {
     let waiting = pending > 0 || (WANTS_FILE.load(Ordering::Relaxed) && !has_file);
-    if waiting || TIMES[At::Frame as usize].load(Ordering::Relaxed) != 0 {
+    if waiting || !awaiting_frame() {
         return false;
     }
     mark(At::Frame);

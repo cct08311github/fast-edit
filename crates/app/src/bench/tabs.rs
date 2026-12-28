@@ -18,7 +18,9 @@ fn opening_report(r: &mut Report, before: Activity) {
     let ((pause, detail), after) = call(|a| (take_stall(a), activity(a)));
     r.check("開啟期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
-    r.line(&format!("參考  開啟期間重繪 {} 次、背景工作續做計時器 {} 次", after.paints - before.paints, after.timers - before.timers));
+    let (paints, unchanged) = after.refreshes_since(&before);
+    r.line(&format!("參考  開啟期間重繪 {} 次、背景工作續做計時器 {} 次", paints - unchanged, after.timers - before.timers));
+    r.line(&format!("參考  開啟期間畫面更新要求 {paints} 次、畫面相同免送出 {unchanged} 次"));
     r.line(&format!("參考  開啟期間沿用完整頁籤列的次數：{}", after.strips - before.strips));
 }
 

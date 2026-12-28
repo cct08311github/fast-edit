@@ -5,7 +5,7 @@ use crate::gfx::{self, rgb};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use fastedit_core::theme::LIGHT as COLOR;
-use windows::core::{Interface, Result};
+use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::*;
@@ -206,9 +206,8 @@ const MIN_WIDTH: f32 = 200.0;
 const LEFT: f32 = 4.0;
 
 /// Draws off screen what a first frame draws, so that the driver's parts, its shaders
-/// and the glyphs are ready. Nothing is shown in the window; what was drawn is returned
-/// for a test to look at.
-pub(crate) fn warm_up(t: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, font_size: f32) -> Result<ID2D1BitmapRenderTarget> {
+/// and the glyphs are ready. Nothing is shown in the window.
+fn warm_up(t: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, font_size: f32) -> Result<()> {
     unsafe {
         let mut area = t.GetSize();
         area.width = area.width.max(MIN_WIDTH);
@@ -223,8 +222,6 @@ pub(crate) fn warm_up(t: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, f
         // for disk access. Keep it at the top even on a small render target.
         let progress: Vec<u16> = crate::draw::copy_status(0).encode_utf16().collect();
         let status = dw.CreateTextLayout(&progress, &ui, area.width - LEFT, crate::view::STATUS_H)?;
-        // Nothing may leave between BeginDraw and EndDraw.
-        let shared: ID2D1RenderTarget = off.cast()?;
         off.BeginDraw();
         off.Clear(Some(&rgb(COLOR.page)));
         brush.SetColor(&rgb(COLOR.selection));
@@ -235,13 +232,7 @@ pub(crate) fn warm_up(t: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, f
             off.DrawTextLayout(at, row, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
         off.DrawTextLayout(Vector2 { X: LEFT, Y: 0.0 }, &status, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        // The tab strip's lines, dots and clips.
-        // Temporary experiment: the measuring build can leave them out.
-        if !cfg!(feature = "bench") || std::env::var_os("FE_TRY_WARM").is_none_or(|v| v != "off") {
-            gfx::warm_marks(shared, brush, &dw, &ui);
-        }
-        off.EndDraw(None, None)?;
-        Ok(off)
+        off.EndDraw(None, None)
     }
 }
 

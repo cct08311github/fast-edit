@@ -4,8 +4,6 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 
 mod memory;
 mod session;
-mod try_warm;
-pub(super) use try_warm::run as try_warm;
 
 fn activity(a: &App) -> (u64, u64) {
     (a.stats.paints, a.stats.job_timers)

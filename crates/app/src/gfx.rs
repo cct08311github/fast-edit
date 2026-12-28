@@ -32,8 +32,6 @@ pub struct Gfx {
     pub line_height: f32,
     pub char_width: f32,
     pub font_size: f32,
-    #[cfg(feature = "bench")]
-    pub log: crate::paint_log::Log,
 }
 
 pub fn rgb(c: u32) -> D2D1_COLOR_F {
@@ -61,8 +59,6 @@ impl Gfx {
             Ok(Gfx {
                 d2d, shaper, hwnd, target: None, base, card, on_card: false,
                 ui, labels: vec![], line_height, char_width, font_size,
-                #[cfg(feature = "bench")]
-                log: crate::paint_log::Log::new(),
             })
         }
     }
@@ -110,8 +106,6 @@ impl Gfx {
     pub fn resize(&mut self, w: u32, h: u32) {
         // Even a successful Resize to the *same* size invalidates the pixels.
         if let Some(t) = &mut self.target {
-            #[cfg(feature = "bench")]
-            self.log.event(crate::paint_log::RESIZED);
             t.buffer.invalidate();
             if unsafe { t.rt.Resize(&pixels((w, h))) }.is_err() {
                 self.target = None;
@@ -131,7 +125,6 @@ impl Gfx {
     /// Draws with the graphics card from the next frame, or no longer does.
     #[cfg(feature = "bench")]
     pub fn set_card(&mut self, on: bool) {
-        self.log.event(crate::paint_log::SWITCHED);
         (self.on_card, self.target) = (on, None);
     }
 
@@ -160,14 +153,10 @@ impl Gfx {
         self.d2d = set.factory;
         self.on_card = true;
         self.card.active();
-        #[cfg(feature = "bench")]
-        self.log.event(crate::paint_log::SWITCHED);
         true
     }
 
     fn leave_card(&mut self) {
-        #[cfg(feature = "bench")]
-        self.log.event(crate::paint_log::SWITCHED);
         (self.on_card, self.target) = (false, None);
         self.card.lost();
     }
@@ -189,7 +178,6 @@ impl Gfx {
                     }
                     #[cfg(feature = "bench")]
                     if let Some(t) = &self.target {
-                        self.log.event(crate::paint_log::CREATED);
                         crate::boot::mark(crate::boot::At::Target);
                         crate::boot::drawn_by(&t.rt);
                     }
@@ -217,7 +205,6 @@ impl Gfx {
                 #[cfg(feature = "bench")]
                 {
                     let finished = Instant::now();
-                    self.log.frame(trimmed, finished);
                     let kind = if self.on_card { self.card.kind } else { self.base };
                     let target = match kind {
                         D2D1_RENDER_TARGET_TYPE_HARDWARE => "顯示卡",
@@ -805,34 +792,6 @@ impl Canvas<'_> {
             self.rt.PopAxisAlignedClip();
         }
     }
-}
-
-/// Draws each kind the window uses besides rectangles, rows and interface text, once,
-/// on an off-screen target between its BeginDraw and EndDraw. At the top left, where even
-/// the smallest such target has room.
-pub(crate) fn warm_marks(rt: ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, dw: &IDWriteFactory, ui: &IDWriteTextFormat) {
-    let mut labels = vec![];
-    let c = Canvas {
-        rt, brush, dw, ui,
-        retained: false,
-        labels: RefCell::new(&mut labels), used: Cell::new(0), faint: OnceCell::new(),
-    };
-    let (ink, w, h) = (rgb(COLOR.alert), 88.0, 16.0);
-    c.clip(0.0, 0.0, w, h, || {
-        c.rect(0.0, 0.0, w, h, rgb(COLOR.page));
-        // The sign in a shortened tab name.
-        c.text("…", 44.0, 0.0, 16.0, h, rgb(COLOR.ink));
-        // The widths and directions of the tab icons.
-        for (x, width) in [(0.0, 1.2), (20.0, 1.4)] {
-            c.stroke((x + 2.0, 2.5), (x + 14.0, 2.5), ink, width);
-            c.stroke((x + 2.5, 5.0), (x + 2.5, 14.0), ink, width);
-            c.stroke((x + 5.0, 5.0), (x + 14.0, 14.0), ink, width);
-        }
-        // Unsaved, the pin's head and a look-alike space.
-        for (x, radius) in [(64.5, 3.5), (74.5, 3.0), (82.5, 1.2)] {
-            c.dot(x, 8.5, radius, ink);
-        }
-    });
 }
 
 /// A hidden window to draw into.

@@ -1,6 +1,6 @@
 # FastEdit 交接
 
-**接力棒：** 進行中：Codex（2026-12-28 21:39 UTC+8 接手）。本輪補登 #30 留言 8161091103、#35 留言 8161091768、#36 留言 8161092391。已解除 `a7a7a48` 的送審凍結，驗收未完成，禁止合併與發佈。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。確認 PR 已併入主線且已記錄完工後，接力棒改為「可接手」，從最新的 `origin/main` 接續。
+**接力棒：** 進行中：Codex（2026-12-28 21:39 UTC+8 接手）。本輪補登 #30 留言 8161091103、#35 留言 8161091768、#36 留言 8161092391、#37 留言 8167998162（2026-12-29 07:38 UTC+8）。已解除 `a7a7a48` 的送審凍結，驗收未完成，禁止合併與發佈。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。確認 PR 已併入主線且已記錄完工後，接力棒改為「可接手」，從最新的 `origin/main` 接續。
 
 先讀[工作方式](workflow.md)，再照 [AGENTS.md](../AGENTS.md) 接手。測試、`wip/` 分支與 CI 注意事項見 [handoff-details.md](handoff-details.md)，歷次驗證見 [step1-history.md](step1-history.md)。每一步的變更須經 ai-review 審完才往下走。任務驗收與審查通過後主動併入 `main` 並清理分支。1.0 發佈前另審全部程式（含安全），完成實機驗收並取得發佈同意。不發預覽版。
 
@@ -54,7 +54,7 @@
 
 ## 下一步
 
-1. 先處理 PR #1 本輪意見，再凍結新提交並核對 Windows 驗收、三台量測、保護規則、安全與獨立審查結果。全部通過才結案並合併，核對合併結果後清理任務分支。合併後從 `origin/main` 開 #12 的工作分支。
+1. 先依 [#37](https://github.com/cct08311github/fast-edit/issues/37) 整合 PR #1 本輪及後續複審的修正，再凍結新提交並核對 Windows 驗收、三台量測、保護規則、安全與獨立審查結果。全部通過才結案並合併，核對合併結果後清理任務分支。合併後從 `origin/main` 開 #12 的工作分支。
 2. **第 2 步（#12）：新介面。** 改用 fast-common 的畫面元件與輸入法並刪掉 `crates/ui`，作法已定案，見 [handoff-details.md 第 4 節](handoff-details.md)；之後照[設計的後續步驟](design.md#後續步驟)第 1 項做選單、頁籤列、狀態列等。開工前先看 fast-common 的 `docs/HANDOFF.md`：全版審查定案後才換用元件並換 fast-protocol 的釘選提交；還沒定案時先做不依賴它的部分。
 3. **還沒審的程式：** `wip/core-table`、`wip/core-syntax`、`wip/core-folding` 沒審過，`wip/core-diff` 有 3 項必修未修；併入前都要處理並審查，見 [handoff-details.md 第 3 節](handoff-details.md)。
 4. `hide_results`、`quick_note` 只給 FastNotes，FastEdit 不宣告，收到回代碼 4。

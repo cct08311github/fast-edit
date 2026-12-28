@@ -198,8 +198,13 @@ fn attribute_options() -> OpenOptions {
     o.access_mode(FILE_READ_ATTRIBUTES.0).share_mode(1 | 2 | 4).security_qos_flags(1 << 16);
     o
 }
+fn disk_handle(file: &File) -> bool {
+    // SAFETY: the file owns its live handle.
+    unsafe { GetFileType(HANDLE(file.as_raw_handle())) == FILE_TYPE_DISK }
+}
+
 pub(crate) fn regular(f: File) -> io::Result<File> {
-    if unsafe { GetFileType(HANDLE(f.as_raw_handle())) } != FILE_TYPE_DISK || !f.metadata()?.is_file() {
+    if !disk_handle(&f) || !f.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "這不是一般檔案"));
     }
     Ok(f)
@@ -491,8 +496,13 @@ fn long_id(f: &File) -> Option<(u64, [u8; 16])> {
     let mut i = FILE_ID_INFO::default();
     let size = std::mem::size_of_val(&i) as u32;
     unsafe { GetFileInformationByHandleEx(HANDLE(f.as_raw_handle()), FileIdInfo, &mut i as *mut _ as _, size) }.ok()?;
-    Some((i.VolumeSerialNumber, i.FileId.Identifier)).filter(|&(v, id)| v != 0 && v != u64::MAX && id != [0; 16] && id != [0xff; 16])
+    usable_long_id(i.VolumeSerialNumber, i.FileId.Identifier)
 }
+
+fn usable_long_id(volume: u64, id: [u8; 16]) -> Option<(u64, [u8; 16])> {
+    (volume != 0 && volume != u64::MAX && id != [0; 16] && id != [0xff; 16]).then_some((volume, id))
+}
+
 /// Whether two open handles are of one file. Both are held while they are compared, so
 /// an identity cannot have passed from a deleted file to another, as it can on FAT.
 fn identical(a: &File, b: &File) -> Option<bool> {
@@ -728,6 +738,17 @@ fn identity(f: &File) -> Option<Identity> {
     Stamp::of(f).ok().filter(|s| s.id.1 != 0).map(|s| (s.id, s.identity))
 }
 
+/// `long_id` already discards placeholder fields. A legacy index alone
+/// cannot identify the volume, and a serial number alone cannot name a file.
+fn replacement_identity(stamp: Stamp) -> io::Result<Identity> {
+    if stamp.identity.is_none()
+        && (matches!(stamp.id.0, 0 | u32::MAX) || matches!(stamp.id.1, 0 | u64::MAX))
+    {
+        return Err(io::Error::other("無法確認目的檔的識別碼，請另存新檔"));
+    }
+    Ok((stamp.id, stamp.identity))
+}
+
 /// The last full check may have released the original while checking the
 /// staged file. Ask about the destination name itself, not a new link's target.
 fn recheck_target(
@@ -737,13 +758,12 @@ fn recheck_target(
 ) -> Result<Identity, SaveError> {
     #[cfg(test)]
     interruption::at(interruption::Point::Recheck)?;
-    let opened = match pin {
-        Some(pin) => pin.attributes(),
-        None => attribute_options()
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(path)
-            .and_then(regular),
-    };
+    // Use the device path under the still-pinned parents for a restricted
+    // save. Open directories too, so a changed type is distinct from an
+    // access failure. Never follow the last component or read its contents.
+    let opened = attribute_options()
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .open(pin.map_or(path, |p| p.path()));
     let file = match opened {
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
@@ -753,16 +773,22 @@ fn recheck_target(
         }
         result => result?,
     };
+    if !disk_handle(&file) {
+        return Err(SaveError::Changed);
+    }
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            && crate::instance::local::names_another(&file)?)
+    {
+        return Err(SaveError::Changed);
+    }
     let now = Stamp::of(&file)?;
+    let verified = replacement_identity(now)?;
     if now != original {
         return Err(SaveError::Changed);
     }
-    if now.identity.is_none()
-        && (matches!(now.id.0, 0 | u32::MAX) || matches!(now.id.1, 0 | u64::MAX))
-    {
-        return Err(io::Error::other("無法確認目的檔的識別碼，請另存新檔").into());
-    }
-    Ok((now.id, now.identity))
+    Ok(verified)
 }
 
 /// The file a name leads to now, asking for attributes only, which no sharing
@@ -1008,6 +1034,9 @@ fn save_to(
     let opened = old.as_ref().map(Stamp::of).transpose()?;
     if expect.is_some_and(|v| Some(v.stamp) != opened) {
         return Err(SaveError::Changed);
+    }
+    if let Some(stamp) = opened {
+        replacement_identity(stamp)?;
     }
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
     let grants = match old.as_ref().zip(meta.as_ref()) {

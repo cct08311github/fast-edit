@@ -171,21 +171,75 @@ fn a_required_but_missing_efs_attribute_stops_publication_before_rename() {
 }
 
 #[test]
-fn replacing_the_target_after_the_last_check_stops_even_a_retry() {
-    for restricted in [false, true] {
-        for retry in [false, true] {
-            replace_after_check(restricted, retry, true);
+fn a_replacement_needs_a_complete_file_identity() {
+    let valid = (9, [3; 16]);
+    assert_eq!(usable_long_id(valid.0, valid.1), Some(valid));
+    for (volume, index) in [
+        (0, valid.1),
+        (u64::MAX, valid.1),
+        (9, [0; 16]),
+        (9, [255; 16]),
+    ] {
+        assert_eq!(usable_long_id(volume, index), None);
+    }
+    for volume in [0, 1, u32::MAX - 1, u32::MAX] {
+        for index in [0, 1, u64::MAX - 1, u64::MAX] {
+            for identity in [None, Some(valid)] {
+                let stamp = Stamp {
+                    len: 4,
+                    modified: 8,
+                    id: (volume, index),
+                    identity,
+                    encrypted: false,
+                };
+                let legacy = (1..u32::MAX).contains(&volume) && (1..u64::MAX).contains(&index);
+                match replacement_identity(stamp) {
+                    Ok(pair) => {
+                        assert!(legacy || identity.is_some());
+                        assert_eq!(pair, (stamp.id, stamp.identity));
+                    }
+                    Err(e) => {
+                        assert!(!legacy && identity.is_none());
+                        assert!(e.to_string().contains("另存新檔"));
+                    }
+                }
+            }
         }
-        replace_after_check(restricted, false, false);
     }
 }
 
-fn replace_after_check(restricted: bool, retry: bool, substitute: bool) {
-    let d = Area::new();
-    let path = d.0.join("original");
-    let moved = d.0.join("moved");
-    let other = d.0.join("replacement");
-    let temp = d.0.join("staged");
+#[derive(Clone, Copy, Debug)]
+enum Switch {
+    File,
+    Missing,
+    Link,
+    Junction,
+    Directory,
+}
+
+#[test]
+fn replacing_the_target_after_the_last_check_stops_even_a_retry() {
+    for restricted in [false, true] {
+        for retry in [false, true] {
+            replace_after_check(&Area::new().0, restricted, retry, Switch::File);
+        }
+        for change in [
+            Switch::Missing,
+            Switch::Link,
+            Switch::Junction,
+            Switch::Directory,
+        ] {
+            replace_after_check(&Area::new().0, restricted, false, change);
+        }
+    }
+}
+
+fn replace_after_check(dir: &Path, restricted: bool, retry: bool, change: Switch) {
+    let path = dir.join("original");
+    let moved = dir.join("moved");
+    let other = dir.join("replacement");
+    let temp = dir.join("staged");
+    let folder = dir.join("folder");
     fs::write(&path, b"same").unwrap();
     let original = Stamp::of_path(&path).unwrap();
     fs::write(&other, b"same").unwrap();
@@ -206,45 +260,77 @@ fn replace_after_check(restricted: bool, retry: bool, substitute: bool) {
     let mut pending = PendingFile::new(&temp, false).unwrap();
     pending.file.write_all(b"edits").unwrap();
     let staged = real_path(&pending.file).unwrap();
+    let on_share = dir
+        .to_string_lossy()
+        .starts_with(r"\\localhost\fastedit-test-");
+    assert_ne!(crate::instance::local_disk_name(&staged), on_share);
     let mut pin = restricted.then(|| crate::instance::local::pin_for_save(&path).unwrap());
     if let Some(pin) = &mut pin {
         pin.prepare_rename().unwrap();
     }
     let dest = pin.as_ref().map_or(path.as_path(), |p| p.path());
     let checks = Cell::new(0);
-    let publish = || {
-        pending.publish(
-            &staged,
-            dest,
-            Some(original),
-            pin.as_ref(),
-            &Protection::new(false),
-            |_| {
-                checks.set(checks.get() + 1);
-                assert_eq!(Stamp::of_path(&path).unwrap(), original);
-                if checks.get() == 1 + usize::from(retry) {
-                    fs::rename(&path, &moved)?;
-                    if substitute {
-                        fs::rename(&other, &path)?;
-                    }
+    let lock = Cell::new(None);
+    let result = pending.publish(
+        &staged,
+        dest,
+        Some(original),
+        pin.as_ref(),
+        &Protection::new(false),
+        |_| {
+            checks.set(checks.get() + 1);
+            drop(lock.take());
+            assert_eq!(Stamp::of_path(&path).unwrap(), original);
+            if retry && checks.get() == 1 {
+                // Force the OS to refuse the first rename, including over SMB.
+                lock.set(Some(
+                    OpenOptions::new().read(true).share_mode(0).open(&path)?,
+                ));
+                return Ok(());
+            }
+            fs::rename(&path, &moved)?;
+            match change {
+                Switch::File => fs::rename(&other, &path)?,
+                Switch::Missing => {}
+                // Following this link would give the expected identity.
+                Switch::Link => std::os::windows::fs::symlink_file(&moved, &path)?,
+                Switch::Junction => {
+                    fs::create_dir(&folder)?;
+                    fs::write(folder.join("kept"), b"kept")?;
+                    tests::junction(&path, &folder);
                 }
-                Ok(())
-            },
-        )
-    };
-    let result = if retry {
-        fail_at(Point::BeforeRename, 32, publish)
-    } else {
-        publish()
-    };
-    assert!(matches!(result, Err(SaveError::Changed)));
+                Switch::Directory => fs::create_dir(&path)?,
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(SaveError::Changed)),
+        "{change:?}, restricted={restricted}, retry={retry}"
+    );
     assert_eq!(checks.get(), 1 + usize::from(retry));
     assert_eq!(Stamp::of_path(&moved).unwrap(), original);
     assert_eq!(fs::read(&moved).unwrap(), b"same");
-    let kept = if substitute { &path } else { &other };
+    let kept = if matches!(change, Switch::File) {
+        &path
+    } else {
+        &other
+    };
     assert_eq!(Stamp::of_path(kept).unwrap(), replacement);
     assert_eq!(fs::read(kept).unwrap(), b"same");
-    assert_eq!(path.try_exists().unwrap(), substitute);
+    match change {
+        Switch::File => assert!(!other.try_exists().unwrap()),
+        Switch::Missing => assert!(!path.try_exists().unwrap()),
+        Switch::Link => {
+            assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert_eq!(fs::read(&path).unwrap(), b"same");
+        }
+        Switch::Junction => {
+            assert!(fs::read_link(&path).is_ok());
+            assert_eq!(fs::read(folder.join("kept")).unwrap(), b"kept");
+        }
+        Switch::Directory => assert!(path.is_dir()),
+    }
     assert!(!temp.try_exists().unwrap());
 }
 
@@ -385,6 +471,14 @@ fn refused_and_cleaned(target: &Path, staged: Option<&Path>) {
 
 /// Use the existing loopback share fixture.
 pub(super) fn locked_share(target: &Path) {
+    for retry in [false, true] {
+        let dir = target.with_extension(if retry { "retry" } else { "first" });
+        fs::create_dir(&dir).unwrap();
+        replace_after_check(&dir, false, retry, Switch::File);
+        fs::remove_file(dir.join("moved")).unwrap();
+        fs::remove_file(dir.join("original")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     refused_and_cleaned(target, None);
     // The same share, but the question cannot be answered.
     let temp = target.with_extension("staged");

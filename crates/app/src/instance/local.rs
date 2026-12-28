@@ -81,14 +81,6 @@ impl Parent {
         self.leaf(FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
     }
 
-    /// Check the name again without fetching file data or following a new link.
-    pub(crate) fn attributes(&self) -> io::Result<File> {
-        self.leaf(
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        )
-    }
-
     /// Keeps this name on the file `seen` while `call` runs, for a system call
     /// that accepts only a name. What it returns counts only if the name still
     /// stands for that file and no other.
@@ -214,7 +206,7 @@ fn open_as(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, flags
 }
 
 /// Whether this is a link, junction or mount point: a name for something else.
-fn names_another(file: &File) -> io::Result<bool> {
+pub(crate) fn names_another(file: &File) -> io::Result<bool> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: the handle is open and the buffer is of the size passed.
     unsafe {

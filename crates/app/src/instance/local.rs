@@ -5,11 +5,18 @@ use crate::files;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::time::Instant;
-use windows::Win32::Foundation::HANDLE;
+use windows::core::PWSTR;
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::{NtCreateFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT};
+use windows::Win32::Foundation::{
+    RtlNtStatusToDosError, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
+};
+use windows::Win32::Security::{SecurityIdentification, SECURITY_QUALITY_OF_SERVICE};
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
 // Bound both the simultaneous directory handles and the work of opening prefixes.
 const MAX_DEPTH: usize = 128;
@@ -228,13 +235,64 @@ fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, direc
         return Ok(file);
     }
     // Read through it, and make sure that led to the very same file on a disk here.
+    // Writers are let in, so this second open has the system refuse any link.
     let held = hold(name, &file)?;
-    let through = open_as(name, access, share, FILE_FLAGS_AND_ATTRIBUTES(0))?;
-    // Writers are let in, and one may have turned the name into a link meanwhile.
+    let through = open_unlinked(name, access, share)?;
     if files::Stamp::of(&through)?.id != files::Stamp::of(&file)?.id || !local_disk_name(&files::real_path(&through)?) || names_another(&held)? {
         return Err(denied("無法確認重新導向點指向的是同一個檔案"));
     }
     Ok(through)
+}
+
+/// Opens a file by its device name. A reparse point that the file system or its
+/// filters do not serve themselves, any link included, fails the open.
+fn open_unlinked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<File> {
+    let device_name = name.strip_prefix(r"\\?\GLOBALROOT").filter(|n| n.starts_with(r"\Device\"));
+    let mut wide: Vec<u16> = device_name.ok_or(io::ErrorKind::InvalidInput)?.encode_utf16().collect();
+    let length = u16::try_from(wide.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let text = UNICODE_STRING { Length: length, MaximumLength: length, Buffer: PWSTR(wide.as_mut_ptr()) };
+    // The same service quality as `open_as` asks for.
+    let quality = SECURITY_QUALITY_OF_SERVICE {
+        Length: size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32,
+        ImpersonationLevel: SecurityIdentification,
+        ContextTrackingMode: 0, // static
+        EffectiveOnly: false,
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        ObjectName: &text,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityQualityOfService: &quality,
+        ..Default::default()
+    };
+    let mut handle = HANDLE::default();
+    let mut done = IO_STATUS_BLOCK::default();
+    // SAFETY: the name, its buffer, the attributes and the outputs outlive this
+    // synchronous call, and both lengths are those of what they describe.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut done,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            share,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        )
+    };
+    if status == STATUS_REPARSE_POINT_ENCOUNTERED {
+        return Err(denied("重新導向點在開啟時已被換掉"));
+    }
+    if status.is_err() {
+        // SAFETY: it only translates the number.
+        return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    // SAFETY: the call succeeded, so this is a new handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(handle.0) })
 }
 
 /// Holds a redirected file under its name, without following it, so that it can be
@@ -299,6 +357,9 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::{Read, Write};
+    use windows::core::{w, GUID, HSTRING};
+    use windows::Wdk::Storage::FileSystem::RtlSetThreadPlaceholderCompatibilityMode;
+    use windows::Win32::Storage::CloudFilters::*;
 
     fn soon() -> Instant {
         Instant::now() + std::time::Duration::from_secs(30)
@@ -413,6 +474,166 @@ mod tests {
         let area = crate::session::tests::test_root().join(format!("move-{}", files::unique()));
         fs::create_dir(&area)?;
         Ok(area)
+    }
+
+    /// The device name of a path, as `parents_of` builds it.
+    fn device_name(path: &Path) -> String {
+        let name = path.to_str().unwrap();
+        format!(r"\\?\GLOBALROOT{}{}", Drives::default().local_device(name).unwrap(), &name[2..])
+    }
+
+    #[test]
+    fn an_unlinked_open_reads_a_file_and_fails_at_any_link() -> io::Result<()> {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let root = area()?;
+        let dir = root.join("original");
+        fs::create_dir(&dir)?;
+        let path = dir.join("file");
+        File::create_new(&path)?.write_all(b"sample")?;
+        let open = |path: &Path| open_unlinked(&device_name(path), FILE_GENERIC_READ, share);
+        let mut bytes = Vec::new();
+        open(&path)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"sample");
+        // Without the right to wait asked for, and by another spelling.
+        open_unlinked(&device_name(&dir.join("FILE")), FILE_READ_DATA, share)?.read_exact(&mut [0])?;
+        assert_eq!(open(&dir.join("missing")).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let win32 = path.to_str().unwrap();
+        assert_eq!(open_unlinked(win32, FILE_GENERIC_READ, share).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        let (junction, symlink) = (root.join("junction"), root.join("symlink"));
+        files::tests::junction(&junction, &dir);
+        std::os::windows::fs::symlink_file(&path, &symlink)?;
+        // Nobody else can open the target now, so an open that reached it would
+        // be a sharing violation.
+        let busy = OpenOptions::new().read(true).share_mode(FILE_SHARE_NONE.0).open(&path)?;
+        assert_eq!(open(&path).unwrap_err().raw_os_error(), Some(32));
+        for link in [junction.join("file"), symlink.clone()] {
+            let error = open(&link).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{}: {error}", link.display());
+        }
+        // A junction as the last part.
+        assert!(open(&junction).is_err());
+        drop(busy);
+        fs::remove_file(symlink)?;
+        fs::remove_dir(junction)?;
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        fs::remove_dir(root)
+    }
+
+    /// A folder registered with the cloud filter, as a sync client's is.
+    struct SyncRoot(HSTRING);
+
+    impl SyncRoot {
+        fn new(path: &Path) -> SyncRoot {
+            let name = HSTRING::from(path.as_os_str());
+            let identity = b"test";
+            let registration = CF_SYNC_REGISTRATION {
+                StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+                ProviderName: w!("FastEditTest"),
+                ProviderVersion: w!("1"),
+                SyncRootIdentity: identity.as_ptr().cast(),
+                SyncRootIdentityLength: identity.len() as u32,
+                ProviderId: GUID::from_u128(0x6f1c2a7e_3b0d_4a55_9c1e_5d2f8a4b7c90),
+                ..Default::default()
+            };
+            // No provider connects, so nothing may be left to be fetched.
+            let policies = CF_SYNC_POLICIES {
+                StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
+                Hydration: CF_HYDRATION_POLICY { Primary: CF_HYDRATION_POLICY_FULL, Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE },
+                Population: CF_POPULATION_POLICY { Primary: CF_POPULATION_POLICY_ALWAYS_FULL, Modifier: CF_POPULATION_POLICY_MODIFIER_NONE },
+                InSync: CF_INSYNC_POLICY_NONE,
+                HardLink: CF_HARDLINK_POLICY_NONE,
+                PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+            };
+            // SAFETY: the name and the structures with what they point at outlive the call.
+            unsafe { CfRegisterSyncRoot(&name, &registration, &policies, CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT) }
+                .expect("CfRegisterSyncRoot failed");
+            SyncRoot(name)
+        }
+
+        fn unregister(&self) -> windows::core::Result<()> {
+            // SAFETY: the name is a valid string.
+            unsafe { CfUnregisterSyncRoot(&self.0) }
+        }
+    }
+
+    impl Drop for SyncRoot {
+        /// For a test that failed; one that passed has already done it.
+        fn drop(&mut self) {
+            let _ = self.unregister();
+        }
+    }
+
+    /// Lets this thread see placeholders as the reparse points they are.
+    struct Exposed(i8);
+
+    impl Exposed {
+        fn new() -> Exposed {
+            const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+            // SAFETY: it only changes how this thread is shown placeholders.
+            let before = unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) };
+            assert!(before >= 0, "RtlSetThreadPlaceholderCompatibilityMode failed: {before}");
+            Exposed(before)
+        }
+    }
+
+    impl Drop for Exposed {
+        fn drop(&mut self) {
+            // SAFETY: as above, putting back what was there.
+            unsafe { RtlSetThreadPlaceholderCompatibilityMode(self.0) };
+        }
+    }
+
+    /// Turns a file or folder into a placeholder whose content stays here, and
+    /// makes sure that it then shows as a reparse point that names nothing else.
+    fn to_placeholder(path: &Path) -> io::Result<()> {
+        let access = (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0;
+        let file = OpenOptions::new().access_mode(access).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path)?;
+        // SAFETY: the handle is open for writing for the whole call.
+        unsafe { CfConvertToPlaceholder(HANDLE(file.as_raw_handle()), None, 0, CF_CONVERT_FLAG_MARK_IN_SYNC, None, None) }
+            .unwrap_or_else(|e| panic!("CfConvertToPlaceholder {}: {e}", path.display()));
+        drop(file);
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+        let seen = open_as(path.to_str().unwrap(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, flags)?;
+        let attributes = seen.metadata()?.file_attributes();
+        assert!(
+            attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
+            "not seen as a reparse point, so nothing is tested: {} has attributes {attributes:#x}",
+            path.display()
+        );
+        assert!(!names_another(&seen)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_downloaded_cloud_file_is_still_read() -> io::Result<()> {
+        let _mode = Exposed::new();
+        let root = area()?;
+        let sync = SyncRoot::new(&root);
+        let dir = root.join("folder");
+        fs::create_dir(&dir)?;
+        let path = dir.join("file");
+        File::create_new(&path)?.write_all(b"sample")?;
+        to_placeholder(&path)?;
+        to_placeholder(&dir)?;
+
+        let read = |how: &str, file: io::Result<File>| {
+            let mut bytes = Vec::new();
+            file.and_then(|mut file| file.read_to_end(&mut bytes)).unwrap_or_else(|e| panic!("{how}: {e}"));
+            assert_eq!(bytes, b"sample", "{how}");
+        };
+        read("shared", shared(&path, true));
+        let parent = pin_for_save(&path)?;
+        read("Parent::shared", parent.shared());
+        read("Parent::existing", parent.existing());
+        drop(parent);
+
+        sync.unregister().expect("CfUnregisterSyncRoot failed");
+        drop(sync);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        fs::remove_dir(root)
     }
 
     #[test]

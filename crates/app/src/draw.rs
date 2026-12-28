@@ -13,11 +13,16 @@ use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 
 const PAGE: u64 = fastedit_core::source::PAGE as u64;
 
+pub(crate) struct Painted {
+    body: Body,
+    strip: crate::tabs::Frame,
+}
+
 /// The text identities are checked by View::visible_rows without
 /// retaining an extra copy of any row. Everything else inside the
 /// document rectangle, including line numbers, must also match.
 #[derive(PartialEq)]
-pub(crate) struct Body {
+struct Body {
     page: Page,
     revision: u64,
     caret: Option<(f32, f32)>,
@@ -233,12 +238,18 @@ impl App {
             revision: p.buf.doc.revision(),
             caret: caret.filter(|_| show_caret),
         }).filter(|_| self.strip.tip_for.is_none());
-        let same = matches!(changes, RowChanges::Same) && page.is_some() && page == self.painted;
-        let bands = self.painted.as_ref().zip(page.as_ref())
+        let previous = self.painted.as_ref().map(|p| &p.body);
+        let same = matches!(changes, RowChanges::Same) && page.is_some() && page.as_ref() == previous;
+        let bands = previous.zip(page.as_ref())
             .and_then(|(old, new)| repaint_bands(old, new, &changes, &out, w));
+        let strip = &self.strip;
+        let tabs = strip.frame(&self.tabs, self.active, focused);
+        // Both reuse paths require a positive body between tabs and
+        // status, whole pixel edges and no overlays. Bands start at
+        // or below page.top. A full repaint always clears the strip.
+        let keep_strip = (same || bands.is_some()) && self.painted.as_ref().is_some_and(|p| p.strip == tabs);
         #[cfg(any(test, feature = "bench"))]
         let retained = std::cell::Cell::new(false);
-        let (strip, tabs, active) = (&self.strip, &self.tabs, self.active);
         mark("排版");
         let ok = self.gfx.frame(self.size, dpi, |c| {
             #[cfg(any(test, feature = "bench"))]
@@ -299,7 +310,9 @@ impl App {
             mark("狀態列左");
             c.text(&right, (w - 370.0).max(PAD), h - STATUS_H, 370.0, STATUS_H, ink);
             mark("狀態列右");
-            strip.draw(c, tabs, active, focused);
+            if !keep_strip || !c.retained {
+                strip.draw(c, &tabs);
+            }
             strip.draw_tip(c);
             mark("頁籤");
         });
@@ -313,10 +326,11 @@ impl App {
             self.tab_mut().view.forget_failed_texts();
         }
         self.frame_complete = complete && ok;
-        self.painted = page.filter(|_| self.frame_complete);
+        self.painted = page.filter(|_| self.frame_complete).map(|body| Painted { body, strip: tabs });
         #[cfg(any(test, feature = "bench"))]
         if self.frame_complete && retained.get() {
             self.body_reuses += u64::from(same);
+            self.strip_reuses += u64::from(keep_strip);
             self.row_repaints += u64::from(bands.is_some());
         }
         if self.frame_complete {

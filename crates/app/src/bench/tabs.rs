@@ -5,11 +5,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 mod memory;
 mod session;
 
-fn activity(a: &App) -> (u64, u64) {
-    (a.stats.paints, a.stats.job_timers)
-}
-
-fn open_batch(a: &mut App, paths: Vec<PathBuf>) -> (u64, u64) {
+fn open_batch(a: &mut App, paths: Vec<PathBuf>) -> Activity {
     let before = activity(a);
     a.open_now(paths);
     // Never count the last frame from the preceding test as this one.
@@ -18,11 +14,12 @@ fn open_batch(a: &mut App, paths: Vec<PathBuf>) -> (u64, u64) {
     before
 }
 
-fn opening_report(r: &mut Report, before: (u64, u64)) {
-    let ((pause, detail), (paints, timers)) = call(|a| (take_stall(a), activity(a)));
+fn opening_report(r: &mut Report, before: Activity) {
+    let ((pause, detail), after) = call(|a| (take_stall(a), activity(a)));
     r.check("開啟期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
-    r.line(&format!("參考  開啟期間重繪 {} 次、背景工作續做計時器 {} 次", paints - before.0, timers - before.1));
+    r.line(&format!("參考  開啟期間重繪 {} 次、背景工作續做計時器 {} 次", after.paints - before.paints, after.timers - before.timers));
+    r.line(&format!("參考  開啟期間沿用完整頁籤列的次數：{}", after.strips - before.strips));
 }
 
 const COUNT: usize = 200;

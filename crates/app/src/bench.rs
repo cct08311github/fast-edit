@@ -207,6 +207,16 @@ pub struct Stats {
     pub job_timers: u64,
 }
 
+struct Activity {
+    paints: u64,
+    timers: u64,
+    strips: u64,
+}
+
+fn activity(a: &App) -> Activity {
+    Activity { paints: a.stats.paints, timers: a.stats.job_timers, strips: a.strip_reuses }
+}
+
 pub fn frame(a: &mut App, now: Instant, visible: bool) {
     a.stats.complete += 1;
     if a.stats.want.is_some_and(|f| f(a, visible)) {
@@ -953,7 +963,7 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), St
     let before = call(|a| {
         take_stall(a);
         crate::window::trace::take_labels();
-        a.stats.paints
+        activity(a)
     });
     let t = Instant::now();
     call(|a| a.make_copy(a.id()));
@@ -962,9 +972,10 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), St
     // Include the switch to the editable copy. Never accept a frame from
     // before the jump, or reset an unreported stall before the first key.
     let ms = timed(move |a| a.push(Cmd::GotoLine(line)), located)?;
-    let ((pause, detail), paints, [made, reused, direct]) =
-        call(move |a| (take_stall(a), a.stats.paints - before, crate::window::trace::take_labels()));
-    r.line(&format!("參考  建立本機副本至跳到中段的繪製次數：{paints}"));
+    let ((pause, detail), after, [made, reused, direct]) =
+        call(|a| (take_stall(a), activity(a), crate::window::trace::take_labels()));
+    r.line(&format!("參考  建立本機副本至跳到中段的繪製次數：{}", after.paints - before.paints));
+    r.line(&format!("參考  同期沿用完整頁籤列的次數：{}", after.strips - before.strips));
     r.line(&format!("參考  同期介面文字排版：新建 {made} 次，重用 {reused} 次，直接繪製 {direct} 次"));
     r.check("建立本機副本至跳到中段的畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));

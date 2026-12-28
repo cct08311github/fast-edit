@@ -747,8 +747,12 @@ impl Canvas<'_> {
         }
     }
     pub fn clip(&self, x: f32, y: f32, w: f32, h: f32, f: impl FnOnce()) {
+        // The window can shrink past the gutter during a tab drag.
+        let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        if !(r.right > x && r.bottom > y && [x, y, r.right, r.bottom].into_iter().all(f32::is_finite)) {
+            return;
+        }
         unsafe {
-            let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
             self.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
             f();
             self.rt.PopAxisAlignedClip();

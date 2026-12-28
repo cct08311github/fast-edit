@@ -133,9 +133,11 @@ pub struct App {
     /// The round that decided to quit, to be checked again right before doing so.
     pub leaving: Option<Closing>,
     pub frame_complete: bool,
-    pub(crate) painted: Option<crate::draw::Body>,
+    pub(crate) painted: Option<crate::draw::Painted>,
     #[cfg(any(test, feature = "bench"))]
     pub body_reuses: u64,
+    #[cfg(any(test, feature = "bench"))]
+    pub strip_reuses: u64,
     #[cfg(any(test, feature = "bench"))]
     pub row_repaints: u64,
     #[cfg(feature = "bench")]
@@ -183,6 +185,8 @@ impl App {
             painted: None,
             #[cfg(any(test, feature = "bench"))]
             body_reuses: 0,
+            #[cfg(any(test, feature = "bench"))]
+            strip_reuses: 0,
             #[cfg(any(test, feature = "bench"))]
             row_repaints: 0,
             #[cfg(feature = "bench")]

@@ -120,6 +120,66 @@ fn ids(a: &App) -> Vec<u64> {
 }
 
 #[test]
+fn a_drag_marker_survives_resizing_below_its_margins() {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    let hwnd = gfx::test_window(800, 600);
+    let mut a = App::new(hwnd, 96.0).unwrap();
+    for _ in 1..4 {
+        a.add_tab();
+    }
+    a.tab_mut().buf.opening = 1; // Do not trigger background cleanup.
+    a.push(crate::edit::Cmd::Insert("文字".into(), EditKind::Single));
+    let original = ids(&a);
+    for single in [false, true] {
+        a.strip.set_single(single);
+        for dpi in [96.0, 120.0, 192.0] {
+            a.dpi = dpi;
+            a.size = (800, 600);
+            a.lay_strip();
+            a.strip.drag.press(original[0], (40, 14));
+            assert!(a.strip.drag.motion((0, 14), (4, 4)));
+            for px in [800, 56, 28, 27, 4, 3, 2, 1, 800] {
+                a.size.0 = px;
+                a.gfx.resize(px, a.size.1);
+                a.paint();
+                assert!(a.frame_complete, "single={single}, dpi={dpi}, width={px}");
+                let width = (px as f32 * 96.0 / dpi - if single { LIST } else { 0.0 }).max(1.0);
+                let marker = a.strip.drop_marker().unwrap();
+                assert_eq!(marker, ((width / 2.0).min(2.0), 0.0), "single={single}, dpi={dpi}, width={px}");
+            }
+            assert!(a.strip.cancel_drag());
+            assert!(a.strip.drop_marker().is_none());
+            assert_eq!(ids(&a), original);
+            let doc = &a.tab().buf.doc;
+            assert!(doc.dirty());
+            assert_eq!(doc.snapshot().read(0, doc.snapshot().len(), crate::view::UI).unwrap(), "文字".as_bytes());
+        }
+    }
+    // The first ordinary tab cannot move before a pinned one. Its
+    // first legal gap can lie beyond the right of a narrow single row.
+    a.tabs[0].mark.pinned = true;
+    a.dpi = 96.0;
+    a.strip.set_single(true);
+    a.strip.drag.press(original[1], (180, 14));
+    for px in [56, 28, 27, 25, 24, 3, 1, 56] {
+        a.size.0 = px;
+        a.gfx.resize(px, a.size.1);
+        assert!(a.strip.drag.motion((px as i32 - 1, 14), (4, 4)));
+        a.paint();
+        assert!(a.frame_complete);
+        let width = a.strip.view();
+        assert_eq!(a.strip.drop_marker(), Some((width - (width / 2.0).min(2.0), 0.0)));
+        assert_eq!(a.strip.drop.unwrap().index, 1);
+    }
+    assert!(a.strip.cancel_drag());
+    assert_eq!(ids(&a), original);
+    drop(a);
+    // SAFETY: all resources using this hidden window have been dropped.
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
 fn a_tab_is_dragged_between_others_and_stays_on_screen() {
     let mut a = app(4);
     let t = ids(&a);

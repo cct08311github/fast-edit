@@ -6,6 +6,8 @@ mod redirect;
 #[cfg(any(windows, test))]
 mod replay;
 mod network;
+#[cfg(any(windows, test))]
+mod reparse;
 mod resolve;
 mod status;
 

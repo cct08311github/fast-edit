@@ -24,7 +24,7 @@ impl Drives {
     /// anything. Only this spelling can outlive a change to the mapping.
     /// Keep share and directory case, including any nested SUBST paths.
     pub(super) fn mapped(&mut self, path: &str) -> Option<String> {
-        if self.remote(path)?.is_empty() {
+        if !fast_protocol::is_path_accepted(path) || self.remote(path)?.is_empty() {
             return None;
         }
         let Root::Drive(mut letter, mut tail) = drive(path) else { return None };
@@ -60,6 +60,11 @@ impl Drives {
                     letter = *next;
                 }
                 Root::Local if step == 0 && !path.starts_with('\\') => return Some(path.to_owned()),
+                // drive() strips trailing separators to join SUBST targets.
+                // A bare drive letter would mean its current directory.
+                Root::Local if tail.is_empty() => {
+                    return Some(format!(r"{}:\", char::from(letter)))
+                }
                 Root::Local => return Some(format!("{}:{tail}", char::from(letter))),
                 _ => return None,
             }
@@ -421,5 +426,39 @@ mod tests {
         let actual = drives.mapped(&format!("{drive}MiXeD.txt")).unwrap();
         assert!(actual.eq_ignore_ascii_case(&format!(r"{share}\MiXeD.txt")));
         assert!(actual.ends_with(r"\MiXeD.txt"));
+    }
+
+    #[test]
+    fn resolving_drive_roots_never_yields_a_drive_relative_name() {
+        let mut drives = Drives::simulated(b'C', r"\Device\HarddiskVolume3");
+        drives.set(b'S', r"\??\C:\");
+        drives.set(b'T', r"\??\S:\folder");
+        for name in [r"C:\", r"\\?\C:\", r"S:\", r"\\?\s:\"] {
+            assert_eq!(drives.actual(name).as_deref(), Some(r"C:\"), "{name}");
+        }
+        assert_eq!(drives.actual(r"S:\item").as_deref(), Some(r"C:\item"));
+        assert_eq!(drives.actual(r"T:\").as_deref(), Some(r"C:\folder"));
+        assert_eq!(
+            drives.actual(r"T:\file").as_deref(),
+            Some(r"C:\folder\file")
+        );
+        assert!(drives.actual(r"S:item").is_none());
+    }
+
+    #[test]
+    fn a_mapping_cannot_turn_an_unaccepted_request_into_an_accepted_name() {
+        let mut d = Drives::simulated(b'Z', r"\Device\Mup\Server\Team");
+        assert_eq!(d.mapped(r"Z:\").as_deref(), Some(r"\\Server\Team"));
+        assert_eq!(d.mapped(r"Z:\item").as_deref(), Some(r"\\Server\Team\item"));
+        for name in [
+            r"Z:\item\",
+            r"Z:\\",
+            r"Z:/item",
+            r"\\?\Z:\item",
+            r"Z:\a\..\item",
+        ] {
+            assert!(!fast_protocol::is_path_accepted(name));
+            assert!(d.mapped(name).is_none(), "{name}");
+        }
     }
 }

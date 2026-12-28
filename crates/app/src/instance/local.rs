@@ -370,7 +370,7 @@ pub(super) fn walk(path: &str, drives: &mut Drives, until: Instant) -> Walk {
         match names_another(&file) {
             Ok(false) => {}
             Ok(true) => {
-                let target = std::fs::read_link(&current).ok().and_then(|t| t.into_os_string().into_string().ok());
+                let target = super::reparse::read(&file);
                 return target.map_or(Walk::Unsure("無法讀出連結目標"), |target| Walk::Link { end, target });
             }
             Err(_) => return Walk::Unsure("無法檢查路徑上的資料夾"),

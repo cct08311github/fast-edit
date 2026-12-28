@@ -79,9 +79,23 @@ fn substitute(path: &str, end: usize, target: &str, volume: &impl Fn(&str) -> Op
         (format!(r"\\{host}\{share}"), parts.next().unwrap_or("").to_owned())
     } else if target.get(1..3) == Some(r":\") {
         (target[..2].to_owned(), target[3..].to_owned())
-    } else if target.contains(':') || target.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(r"\Device\")) {
+    } else if target.contains(':') {
         return None;
     } else if let Some(below) = target.strip_prefix('\\') {
+        let first = below.split('\\').next()?;
+        if [
+            "Device",
+            "DosDevices",
+            "GLOBAL??",
+            "??",
+            "SystemRoot",
+            "GLOBALROOT",
+        ]
+        .iter()
+        .any(|name| first.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
         (drive.to_owned(), below.to_owned())
     } else {
         let parent = link.get(3..link.rfind('\\')?).unwrap_or("");
@@ -178,5 +192,24 @@ mod tests {
             };
             assert_eq!(matches!(resolve(r"C:\a\file", &mut drives(), walk, |_| None), Resolved::Local(_)), ends);
         }
+    }
+
+    #[test]
+    fn dos_device_namespaces_do_not_refer_to_local_folders() {
+        for target in [
+            r"\DosDevices\UNC\host\share",
+            r"\dosdevices\Z:",
+            r"\DoSdEvIcEs\name",
+            r"\GLOBAL??\UNC\host\share",
+        ] {
+            assert!(
+                matches!(follow(r"C:\a", &[(r"C:\a", target)]), Resolved::Unsure(_)),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            follow(r"C:\a", &[(r"C:\a", r"\DosDevices2\file")]),
+            Resolved::Local(r"C:\DosDevices2\file".into())
+        );
     }
 }

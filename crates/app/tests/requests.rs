@@ -1,5 +1,8 @@
 //! Headless production switches. No request here reads a real session.
 #![cfg(all(windows, not(feature = "bench")))]
+#[cfg(feature = "test-hooks")]
+mod support;
+
 use fast_protocol::{Answer, Code};
 use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -130,12 +133,12 @@ fn reports_only_implemented_actions_and_no_window_is_needed() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn cold_status_is_independent_of_any_saved_session() {
-    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("status-{}", std::process::id()));
+    let workspace = support::Workspace::new("status");
+    let base = &workspace.0;
     let state = base.join(r"FastEdit\state");
-    std::fs::create_dir(&base).unwrap();
     let states = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
-        command.arg("--request").env("FASTEDIT_TEST_APPDATA", &base);
+        command.arg("--request").env("FASTEDIT_TEST_APPDATA", base);
         let ask = br#"{"version":1,"request_id":"q1","action":"status","files":[{"path":"C:\\synthetic\\a"}]}"#;
         let (exit, output) = run(command, Some(ask.to_vec()));
         assert_eq!(exit, 0);
@@ -148,7 +151,6 @@ fn cold_status_is_independent_of_any_saved_session() {
     std::fs::write(state.join("session.0"), b"sample").unwrap();
     assert_eq!(states(), serde_json::json!(["unknown"]));
     assert_eq!(std::fs::read(state.join("session.0")).unwrap(), b"sample");
-    std::fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]

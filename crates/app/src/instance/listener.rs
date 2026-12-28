@@ -190,7 +190,9 @@ impl Receiver for Listener {
                 once(request, until, |action| match action {
                     // Unlike open/show, this requires the UI's answer. If it
                     // closes after this check, live() returns BUSY on disconnect.
-                    Action::Moved(moved) if USED.lock().is_ok_and(|used| !used.closed) => super::movement::live(moved),
+                    Action::Moved(moved) if USED.lock().is_ok_and(|used| !used.closed) => {
+                        super::movement::live(moved, until)
+                    }
                     Action::Moved(_) => Code::BUSY.into(),
                     action => Pending::checked(action, until).map_or_else(Answer::from, Pending::enqueue),
                 })

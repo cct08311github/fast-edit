@@ -119,9 +119,8 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
 /// others "taken", so its window opens whatever becomes of our own reply: a
 /// caller that got none does not know the result.
 ///
-/// `serving` is set by whichever comes first: `cold` about to start a listener,
-/// or this giving up, after which none is started. A start under way at the
-/// deadline is waited for a little longer.
+/// The listener or a cold move must claim the request before we give
+/// up. A start or publication already under way gets a little longer.
 fn settle<R: FnOnce(&Answer) + Send + 'static>(
     ready: &mpsc::Receiver<(Option<Start>, Answer, R)>,
     until: Instant,
@@ -205,9 +204,13 @@ fn cold(request: Request, until: Instant, serving: &AtomicBool) -> (Option<Start
         // session files just to answer a status query.
         Action::Status(query) => status::Inventory::default().answer_partial(&query.files),
         action @ (Action::Moved(_) | Action::Open(_) | Action::Show {}) => {
+            let by = if matches!(action, Action::Moved(_)) {
+                by.min(Instant::now() + super::movement::WAIT)
+            } else {
+                by
+            };
             once(Request { id, action }, by, |action| match action {
-                Action::Moved(_) if Instant::now() >= by => Code::BUSY.into(),
-                Action::Moved(moved) => super::movement::cold(moved),
+                Action::Moved(moved) => super::movement::cold(moved, by, serving),
                 action => {
                     let pending = match Pending::checked(action, by) {
                         Ok(pending) => pending,
@@ -363,11 +366,17 @@ mod tests {
             files: vec![Place { file: FileRef::new(r"C:\FastEdit-test\late.txt"), line: None, column: None, page: None }],
             temporary: true,
         });
-        for action in [Action::Show {}, open] {
+        let moved = Action::Moved(fast_protocol::Moved {
+            from: FileRef::new(r"C:\FastEdit-test\before"),
+            to: FileRef::new(r"C:\FastEdit-test\after"),
+        });
+        for action in [Action::Show {}, open, moved] {
+            let lookups = files::APP_DATA_LOOKUPS.get();
             // Still time to answer, but not to start serving first.
             let (start, answer) = cold(crate::instance::request(action), Instant::now() + MARGIN + MARGIN / 2, &AtomicBool::default());
             assert_eq!(answer.code, Code::BUSY);
             assert!(start.is_none());
+            assert_eq!(files::APP_DATA_LOOKUPS.get(), lookups);
             Permit::assert_empty();
         }
     }

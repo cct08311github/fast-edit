@@ -705,6 +705,32 @@ fn rename_preserves_both_files_on_a_collision_or_lock() {
 }
 
 #[test]
+fn a_withdrawn_move_cannot_rotate_or_archive_a_session() {
+    let b = Sandbox::new();
+    let mut store = b.store();
+    store.write_session(&session(1)).unwrap();
+    store.write_session(&session(2)).unwrap();
+    let snapshot = || SLOTS.map(|name| fs::read(b.dir().join(name)).unwrap());
+    for damaged in [false, true] {
+        if damaged {
+            // Even archiving the older slot must wait for the claim.
+            fs::write(b.dir().join(SLOTS[0]), b"broken").unwrap();
+        }
+        let before = snapshot();
+        let mut attempted = false;
+        let result = store.write_if(&session(3), &Default::default(), || {
+            attempted = true;
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert!(attempted && result.is_err_and(|e| e.kind() == io::ErrorKind::TimedOut));
+        assert!(!store.unsure());
+        assert_eq!(snapshot(), before);
+        assert!(b.archived().is_empty());
+        assert_eq!(fs::read_dir(b.dir()).unwrap().count(), 3);
+    }
+}
+
+#[test]
 fn errors_before_the_rename_leave_both_generations_untouched() {
     let b = Sandbox::new();
     let mut store = b.store();

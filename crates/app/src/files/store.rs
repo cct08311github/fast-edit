@@ -149,6 +149,17 @@ impl Store {
     }
 
     pub fn write_checked(&mut self, s: &Session, unverified: &std::collections::HashSet<backup::Id>) -> io::Result<()> {
+        self.write_if(s, unverified, || Ok(()))
+    }
+
+    /// Claim an update only after staging and validating its inputs. A
+    /// refusal leaves both generations and any fallback records in place.
+    pub(crate) fn write_if(
+        &mut self,
+        s: &Session,
+        unverified: &std::collections::HashSet<backup::Id>,
+        claim: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         // Re-check both generations and keep the best one open throughout
         // publication. Timestamps cannot establish which write came last.
         self.unsure = false;
@@ -194,6 +205,7 @@ impl Store {
                     }
                     _ => false,
                 };
+                claim()?;
                 // Never replace a prior diagnostic or follow a swapped path.
                 for (i, slot) in slots.iter().enumerate() {
                     let Some(slot) = slot else { continue };

@@ -517,3 +517,84 @@ fn cold_updates_require_the_lock_and_keep_the_other_generation() {
     assert!(both.contains(&session) && both.contains(&updated));
     counts(on_disk(&mut store, &request(&old, &new)), 0, 0);
 }
+
+#[test]
+fn only_a_certain_failure_counts_as_kept_after_a_cold_move() {
+    use crate::files::interruption::{fail_at, Point};
+    for point in [Point::BeforeRename, Point::Published] {
+        let dir = Area::new();
+        let entry = dir.entry(1);
+        let old = PathBuf::from(entry.path.as_ref().unwrap());
+        let new = dir.0.join("renamed");
+        let session = Session {
+            tabs: vec![entry],
+            ..Default::default()
+        };
+        dir.seed(&session);
+        fs::rename(&old, &new).unwrap();
+        let mut store = Store::at(dir.0.clone()).unwrap();
+        let reply = fail_at(point, 64, || on_disk(&mut store, &request(&old, &new)));
+        if point == Point::Published {
+            assert_eq!(reply.code, Code::NO_ANSWER);
+            assert!(!reply.result.contains_key("kept") && !reply.result.contains_key("followed"));
+            assert_eq!(store.load().session.tabs[0].path.as_deref(), new.to_str());
+            assert!(store.generations().unwrap().contains(&session));
+        } else {
+            counts(reply, 0, 1);
+            assert_eq!(store.load().session, session);
+        }
+    }
+}
+
+#[test]
+fn an_expired_move_does_not_open_a_store_or_queue_an_update() {
+    let _one = posted_alone();
+    let req = || request(Path::new(r"C:\before"), Path::new(r"C:\after"));
+    let before = crate::files::APP_DATA_LOOKUPS.get();
+    let serving = AtomicBool::default();
+    let now = Instant::now();
+    assert_eq!(cold(req(), now, &serving).code, Code::BUSY);
+    assert!(!serving.load(Ordering::SeqCst));
+    assert_eq!(crate::files::APP_DATA_LOOKUPS.get(), before);
+    assert_eq!(live(req(), now).code, Code::BUSY);
+    assert!(!ACTIVE.load(Ordering::Acquire));
+    assert_eq!(crate::files::APP_DATA_LOOKUPS.get(), before);
+}
+
+#[test]
+fn the_cold_writer_must_claim_the_deadline_before_changing_any_generation() {
+    let dir = Area::new();
+    let entry = dir.entry(1);
+    let old = PathBuf::from(entry.path.as_ref().unwrap());
+    let new = dir.0.join("renamed");
+    let session = Session {
+        tabs: vec![entry],
+        ..Default::default()
+    };
+    dir.seed(&session);
+    fs::rename(&old, &new).unwrap();
+    let mut store = Store::at(dir.0.clone()).unwrap();
+    let before = store.generations().unwrap();
+    let req = request(&old, &new);
+    let timed_out = AtomicBool::new(true);
+    assert_eq!(
+        on_disk_until(&mut store, &req, Instant::now() + WAIT, &timed_out).code,
+        Code::BUSY
+    );
+    assert_eq!(store.generations().unwrap(), before);
+    let serving = AtomicBool::default();
+    assert_eq!(
+        on_disk_until(&mut store, &req, Instant::now(), &serving).code,
+        Code::BUSY
+    );
+    assert_eq!(store.generations().unwrap(), before);
+    assert!(!serving.load(Ordering::SeqCst));
+    counts(
+        on_disk_until(&mut store, &req, Instant::now() + WAIT, &serving),
+        1,
+        0,
+    );
+    assert!(serving.load(Ordering::SeqCst));
+    assert_eq!(store.load().session.tabs[0].path.as_deref(), new.to_str());
+    assert!(store.generations().unwrap().contains(&session));
+}

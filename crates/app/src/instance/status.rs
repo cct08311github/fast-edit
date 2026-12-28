@@ -25,7 +25,13 @@ pub(super) fn known_name(path: &std::path::Path) -> Option<&str> {
 /// The volume is a number. Each pair of file ID digits names one byte, in handle order.
 pub(super) fn identity(file: &FileRef) -> Option<Identity> {
     let (volume, id) = file.identity()?;
-    if volume.len() != 16 || id.len() != 32 {
+    if volume.len() != 16
+        || id.len() != 32
+        || !volume
+            .bytes()
+            .chain(id.bytes())
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return None;
     }
     Some((u64::from_str_radix(volume, 16).ok()?, u128::from_str_radix(id, 16).ok()?.to_be_bytes()))
@@ -94,10 +100,15 @@ impl Inventory {
     /// windows. Keep positive matches, but never infer absence from a miss.
     pub(super) fn answer_partial(mut self, files: &[FileRef]) -> Answer {
         self.uncertain();
-        self.answer(files)
+        self.response(files)
     }
 
+    #[cfg(test)]
     pub(super) fn answer(&self, files: &[FileRef]) -> Answer {
+        self.response(files)
+    }
+
+    fn response(&self, files: &[FileRef]) -> Answer {
         let states = files.iter().map(|file| Value::from(self.state(file))).collect();
         Answer::with(Map::from_iter([("states".into(), Value::Array(states))]))
     }
@@ -225,6 +236,53 @@ mod tests {
         assert_eq!(states.len(), files.len());
         for (i, state) in states.iter().enumerate() {
             assert_eq!(state, if i % 2 == 0 { "dirty" } else { "open" });
+        }
+    }
+
+    #[test]
+    fn invalid_identity_never_identifies_or_excludes_an_alias() {
+        let mut inv = Inventory::default();
+        inv.add(Some(r"C:\open\file.txt"), Some((1, [1; 16])), true);
+        for (volume, file_id) in [
+            (Some("+000000000000001".into()), Some("01".repeat(16))),
+            (
+                Some("0000000000000001".into()),
+                Some(format!("+1{}", "01".repeat(15))),
+            ),
+            (Some("000000000000000A".into()), Some("01".repeat(16))),
+            (Some("0000000000000001".into()), Some("0F".repeat(16))),
+            (None, Some("01".repeat(16))),
+            (Some("0000000000000001".into()), None),
+        ] {
+            let mut file = FileRef {
+                path: r"D:\alias".into(),
+                volume,
+                file_id,
+            };
+            assert_eq!(identity(&file), None);
+            assert_eq!(inv.state(&file), "unknown");
+            file.path = r"C:\open".into();
+            assert_eq!(inv.state(&file), "dirty");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn odd_utf16_in_a_leaf_keeps_the_drive_root_or_share_not_a_replacement_name() {
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::Path;
+        for (parent, query) in [(r"C:\", r"C:\"), (r"\\server\share\", r"\\server\share")] {
+            let name = std::ffi::OsString::from_wide(&[97, 0xd800, 98]);
+            let path = Path::new(parent).join(name);
+            let prefix = known_name(&path);
+            assert_eq!(prefix, Some(parent));
+            let mut inv = Inventory::default();
+            inv.add(prefix, None, false);
+            let files = [FileRef::new(query), FileRef::new(format!("{parent}a�b"))];
+            assert_eq!(
+                inv.answer_partial(&files).result["states"],
+                json!(["open", "unknown"])
+            );
         }
     }
 }

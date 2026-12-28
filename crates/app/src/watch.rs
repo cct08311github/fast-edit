@@ -70,6 +70,17 @@ pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp, local_only: bool) 
     }
     ok
 }
+
+/// Keep the warning separate from transient notices and content changes.
+/// A retry for any file in the same group may have restored the watch.
+pub fn unavailable(tab: u64, token: u64) -> bool {
+    with(|w| {
+        w.files
+            .get(&tab)
+            .is_some_and(|f| f.token == token && !w.threads.contains(&f.group))
+    })
+}
+
 pub fn unwatch(tab: u64) {
     with(|w| w.files.remove(&tab));
     WAKE.notify_all();
@@ -224,5 +235,42 @@ mod tests {
         until(told);
         unwatch(TAB);
         until(|w| !w.threads.contains(GROUP));
+    }
+
+    #[test]
+    fn a_missing_watcher_is_reported_independently_of_the_tab_message() {
+        let _one = crate::window::posted_alone();
+        struct Reset(bool, u64);
+        const ID: u64 = u64::MAX - 2;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                background::FAIL.set(self.0);
+                unwatch(ID);
+                with(|w| {
+                    if w.front == ID {
+                        w.front = self.1;
+                    }
+                });
+            }
+        }
+        let guard = Reset(background::FAIL.replace(true), with(|w| w.front));
+        let path = PathBuf::from(r"\\?\Volume{00000000-0000-0000-0000-000000000001}\missing.txt");
+        let stamp = Stamp {
+            len: 0,
+            modified: 0,
+            id: (0, 0),
+            identity: None,
+            encrypted: false,
+        };
+        assert!(!watch(ID, 9, path, stamp, true));
+        assert!(unavailable(ID, 9));
+        assert!(!unavailable(ID, 8));
+        focus(ID);
+        assert!(unavailable(ID, 9));
+        background::FAIL.set(false);
+        focus(ID);
+        assert!(!unavailable(ID, 9));
+        drop(guard);
+        assert!(!unavailable(ID, 9));
     }
 }

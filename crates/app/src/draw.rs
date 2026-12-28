@@ -435,6 +435,9 @@ impl Pane<'_> {
         if closing {
             left.push("存檔完成後會關閉".into());
         }
+        if crate::watch::unavailable(self.tab, self.buf.token) {
+            left.push("⚠ 暫時無法監看外部變更".into());
+        }
         if let Some(e) = self.buf.external {
             left.push(format!("⚠ {e}，按 F5 重新載入"));
         }

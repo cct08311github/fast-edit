@@ -20,7 +20,7 @@ pub(crate) use compare::same as same_saved;
 #[cfg(test)]
 mod tests;
 
-const WAIT: Duration = Duration::from_secs(4);
+pub(super) const WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 struct Count {
@@ -249,8 +249,10 @@ fn apply(a: &mut App, checked: Vec<Checked>) -> Answer {
         b.external = b.stale.then_some(crate::watch::CHANGED);
         b.confirm_original |= new.changed;
         b.message = "已更新移動後的路徑".into();
-        if b.parked.is_none() && !crate::watch::watch(t.id, b.token, path.clone(), new.stamp, true) {
-            b.message = "已更新路徑，系統資源不足，暫時無法監看外部變更".into();
+        if b.parked.is_none() {
+            // The status bar tracks a missing watcher independently of
+            // any message the comparison writes now or on completion.
+            crate::watch::watch(t.id, b.token, path.clone(), new.stamp, true);
         }
         if new.cross {
             compare::begin(t, path, new.stamp);
@@ -272,12 +274,11 @@ impl Drop for Active {
     }
 }
 
-pub(super) fn live(request: Moved) -> Answer {
-    if ACTIVE.swap(true, Ordering::AcqRel) {
+pub(super) fn live(request: Moved, until: Instant) -> Answer {
+    if Instant::now() >= until || ACTIVE.swap(true, Ordering::AcqRel) {
         return Code::BUSY.into();
     }
     let guard = Active;
-    let until = Instant::now() + WAIT;
     let (tx, rx) = mpsc::sync_channel(1);
     let reached = Arc::new(AtomicBool::new(false));
     let theirs = reached.clone();
@@ -322,16 +323,37 @@ fn unanswered(why: mpsc::RecvTimeoutError, reached: bool) -> Answer {
     }
 }
 
-pub(super) fn cold(request: Moved) -> Answer {
+pub(super) fn cold(request: Moved, until: Instant, serving: &AtomicBool) -> Answer {
+    if Instant::now() >= until || serving.load(Ordering::SeqCst) {
+        return Code::BUSY.into();
+    }
     match Store::existing() {
-        Ok(mut store) => on_disk(&mut store, &request),
+        _ if Instant::now() >= until => Code::BUSY.into(),
+        Ok(mut store) => on_disk_until(&mut store, &request, until, serving),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Count::default().answer(),
         Err(_) => Code::BUSY.into(),
     }
 }
 
+#[cfg(test)]
 fn on_disk(store: &mut Store, request: &Moved) -> Answer {
-    let until = Instant::now() + WAIT;
+    on_disk_until(
+        store,
+        request,
+        Instant::now() + WAIT,
+        &AtomicBool::default(),
+    )
+}
+
+fn on_disk_until(
+    store: &mut Store,
+    request: &Moved,
+    until: Instant,
+    serving: &AtomicBool,
+) -> Answer {
+    if Instant::now() >= until || serving.load(Ordering::SeqCst) {
+        return Code::BUSY.into();
+    }
     let loaded = store.load();
     if !loaded.warning.is_empty() {
         return Code::CHECK_FAILED.into();
@@ -365,9 +387,28 @@ fn on_disk(store: &mut Store, request: &Moved) -> Answer {
         }
         count.followed += 1;
     }
+    if Instant::now() >= until || serving.load(Ordering::SeqCst) {
+        return Code::BUSY.into();
+    }
     if count.followed > 0 {
         let dormant = session.tabs.iter().filter_map(|entry| entry.backup).collect();
-        if store.write_checked(&session, &dormant).is_err() {
+        // Writing the staged file and checking dormant backups can be
+        // slow. Race settle() immediately before the first rename.
+        let mut withdrawn = false;
+        let result = store.write_if(&session, &dormant, || {
+            if serving.swap(true, Ordering::SeqCst) || Instant::now() >= until {
+                withdrawn = true;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        });
+        if withdrawn {
+            return Code::BUSY.into();
+        }
+        if result.is_err() {
+            if store.unsure() {
+                return Code::NO_ANSWER.into();
+            }
             count.kept += count.followed;
             count.followed = 0;
         }

@@ -67,6 +67,36 @@ const REDRAW_TIMER: usize = 7;
 const JOB_BATCH: usize = 16;
 const JOB_TIME: Duration = Duration::from_millis(3);
 
+/// Set once a failure is about to end the program: nothing more is taken in,
+/// for it would be lost.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a message carries something the person did: typed, clicked, chosen
+/// or dropped.
+fn is_input(m: u32) -> bool {
+    matches!(
+        m,
+        WM_KEYFIRST..=WM_KEYLAST
+            | WM_MOUSEFIRST..=WM_MOUSELAST
+            | WM_NCLBUTTONDOWN..=WM_NCMBUTTONDBLCLK
+            | WM_NCXBUTTONDOWN..=WM_NCXBUTTONDBLCLK
+            | WM_IME_CHAR
+            | WM_COMMAND
+            | WM_SYSCOMMAND
+            | WM_CLOSE
+            | WM_DROPFILES
+            | WM_CONTEXTMENU
+            | WM_VSCROLL
+            | WM_HSCROLL
+    )
+}
+
+/// The input method must still be able to finish a composition, but what it
+/// yields is not taken into the text.
+fn is_composition(m: u32) -> bool {
+    matches!(m, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION)
+}
+
 fn note_input(m: u32) {
     if matches!(m, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST | WM_VSCROLL | WM_IME_COMPOSITION) {
         INPUT.set(Some(Instant::now()));
@@ -1559,6 +1589,15 @@ pub mod trace {
 }
 
 extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if ENDING.load(Ordering::Relaxed) {
+        if is_input(m) {
+            return LRESULT(0);
+        }
+        if is_composition(m) {
+            // SAFETY: the message is passed on as it came.
+            return unsafe { DefWindowProcW(h, m, w, l) };
+        }
+    }
     #[cfg(feature = "bench")]
     let (outer, t) = (DEPTH.replace(DEPTH.get() + 1) == 0, Instant::now());
     note_input(m);
@@ -1608,6 +1647,9 @@ pub fn tidy_once() {
 
 pub fn install_panic_report() {
     std::panic::set_hook(Box::new(|i| {
+        // First, and without waiting for the thread of the window: the dialog
+        // below holds off only the thread that shows it.
+        ENDING.store(true, Ordering::Relaxed);
         let (at, logged) = crate::diagnostics::panic_report(i.location());
         let t = wide(panic_text(&at.to_string(), logged));
         // SAFETY: the strings are terminated and live until the dialog closes.
@@ -1723,6 +1765,10 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            // The find box gets its input here and nowhere else.
+            if ENDING.load(Ordering::Relaxed) && is_input(m.message) {
+                continue;
+            }
             // Keys typed in the find box do not reach the main window.
             note_input(m.message);
             // What is done in the find box does not reach the main window either.
@@ -1757,4 +1803,33 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The flag itself is never set here: tests run side by side.
+    #[test]
+    fn what_the_person_does_is_input_and_the_rest_is_not() {
+        for m in [
+            WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_SYSCHAR, WM_UNICHAR, WM_MOUSEMOVE, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_XBUTTONDOWN,
+            WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_IME_CHAR, WM_COMMAND,
+            WM_SYSCOMMAND, WM_CLOSE, WM_DROPFILES, WM_CONTEXTMENU, WM_VSCROLL, WM_HSCROLL,
+        ] {
+            assert!(is_input(m), "{m:#x}");
+        }
+        for m in [
+            WM_PAINT, WM_ERASEBKGND, WM_TIMER, WM_APP, WM_SIZE, WM_SETFOCUS, WM_KILLFOCUS, WM_DESTROY, WM_QUIT,
+            WM_NCHITTEST, WM_NCPAINT, WM_NCMOUSEMOVE, WM_SETCURSOR, WM_QUERYENDSESSION, WM_ENDSESSION,
+            WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_ENTERMENULOOP,
+        ] {
+            assert!(!is_input(m), "{m:#x}");
+        }
+        for m in [WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION] {
+            assert!(is_composition(m));
+        }
+        assert!(!is_composition(WM_IME_CHAR) && !is_composition(WM_CHAR));
+    }
 }

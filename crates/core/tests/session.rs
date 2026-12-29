@@ -230,3 +230,29 @@ fn errors_identify_the_settings_line_including_invalid_utf8() {
     }
     bad(&vec![b'#'; settings::MAX_BYTES + 1], 1);
 }
+
+#[test]
+fn recent_names_are_charged_once_with_their_length_fields() {
+    let prefix = format!("C:\\{}", format!("{}\\", "字".repeat(255)).repeat(127));
+    let mut session = Session::default();
+    for i in 0..RECENT {
+        session.recent.push(format!("{prefix}recent-{i}"));
+    }
+    let recent = session.recent.iter().map(|p| 4 + p.len()).sum::<usize>();
+    let mut paths = 0;
+    for i in 0..session::MAX_TABS {
+        let name = format!("{prefix}tab-{i}");
+        let next = paths + name.len();
+        if !session::fits(i + 1, next + recent) {
+            assert!(session::fits(i + 1, next));
+            assert!(session::fits(i, paths + recent));
+            let bytes = session.encode().unwrap();
+            assert!(bytes.len() > session::MAX_BYTES - 2 * prefix.len());
+            assert_eq!(Session::decode(&bytes).unwrap(), session);
+            return;
+        }
+        session.tabs.push(file(&name));
+        paths = next;
+    }
+    panic!("expected to reach the byte limit before the tab limit");
+}

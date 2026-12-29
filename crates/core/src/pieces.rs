@@ -34,7 +34,8 @@ fn safe(c: u16) -> bool {
 }
 /// Text read from right to left is reordered across the whole row.
 fn rtl(c: u16) -> bool {
-    matches!(c, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0xD802 | 0xD803 | 0xD83A | 0xD83B)
+    matches!(c, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0xD802 | 0xD803 | 0xD83A | 0xD83B
+        | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
 }
 
 /// The pieces in order. There is always at least one, and together they cover `t`.
@@ -110,6 +111,16 @@ mod tests {
             assert_eq!(q.simple, t[q.start..q.end].iter().all(|&c| plain(c)));
         }
         p
+    }
+
+    #[test]
+    fn directional_controls_keep_the_entire_row_together() {
+        let mut text = vec![b'a' as u16; 2 * WHOLE];
+        for mark in [0x061c, 0x200e, 0x200f].into_iter().chain(0x202a..=0x202e).chain(0x2066..=0x2069) {
+            text[TARGET - 5] = mark;
+            assert_eq!(check(&text).len(), 1, "{mark:x}");
+            assert_eq!(for_display(&text), split(&text));
+        }
     }
 
     #[test]

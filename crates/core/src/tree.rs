@@ -10,11 +10,12 @@ use std::sync::Arc;
 #[derive(Clone)]
 enum Text {
     File(Arc<Source>),
-    Added(Arc<[u8]>, bool, Option<Arc<CharacterMap>>),
+    // The original line ending may still be unknown when the edit is made.
+    Added(Arc<[u8]>, Option<bool>, Option<Arc<CharacterMap>>),
 }
 
 impl Text {
-    fn added(bytes: Arc<[u8]>, cr: bool, enc: Enc) -> Self {
+    fn added(bytes: Arc<[u8]>, cr: Option<bool>, enc: Enc) -> Self {
         let map = CharacterMap::from_bytes(&bytes, enc).map(Arc::new);
         Self::Added(bytes, cr, map)
     }
@@ -158,12 +159,15 @@ impl Piece {
     }
     /// Newlines in the first `k` bytes.
     fn newlines_in(&self, k: u64, enc: Enc, access: Access) -> Option<u64> {
+        if k == 0 {
+            return Some(0);
+        }
         match &self.text {
             Text::File(s) => {
                 // Not a number when the file was changed under us after it was counted.
                 s.newlines_before(self.off + k, enc, access)?.checked_sub(s.newlines_before(self.off, enc, access)?)
             }
-            Text::Added(b, cr, _) => Some(enc.count_breaks(&b[self.off as usize..(self.off + k) as usize], *cr)),
+            Text::Added(b, cr, _) => Some(enc.count_breaks(&b[self.off as usize..(self.off + k) as usize], (*cr)?)),
         }
     }
     fn after_newline(&self, n: u64, enc: Enc, access: Access) -> Option<u64> {
@@ -173,7 +177,7 @@ impl Piece {
                 Some(s.after_newline(base + n, enc, access)?.checked_sub(self.off)?.min(self.len))
             }
             Text::Added(b, cr, _) => {
-                enc.after_nth_break(&b[self.off as usize..(self.off + self.len) as usize], n, *cr).map(|i| i as u64)
+                enc.after_nth_break(&b[self.off as usize..(self.off + self.len) as usize], n, (*cr)?).map(|i| i as u64)
             }
         }
     }
@@ -231,8 +235,16 @@ impl Snapshot {
         }
     }
 
+    fn cr_mode(&self) -> Option<bool> {
+        match (self.format, self.base()) {
+            (Some(f), _) => Some(f.eol == Eol::Cr),
+            (None, Some(src)) if !src.is_empty() => src.index().map(|ix| ix.cr_only),
+            _ => Some(false),
+        }
+    }
+
     pub fn cr_only(&self) -> bool {
-        self.format.map_or_else(|| self.base().and_then(|s| s.index()).is_some_and(|ix| ix.cr_only), |f| f.eol == Eol::Cr)
+        self.cr_mode().unwrap_or(false)
     }
 
     pub(crate) fn parts(&self) -> impl Iterator<Item = Part<'_>> {
@@ -272,7 +284,7 @@ impl Snapshot {
     pub(crate) fn append_part(&mut self, part: Part<'_>) -> io::Result<()> {
         let (text, off, len) = match part {
             Part::File(src, off, len) => (Text::File(src.clone()), off, len),
-            Part::Added(b) => (Text::added(b.into(), self.cr_only(), self.enc), 0, b.len() as u64),
+            Part::Added(b) => (Text::added(b.into(), self.cr_mode(), self.enc), 0, b.len() as u64),
         };
         let mut piece = Piece { text, off, len, newlines: None };
         // Many short ranges can share one page. Count each directly rather
@@ -310,14 +322,17 @@ impl Snapshot {
     pub fn newlines(&self) -> Option<u64> {
         newlines(&self.root)
     }
-    pub fn same_as(&self, o: &Snapshot) -> bool {
-        match (&self.root, &o.root) {
+    pub(crate) fn same_source(&self, other: &Snapshot) -> bool {
+        self.enc == other.enc && self.format == other.format && match (&self.base, &other.base) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => match (&self.base, &o.base) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b) && self.format == o.format,
-                (a, b) => a.is_none() && b.is_none(),
-            },
-            _ => false,
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+
+    pub fn same_as(&self, other: &Snapshot) -> bool {
+        self.same_source(other) && match (&self.root, &other.root) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
         }
     }
 
@@ -338,8 +353,9 @@ impl Snapshot {
         let mid = if bytes.is_empty() {
             None
         } else {
-            let newlines = Some(self.enc.count_breaks(&bytes, self.cr_only()));
-            let text = Text::added(bytes.into(), self.cr_only(), self.enc);
+            let cr = self.cr_mode();
+            let newlines = cr.map(|mode| self.enc.count_breaks(&bytes, mode));
+            let text = Text::added(bytes.into(), cr, self.enc);
             node(None, Piece { text, off: 0, len: allocated, newlines }, None, rand())
         };
         let retained = added(&mid);
@@ -367,7 +383,7 @@ impl Snapshot {
     /// or that an edit could not take from cached pages. Reads the disk: for
     /// background work, whose result goes to `Document::counted`.
     pub fn resolve(&self, cancel: &AtomicBool) -> io::Result<Snapshot> {
-        fn go(n: &Link, enc: Enc, cancel: &AtomicBool) -> io::Result<Link> {
+        fn go(n: &Link, enc: Enc, cr: Option<bool>, cancel: &AtomicBool) -> io::Result<Link> {
             let Some(x) = n else { return Ok(None) };
             if x.newlines.is_some() {
                 return Ok(n.clone());
@@ -377,14 +393,17 @@ impl Snapshot {
             }
             let mut p = x.piece.clone();
             if p.newlines.is_none() {
+                if let Text::Added(_, mode, _) = &mut p.text {
+                    *mode = cr;
+                }
                 p.newlines = p.newlines_in(p.len, enc, Access::Block);
                 if p.newlines.is_none() {
                     return Err(io::Error::other("無法讀取檔案以計算行號"));
                 }
             }
-            Ok(node(go(&x.left, enc, cancel)?, p, go(&x.right, enc, cancel)?, x.prio))
+            Ok(node(go(&x.left, enc, cr, cancel)?, p, go(&x.right, enc, cr, cancel)?, x.prio))
         }
-        Ok(Snapshot { root: go(&self.root, self.enc, cancel)?, ..self.clone() })
+        Ok(Snapshot { root: go(&self.root, self.enc, self.cr_mode(), cancel)?, ..self.clone() })
     }
 
     fn visit<E>(
@@ -556,5 +575,24 @@ fn last_added(n: &Link) -> Option<&[u8]> {
     match &n.piece.text {
         Text::Added(b, ..) => Some(&b[n.piece.off as usize..(n.piece.off + n.piece.len) as usize]),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_is_part_of_the_identity_even_without_a_base_or_with_a_shared_root() {
+        let empty = Snapshot::empty(Enc::Utf8);
+        let text = empty.replace(0, 0, b"abc").0;
+        for snap in [empty, text] {
+            let mut other = snap.clone();
+            other.format = Some(Format { start: 0, eol: Eol::Cr });
+            assert!(!snap.same_as(&other));
+            other.format = None;
+            other.enc = Enc::Utf16Le;
+            assert!(!snap.same_as(&other));
+        }
     }
 }

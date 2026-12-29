@@ -509,3 +509,27 @@ fn utf16_case_folding_leaves_characters_that_only_contain_a_zero_byte() {
         }
     }
 }
+
+#[test]
+fn public_character_queries_handle_empty_short_and_interior_offsets() {
+    for enc in Enc::ALL.into_iter().chain([Enc::EucKr, Enc::ShiftJis, Enc::Windows1252]) {
+        assert_eq!(enc.char_len(&[]), (0, false));
+        assert!(enc.is_boundary(&[], 0));
+        assert!(!enc.is_boundary(&[], 1));
+        assert!(!enc.is_boundary(b"abc", usize::MAX));
+        assert!(!enc.is_boundary(b"abc", 4));
+        let data = enc.encode(if enc == Enc::Windows1252 { "a" } else { "字" }).unwrap();
+        assert!(enc.is_boundary(&data, 0) && enc.is_boundary(&data, data.len()));
+        for at in 1..data.len() {
+            assert!(!enc.is_boundary(&data, at), "{enc:?} {at}");
+        }
+    }
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        let data = enc.encode("😀").unwrap();
+        for at in 1..data.len() {
+            assert!(!enc.is_boundary(&data, at));
+        }
+    }
+    // The decoder consumes each malformed byte as one replacement.
+    assert!(Enc::Utf8.is_boundary(&[0xc0, 0x80], 1));
+}

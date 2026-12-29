@@ -110,7 +110,7 @@ struct PageCache {
 struct Pager {
     path: PathBuf,
     /// What the file looked like when it was opened.
-    was: Option<Identity>,
+    was: Option<(Identity, SameFile)>,
     file: RwLock<Option<Arc<File>>>,
     cache: Mutex<PageCache>,
     group: String,
@@ -132,10 +132,38 @@ impl Pager {
     }
 }
 
-type Identity = (u64, std::time::SystemTime, Option<std::time::SystemTime>);
+type SameFile = Box<dyn Fn(&File) -> bool + Send + Sync>;
+
+#[derive(PartialEq)]
+struct Identity {
+    len: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
 fn identity(f: &File) -> Option<Identity> {
     let m = f.metadata().ok()?;
-    Some((m.len(), m.modified().ok()?, m.created().ok()))
+    if !m.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    };
+    #[cfg(unix)]
+    if file.1 == 0 {
+        return None;
+    }
+    Some(Identity {
+        len: m.len(),
+        modified: m.modified().ok()?,
+        created: m.created().ok(),
+        #[cfg(unix)]
+        file,
+    })
 }
 
 // Unique for the lifetime of this process, independent of file names,
@@ -300,22 +328,48 @@ impl Source {
         len: u64,
         on_page: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Source> {
-        Self::with_handle(path, file, len, on_page, true)
+        // Unix provides the device and inode on the handle. Elsewhere a
+        // platform-specific check is required to reopen a path safely.
+        #[cfg(unix)]
+        return Self::from_checked(path, file, len, on_page, |_| true);
+        #[cfg(not(unix))]
+        Self::from_pinned(path, file, len, on_page)
+    }
+
+    /// For ordinary files only. The check must compare the new handle to
+    /// the original stable file and volume identifiers captured at open,
+    /// returning false if either identity is uncertain. Never compare names
+    /// or timestamps alone. A restricted source must use `from_pinned`.
+    pub fn from_checked(
+        path: &Path,
+        file: File,
+        len: u64,
+        on_page: Arc<dyn Fn() + Send + Sync>,
+        same_file: impl Fn(&File) -> bool + Send + Sync + 'static,
+    ) -> Arc<Source> {
+        let was = identity(&file).map(|id| (id, Box::new(same_file) as SameFile));
+        Self::with_handle(path, file, len, on_page, was)
     }
 
     /// A private or path-checked handle must never be reopened by name.
     pub fn from_pinned(path: &Path, file: File, len: u64, on_page: Arc<dyn Fn() + Send + Sync>) -> Arc<Source> {
-        Self::with_handle(path, file, len, on_page, false)
+        Self::with_handle(path, file, len, on_page, None)
     }
 
-    fn with_handle(path: &Path, file: File, len: u64, on_page: Arc<dyn Fn() + Send + Sync>, reopen: bool) -> Arc<Source> {
+    fn with_handle(
+        path: &Path,
+        file: File,
+        len: u64,
+        on_page: Arc<dyn Fn() + Send + Sync>,
+        was: Option<(Identity, SameFile)>,
+    ) -> Arc<Source> {
         Arc::new_cyclic(|me| Source {
             id: next_id(),
             len,
             mem: OnceLock::new(),
             pager: Some(Pager {
                 path: path.to_owned(),
-                was: if reopen { identity(&file) } else { None },
+                was,
                 file: RwLock::new(Some(Arc::new(file))),
                 cache: Mutex::new(PageCache {
                     map: HashMap::new(),
@@ -342,15 +396,20 @@ impl Source {
         self.id
     }
 
+    // load_all publishes memory before retiring the handle. If this returns
+    // None, callers must consult memory even if it was absent a moment ago.
+    fn disk(&self) -> Option<(&Pager, Arc<File>)> {
+        let p = self.pager.as_ref().filter(|_| !self.in_memory())?;
+        p.file.read().unwrap().clone().map(|f| (p, f))
+    }
+
     /// Build an independent index over exactly the same bytes. Share immutable
     /// memory or duplicate the held handle, never open a possibly changed path.
     pub fn reinterpret(&self, enc: Enc, cancel: &AtomicBool) -> io::Result<Arc<Source>> {
-        let copy = if let Some(mem) = self.mem.get() {
-            Self::resident(mem.clone())
-        } else {
-            let p = self.pager.as_ref().ok_or(io::ErrorKind::NotFound)?;
-            let file = p.file.read().unwrap().clone().ok_or(io::ErrorKind::NotFound)?;
+        let copy = if let Some((p, file)) = self.disk() {
             Self::from_pinned(&p.path, file.try_clone()?, self.len, p.on_page.clone())
+        } else {
+            Self::resident(self.mem.get().ok_or(io::ErrorKind::NotFound)?.clone())
         };
         if cancel.load(Ordering::Relaxed) || !copy.build_index(enc, 1, cancel, &|_| {}) {
             return Err(if cancel.load(Ordering::Relaxed) {
@@ -526,12 +585,7 @@ impl Source {
         if off > self.len || buf.len() as u64 > self.len - off {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        // load_all publishes the resident bytes before retiring the handle.
-        // If the handle just went away, consult those bytes again.
-        let disk = self.pager.as_ref().filter(|_| !self.in_memory()).and_then(|p| {
-            p.file.read().unwrap().clone().map(|f| (p, f))
-        });
-        let Some((p, file)) = disk else {
+        let Some((p, file)) = self.disk() else {
             let m = self.mem.get().ok_or(io::ErrorKind::NotFound)?;
             let o = off as usize;
             buf.copy_from_slice(&m[o..o + buf.len()]);
@@ -541,10 +595,9 @@ impl Source {
         self.failures.fetch_add(1, Ordering::Relaxed);
         // A handle to a share is dead after a disconnect. Reopen only if it is
         // plainly the same file.
-        if p.was.is_some() && e.kind() != io::ErrorKind::UnexpectedEof {
+        if let Some((was, same_file)) = p.was.as_ref().filter(|_| e.kind() != io::ErrorKind::UnexpectedEof) {
             if let Ok(f) = open_shared(&p.path) {
-                let same = p.was.is_some() && identity(&f) == p.was;
-                if same && read_full_at(&f, off, buf).is_ok() {
+                if identity(&f).as_ref() == Some(was) && same_file(&f) && read_full_at(&f, off, buf).is_ok() {
                     p.reconnected(&file, f);
                     return Ok(());
                 }
@@ -594,7 +647,9 @@ impl Source {
         let mut v = Vec::new();
         v.try_reserve_exact(self.len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
         v.resize(self.len as usize, 0);
+        let mut waiting = None;
         for (i, part) in v.chunks_mut(BATCH).enumerate() {
+            self.yield_to_screen(cancel, &mut waiting);
             if cancel.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -859,6 +914,10 @@ impl LineIndex {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+pub(crate) mod support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -918,14 +977,13 @@ mod tests {
     /// A paged source over a temporary file, removed again on drop.
     struct Temp {
         src: Arc<Source>,
-        path: PathBuf,
+        path: support::TempFile,
         lines: u64,
     }
     impl Temp {
         fn new(name: &str, len: usize) -> Temp {
-            let path = std::env::temp_dir().join(format!("fastedit-source-{}-{name}.tmp", std::process::id()));
             let bytes: Vec<u8> = (0..len).map(|i| if i % 37 == 36 { b'\n' } else { b'a' }).collect();
-            std::fs::write(&path, &bytes).unwrap();
+            let path = support::TempFile::new(name, &bytes);
             let src = Source::from_file(&path, open_shared(&path).unwrap(), len as u64, Arc::new(|| {}));
             Temp { src, path, lines: (len / 37) as u64 }
         }
@@ -937,11 +995,6 @@ mod tests {
         }
         fn total(&self) -> u64 {
             self.src.index().unwrap().total
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
         }
     }
 
@@ -1030,6 +1083,53 @@ mod tests {
         }));
         assert_eq!(end.load(Ordering::Relaxed), t.src.len());
         assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn reconnect_requires_the_same_file_and_never_reopens_a_pinned_source() {
+        let t = Temp::new("reconnect", 128);
+        // A write-only handle fails reads like a disconnected share, but
+        // the path still names a readable file of the same length and times.
+        let failed = || std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+        let test = |src: Arc<Source>, allowed: bool| {
+            let pager = src.pager.as_ref().unwrap();
+            let original = pager.file.read().unwrap().clone().unwrap();
+            let mut out = [0; 4];
+            assert_eq!(src.read_at(0, &mut out).is_ok(), allowed);
+            assert_eq!(src.read_failures(), 1);
+            assert_eq!(Arc::ptr_eq(&original, pager.file.read().unwrap().as_ref().unwrap()), !allowed);
+            assert_eq!(out, if allowed { *b"aaaa" } else { [0; 4] });
+        };
+        test(Source::from_pinned(&t.path, failed(), 128, Arc::new(|| {})), false);
+        for allowed in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let src = Source::from_checked(&t.path, failed(), 128, Arc::new(|| {}), move |f| {
+                assert_eq!(f.metadata().unwrap().len(), 128);
+                seen.fetch_add(1, Ordering::Relaxed);
+                allowed
+            });
+            test(src, allowed);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+        let changed = Source::from_checked(&t.path, failed(), 128, Arc::new(|| {}), |_| true);
+        failed().set_len(127).unwrap();
+        test(changed, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_inode_is_not_an_ordinary_reconnection() {
+        let old = Temp::new("replaced", 128);
+        let new = Temp::new("replacement", 128);
+        let failed = || std::fs::OpenOptions::new().write(true).open(&old.path).unwrap();
+        let src = Source::from_file(&old.path, failed(), 128, Arc::new(|| {}));
+        let mut buf = [0; 3];
+        src.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, *b"aaa");
+        let other = Source::from_file(&new.path, failed(), 128, Arc::new(|| {}));
+        assert!(other.read_at(0, &mut buf).is_err());
+        assert_eq!(other.read_failures(), 1);
     }
 
     #[test]
@@ -1131,6 +1231,52 @@ mod tests {
             assert!(start.elapsed() >= Duration::from_millis(100));
         });
         assert_eq!(t.total(), t.lines);
+    }
+
+    #[test]
+    fn loading_yields_once_while_a_page_is_stuck_and_obeys_cancel() {
+        let t = Temp::new("load-priority", 4 * BATCH);
+        t.pending().pending.insert(0);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(t.src.load_all(&cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        });
+        assert!(!t.src.in_memory());
+        cancel.store(false, Ordering::Relaxed);
+        let start = Instant::now();
+        t.src.load_all(&cancel).unwrap();
+        assert!(start.elapsed() >= YIELD_LIMIT && start.elapsed() < 3 * YIELD_LIMIT);
+        assert!(t.src.in_memory());
+    }
+
+    #[test]
+    fn reinterpretation_during_publication_always_has_a_source() {
+        let t = Temp::new("resident-transition", 64);
+        let bytes = std::fs::read(&t.path).unwrap();
+        let go = AtomicBool::new(false);
+        for _ in 0..16 {
+            let src = Source::from_pinned(&t.path, open_shared(&t.path).unwrap(), 64, Arc::new(|| {}));
+            let ready = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| src.load_all_checked(&go, |_| {
+                    ready.wait();
+                    Ok(())
+                }).unwrap());
+                ready.wait();
+                for _ in 0..2 {
+                    let other = src.reinterpret(Enc::Utf16Le, &go).unwrap();
+                    let mut out = [0; 64];
+                    other.read_at(0, &mut out).unwrap();
+                    assert_eq!(out.as_slice(), bytes);
+                    assert_eq!(other.index().unwrap().total, 0);
+                }
+            });
+            assert!(src.in_memory());
+        }
     }
 
     #[test]

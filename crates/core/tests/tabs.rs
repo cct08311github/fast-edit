@@ -125,6 +125,9 @@ fn files_are_grouped_by_drive_or_share() {
         ("//server/share/x", r"\\server\share"),
         (r"\\server\other\x", r"\\server\other"),
         (r"D:\", "d:"),
+        (r"\\.\D:\file", "d:"),
+        (r"\\.\UNC\Server\Share\file", r"\\server\share"),
+        (r"\\Server\\Share\file", r"\\server\share"),
     ] {
         assert_eq!(group(path), want, "{path}");
     }
@@ -140,6 +143,7 @@ fn waiting_for_a_server_grows_up_to_half_a_minute() {
     }
     assert_eq!(seen, [2, 4, 8, 16, 30, 30, 30]);
     assert_eq!(wait, LONGEST);
+    assert_eq!(longer(std::time::Duration::MAX), LONGEST);
     assert!(unreachable(53) && unreachable(121) && !unreachable(2) && !unreachable(3) && !unreachable(5));
 }
 
@@ -286,5 +290,27 @@ fn a_mapped_drive_spelled_with_its_redirector_is_the_share() {
         assert_eq!(one_file(Some(true), mapped, link), Some(true), "{mapped}");
         assert_eq!(one_file(Some(true), mapped, r"\Device\Mup\other\share\a\f.txt"), None);
         assert_eq!(one_file(Some(true), mapped, r"\Device\HarddiskVolume1\a\f.txt"), None);
+    }
+}
+
+#[test]
+fn identity_requires_complete_device_paths_and_preserves_case_sensitive_tails() {
+    use filelist::one_file;
+    for invalid in [
+        "", " ", "not a device", r"\Device\", r"\Device\\file", r"\Device\Volume",
+        r"\Device\Volume\", r"\Device\Mup", r"\Device\Mup\host", r"\Device\Mup\host\share",
+        r"\Device\Mup\host\\file", r"\Device\LanmanRedirector\;X:12\\share\file",
+        r"\Device\Mup\ \share\file", r"\Device\Mup\host\ \file", r"\Device\Volume\dir\",
+    ] {
+        assert_eq!(one_file(None, invalid, invalid), None, "{invalid}");
+        assert_eq!(one_file(Some(true), invalid, invalid), None, "{invalid}");
+        assert_eq!(one_file(Some(false), invalid, invalid), Some(false));
+    }
+    for base in [r"\Device\HarddiskVolume2", r"\Device\Mup\server\share"] {
+        let upper = format!(r"{base}\Dir\A");
+        let lower = format!(r"{base}\dir\a");
+        assert_eq!(one_file(None, &upper, &lower), None);
+        assert_eq!(one_file(Some(true), &upper, &lower), Some(true));
+        assert_eq!(one_file(None, &upper, &upper.replace("Device", "DEVICE")), Some(true));
     }
 }

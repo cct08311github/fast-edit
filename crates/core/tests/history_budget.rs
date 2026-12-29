@@ -285,9 +285,9 @@ fn deleting_a_two_gib_file_range_costs_only_metadata_and_can_be_undone() {
     assert_eq!(HISTORY_BYTES, 512 << 20);
     // Model a file shortened after opening. Replacing the entire unindexed
     // source needs only its recorded length, never a two-gigabyte allocation.
-    let path = Path::new("tests/history_budget.rs");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/history_budget.rs");
     let len = 2 << 30;
-    let source = Source::from_file(path, std::fs::File::open(path).unwrap(), len, Arc::new(|| {}));
+    let source = Source::from_file(&path, std::fs::File::open(&path).unwrap(), len, Arc::new(|| {}));
     let mut d = Document::new(Snapshot::from_source(source, Enc::Utf8));
     d.edit(0, len, b"new", 0, EditKind::Single);
     assert_eq!(contents(&d), b"new");

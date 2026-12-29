@@ -39,7 +39,9 @@ pub fn one_file(by_id: Option<bool>, a: &str, b: &str) -> Option<bool> {
     if by_id == Some(false) {
         return Some(false);
     }
-    let (a, b) = (Place::of(a), Place::of(b));
+    let (a, b) = (Place::of(a)?, Place::of(b)?);
+    // A directory can be case-sensitive. Without an ID, different
+    // spellings of the tail do not prove these are the same file.
     if a == b {
         return Some(true);
     }
@@ -66,8 +68,15 @@ struct Place<'a> {
 }
 
 impl<'a> Place<'a> {
-    fn of(path: &'a str) -> Place<'a> {
-        let mut rest = path.strip_prefix(r"\Device\").unwrap_or(path);
+    fn of(path: &'a str) -> Option<Place<'a>> {
+        const PREFIX: &str = r"\Device\";
+        if !path.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX) {
+            return None;
+        }
+        let mut rest = &path[PREFIX.len()..];
+        if rest.contains(['/', '\0']) || rest.split('\\').any(|part| part.trim().is_empty() || matches!(part, "." | "..")) {
+            return None;
+        }
         let mut next = || {
             let (part, left) = rest.split_once('\\').unwrap_or((rest, ""));
             rest = left;
@@ -76,7 +85,7 @@ impl<'a> Place<'a> {
         let device = next();
         let remote = device == "mup" || device.ends_with("redirector");
         if !remote {
-            return Place { remote, host: device, share: String::new(), rest };
+            return (!rest.is_empty()).then_some(Place { remote, host: device, share: String::new(), rest });
         }
         // A mapped drive may be spelled with the redirector and the drive's logon
         // session ahead of the server, each starting with a semicolon.
@@ -88,7 +97,7 @@ impl<'a> Place<'a> {
             host = next();
         }
         let share = next();
-        Place { remote, host, share, rest }
+        (!rest.is_empty()).then_some(Place { remote, host, share, rest })
     }
 }
 

@@ -131,6 +131,9 @@ pub fn label(name: &str, folder: Option<&str>, max: f32, measure: &impl Fn(&str)
     let spare = max - measure(name) - measure(BETWEEN);
     let folder = elide(folder, spare.max(max * 0.4), measure);
     let rest = max - measure(&folder) - measure(BETWEEN);
+    if rest < measure("…") {
+        return elide(name, max, measure);
+    }
     format!("{}{BETWEEN}{folder}", elide(name, rest, measure))
 }
 

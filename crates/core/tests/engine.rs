@@ -1,3 +1,5 @@
+mod support;
+use support::TempFile;
 use fastedit_core::source::{open_shared, PAGE};
 use fastedit_core::{search::Query, Access, Document, EditKind, Enc, Snapshot, Source};
 use std::sync::atomic::AtomicBool;
@@ -37,9 +39,8 @@ fn sample(enc: Enc, r: &mut Rng, target: usize) -> Vec<u8> {
     }
     enc.encode(&s).unwrap()
 }
-fn paged(name: &str, data: &[u8]) -> (std::path::PathBuf, Arc<Source>) {
-    let p = std::env::temp_dir().join(format!("fastedit-{}-{name}", std::process::id()));
-    std::fs::write(&p, data).unwrap();
+fn paged(name: &str, data: &[u8]) -> (TempFile, Arc<Source>) {
+    let p = TempFile::new(name, data);
     let s = Source::from_file(&p, open_shared(&p).unwrap(), data.len() as u64, Arc::new(|| {}));
     (p, s)
 }
@@ -67,7 +68,7 @@ fn resolve(doc: &mut Document) {
 fn random_edits(enc: Enc, edits: u64, seed: u64) {
     let mut r = Rng(seed);
     let mut m = sample(enc, &mut r, 3 * PAGE + 777);
-    let (path, src) = paged(&format!("{enc:?}-{seed}"), &m);
+    let (_path, src) = paged(&format!("{enc:?}-{seed}"), &m);
     // The index arrives in the middle, as it does with a real big file.
     let mut doc = Document::new(Snapshot::from_source(src.clone(), enc));
     let mut history: Vec<Vec<u8>> = vec![];
@@ -116,7 +117,6 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
     assert_eq!(all(doc.snapshot()), m);
     resolve(&mut doc);
     check(doc.snapshot(), &m, &mut r);
-    let _ = std::fs::remove_file(path);
 }
 
 fn edits() -> u64 {
@@ -247,7 +247,7 @@ fn search_matches_a_simple_scan() {
     let mut r = Rng(9);
     for enc in Enc::ALL {
         let m = sample(enc, &mut r, 9_000_000);
-        let (path, src) = paged(&format!("s{enc:?}"), &m);
+        let (_path, src) = paged(&format!("s{enc:?}"), &m);
         let s = Snapshot::from_source(src, enc);
         let text = String::from_utf16(&enc.decode(&m).text).unwrap();
         for (q, case) in [("處理完成", true), ("error", false), ("ERROR", true), ("error", true), ("功", true), ("2\n", true), ("一a", false)] {
@@ -270,7 +270,6 @@ fn search_matches_a_simple_scan() {
         }
         assert!(fwd.len() > 100);
         assert!(back.iter().eq(fwd.iter().rev().take(51)));
-        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -372,27 +371,24 @@ fn encodings_are_detected() {
 #[test]
 fn late_non_utf8_text_is_noticed() {
     let mut m = b"plain ascii line\n".repeat(400_000);
-    let (path, src) = paged("ascii", &m);
+    let (_path, src) = paged("ascii", &m);
     assert!(src.build_index(Enc::Utf8, 2, &no(), &|_| {}));
     assert_eq!(src.not_utf8(), None);
     let at = m.len() as u64;
     m.extend(Enc::Big5.encode("第一筆交易處理完成\n").unwrap());
-    let (path2, src) = paged("late", &m);
+    let (_path2, src) = paged("late", &m);
     assert!(src.build_index(Enc::Utf8, 2, &no(), &|_| {}));
     let bad = src.not_utf8().unwrap();
     assert!(bad >= at && bad < m.len() as u64);
     m.truncate(at as usize);
     m.extend("第一筆交易處理完成\n".repeat(200_000).as_bytes());
-    let (path3, src) = paged("utf8", &m);
+    let (_path3, src) = paged("utf8", &m);
     assert!(src.build_index(Enc::Utf8, 2, &no(), &|_| {}));
     assert_eq!(src.not_utf8(), None);
-    for p in [path, path2, path3] {
-        let _ = std::fs::remove_file(p);
-    }
 }
 
 /// A big file as it is edited: indexed, with nothing cached.
-fn indexed(name: &str, pages: usize) -> (std::path::PathBuf, Arc<Source>, Vec<u8>) {
+fn indexed(name: &str, pages: usize) -> (TempFile, Arc<Source>, Vec<u8>) {
     let m = b"0123456789 line\n".repeat(pages * PAGE / 16);
     let (path, src) = paged(name, &m);
     assert!(src.build_index(Enc::Utf8, 2, &no(), &|_| {}));
@@ -412,7 +408,7 @@ fn two_distant_edits(doc: &mut Document, src: &Source, m: &mut Vec<u8>) {
 
 #[test]
 fn an_edit_never_reads_a_missing_page_and_the_lines_are_counted_later() {
-    let (path, src, mut m) = indexed("lazy-lines", 40);
+    let (_path, src, mut m) = indexed("lazy-lines", 40);
     let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
     two_distant_edits(&mut doc, &src, &mut m);
     assert_eq!(all(doc.snapshot()), m);
@@ -426,7 +422,6 @@ fn an_edit_never_reads_a_missing_page_and_the_lines_are_counted_later() {
     assert_eq!(before, (doc.revision(), doc.dirty(), doc.history_bytes()));
     check(doc.snapshot(), &m, &mut Rng(9));
     assert!(doc.undo(0).is_some() && doc.undo(0).is_some() && doc.undo(0).is_none());
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -445,12 +440,11 @@ fn a_failed_read_is_reported_and_the_count_can_be_tried_again() {
     std::fs::write(&path, &original).unwrap();
     resolve(&mut doc);
     assert_eq!(doc.snapshot().newlines(), Some(Enc::Utf8.count_newlines(&m)));
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
 fn counting_that_an_edit_overtook_is_dropped() {
-    let (path, src, mut m) = indexed("overtaken-lines", 40);
+    let (_path, src, mut m) = indexed("overtaken-lines", 40);
     let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
     two_distant_edits(&mut doc, &src, &mut m);
     let old = doc.snapshot().clone();
@@ -468,13 +462,12 @@ fn counting_that_an_edit_overtook_is_dropped() {
     check(doc.snapshot(), &m, &mut Rng(11));
     assert_eq!(doc.undo(3), Some(1));
     assert_eq!(all(doc.snapshot()), undone);
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
 fn undo_and_redo_do_not_read_the_file() {
     let m = b"0123456789 line\n".repeat(40 * PAGE / 16);
-    let (path, src) = paged("undo-lines", &m);
+    let (_path, src) = paged("undo-lines", &m);
     // Typed before the index was there, so both revisions have unknown counts.
     let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
     let at = (20 * PAGE + 7) as u64;
@@ -493,7 +486,6 @@ fn undo_and_redo_do_not_read_the_file() {
         assert!(doc.redo(0).is_some());
         assert_eq!((doc.snapshot().newlines(), src.cached_bytes()), (None, 0));
     }
-    let _ = std::fs::remove_file(path);
 }
 
 /// A debug build stops at the mistake; a release build ignores it.
@@ -517,7 +509,7 @@ fn reading_past_the_end_reserves_only_what_there_is() {
 #[test]
 fn a_missing_page_never_blocks_the_ui() {
     let m = vec![b'a'; 3 * PAGE];
-    let (path, src) = paged("ui", &m);
+    let (_path, src) = paged("ui", &m);
     let s = Snapshot::from_source(src, Enc::Utf8);
     assert!(s.read(10, 20, Access::Cached).is_none());
     let t = std::time::Instant::now();
@@ -525,5 +517,188 @@ fn a_missing_page_never_blocks_the_ui() {
         assert!(t.elapsed().as_secs() < 5);
         std::thread::yield_now();
     }
-    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn line_counts_wait_for_the_original_cr_mode_even_after_splits_and_merges() {
+    for enc in Enc::ALL {
+        let bytes = |s: &str| enc.encode(s).unwrap();
+        let u = enc.unit() as u64;
+        let (_file, src) = paged("cr-mode", &bytes("a\rb\rc"));
+        let mut doc = Document::new(Snapshot::from_source(src.clone(), enc));
+        doc.edit(u, u, &bytes("x\ry"), u, EditKind::Single);
+        doc.edit(2 * u, 2 * u, &bytes("Z"), u, EditKind::Single);
+        assert!(src.build_index(enc, 2, &no(), &|_| {}));
+        resolve(&mut doc);
+        let verify = |s: &Snapshot, text: &str| {
+            let data = bytes(text);
+            assert_eq!(all(s), data);
+            assert!(s.cr_only());
+            assert_eq!(s.newlines(), Some(3));
+            for (i, b) in text.bytes().enumerate() {
+                let at = (i as u64 + 1) * u;
+                let n = text[..=i].matches('\r').count() as u64;
+                assert_eq!(s.line_of(at, B), Some(n));
+                if b == b'\r' {
+                    assert_eq!(s.line_start(n, B), Some(at));
+                }
+            }
+        };
+        verify(doc.snapshot(), "axZ\ry\rb\rc");
+        doc.edit(5 * u, 5 * u, &bytes("!"), 0, EditKind::Typing);
+        verify(doc.snapshot(), "axZ\ry!\rb\rc");
+        assert!(doc.undo(0).is_some());
+        verify(doc.snapshot(), "axZ\ry\rb\rc");
+    }
+}
+
+#[test]
+fn replacing_every_byte_before_indexing_keeps_the_newlines_pending() {
+    let (_file, src) = paged("pending-cr", b"a\rb");
+    let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
+    doc.edit(0, 3, b"c\rd\re", 0, EditKind::Single);
+    assert_eq!(doc.snapshot().newlines(), None);
+    assert!(doc.snapshot().resolve(&no()).is_err());
+    assert!(src.build_index(Enc::Utf8, 1, &no(), &|_| {}));
+    resolve(&mut doc);
+    assert_eq!(doc.snapshot().newlines(), Some(2));
+    assert_eq!(doc.snapshot().line_start(2, B), Some(4));
+}
+
+#[test]
+fn an_empty_file_rejects_old_counts_and_batches_in_a_different_encoding() {
+    let src = Source::from_bytes(Vec::new(), Enc::Utf8);
+    let old = Snapshot::from_source(src.clone(), Enc::Utf8);
+    let current = Snapshot::from_source(src, Enc::Utf16Le);
+    let insert = fastedit_core::batch::Change { start: 0, end: 0, text: "a" };
+    let batch = old.prepare(&[insert], &no()).unwrap();
+    let mut doc = Document::new(current.clone());
+    assert!(doc.apply(batch, 0).is_err());
+    assert!(!doc.counted(&old, old.clone()));
+    assert!(!doc.counted(&current, old.clone()));
+    assert!(!old.same_as(&current));
+    assert_eq!(doc.snapshot().enc, Enc::Utf16Le);
+}
+
+#[test]
+fn counting_zero_bytes_of_a_file_piece_needs_no_page() {
+    let (_file, src, _) = indexed("piece-start", 2);
+    let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
+    doc.edit(0, 37, b"", 0, EditKind::Single);
+    resolve(&mut doc);
+    src.drop_pages();
+    assert_eq!(doc.snapshot().line_of(0, Access::Cached), Some(0));
+    assert_eq!(src.cached_bytes(), 0);
+}
+
+#[test]
+fn nonoverlapping_search_carries_a_match_across_a_worker_boundary() {
+    const STEP: usize = 4 << 20;
+    for (pattern, text, exact) in [("aa", "aaa", true), ("aba", "ababa", true), ("aA", "AaA", false), ("ab", "ababa", true)] {
+        let q = Query::new(pattern, Enc::Utf8, exact).unwrap();
+        let left = STEP + 1 - pattern.len();
+        let mut data = vec![b'-'; STEP + (64 << 10)];
+        data[left..left + text.len()].copy_from_slice(text.as_bytes());
+        let s = Snapshot::from_source(Source::from_bytes(data, Enc::Utf8), Enc::Utf8);
+        let mut fwd = Vec::new();
+        let mut at = 0;
+        while let Some(hit) = q.next(&s, at, &no()).unwrap() {
+            fwd.push(hit);
+            at = hit + q.len();
+        }
+        let expected: Vec<u64> = text.to_ascii_lowercase().match_indices(&pattern.to_ascii_lowercase())
+            .map(|(i, _)| (left + i) as u64).collect();
+        assert_eq!(fwd, expected);
+        let mut rev = Vec::new();
+        at = s.len();
+        while let Some(hit) = q.prev(&s, at, &no()).unwrap() {
+            rev.push(hit);
+            at = hit;
+        }
+        let counts = [1, 4].map(|n| q.count(&s, n, &no()).unwrap().unwrap());
+        assert_eq!((rev, counts), (expected.into_iter().rev().collect(), [fwd.len() as u64; 2]), "{pattern}");
+    }
+}
+
+#[test]
+fn a_run_of_overlapping_matches_can_span_more_than_one_region() {
+    let len = (9 << 20) + 7;
+    let mut data = vec![b'A'; len];
+    data[0] = b'-';
+    let q = Query::new("AAA", Enc::Utf8, true).unwrap();
+    let s = Snapshot::from_source(Source::from_bytes(data, Enc::Utf8), Enc::Utf8);
+    let n = (s.len() - 1) / 3;
+    for threads in [1, 2, 4] {
+        assert_eq!(q.count(&s, threads, &no()).unwrap(), Some(n));
+    }
+    for before in [s.len(), s.len() - 1, 1 + 3 * (n - 1), (4 << 20) + 1] {
+        let expected = 1 + ((before - 2) / 3).min(n - 1) * 3;
+        assert_eq!(q.prev(&s, before, &no()).unwrap(), Some(expected), "{before}");
+    }
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(q.count(&s, 4, &cancelled).unwrap(), None);
+    assert_eq!(q.prev(&s, s.len(), &cancelled).unwrap(), None);
+}
+
+#[test]
+fn very_long_folded_text_is_literal_and_keeps_character_boundaries() {
+    let pattern = "a".repeat(256 * 1024);
+    let q = Query::new(&pattern, Enc::Utf8, false).unwrap();
+    let hay = format!("_{}_", pattern.to_uppercase());
+    let s = Snapshot::from_source(Source::from_bytes(hay.into_bytes(), Enc::Utf8), Enc::Utf8);
+    assert_eq!(q.next(&s, 0, &no()).unwrap(), Some(1));
+    assert_eq!(q.prev(&s, s.len(), &no()).unwrap(), Some(1));
+    assert_eq!(q.count(&s, 3, &no()).unwrap(), Some(1));
+    for enc in [Enc::Utf16Le, Enc::Utf16Be, Enc::Big5] {
+        let pair = if enc == Enc::Big5 {
+            // 0xA4 0x41 and 0xA4 0x61 differ in their trail, not an ASCII letter.
+            let from = |trail| String::from_utf16(&enc.decode(&[0xa4, trail]).text).unwrap();
+            (from(b'A'), from(b'a'))
+        } else {
+            ("\u{4100}".into(), "\u{6100}".into())
+        };
+        let pattern = format!("{}{}", "a".repeat(6000), pair.0);
+        let q = Query::new(&pattern, enc, false).unwrap();
+        let prefix = format!("{}{}-", "A".repeat(6000), pair.1);
+        let data = enc.encode(&format!("{prefix}{}", pattern.to_ascii_uppercase())).unwrap();
+        let expected = enc.encode(&prefix).unwrap().len() as u64;
+        let s = Snapshot::from_source(Source::from_bytes(data, enc), enc);
+        assert_eq!(q.next(&s, 0, &no()).unwrap(), Some(expected), "{enc:?}");
+        assert_eq!(q.prev(&s, s.len(), &no()).unwrap(), Some(expected), "{enc:?}");
+        assert_eq!(q.count(&s, 4, &no()).unwrap(), Some(1));
+    }
+}
+
+#[test]
+fn ambiguous_multibyte_search_agrees_before_and_after_indexing() {
+    let enc = Enc::Big5;
+    let mut data = vec![0xa4; (8 << 20) + 1];
+    data[0] = b'!';
+    data.push(b'a');
+    let (_path, src) = paged("unindexed-search", &data);
+    let q = Query::new(&format!("{}A", "中".repeat(3000)), enc, false).unwrap();
+    let s = Snapshot::from_source(src.clone(), enc);
+    for indexed in [false, true] {
+        if indexed {
+            assert!(src.build_index(enc, 2, &no(), &|_| {}));
+        }
+        assert_eq!(q.count(&s, 4, &no()).unwrap(), Some(1));
+        assert_eq!(q.next(&s, 4 << 20, &no()).unwrap(), Some(s.len() - q.len()));
+        assert_eq!(q.prev(&s, s.len(), &no()).unwrap(), Some(s.len() - q.len()));
+    }
+}
+
+#[test]
+fn temporary_test_files_are_distinct_and_clean_up_on_unwind() {
+    let first = TempFile::new("owners", b"first");
+    let mut second = None;
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let owned = TempFile::new("owners", b"second");
+        second = Some(owned.to_path_buf());
+        let _read = open_shared(&owned).unwrap();
+        panic!("simulated assertion failure");
+    }));
+    assert!(stopped.is_err());
+    assert!(!second.unwrap().exists());
+    assert_eq!(std::fs::read(&first).unwrap(), b"first");
 }

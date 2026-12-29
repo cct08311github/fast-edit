@@ -1,4 +1,5 @@
 //! Malformed and changing files must never crash, hang or alter bytes.
+mod support;
 use fastedit_core::encoding::detect;
 use fastedit_core::source::open_shared;
 use fastedit_core::{search::Query, Access, Document, EditKind, Enc, Snapshot, Source};
@@ -95,14 +96,14 @@ fn garbage_in_every_encoding() {
 
 #[test]
 fn a_file_cut_short_while_open() {
-    let p = std::env::temp_dir().join(format!("fastedit-cut-{}", std::process::id()));
     let data = "一行文字 line\r\n".repeat(200_000);
-    std::fs::write(&p, &data).unwrap();
+    let p = support::TempFile::new("cut", data.as_bytes());
     let src = Source::from_file(&p, open_shared(&p).unwrap(), data.len() as u64, Arc::new(|| {}));
     let s = Snapshot::from_source(src.clone(), Enc::Utf8);
     assert!(s.next_row(0, B).unwrap().is_some());
     let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
     f.set_len(100).unwrap();
+    drop(f);
     let end = s.len();
     let t = Instant::now();
     let mut out = vec![];
@@ -120,7 +121,6 @@ fn a_file_cut_short_while_open() {
     }
     assert!(s.read(end - 100, end, Access::Cached).is_none());
     assert!(t.elapsed() < Duration::from_secs(20));
-    let _ = std::fs::remove_file(&p);
 }
 
 #[test]
@@ -168,10 +168,9 @@ fn stale_positions() {
 /// Another program rewrites the file, same size, after its lines were counted.
 #[test]
 fn a_file_rewritten_after_indexing() {
-    let p = std::env::temp_dir().join(format!("fastedit-rewrite-{}", std::process::id()));
     let mut r = Rng(5);
     for (before, after) in [("a\n", "bb"), ("bb", "a\n"), ("a\n", "\n\n")] {
-        std::fs::write(&p, before.repeat(700_000)).unwrap();
+        let p = support::TempFile::new("rewrite", before.repeat(700_000).as_bytes());
         let src = Source::from_file(&p, open_shared(&p).unwrap(), 1_400_000, Arc::new(|| {}));
         assert!(src.build_index(Enc::Utf8, 2, &AtomicBool::new(false), &|_| {}));
         std::fs::write(&p, after.repeat(700_000)).unwrap();
@@ -188,7 +187,6 @@ fn a_file_rewritten_after_indexing() {
             }
         }
     }
-    let _ = std::fs::remove_file(&p);
 }
 
 /// Text without any byte below 0x30 gives the double-byte encodings nothing to hold on to.

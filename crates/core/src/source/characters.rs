@@ -240,6 +240,21 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_lead_digit_run_needs_the_general_transition() {
+        for distance in 1..=2 {
+            let mut bytes = vec![0x81; STEP];
+            let at = STEP - EDGE;
+            let digit = at - distance;
+            bytes[digit] = b'0';
+            bytes[digit + 2] = b'1';
+            assert!(four_byte_run(&bytes, at).is_none());
+            assert_eq!(transition(Enc::Gb18030, &bytes), (Enc::Gb18030.boundary_skips(&bytes, at), false));
+            bytes.extend_from_slice(&[0x81, b'2', 0x81]);
+            check(Enc::Gb18030, &bytes);
+        }
+    }
+
+    #[test]
     fn mixed_and_malformed_bytes_match_walking_from_the_start() {
         let mut state = 1u32;
         let mut bytes = vec![0; STEP * 48 + 1];

@@ -1,3 +1,4 @@
+mod support;
 use fastedit_core::backup::{self, Checksum};
 use fastedit_core::source::PAGE;
 use fastedit_core::{Access, Document, EditKind, Enc, Snapshot, Source, SMALL_FILE};
@@ -129,15 +130,8 @@ fn empty_base_and_added_bytes_cross_page_boundaries() {
 
 #[test]
 fn large_file_uses_only_ranges_and_edits() {
-    let path = std::env::temp_dir().join(format!("fastedit-backup-{}", std::process::id()));
-    let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
-    struct Temp(std::path::PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _temp = Temp(path.clone());
+    let path = support::TempFile::new("backup", &[]);
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
     let len = SMALL_FILE + 111;
     f.set_len(len).unwrap();
     let unindexed = Source::from_file(&path, f.try_clone().unwrap(), len, Arc::new(|| {}));
@@ -345,4 +339,37 @@ fn verification_checks_the_session_encoding_and_expected_base() {
         assert!(verify(Some(u64::MAX), Enc::Big5).is_err());
         assert!(verify(if base.is_some() { None } else { Some(4) }, Enc::Big5).is_err());
     }
+}
+
+#[test]
+fn a_delta_after_replacing_literal_feff_preserves_the_first_text_bytes() {
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        let src = Source::from_bytes(enc.encode("x\u{feff}test").unwrap(), enc);
+        let mut doc = Document::new(Snapshot::from_source(src, enc));
+        doc.edit(0, enc.unit() as u64, b"", 0, EditKind::Single);
+        let (restored, base) = decode(&encode(doc.snapshot(), None), None).unwrap();
+        assert_eq!(restored.signature(), Some(0));
+        for replacement in ["", "a", "漢", "\u{feff}"] {
+            let mut doc = Document::new(restored.clone());
+            let len = enc.encode("\u{feff}").unwrap().len() as u64;
+            doc.edit(0, len, &enc.encode(replacement).unwrap(), 0, EditKind::Single);
+            let delta = encode(doc.snapshot(), Some(&base));
+            let (s, _) = decode(&delta, Some(&base)).unwrap();
+            assert_eq!(s.signature(), Some(0));
+            assert_eq!(s.read(0, s.len(), Access::Block).unwrap(), enc.encode(&format!("{replacement}test")).unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_truncated_base_cannot_supply_a_short_piece_to_a_delta() {
+    let path = support::TempFile::new("short-delta", b"abcdefgh");
+    let base = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), 8, Arc::new(|| {}));
+    assert!(base.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|_| {}));
+    let snap = Snapshot::from_source(base.clone(), Enc::Utf8);
+    let delta = encode(&snap, Some(&base));
+    base.drop_pages();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(1).unwrap();
+    assert!(snap.read(0, 8, Access::Block).is_none());
+    assert_eq!(decode(&delta, Some(&base)).err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
 }

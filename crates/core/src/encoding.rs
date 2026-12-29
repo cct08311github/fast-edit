@@ -355,8 +355,9 @@ impl Enc {
     }
 
     /// Length of the character at the start of `b` and whether it is valid.
+    /// An empty slice has no character and returns (0, false).
     pub fn char_len(self, b: &[u8]) -> (usize, bool) {
-        let c = b[0];
+        let Some(&c) = b.first() else { return (0, false) };
         match self {
             Enc::Utf8 => {
                 let n = match c {
@@ -585,11 +586,7 @@ impl Enc {
 
     /// Whether a match at `at` starts on a character, not inside one.
     pub fn is_boundary(self, b: &[u8], at: usize) -> bool {
-        match self {
-            Enc::Utf16Le | Enc::Utf16Be => at.is_multiple_of(2),
-            _ if self.mbcs() => at <= b.len() && self.step_to(b, 0, at) == at,
-            _ => true,
-        }
+        at <= b.len() && self.snap(b, at) == at
     }
 }
 

@@ -25,7 +25,7 @@ pub const LONGEST: Duration = Duration::from_secs(30);
 /// asking the system could itself hang.
 pub fn group(path: &str) -> String {
     let p = path.replace('/', "\\").to_lowercase();
-    let p = match p.strip_prefix(r"\\?\") {
+    let p = match p.strip_prefix(r"\\?\").or_else(|| p.strip_prefix(r"\\.\")) {
         Some(rest) => match rest.strip_prefix(r"unc\") {
             Some(share) => format!(r"\\{share}"),
             None => rest.to_string(),
@@ -33,7 +33,7 @@ pub fn group(path: &str) -> String {
         None => p,
     };
     if let Some(unc) = p.strip_prefix(r"\\") {
-        let mut parts = unc.split('\\');
+        let mut parts = unc.split('\\').filter(|s| !s.is_empty());
         let server = parts.next().unwrap_or_default();
         return match parts.next() {
             Some(share) => format!(r"\\{server}\{share}"),
@@ -50,7 +50,7 @@ pub fn is_share(group: &str) -> bool {
 
 /// The wait after another failed attempt to reach a group.
 pub fn longer(wait: Duration) -> Duration {
-    (wait.max(FRONT) * 2).min(LONGEST)
+    wait.max(FRONT).saturating_mul(2).min(LONGEST)
 }
 
 /// Windows error numbers that mean the drive or server is away, not that the file is.

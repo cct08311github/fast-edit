@@ -254,3 +254,11 @@ fn menu_text_is_shortened_and_keeps_its_ampersands() {
     let long = menu_text(&format!("X:\\{}\\end.txt", "資料".repeat(60)), 30);
     assert!(long.chars().count() <= 30 && long.starts_with("X:\\") && long.ends_with("end.txt"), "{long}");
 }
+
+#[test]
+fn a_narrow_tab_has_a_single_placeholder_if_the_folder_will_not_fit() {
+    for max in [-3.0, 0.0, 1.0, 7.0, 12.0, 25.0, 34.0] {
+        let got = label("報告.txt", Some("daily"), max, &measure);
+        assert!(got == "…" || measure(&got) <= max, "{max}: {got}");
+    }
+}

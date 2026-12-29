@@ -271,7 +271,10 @@ impl Document {
     /// if that is still the content. Nothing else changes: no undo step, and
     /// revision, saved state and history stay as they are.
     pub fn counted(&mut self, expected: &Snapshot, resolved: Snapshot) -> bool {
-        let same = self.cur.same_as(expected);
+        let same = self.cur.same_as(expected)
+            && resolved.same_source(expected)
+            && resolved.len() == expected.len()
+            && resolved.newlines().is_some();
         if same {
             self.cur = resolved;
         }

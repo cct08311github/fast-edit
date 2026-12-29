@@ -25,8 +25,9 @@ const CRC: usize = 4;
 // Fixed fields and extension flags, a full stamp, both backup IDs and a digest.
 const ENTRY_MAX: usize = 40 + 52 + 16 + 16 + 32;
 
-/// Whether this many tabs, with this much text in their names, are sure to fit
-/// in one record. Every way of opening a tab asks before adding it.
+/// Size check for a record. Include the UTF-8 bytes of all tab paths
+/// plus 4 bytes and the UTF-8 path bytes for each recent file. The tab
+/// headers are reserved here. Counts and path validity are checked separately.
 pub fn fits(tabs: usize, path_bytes: usize) -> bool {
     tabs <= MAX_TABS && path_bytes <= MAX_BYTES && HEADER + CRC + path_bytes + tabs * ENTRY_MAX <= MAX_BYTES
 }

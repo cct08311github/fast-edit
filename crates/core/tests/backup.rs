@@ -16,6 +16,13 @@ fn checksum(data: &[u8]) -> u32 {
 fn crc_is_independent_of_chunk_boundaries() {
     assert_eq!(checksum(&[]), 0);
     assert_eq!(checksum(b"123456789"), 0xcbf4_3926);
+    for split in 0..=9 {
+        let (head, tail) = b"123456789".split_at(split);
+        let mut crc = Checksum::default();
+        crc.update(head);
+        crc.update(tail);
+        assert_eq!(crc.finish(), 0xcbf4_3926);
+    }
     let data: Vec<_> = (0..=255).collect();
     for n in 1..=data.len() {
         let mut c = Checksum::default();
@@ -505,4 +512,57 @@ fn verification_rejects_a_full_lf_document_tagged_as_cr_even_with_a_valid_checks
         assert!(decode(&data, None).is_err());
         assert!(backup::verify(&data[..], data.len() as u64, None, enc).is_err());
     }
+}
+
+#[test]
+fn a_cr_delta_checks_its_added_bytes_even_with_a_valid_checksum() {
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        let base = Source::from_bytes(enc.encode("base\r").unwrap(), enc);
+        let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
+        let at = base.len();
+        doc.try_edit(at, at, &enc.encode("x\r").unwrap(), at, EditKind::Single).unwrap();
+        let mut data = encode(doc.snapshot(), Some(&base));
+        let body = data.len() - 4;
+        let lf = enc.encode("\n").unwrap();
+        data[body - lf.len()..body].copy_from_slice(&lf);
+        let sum = checksum(&data[..body]);
+        data[body..].copy_from_slice(&sum.to_le_bytes());
+        assert!(backup::verify(&data[..], data.len() as u64, Some(base.len()), enc).is_err());
+        assert!(decode(&data, Some(&base)).is_err());
+    }
+}
+
+#[test]
+fn a_late_lf_in_the_base_keeps_both_backup_formats_readable() {
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        let bytes = enc.encode(&format!("\r{}\n", "a".repeat(PAGE / enc.unit()))).unwrap();
+        let path = support::TempFile::new("late-lf", &bytes);
+        let base = Source::from_file(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+        let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
+        doc.try_edit(0, 0, &enc.encode("added\n").unwrap(), 0, EditKind::Single).unwrap();
+        assert!(base.build_index(enc, 2, &AtomicBool::new(false), &|_| {}));
+        assert!(!doc.snapshot().cr_only());
+        round_trip(doc.snapshot(), Some(&base));
+        round_trip(doc.snapshot(), None);
+    }
+}
+
+#[test]
+fn a_truncated_last_character_survives_both_backups() {
+    for enc in [Enc::Utf16Le, Enc::Utf16Be] {
+        let mut bytes = enc.encode("part").unwrap();
+        bytes.push(0x91);
+        let base = Source::from_bytes(bytes, enc);
+        let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
+        doc.try_edit(0, 0, &enc.encode("start").unwrap(), 0, EditKind::Single).unwrap();
+        round_trip(doc.snapshot(), Some(&base));
+        round_trip(doc.snapshot(), None);
+    }
+    let base = Source::from_bytes(vec![], Enc::Big5);
+    let mut doc = Document::new(Snapshot::from_source(base.clone(), Enc::Big5));
+    let mut bytes = vec![b'x'; PAGE - 1];
+    bytes.extend([0xa4, 0x40, 0xa4]); // Pair across the chunk edge, then a lone lead.
+    doc.try_edit(0, 0, &bytes, 0, EditKind::Single).unwrap();
+    round_trip(doc.snapshot(), Some(&base));
+    round_trip(doc.snapshot(), None);
 }

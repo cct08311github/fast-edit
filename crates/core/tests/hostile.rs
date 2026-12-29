@@ -1,5 +1,7 @@
 //! Malformed and changing files must never crash, hang or alter bytes.
 mod support;
+use fastedit_core::backup;
+use fastedit_core::convert::{convert, Eol, Target};
 use fastedit_core::encoding::detect;
 use fastedit_core::source::open_shared;
 use fastedit_core::{search::Query, Access, Document, EditKind, Enc, Snapshot, Source};
@@ -70,7 +72,8 @@ fn garbage_in_every_encoding() {
             for _ in 0..4 {
                 let p = r.below(len as u64 + 1);
                 let start = s.row_start(p, B).unwrap();
-                assert!(start <= p);
+                let expected = down[down.partition_point(|&row| row <= p) - 1];
+                assert_eq!(start, expected, "{enc:?} round {round} pos {p}");
             }
             for text in ["a", "\u{4E00}", "\\", "\n", "許功"] {
                 let Ok(q) = Query::new(text, enc, false) else { continue };
@@ -113,6 +116,17 @@ fn a_file_cut_short_while_open() {
     // Saving from a file that lost its content must fail, not write a shorter file.
     assert!(s.read_into(0, end, &mut out).is_err());
     let no = AtomicBool::new(false);
+    for cached in [true, false] {
+        if !cached {
+            src.drop_pages();
+        }
+        assert_eq!(src.cached_bytes() != 0, cached);
+        let target = Target::Newlines(Eol::Lf);
+        let error = convert(&s, target, [0; 3], &mut std::io::sink(), &no).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        let error = backup::write(std::io::sink(), &s, None).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
     assert!(Query::new("沒有", Enc::Utf8, true).unwrap().next(&s, 0, &no).is_err());
     assert!(!src.build_index(Enc::Utf8, 4, &no, &|_| {}));
     assert!(src.load_all(&no).is_err());

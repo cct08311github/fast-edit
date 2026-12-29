@@ -30,7 +30,7 @@ fn main() -> io::Result<()> {
     let mid = doc.snapshot().row_start(len / 2, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?;
     time("1000 inserts in the middle", || -> io::Result<()> {
         for i in 0..1000 {
-            doc.edit(mid + i, mid + i, b"x", mid + i, EditKind::Typing);
+            doc.try_edit(mid + i, mid + i, b"x", mid + i, EditKind::Typing)?;
             rows(doc.snapshot(), mid)?;
         }
         Ok(())

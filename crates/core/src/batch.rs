@@ -148,7 +148,11 @@ impl Snapshot {
                 return Err(invalid("修改範圍重疊、順序錯誤或超出文件"));
             }
             boundaries.require(self, change.start, cancel)?;
-            boundaries.require(self, change.end, cancel)?;
+            // As in can_splice, an incomplete final UTF-16 unit can
+            // be removed, but an insertion must start on a full unit.
+            if change.end != self.len() || change.end.is_multiple_of(self.enc.unit() as u64) {
+                boundaries.require(self, change.end, cancel)?;
+            }
             last = change.end;
         }
         let mut after = self.clone();

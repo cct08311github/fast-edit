@@ -14,6 +14,8 @@ fn writing_and_reading_agree() {
             if !text.contains("0x") {
                 assert_eq!(text.parse(), Ok(chord), "{text}");
                 named += 1;
+            } else {
+                assert_eq!(text.parse::<Chord>(), Err(BadChord), "{text}");
             }
         }
     }
@@ -22,7 +24,13 @@ fn writing_and_reading_agree() {
     let all: Chord = "shift+ALT+ctrl+s".parse().unwrap();
     assert_eq!(all.to_string(), "Ctrl+Alt+Shift+S");
     for b in DEFAULTS {
-        assert_eq!(b.keys.parse::<Chord>().unwrap().to_string(), b.keys);
+        let chord = b.keys.parse::<Chord>().unwrap();
+        assert_eq!(chord.to_string(), b.keys);
+        assert_eq!(command(chord), Some(b.command));
+        // The window filters AltGr before consulting this left-Alt binding.
+        if (0x30..=0x5a).contains(&chord.key) && chord.mods.ctrl && chord.mods.alt {
+            assert_eq!((b.command, b.keys), ("file.save_as", "Ctrl+Alt+S"));
+        }
     }
 }
 

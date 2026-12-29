@@ -75,10 +75,19 @@ impl<T: Copy + PartialEq> Press<T> {
 
 /// Whether a character belongs to the one before it, so that no cut may part them.
 fn joins(c: char) -> bool {
+    // Include combining and spacing marks from all scripts, and the vowel
+    // and trailing jamo of decomposed Hangul syllables.
+    static MARK: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\p{M}").unwrap());
+    if c.is_ascii() {
+        return false;
+    }
     matches!(c as u32,
+        0x1160..=0x11FF | 0xD7B0..=0xD7FB |
         0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0900..=0x0903 | 0x093A..=0x094F |
         0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200C | 0x200D | 0x20D0..=0x20FF |
         0x302A..=0x302F | 0x3099 | 0x309A | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+        || MARK.is_match(c.encode_utf8(&mut [0; 4]))
 }
 /// What a person sees as single characters. Covers accents, variation selectors and the
 /// joined forms of emoji and flags.
@@ -193,6 +202,9 @@ pub fn gap(places: &[Place], row: usize, x: f32, zone: Range<usize>) -> Gap {
     let first = places.partition_point(|p| p.row < row);
     let past = places.partition_point(|p| p.row <= row);
     let near = first + places[first..past].iter().take_while(|p| p.x + p.width / 2.0 <= x).count();
+    // A close can shorten the row or remove the entire zone during a drag.
+    let end = zone.end.min(places.len());
+    let zone = zone.start.min(end)..end;
     let index = near.clamp(zone.start, zone.end);
     let start = |p: &Place| Gap { index, row: p.row, x: p.x };
     let end = |p: &Place| Gap { index, row: p.row, x: p.x + p.width };

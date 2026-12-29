@@ -106,7 +106,10 @@ fn a_cut_never_parts_what_is_one_character() {
     let kana = "か\u{3099}";
     let variant = "葛\u{E0100}";
     let thumb = "👍\u{1F3FD}";
-    let parts = [family, accented, flag, kana, variant, thumb];
+    let hangul = "\u{1112}\u{1161}\u{11AB}";
+    let arabic = "\u{647}\u{670}\u{6D6}";
+    let bengali = "\u{995}\u{9BF}";
+    let parts = [family, accented, flag, kana, variant, thumb, hangul, arabic, bengali];
     let name = parts.concat().repeat(5);
     assert_eq!(clusters(&name), parts.repeat(5));
     for max in 0..400 {
@@ -130,6 +133,8 @@ fn the_same_name_gets_the_folder_that_tells_it_apart() {
     let got = folders(&paths);
     let got: Vec<Option<&str>> = got.iter().map(Option::as_deref).collect();
     assert_eq!(got, [Some(r"one\logs"), Some(r"two\logs"), Some("other"), None, None, None]);
+    let nested = folders(&[Some(r"a\log"), Some(r"Other\A\LOG")]);
+    assert_eq!(nested, [Some("a".to_string()), Some(r"Other\A".to_string())]);
     // The very same path twice still gets something.
     let twice = folders(&[Some(r"X:\a\f"), Some(r"X:\a\f")]);
     assert_eq!(twice, [Some(r"X:\a".to_string()), Some(r"X:\a".to_string())]);
@@ -221,6 +226,15 @@ fn a_dragged_tab_stays_among_its_own_kind() {
     assert_eq!((held.index, held.row, held.x), (2, 0, 200.0));
     let held = gap(&places, 0, 0.0, 4..7);
     assert_eq!((held.index, held.row, held.x), (4, 1, 100.0));
+}
+
+#[test]
+fn a_shrinking_tab_list_bounds_the_drag_zone() {
+    let places = three_to_a_row(4);
+    assert_eq!(gap(&places, 0, 0.0, 5..8), Gap { index: 4, row: 1, x: 100.0 });
+    assert_eq!(gap(&[], 3, 200.0, 2..5), Gap { index: 0, row: 0, x: 0.0 });
+    let end = 1;
+    assert_eq!(gap(&places, 1, 40.0, 3..end), Gap { index: 1, row: 0, x: 100.0 });
 }
 
 #[test]

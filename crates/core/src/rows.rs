@@ -3,6 +3,8 @@
 //! A cut sits at or near a multiple of `CUT` when no newline lies in the
 //! `CUT` bytes before that multiple. The rule only looks at nearby
 //! bytes, so any position in a 500 MB line finds its row without scanning the line.
+//! An ambiguous multibyte cut can return `None` until the character index is ready.
+//! Retry after indexing, just as for a missing page after its read completes.
 use crate::encoding::Eol;
 use crate::source::Access;
 use crate::tree::Snapshot;

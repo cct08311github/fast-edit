@@ -53,6 +53,13 @@ fn two_hundred_tabs_keep_order_view_and_file_state() {
     assert_eq!(decoded, session);
     assert_eq!(decoded.encode_generation(generation).unwrap(), bytes);
     assert!(elapsed < Duration::from_millis(500), "decoding 200 tabs took {elapsed:?}");
+    for generation in [0, 1, 1 << 32] {
+        let encoded = session.encode_generation(generation).unwrap();
+        let (got, round_trip) = Session::decode_generation(&encoded).unwrap();
+        assert_eq!(got, generation);
+        assert_eq!(round_trip, session);
+        assert_eq!(round_trip.encode_generation(got).unwrap(), encoded);
+    }
 }
 
 #[test]
@@ -248,6 +255,8 @@ fn stored_preferences_cannot_default_either_retention_choice_after_truncation() 
     }
     for bad in [
         &b"version=1\nbackup=false\n# recent=true\n"[..],
+        b"version=1\nrecent=false\n# backup=true\n",
+        b"version=1\nrecent=false\nbackup=false\nbackup=false\n",
         b"version=1\nrecent=false\nbackup=true\nrecent=false",
         b"version=1\nrecent=false\nbackup=false\n\xff",
     ] {

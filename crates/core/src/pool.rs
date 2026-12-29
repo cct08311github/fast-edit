@@ -1,6 +1,6 @@
 //! Background jobs on a bounded number of threads, with a limit for each drive or share
-//! so that one that does not answer holds up only its own. Threads are started when there
-//! is work and end after a while without it.
+//! to leave other groups room to run when threads are available. Threads are started
+//! when there is work and end after a while without it.
 use crate::watchplan;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -107,9 +107,9 @@ impl Pool {
     }
 
     /// Keeps `n` of the threads out of reach of network shares, so that however many of
-    /// them stop answering, local disks are still served. To be called before the first
-    /// job. A mapped drive letter cannot be told from a local one by its name and is not
-    /// held to this; it still has its own limit.
+    /// them stop answering, local disks still have slots. Call before cloning the pool
+    /// or submitting the first job. Shared pools keep their existing reservation.
+    /// A mapped drive letter looks local here and has only its own group limit.
     pub fn keeping_for_local(mut self, n: usize) -> Pool {
         if let Some(inner) = Arc::get_mut(&mut self.0) {
             inner.reserve = n.min(inner.total - 1);
@@ -117,7 +117,9 @@ impl Pool {
         self
     }
 
-    /// Queues a job. An error means no thread could be had for it, and it was not kept.
+    /// Success means accepted, even if starting an extra worker failed and all
+    /// existing workers are busy. The owner should call [`Self::kick`] periodically
+    /// to retry starting workers. Only resubmit on error, when the job was not kept.
     pub fn submit(&self, group: &str, tag: u64, job: impl FnOnce() + Send + 'static) -> io::Result<()> {
         let inner = &self.0;
         let mut s = inner.state.lock().unwrap();

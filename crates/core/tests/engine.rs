@@ -532,7 +532,24 @@ fn undo_and_redo_do_not_read_the_file() {
     }
 }
 
-/// A debug build stops at the mistake; a release build ignores it.
+#[test]
+fn ambiguous_rows_wait_for_the_character_index_then_retry_the_same_position() {
+    use fastedit_core::rows::CUT;
+    for enc in [Enc::Big5, Enc::Gb18030, Enc::ShiftJis, Enc::EucKr] {
+        let mut data = vec![0x81; 16 * CUT as usize];
+        data[0] = b'x';
+        let (_file, src) = paged("pending-rows", &data);
+        let s = Snapshot::from_source(src.clone(), enc);
+        let at = 9 * CUT + 5;
+        assert_eq!(s.row_start(at, B), None, "{enc:?}");
+        assert_eq!(s.next_row(9 * CUT + 1, B), None, "{enc:?}");
+        assert!(src.build_index(enc, 2, &no(), &|_| {}));
+        assert_eq!(s.row_start(at, B), Some(9 * CUT + 1), "{enc:?}");
+        assert_eq!(s.next_row(9 * CUT + 1, B), Some(Some(10 * CUT + 1)), "{enc:?}");
+    }
+}
+
+/// Fixture mistakes must fail loudly in both debug and release tests.
 #[test]
 fn a_range_that_cannot_be_changes_nothing() {
     let mut doc = Document::new(Snapshot::from_source(Source::from_bytes(b"abc".to_vec(), Enc::Utf8), Enc::Utf8));
@@ -542,7 +559,7 @@ fn a_range_that_cannot_be_changes_nothing() {
         let error = doc.try_edit(start, end, b"x", 0, EditKind::Single).unwrap_err();
         assert_eq!(error.to_string(), preflight.to_string());
         let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.edit(start, end, b"x", 0, EditKind::Single)));
-        assert_eq!(stopped.is_err(), cfg!(debug_assertions));
+        assert!(stopped.is_err());
         assert_eq!((all(doc.snapshot()), doc.dirty(), doc.has_history()), (b"abc".to_vec(), false, false));
     }
 }
@@ -608,7 +625,11 @@ fn replacing_every_byte_before_indexing_keeps_the_newlines_pending() {
     let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
     doc.edit(0, 3, b"c\rd\re", 0, EditKind::Single);
     assert_eq!(doc.snapshot().newlines(), None);
-    assert!(doc.snapshot().resolve(&no()).is_err());
+    let pending = doc.snapshot().resolve(&no()).err().unwrap();
+    assert_eq!(pending.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(pending.to_string(), "尚未完成換行索引");
+    let cancelled = doc.snapshot().resolve(&AtomicBool::new(true)).err().unwrap();
+    assert_eq!(cancelled.kind(), std::io::ErrorKind::Interrupted);
     assert!(src.build_index(Enc::Utf8, 1, &no(), &|_| {}));
     resolve(&mut doc);
     assert_eq!(doc.snapshot().newlines(), Some(2));
@@ -656,7 +677,10 @@ fn counting_zero_bytes_of_a_file_piece_needs_no_page() {
 #[test]
 fn nonoverlapping_search_carries_a_match_across_a_worker_boundary() {
     const STEP: usize = 4 << 20;
-    for (pattern, text, exact) in [("aa", "aaa", true), ("aba", "ababa", true), ("aA", "AaA", false), ("ab", "ababa", true)] {
+    for (pattern, text, exact) in [
+        ("aa", "aaa", true), ("aa", "aaaaaaaaaaaaa", true), ("aba", "ababa", true),
+        ("aA", "AaA", false), ("ab", "ababa", true),
+    ] {
         let q = Query::new(pattern, Enc::Utf8, exact).unwrap();
         let left = STEP + 1 - pattern.len();
         let mut data = vec![b'-'; STEP + (64 << 10)];

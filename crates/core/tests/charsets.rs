@@ -299,15 +299,22 @@ fn session_and_backup_ids_are_stable_and_unknown_codes_are_rejected() {
         }
         let source = Source::from_bytes(enc.encode("ab\r\n").unwrap(), enc);
         let s = Snapshot::from_source(source.clone(), enc);
-        for base in [None, Some(source.clone())] {
+        let mut doc = Document::new(s.clone());
+        let at = enc.unit() as u64;
+        assert!(doc.edit_many(&[Change { start: at, end: at, text: "12" }], at).unwrap());
+        let cases = [(&s, "ab\r\n"), (doc.snapshot(), "a12b\r\n")];
+        for (s, text, base) in cases.into_iter().flat_map(|(s, text)| [None, Some(source.clone())].map(|b| (s, text, b))) {
+            let expected = enc.encode(text).unwrap();
             let mut data = vec![];
-            backup::write(&mut data, &s, base.as_deref()).unwrap();
+            backup::write(&mut data, s, base.as_deref()).unwrap();
             assert_eq!((&data[..8], data[8]), (&b"FEDIT-P\x01"[..], i as u8 + 1));
             let original = data.clone();
             recompute_checksum(&mut data);
             assert_eq!(data, original);
             let (restored, _) = backup::read(&data[..], data.len() as u64, base.clone()).unwrap();
             assert_eq!(restored.enc, enc);
+            assert_eq!(restored.len(), expected.len() as u64);
+            assert_eq!(restored.read(0, restored.len(), Access::Block).unwrap(), expected);
             // 32 is a flag with no encoding, 128 is an unassigned bit.
             for code in [0, 32, 128, 255] {
                 data[8] = code;

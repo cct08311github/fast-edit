@@ -31,8 +31,10 @@ fn out_of_bounds_edits_report_failure_without_touching_a_redo_branch() {
     for (a, b) in [(2, 1), (0, 4), (4, 4), (u64::MAX, u64::MAX)] {
         let err = d.try_edit(a, b, b"bad", a, EditKind::Typing).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        #[cfg(not(debug_assertions))]
-        d.edit(a, b, b"bad", a, EditKind::Typing);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.edit(a, b, b"bad", a, EditKind::Typing);
+        }));
+        assert!(stopped.is_err());
         assert!(d.snapshot().same_as(&original));
         assert_eq!((d.revision(), d.dirty(), d.history_bytes()), state);
         assert_eq!(contents(&d), b"abc");

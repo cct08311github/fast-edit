@@ -77,6 +77,13 @@ fn what_would_be_kept_is_known_before_copying() {
     // Once one does not fit, older ones would be pushed out by it in turn.
     assert_eq!(fits([max, max, max, max - 1, 2, 1]), [true, true, true, true, false, false]);
     assert_eq!(fits([0; 12]).iter().filter(|k| **k).count(), KEPT_DOCS);
+    let sizes = [1, 0, 3, 1, 4, 1, 5, 9, 2, 6, 5, 3];
+    let mut shelf = Shelf::default();
+    for size in sizes.into_iter().rev() {
+        shelf.push(size, kept(size as usize));
+    }
+    let actual: Vec<_> = drain(shelf).into_iter().map(|(_, c)| matches!(c, Content::Kept(_))).collect();
+    assert_eq!(fits(sizes), actual);
 }
 
 #[test]

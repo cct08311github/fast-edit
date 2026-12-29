@@ -202,6 +202,13 @@ pub(crate) fn check_batch(snap: &Snapshot, check: impl Fn() -> io::Result<()>) -
     delta(snap, base, |_, _, _| check())
 }
 
+fn check_breaks(flags: u8, enc: Enc, bytes: &[u8]) -> io::Result<()> {
+    if flags & CR != 0 && enc.after_nth_newline(bytes, 1).is_some() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Stream a complete small document, or just the edits to `base`. The caller
 /// must discard the partial output on any failure.
 pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Result<()> {
@@ -220,15 +227,14 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
             flags |= LITERAL;
         }
     }
-    // An edit can predate the original line index. Never acknowledge a
-    // CR-only draft containing a later-discovered LF. Inspect just the
-    // chunks we are already streaming, aligned on UTF-16 units.
-    let check_breaks = |bytes: &[u8]| {
-        if flags & CR != 0 && snap.enc.after_nth_newline(bytes, 1).is_some() {
+    // Edits can predate the index. The reader requires a compatible
+    // base for CR deltas, even when a later LF lies in a deleted range.
+    if let Some(src) = base.filter(|_| flags & CR != 0) {
+        let ix = src.line_index(snap.enc).ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "尚未完成換行索引"))?;
+        if ix.total != 0 && !ix.cr_only {
             return Err(invalid());
         }
-        Ok(())
-    };
+    }
     let mut out = Stream { io: out, crc: Checksum::default() };
     out.put(MAGIC)?;
     out.put(&[code as u8 | flags])?;
@@ -236,7 +242,7 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
     out.put(&base.map_or(ABSENT, Source::len).to_le_bytes())?;
     if let Some(base) = base {
         delta(snap, base, |off, n, added| {
-            check_breaks(added)?;
+            check_breaks(flags, snap.enc, added)?;
             out.put(&off.to_le_bytes())?;
             out.put(&n.to_le_bytes())?;
             out.put(added)
@@ -245,7 +251,7 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
         let mut buf = Vec::new();
         for off in (0..snap.len()).step_by(CHUNK) {
             snap.read_into(off, (off + CHUNK as u64).min(snap.len()), &mut buf)?;
-            check_breaks(&buf)?;
+            check_breaks(flags, snap.enc, &buf)?;
             out.put(&buf)?;
         }
     }
@@ -368,6 +374,7 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
                 }
                 buf.resize(n as usize, 0);
                 input.fill(&mut buf)?;
+                check_breaks(flags, enc, &buf)?;
                 if source.is_some() {
                     snap.append_part(Part::Added(&buf))?;
                 }
@@ -388,9 +395,7 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
             let n = CHUNK.min(remaining as usize);
             buf.resize(at + n, 0);
             input.fill(&mut buf[at..])?;
-            if flags & CR != 0 && enc.after_nth_newline(&buf[at..], 1).is_some() {
-                return Err(invalid());
-            }
+            check_breaks(flags, enc, &buf[at..])?;
             remaining -= n as u64;
         }
     }
@@ -409,6 +414,25 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cr_delta_rejects_an_unindexed_or_conflicting_base_before_writing() {
+        use crate::source::support::TempFile;
+        use std::sync::atomic::AtomicBool;
+        for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+            let bytes = enc.encode("early\rlate\n").unwrap();
+            let path = TempFile::new("cr-delta", &bytes);
+            let base = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+            let mut snap = Snapshot::from_source(base.clone(), enc);
+            snap.format = Some(Format { start: 0, eol: Eol::Cr });
+            let mut data = Vec::new();
+            assert!(write(&mut data, &snap, Some(&base)).is_err());
+            assert!(data.is_empty());
+            assert!(base.build_index(enc, 1, &AtomicBool::new(false), &|_| {}));
+            assert!(write(&mut data, &snap, Some(&base)).is_err());
+            assert!(data.is_empty());
+        }
+    }
 
     #[test]
     fn verification_keeps_only_one_scratch_chunk() {

@@ -43,6 +43,15 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Longest wait per worker while the screen's queue stays busy.
 const YIELD_LIMIT: Duration = Duration::from_secs(1);
 
+// The length comes from the file. Failed reservations must leave the source
+// available to other readers, without publishing an incomplete index.
+fn index_slots<T>(count: usize) -> Option<Vec<OnceLock<T>>> {
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(count).ok()?;
+    slots.resize_with(count, OnceLock::new);
+    Some(slots)
+}
+
 // Claim and stop use a single atomic so a claim cannot race past failure.
 // Even a u64::MAX-byte source has far fewer than usize::MAX pages.
 #[derive(Default)]
@@ -159,9 +168,9 @@ impl Pager {
     }
 }
 
-type SameFile = Box<dyn Fn(&File) -> bool + Send + Sync>;
+type SameFile = Arc<dyn Fn(&File) -> bool + Send + Sync>;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Identity {
     len: u64,
     modified: std::time::SystemTime,
@@ -225,6 +234,29 @@ pub fn open_shared(path: &Path) -> io::Result<File> {
     }
     #[cfg(not(windows))]
     File::open(path)
+}
+
+// Inspect the reopened handle, not the path before opening. A replacement
+// FIFO must not block the reader before it can check the file type.
+fn reopen(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    return open_shared(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK values from the respective system fcntl headers.
+        let nonblock = if cfg!(any(target_vendor = "apple", target_os = "freebsd",
+            target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) {
+            0x4
+        } else if cfg!(any(target_os = "linux", target_os = "android")) {
+            if cfg!(any(target_arch = "mips64", target_arch = "mips64r6")) { 0x80 }
+            else if cfg!(target_arch = "sparc64") { 0x4000 }
+            else { 0x800 }
+        } else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        std::fs::OpenOptions::new().read(true).custom_flags(nonblock).open(path)
+    }
 }
 
 pub fn read_full_at(file: &File, mut off: u64, mut buf: &mut [u8]) -> io::Result<()> {
@@ -380,7 +412,7 @@ impl Source {
         on_page: Arc<dyn Fn() + Send + Sync>,
         same_file: impl Fn(&File) -> bool + Send + Sync + 'static,
     ) -> Arc<Source> {
-        let was = identity(&file).map(|id| (id, Box::new(same_file) as SameFile));
+        let was = identity(&file).map(|id| (id, Arc::new(same_file) as SameFile));
         Self::with_handle(path, file, len, on_page, was)
     }
 
@@ -443,10 +475,11 @@ impl Source {
     }
 
     /// Build an independent index over exactly the same bytes. Share immutable
-    /// memory or duplicate the held handle, never open a possibly changed path.
+    /// memory or duplicate the held handle. A later read failure can use only
+    /// the original identity and check. A pinned source always stays pinned.
     pub fn reinterpret(&self, enc: Enc, cancel: &AtomicBool) -> io::Result<Arc<Source>> {
         let copy = if let Some((p, file)) = self.disk() {
-            Self::from_pinned(&p.path, file.try_clone()?, self.len, p.on_page.clone())
+            Self::with_handle(&p.path, file.try_clone()?, self.len, p.on_page.clone(), p.was.clone())
         } else {
             Self::resident(self.mem.get().ok_or(io::ErrorKind::NotFound)?.clone())
         };
@@ -664,7 +697,7 @@ impl Source {
         // A handle to a share is dead after a disconnect. Reopen only if it is
         // plainly the same file.
         if let Some((was, same_file)) = p.was.as_ref().filter(|_| e.kind() != io::ErrorKind::UnexpectedEof) {
-            if let Ok(f) = open_shared(&p.path) {
+            if let Ok(f) = reopen(&p.path) {
                 if identity(&f).as_ref() == Some(was) && same_file(&f) && read_full_at(&f, off, buf).is_ok() {
                     p.reconnected(&file, f);
                     return Ok(());
@@ -779,8 +812,9 @@ impl Source {
     }
 
     /// Counts newlines per page on `threads` threads.
-    /// Incompatible line units must use reinterpret. Returns false on
-    /// incompatibility, cancellation or a read error.
+    /// Incompatible line units or a second multibyte encoding must use
+    /// reinterpret. Returns false on incompatibility, cancellation, a
+    /// failed index reservation or a read error.
     pub fn build_index(
         &self,
         enc: Enc,
@@ -799,18 +833,22 @@ impl Source {
         progress: &(dyn Fn(u64) + Sync),
         visible: &Source,
     ) -> bool {
-        if !self.compatible_lines(enc) {
+        if self.len > i64::MAX as u64 || cancel.load(Ordering::Relaxed) || !self.compatible_lines(enc)
+            || (enc.mbcs() && self.characters.get().is_some_and(|map| !map.is_for(enc)))
+        {
             return false;
         }
         let pages = self.len.div_ceil(PAGE as u64) as usize;
-        let counts: Vec<_> = (0..pages).map(|_| OnceLock::new()).collect();
+        let Some(counts) = index_slots(pages) else { return false };
         let head = OnceLock::new();
-        let characters = characters::Scan::new(enc, self.len);
-        let utf8: Vec<OnceLock<Utf8Edges>> = if enc == Enc::Utf8 {
-            (0..pages.div_ceil(PER_JOB)).map(|_| OnceLock::new()).collect()
+        let characters = if enc.mbcs() {
+            let Some(scan) = characters::Scan::new(enc, self.len) else { return false };
+            Some(scan)
         } else {
-            Vec::new()
+            None
         };
+        let blocks = if enc == Enc::Utf8 { pages.div_ceil(PER_JOB) } else { 0 };
+        let Some(utf8) = index_slots(blocks) else { return false };
         let jobs = IndexJobs::default();
         std::thread::scope(|s| {
             let work = || {
@@ -863,20 +901,34 @@ impl Source {
         if jobs.failed() || cancel.load(Ordering::Relaxed) {
             return false;
         }
+        let Some(mut index) = LineIndex::from_pages(&counts) else { return false };
+        index.head = head.into_inner().unwrap_or_default();
+        let map = if let Some(scan) = characters {
+            let Some(map) = scan.finish() else { return false };
+            Some(map)
+        } else {
+            None
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
         // Two successful scans may have started with no index. Only the
         // winner and scans with compatible line units can publish results.
         self.line_unit.get_or_init(|| enc);
         if !self.compatible_lines(enc) {
             return false;
         }
-        // A late encoding correction may add this map to an existing UTF-8 line index.
-        if let Some(scan) = characters {
-            let _ = self.characters.set(scan.finish());
+        // The byte-based lines may be shared, but a second multibyte
+        // encoding must not report success using another decoder's map.
+        if let Some(map) = map {
+            if !self.characters.get_or_init(|| map).is_for(enc) {
+                return false;
+            }
         }
         if let Some(at) = first_not_utf8(utf8.into_iter().filter_map(OnceLock::into_inner)) {
             self.not_utf8.store(at, Ordering::Relaxed);
         }
-        let _ = self.index.set(LineIndex { head: head.into_inner().unwrap_or_default(), ..LineIndex::from_pages(&counts) });
+        let _ = self.index.set(index);
         true
     }
 
@@ -968,7 +1020,9 @@ impl PageLines {
 }
 
 impl LineIndex {
-    fn from_pages(counts: &[OnceLock<PageLines>]) -> Self {
+    fn from_pages(counts: &[OnceLock<PageLines>]) -> Option<Self> {
+        let mut before = Vec::new();
+        before.try_reserve_exact(counts.len()).ok()?;
         let pages = counts.iter().map(|c| c.get().unwrap());
         let (mut first, mut mixed, mut pending_cr) = (None, false, false);
         // Merge in file order, including one empty page to flush a final CR.
@@ -989,19 +1043,20 @@ impl LineIndex {
 
         let cr_only = !mixed && first == Some(Ending::Cr);
         let counts = pages.map(|p| if cr_only { p.cr_if_no_lf as u64 } else { p.lf as u64 });
-        Self { mixed, cr_only, first_crlf: first.map(|e| e == Ending::CrLf), ..Self::from_counts(counts) }
+        Some(Self { mixed, cr_only, first_crlf: first.map(|e| e == Ending::CrLf), ..Self::from_counts_in(counts, before) })
     }
 
     /// Builds an LF-only index when only LF counts are known.
     pub fn from_counts(counts: impl Iterator<Item = u64>) -> LineIndex {
+        Self::from_counts_in(counts, Vec::new())
+    }
+
+    fn from_counts_in(counts: impl Iterator<Item = u64>, mut before: Vec<u64>) -> LineIndex {
         let mut total = 0;
-        let mut before: Vec<u64> = counts
-            .map(|c| {
-                total += c;
-                total - c
-            })
-            .collect();
-        before.shrink_to_fit();
+        before.extend(counts.map(|c| {
+            total += c;
+            total - c
+        }));
         LineIndex { before, total, head: [0; 3], mixed: false, cr_only: false, first_crlf: (total > 0).then_some(false) }
     }
 }
@@ -1326,6 +1381,52 @@ mod tests {
     }
 
     #[test]
+    fn reinterpret_keeps_the_original_reconnection_policy() {
+        let t = Temp::new("reinterpret-reconnect", 128);
+        for allowed in [None, Some(false), Some(true)] {
+            let file = open_shared(&t.path).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let src = match allowed {
+                None => Source::from_pinned(&t.path, file, 128, Arc::new(|| {})),
+                Some(same) => Source::from_checked(&t.path, file, 128, Arc::new(|| {}), move |_| {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    same
+                }),
+            };
+            let indexed = src.reinterpret(Enc::Big5, &AtomicBool::new(false)).unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            let failed = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+            *indexed.pager.as_ref().unwrap().file.write().unwrap() = Some(Arc::new(failed));
+            let mut buf = [0; 3];
+            assert_eq!(indexed.read_at(0, &mut buf).is_ok(), allowed == Some(true));
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(allowed.is_some()));
+            assert_eq!(buf, if allowed == Some(true) { *b"aaa" } else { [0; 3] });
+            assert_eq!(src.read_failures(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_does_not_wait_for_a_fifo_writer() {
+        let t = Temp::new("reconnect-fifo", 128);
+        let path = t.path.with_extension("fifo");
+        let failed = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+        let src = Source::from_file(&path, failed, 128, Arc::new(|| {}));
+        let (sent, received) = std::sync::mpsc::channel();
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let reader = std::thread::spawn(move || {
+            let _ = sent.send(src.read_at(0, &mut [0; 1]));
+        });
+        let result = received.recv_timeout(Duration::from_secs(5));
+        // Also let the thread exit if a regression has blocked it in open().
+        let _writer = result.is_err().then(|| std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap());
+        reader.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.unwrap().is_err());
+    }
+
+    #[test]
     fn a_late_retry_and_page_cannot_revive_a_fully_buffered_file() {
         let t = Temp::new("late-page", PAGE + 19);
         let pager = t.src.pager.as_ref().unwrap();
@@ -1472,6 +1573,23 @@ mod tests {
     }
 
     #[test]
+    fn cached_snapshot_reads_finish_while_the_disk_is_held() {
+        let t = PausedPage::new();
+        let snap = crate::Snapshot::from_source(t.file.src.clone(), Enc::Utf8);
+        let start = Instant::now();
+        assert!(snap.read(10, 20, Access::Cached).is_none());
+        let release = t.started();
+        let (data, failed) = cached_read(|| snap.read(10, 20, Access::Cached));
+        assert!(data.is_none() && !failed);
+        assert_eq!(t.file.src.cached_bytes(), 0);
+        assert_eq!(t.file.pending().pending.len(), 1);
+        release.send(Ok(())).unwrap();
+        t.completed();
+        assert_eq!(snap.read(10, 20, Access::Cached).unwrap(), b"aaaaaaaaaa");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn drop_pages_discards_an_edit_read_that_finishes_late() {
         use crate::{Document, EditKind, Snapshot};
         let t = PausedPage::new();
@@ -1598,6 +1716,64 @@ mod tests {
         assert!(s.build_index(Enc::Big5, 2, &cancel, &|_| {}));
         assert!(s.character_anchor(Enc::Big5, 1).is_some());
         assert_eq!(s.after_newline(1, Enc::Big5, Access::Block), Some(3));
+    }
+
+    #[test]
+    fn a_second_multibyte_encoding_requires_its_own_map() {
+        let no = AtomicBool::new(false);
+        let src = Source::from_bytes(vec![0xa4; PAGE], Enc::Big5);
+        let first = src.character_anchor(Enc::Big5, 77).unwrap();
+        for other in [Enc::Gb18030, Enc::ShiftJis, Enc::EucKr] {
+            assert!(!src.build_index(other, 2, &no, &|_| panic!("already incompatible")));
+            assert_eq!(src.character_anchor(other, 77), None);
+            assert_eq!(src.character_anchor(Enc::Big5, 77), Some(first));
+            let copy = src.reinterpret(other, &no).unwrap();
+            assert!(copy.character_anchor(other, 77).is_some());
+        }
+        assert!(src.build_index(Enc::Big5, 1, &no, &|_| {}));
+        assert!(src.build_index(Enc::Utf8, 1, &no, &|_| {}));
+    }
+
+    #[test]
+    fn concurrent_multibyte_indexes_report_only_the_published_encoding() {
+        let src = Source::from_bytes(vec![0xa4; PAGE], Enc::Utf8);
+        let barrier = std::sync::Barrier::new(2);
+        let index = |enc| src.build_index(enc, 1, &AtomicBool::new(false), &|_| { barrier.wait(); });
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| index(Enc::Gb18030));
+            let big5 = index(Enc::Big5);
+            let gb = other.join().unwrap();
+            assert_ne!(big5, gb);
+            assert_eq!(src.character_anchor(Enc::Big5, 9).is_some(), big5);
+            assert_eq!(src.character_anchor(Enc::Gb18030, 9).is_some(), gb);
+        });
+    }
+
+    #[test]
+    fn line_offsets_past_four_gibibytes_use_the_full_page_number() {
+        // Only the final page is needed. No giant file or allocation.
+        let start = 1u64 << 32;
+        let page = start / PAGE as u64;
+        let t = Temp::new("wide-offset", 0);
+        let src = Source::from_pinned(&t.path, open_shared(&t.path).unwrap(), start + 2, Arc::new(|| {}));
+        let counts = (0..=page).map(|i| u64::from(i == page));
+        assert!(src.index.set(LineIndex::from_counts(counts)).is_ok());
+        let pager = src.pager.as_ref().unwrap();
+        pager.cache.lock().unwrap().map.insert(page, (Arc::new(b"x\n".to_vec()), 0));
+        assert_eq!(src.after_newline(1, Enc::Utf8, Access::Cached), Some(start + 2));
+        assert_eq!(src.newlines_before(start + 1, Enc::Utf8, Access::Cached), Some(0));
+    }
+
+    #[test]
+    fn an_impossible_length_never_publishes_a_partial_index() {
+        assert!(index_slots::<PageLines>(usize::MAX).is_none());
+        let t = Temp::new("impossible-index", 8);
+        for enc in [Enc::Utf8, Enc::Big5] {
+            let src = Source::from_pinned(&t.path, open_shared(&t.path).unwrap(), u64::MAX, Arc::new(|| {}));
+            assert!(!src.build_index(enc, 2, &AtomicBool::new(false), &|_| panic!("unexpected progress")));
+            assert!(src.index().is_none() && src.characters.get().is_none() && src.line_unit.get().is_none());
+            assert_eq!(src.read_failures(), 0);
+        }
     }
 
     #[test]

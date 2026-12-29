@@ -10,7 +10,7 @@ pub(crate) struct CharacterMap {
     enc: Enc,
     len: u64,
     /// Bytes to back up from each block start. 128 KiB for a 2 GiB file.
-    back: Box<[u8]>,
+    back: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -113,7 +113,11 @@ impl CharacterMap {
         if !enc.mbcs() || bytes.len() <= STEP {
             return None;
         }
-        Some(Self::join(enc, bytes.len() as u64, bytes.chunks(STEP).map(|b| Block::scan(enc, b))))
+        Self::join(enc, bytes.len() as u64, bytes.chunks(STEP).map(|b| Block::scan(enc, b)))
+    }
+
+    pub(super) fn is_for(&self, enc: Enc) -> bool {
+        self.enc == enc
     }
 
     pub(crate) fn anchor(&self, enc: Enc, pos: u64) -> Option<u64> {
@@ -128,11 +132,12 @@ impl CharacterMap {
     }
 
     pub(crate) fn retained_bound(&self) -> u64 {
-        size_of::<Self>() as u64 + self.back.len() as u64
+        size_of::<Self>() as u64 + self.back.capacity() as u64
     }
 
-    fn join(enc: Enc, len: u64, blocks: impl Iterator<Item = Block>) -> Self {
-        let mut back = Vec::with_capacity(len.div_ceil(STEP as u64) as usize);
+    fn join(enc: Enc, len: u64, blocks: impl Iterator<Item = Block>) -> Option<Self> {
+        let mut back = Vec::new();
+        back.try_reserve_exact(len.div_ceil(STEP as u64) as usize).ok()?;
         let mut edge = [0; 2 * EDGE];
         let mut incoming = 0;
         for (i, block) in blocks.enumerate() {
@@ -156,7 +161,7 @@ impl CharacterMap {
             incoming = block.skips[incoming] as usize;
             edge[..EDGE].copy_from_slice(&block.tail);
         }
-        Self { enc, len, back: back.into_boxed_slice() }
+        Some(Self { enc, len, back })
     }
 }
 
@@ -169,7 +174,9 @@ pub(super) struct Scan {
 
 impl Scan {
     pub(super) fn new(enc: Enc, len: u64) -> Option<Self> {
-        enc.mbcs().then(|| Self { enc, len, blocks: (0..len.div_ceil(STEP as u64)).map(|_| OnceLock::new()).collect() })
+        debug_assert!(enc.mbcs());
+        let blocks = super::index_slots(len.div_ceil(STEP as u64) as usize)?;
+        Some(Self { enc, len, blocks })
     }
 
     /// Return true only when the alignment checks already ruled out every CR and LF.
@@ -183,7 +190,7 @@ impl Scan {
         no_breaks
     }
 
-    pub(super) fn finish(self) -> CharacterMap {
+    pub(super) fn finish(self) -> Option<CharacterMap> {
         CharacterMap::join(self.enc, self.len, self.blocks.into_iter().map(|c| c.into_inner().unwrap()))
     }
 }

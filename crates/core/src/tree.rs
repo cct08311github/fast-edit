@@ -467,6 +467,9 @@ impl Snapshot {
             if cancel.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
+            if cr.is_none() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "尚未完成換行索引"));
+            }
             let mut p = x.piece.clone();
             if p.newlines.is_none() {
                 if let Text::Added(_, mode, _) = &mut p.text {

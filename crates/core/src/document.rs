@@ -117,11 +117,14 @@ impl Document {
         }
     }
 
-    /// Replaces `[start, end)`. `caret` is where the caret was, for undo.
+    /// Convenience for known-valid test and benchmark fixtures only.
+    /// Use [`Self::try_edit`] for all application input.
+    ///
+    /// # Panics
+    /// Panics if the range or line endings are invalid, including in release tests.
+    #[track_caller]
     pub fn edit(&mut self, start: u64, end: u64, text: &[u8], caret: u64, kind: EditKind) {
-        // A release build must not abort, and lose unsaved typing, over a bad range.
-        let result = self.try_edit(start, end, text, caret, kind);
-        debug_assert!(result.is_ok());
+        self.try_edit(start, end, text, caret, kind).expect("invalid edit in fixture");
     }
 
     /// Check the range and line endings before moving any view positions.
@@ -136,7 +139,8 @@ impl Document {
         Ok(())
     }
 
-    /// As edit, but report invalid input before changing any state.
+    /// Replace `[start, end)` or report invalid input before changing any state.
+    /// `caret` is the original position to restore on undo.
     pub fn try_edit(&mut self, start: u64, end: u64, text: &[u8], caret: u64, kind: EditKind) -> std::io::Result<()> {
         self.check_edit(start, end, text)?;
         let after = start + text.len() as u64;

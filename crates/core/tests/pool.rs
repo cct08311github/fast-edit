@@ -205,17 +205,22 @@ fn one_only(f: Job) -> io::Result<()> {
 
 #[test]
 fn work_waiting_behind_a_stuck_thread_is_tried_again() {
-    let pool = Pool::with_spawner(1, 4, Duration::from_millis(50), one_only);
+    let pool = Pool::with_spawner(1, 4, Duration::from_millis(50), one_only).keeping_for_local(1);
     let held = Held::new();
     held.add(&pool, r"\\stuck\x", 0, "stuck");
     assert_eq!(held.next(), "stuck");
     held.add(&pool, "c:", 0, "local");
+    assert_eq!(STARTS.load(Ordering::SeqCst), 2);
     held.none_starts();
     pool.kick();
+    assert_eq!(STARTS.load(Ordering::SeqCst), 3);
     held.none_starts();
     SECOND.store(false, Ordering::SeqCst);
     pool.kick();
     assert_eq!(held.next(), "local");
+    assert_eq!(STARTS.load(Ordering::SeqCst), 4);
+    pool.kick();
+    assert_eq!(STARTS.load(Ordering::SeqCst), 4);
     for _ in 0..2 {
         held.release.send(()).unwrap();
     }

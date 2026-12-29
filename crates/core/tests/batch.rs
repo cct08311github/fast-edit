@@ -271,3 +271,32 @@ fn invalid_bytes_outside_ranges_remain_identical() {
     d.undo(1).unwrap();
     assert_eq!(bytes(&d), b"\xffa\xef\xbf\xbdb\x80");
 }
+
+#[test]
+fn a_batch_can_remove_or_replace_an_incomplete_utf16_tail_but_cannot_append_to_it() {
+    for enc in [Enc::Utf16Le, Enc::Utf16Be] {
+        for units in [1, 32_768, 32_769] {
+            let mut raw = enc.encode(&"a".repeat(units)).unwrap();
+            raw.push(0xd8);
+            let mut doc = document(enc, &raw);
+            let end = raw.len() as u64;
+            for (start, text) in [(0, "all"), (end - 1, ""), (end - 1, "尾")] {
+                let insert = enc.encode(text).unwrap();
+                assert_eq!(doc.snapshot().can_splice(start, end, &insert, Access::Block), Some(true));
+                assert!(doc.edit_many(&[change(start, end, text)], start).unwrap());
+                assert_eq!(bytes(&doc), [&raw[..start as usize], &insert].concat());
+                assert_eq!(doc.undo(0), Some(start));
+                assert_eq!(bytes(&doc), raw);
+            }
+            let state = (doc.revision(), doc.history_bytes());
+            for at in [1, end] {
+                assert_eq!(doc.snapshot().can_splice(at, at, &enc.encode("!").unwrap(), Access::Block), Some(false));
+                assert!(doc.edit_many(&[change(at, at, "!")], at).is_err());
+            }
+            assert!(doc.edit_many(&[change(0, 1, "!")], 0).is_err());
+            assert_eq!((doc.revision(), doc.history_bytes()), state);
+            assert_eq!(bytes(&doc), raw);
+            assert!(doc.redo(0).is_some());
+        }
+    }
+}

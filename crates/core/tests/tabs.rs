@@ -93,6 +93,9 @@ fn closing_settles_every_tab_before_anything_is_closed() {
     assert!(c.asks(3, tabs[2].1) && !c.asks(1, tabs[0].1) && !c.asks(2, tabs[1].1) && !c.asks(4, tabs[3].1));
     c.drop_changes(3, (0, 1));
     assert!(!c.asks(3, tabs[2].1));
+    tabs[2].1.saving = true;
+    assert_eq!(c.step(tabs.clone()), Step::Wait(3));
+    tabs[2].1.saving = false;
     assert_eq!(c.step(tabs.clone()), Step::Wait(4));
     tabs[3].1 = facts(false, false);
     assert_eq!(c.step(tabs.clone()), Step::Done);
@@ -124,6 +127,8 @@ fn files_are_grouped_by_drive_or_share() {
         (r"\\?\unc\Server\Share\x.log", r"\\server\share"),
         ("//server/share/x", r"\\server\share"),
         (r"\\server\other\x", r"\\server\other"),
+        (r"\\SeRveR", r"\\server"),
+        ("//?/UNC/Server/", r"\\server"),
         (r"D:\", "d:"),
         (r"\\.\D:\file", "d:"),
         (r"\\.\UNC\Server\Share\file", r"\\server\share"),
@@ -145,7 +150,7 @@ fn waiting_for_a_server_grows_up_to_half_a_minute() {
     assert_eq!(wait, LONGEST);
     assert_eq!(longer(std::time::Duration::MAX), LONGEST);
     assert!(unreachable(53) && unreachable(121) && !unreachable(2) && !unreachable(3) && !unreachable(5));
-    for code in [55, 1167, 1225, 1236] {
+    for code in [15, 55, 1167, 1225, 1236] {
         assert!(unreachable(code), "disconnected device {code}");
     }
 }

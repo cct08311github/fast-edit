@@ -1,5 +1,5 @@
 """python3 -m unittest discover -s tools"""
-import contextlib, io, struct, sys, unittest
+import contextlib, io, struct, subprocess, sys, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -36,6 +36,20 @@ def problems(b):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         return check(b), out.getvalue()
+
+
+def network_features(tree):
+    prefixes = ("Win32_Networking", "Win32_NetworkManagement", "Networking", "Web_Http")
+    blocked = set()
+    found = False
+    for line in tree.splitlines():
+        if line.startswith(("windows v", "windows-sys v")):
+            _, features, _ = line.rsplit("@", 2)
+            found |= line.startswith("windows v")
+            blocked.update(f for f in features.split(",") if f.startswith(prefixes))
+    if not found:
+        raise ValueError("missing windows features in cargo tree")
+    return blocked
 
 
 class Program(unittest.TestCase):
@@ -118,6 +132,20 @@ class Program(unittest.TestCase):
         for code in ["ascii", "utf-16le"]:
             with self.subTest(code=code):
                 self.assertEqual(problems(program(extra="FASTEDIT_TEST_APPDATA".encode(code)))[0], ["test hooks"])
+
+    def test_packaged_windows_features_exclude_network_apis(self):
+        # Inspect enabled features, including those added by transitive dependencies.
+        tree = subprocess.check_output(
+            ["cargo", "tree", "--locked", "--offline", "--target", "x86_64-pc-windows-msvc",
+             "-p", "fastedit", "--edges", "normal", "--prefix", "none", "--format", "{p}@{f}@"],
+            cwd=Path(__file__).resolve().parents[1], text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(network_features(tree), set())
+        for api in ["Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Networking_Sockets", "Web_Http"]:
+            with self.subTest(api=api):
+                sample = f"windows v1.0.0@Win32_UI@\nwindows-sys v2.0.0@Win32,{api}@ (*)"
+                self.assertEqual(network_features(sample), {api})
+        with self.assertRaises(ValueError):
+            network_features("sample v1.0.0@Win32_UI@")
 
     def test_network_libraries_are_found_with_or_without_extension(self):
         for name in ["ws2_32", "WinHTTP.dll", "dnsapi", "IPHLPAPI", "netapi32", "mpr.dll"]:

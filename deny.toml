@@ -9,10 +9,11 @@ allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Unlicense"]
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
-# Nothing that can talk to a network.
+# Common network crates. CI also checks Windows features and the release executable.
 deny = [
   { crate = "reqwest" }, { crate = "hyper" }, { crate = "ureq" }, { crate = "curl" }, { crate = "tokio" },
   { crate = "socket2" }, { crate = "mio" }, { crate = "rustls" }, { crate = "native-tls" }, { crate = "openssl" },
+  { crate = "minreq" }, { crate = "attohttpc" }, { crate = "quinn" }, { crate = "async-std" },
 ]
 [sources]
 unknown-registry = "deny"

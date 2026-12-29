@@ -49,10 +49,32 @@ fn two_hundred_tabs_keep_order_view_and_file_state() {
     let (generation, decoded) = Session::decode_generation(&bytes).unwrap();
     let elapsed = start.elapsed();
     eprintln!("200 tab records ({} bytes) decoded in {elapsed:?}", bytes.len());
-    assert!(elapsed < Duration::from_millis(500));
     assert_eq!(generation, u64::MAX);
     assert_eq!(decoded, session);
     assert_eq!(decoded.encode_generation(generation).unwrap(), bytes);
+    assert!(elapsed < Duration::from_millis(500), "decoding 200 tabs took {elapsed:?}");
+}
+
+#[test]
+fn case_variants_share_a_path_reservation_and_an_unrelated_draft_round_trips() {
+    use fastedit_core::filelist::path_key;
+    for (path, alias) in [
+        (r"C:\docs\a.txt", r"\\?\c:\DOCS\A.TXT"),
+        (r"\\host\share\a.txt", r"\\?\UNC\HOST\share\A.TXT"),
+    ] {
+        // Opening reserves this spelling even if the filesystem can
+        // distinguish two different files. A second claim is invalid.
+        assert_eq!(path_key(path), path_key(alias));
+        let named = |path, id| Entry {
+            stamp: Some(FileState { id: (1, id), ..FileState::default() }),
+            ..file(path)
+        };
+        let draft = Entry { backup: Some([9; 16]), untitled: 3, ..Entry::default() };
+        assert!(tabs(vec![named(path, 1), named(alias, 2), draft.clone()]).encode().is_err());
+        let admitted = Session { active: 1, ..tabs(vec![named(path, 1), draft]) };
+        let bytes = admitted.encode_generation(42).unwrap();
+        assert_eq!(Session::decode_generation(&bytes).unwrap(), (42, admitted));
+    }
 }
 
 #[test]

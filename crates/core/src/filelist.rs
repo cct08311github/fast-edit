@@ -33,7 +33,10 @@ pub fn path_key(p: &str) -> String {
 /// only on one volume, or on one share of one server. A share may be another road to a
 /// local disk, and a server known by another name may be a copy of this one with every
 /// identity, share and path the same; then neither answer is given. The one exception
-/// is a server named once in short and once in full.
+/// is a server named once in short and once in full. This assumes the short
+/// name refers to that host. Cloned volumes on different domains can be
+/// indistinguishable here. Do not chain this comparison across hosts or
+/// use it as permission to replace a file.
 pub fn one_file(by_id: Option<bool>, a: &str, b: &str) -> Option<bool> {
     // A path may have been replaced between the two opens.
     if by_id == Some(false) {

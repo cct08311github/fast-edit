@@ -103,6 +103,34 @@ fn what_is_wanted_first_can_be_moved_ahead() {
 }
 
 #[test]
+fn dropping_the_last_handle_keeps_accepted_work_and_an_unknown_tag_preserves_order() {
+    let pool = Pool::new(1, 1, Duration::from_millis(50));
+    let held = Held::new();
+    held.add(&pool, "c:", 1, "running");
+    assert_eq!(held.next(), "running");
+    let (send, receive) = channel();
+    for tag in [3, 2, 4] {
+        let send = send.clone();
+        pool.submit("c:", tag, move || send.send(tag).unwrap()).unwrap();
+    }
+    drop(send);
+    pool.promote(99);
+    // Do not let a regression that joins the blocked worker stall the test.
+    let (dropped, done) = channel();
+    let thread = std::thread::spawn(move || {
+        drop(pool);
+        dropped.send(()).unwrap();
+    });
+    done.recv_timeout(SOON).unwrap();
+    thread.join().unwrap();
+    held.release.send(()).unwrap();
+    for tag in [3, 2, 4] {
+        assert_eq!(receive.recv_timeout(SOON).unwrap(), tag);
+    }
+    assert_eq!(receive.recv_timeout(SOON), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+}
+
+#[test]
 fn a_panic_does_not_keep_its_place() {
     let pool = Pool::new(1, 1, Duration::from_millis(50));
     pool.submit("c:", 0, || panic!("expected by this test")).unwrap();

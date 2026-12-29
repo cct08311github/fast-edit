@@ -261,9 +261,16 @@ fn a_server_named_in_short_and_in_full_is_one_and_no_other_alias_is() {
     }
     // Only with share and path the same as well.
     let short = at("files");
+    // A matching first label never supplies a missing identity or a
+    // spelling match for the in-memory list of names.
+    let full = at("files.example.test");
+    assert_eq!(one_file(None, &short, &full), None);
+    assert_eq!(one_file(None, &full, &short), None);
+    assert!(!filelist::same_path(r"\\files\share\Dir\f.txt", r"\\files.example.test\share\Dir\f.txt"));
     assert_eq!(one_file(Some(true), &short, r"\Device\Mup\files.example.test\other\Dir\f.txt"), None);
     assert_eq!(one_file(Some(true), &short, r"\Device\Mup\files.example.test\share\f.txt"), None);
-    assert_eq!(one_file(Some(false), &short, &at("files.example.test")), Some(false));
+    assert_eq!(one_file(Some(false), &short, &full), Some(false));
+    assert_eq!(one_file(Some(false), &full, &short), Some(false));
 }
 
 #[test]

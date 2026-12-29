@@ -1313,13 +1313,6 @@ fn save_to(
     tests::try_writing(path);
     drop(old);
     #[cfg(test)]
-    if let Some(directory) = tests::MOVE_ORIGINAL.take() {
-        std::fs::rename(path, path.with_file_name("moved.original"))?;
-        if directory {
-            std::fs::create_dir(path)?;
-        }
-    }
-    #[cfg(test)]
     if tests::CHANGE_ACCESS.replace(false) {
         let file = OpenOptions::new().access_mode((READ_CONTROL | WRITE_DAC).0).open(path)?;
         access::Descriptor::private()?.copy_to(&file, false)?;
@@ -1331,6 +1324,20 @@ fn save_to(
         None
     };
     let stamp = pending.publish(&staged, path, opened, pin, protection, |file| {
+        // The pinned parent now shares directory writes, so the test
+        // writer can change the name just before we compare the bytes.
+        #[cfg(test)]
+        if let Some(directory) = tests::MOVE_ORIGINAL.take() {
+            let moved = path.with_file_name("moved.original");
+            std::fs::rename(path, &moved).expect("fixture could not move the original");
+            assert!(moved.is_file());
+            if directory {
+                std::fs::create_dir(path).expect("fixture could not replace the file with a directory");
+                assert!(path.is_dir());
+            } else {
+                assert!(!path.try_exists().unwrap());
+            }
+        }
         unchanged(pin, file, mine.as_ref())
     })?;
     Ok(FileVersion { stamp, digest })
@@ -1521,7 +1528,13 @@ pub(crate) mod tests {
                         &current, &path, Some(expected), (!digest).then_some(&previous), &Protection::new(false), local, false,
                     );
                     assert_eq!(MOVE_ORIGINAL.take(), None);
-                    assert!(matches!(result, Err(SaveError::Changed)), "{local} {directory} {digest}");
+                    match result {
+                        Err(SaveError::Changed) => {}
+                        Err(SaveError::Io(error) | SaveError::NoTemp(error) | SaveError::Unconfirmed(error, _)) => {
+                            panic!("unexpected I/O error, local={local} directory={directory} digest={digest}: {error}");
+                        }
+                        _ => panic!("expected a conflict, local={local} directory={directory} digest={digest}"),
+                    }
                     assert_eq!(path.try_exists().unwrap(), directory);
                     if directory {
                         assert!(path.is_dir() && files_in(&path).is_empty());

@@ -44,6 +44,104 @@ fn asked(a: &mut App) -> Modal {
 const STAMP: Stamp = Stamp { len: 0, modified: 0, id: (0, 0), identity: None, encrypted: false };
 
 #[test]
+fn closing_cancels_both_the_document_and_its_line_count() {
+    let mut tab = Tab::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = tab.buf.cancel.clone();
+    tab.buf.counting = Counting::Running(stop.clone(), tab.buf.doc.revision());
+    tab.buf.close();
+    assert!(stop.load(Ordering::Relaxed));
+    assert!(cancel.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_failed_private_copy_cancels_the_save_and_reports_the_original_error_once() {
+    for same in [false, true] {
+        let (mut a, first, other) = two();
+        a.close_tab(first);
+        assert!(matches!(asked(&mut a).ask, Ask::Dirty(After::Close)));
+        let b = &mut a.tabs[0].buf;
+        b.after = Some(After::Close);
+        b.state = State::Copying;
+        b.saving = true;
+        b.saving_to = Some("target".into());
+        b.save_after_copy = Some(("target".into(), false));
+        a.copy_ended(0, Err(io::Error::other("copy failure")), same);
+        assert!(matches!(asked(&mut a).ask, Ask::Error(why) if why.contains("copy failure")));
+        let b = &a.tabs[0].buf;
+        assert!(!b.saving && b.saving_to.is_none() && b.save_after_copy.is_none());
+        assert!(b.after.is_none() && a.round.is_none() && b.doc.dirty());
+        assert_eq!(b.state, State::ReadOnly);
+        assert_eq!(content(&a, first), b"first");
+        untouched(&a, other);
+    }
+}
+
+#[test]
+fn a_blocked_answer_cannot_reload_after_the_save_or_cancel_another_operation() {
+    for save in [true, false] {
+        for input in [true, false] {
+            let (mut a, first, other) = two();
+            let path = PathBuf::from("sample");
+            let request = After::Open(path.clone());
+            a.leave(first, request.clone());
+            assert!(matches!(asked(&mut a).ask, Ask::Dirty(After::Open(_))));
+            a.tabs[0].buf.saving = !input;
+            if input {
+                a.tabs[0].view.comp = Some((vec![0x3105], 1));
+            }
+            let answer = |a: &mut App| if save {
+                a.save_then(first, request.clone())
+            } else {
+                a.discard_then(first, request.clone())
+            };
+            answer(&mut a);
+            assert!(a.tabs[0].buf.after.is_none());
+            a.tabs[0].buf.after = Some(After::Close);
+            answer(&mut a);
+            assert!(matches!(a.tabs[0].buf.after, Some(After::Close)));
+            a.tabs[0].buf.after = Some(After::Open("later".into()));
+            answer(&mut a);
+            assert!(matches!(&a.tabs[0].buf.after, Some(After::Open(p)) if p == Path::new("later")));
+            a.tabs[0].buf.after = None;
+            if !input {
+                let b = &a.tabs[0].buf;
+                let (id, token, opening) = (b.doc.revision(), b.token, b.opening);
+                a.save_ended(0, Ok(STAMP.into()), path, false, id, token);
+                assert_eq!(a.tabs[0].buf.opening, opening);
+                assert!(a.tabs[0].buf.wanted.is_none());
+            }
+            assert_eq!(content(&a, first), b"first");
+            untouched(&a, other);
+        }
+    }
+}
+
+#[test]
+fn a_different_spelling_keeps_local_checks_but_does_not_extend_owner_consent() {
+    let (mut a, first, _) = two();
+    let old = PathBuf::from(r"C:\Dir\Name");
+    let new = PathBuf::from(r"c:/dir/name");
+    let b = &mut a.tabs[0].buf;
+    b.path = Some(old.clone());
+    b.local_only = true;
+    b.wanted = Some(new.clone());
+    b.owner_consent = Some(old);
+    assert!(b.local_only_for(&new));
+    assert!(b.owns_approval(b.path.as_deref().unwrap()));
+    assert!(!b.owns_approval(&new));
+    assert!(!b.owns_approval(Path::new("C:/Dir/Name")));
+    b.wanted = None;
+    let (id, token) = (b.doc.revision(), b.token);
+    a.save_ended(0, Ok(STAMP.into()), new.clone(), false, id, token);
+    let b = &a.tabs[0].buf;
+    assert!(b.local_only && b.owner_consent.is_none());
+    assert!(watch::registered(first, token, &new));
+    a.save_ended(0, Ok(STAMP.into()), "different".into(), false, id, token);
+    assert!(!a.tabs[0].buf.local_only);
+}
+
+#[test]
 fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {
     let mut a = App::new(HWND::default(), 96.0).unwrap();
     let path: PathBuf = r"X:\pending.txt".into();

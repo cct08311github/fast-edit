@@ -19,6 +19,9 @@ impl Protection {
     /// A failed save can stop before before_rename. Its checkpoint may
     /// still be committing, even after the user has started another save.
     pub fn next_attempt(&self) -> Self {
+        // Retire the old permission before a retry can raise a separate
+        // flag. Queued plaintext checkpoints still refer to this instance.
+        self.require();
         Self { encrypted: AtomicBool::new(false), committing: self.committing.clone() }
     }
 
@@ -63,6 +66,15 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_retry_retires_any_uncommitted_plain_checkpoint_without_a_precondition() {
+        let first = Protection::new(false);
+        let retry = first.next_attempt();
+        retry.before_rename(true).unwrap();
+        assert!(first.checkpoint().unwrap().is_none());
+        assert!(first.before_rename(false).is_err());
+    }
 
     #[test]
     fn a_retry_shares_the_barrier_but_never_clears_a_queued_requirement() {

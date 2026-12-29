@@ -7,7 +7,6 @@ use crate::files::{self, Elsewhere, Probe, SaveError, Stamp};
 use crate::text::plain;
 use crate::view::View;
 use crate::watch;
-use fastedit_core::filelist::same_path;
 use fastedit_core::tabs::Mark;
 use fastedit_core::timing::Retry;
 use fastedit_core::{Document, Enc, Snapshot, Source};
@@ -226,11 +225,21 @@ impl Buffer {
         self.path.iter().chain(self.pending_paths())
     }
 
+    fn same_name(&self, path: &Path) -> bool {
+        self.path.as_ref().is_some_and(|p| files::name_key(p) == files::name_key(path))
+    }
+
+    /// Consent is for the literal path shown when the user was asked.
+    /// Spelling equivalence can preserve a restriction, never confer permission.
+    fn owns_approval(&self, path: &Path) -> bool {
+        self.owner_consent.as_ref().is_some_and(|p| p.as_os_str() == path.as_os_str())
+    }
+
     /// Only a separate pending open uses the incoming file's restrictions.
     /// A write or rename belongs to the current document.
     pub(crate) fn local_only_for(&self, path: &Path) -> bool {
-        if self.path.as_deref() != Some(path) && self.wanted.as_deref() == Some(path) {
-            self.destination.local_only
+        if self.wanted.as_ref().is_some_and(|p| files::name_key(p) == files::name_key(path)) {
+            self.destination.local_only || (self.local_only && self.same_name(path))
         } else {
             self.local_only
         }
@@ -258,6 +267,9 @@ impl Buffer {
     /// Stops what runs for it, and hands over what takes time to free.
     pub fn close(self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Counting::Running(stop, _) = self.counting {
+            stop.store(true, Ordering::Relaxed);
+        }
         background::release_document(self.path.as_deref(), (self.doc, self.source));
     }
 }
@@ -522,8 +534,16 @@ impl App {
                 let tab = *tab;
                 buf.state = State::ReadOnly;
                 buf.changing = None;
+                let saving = buf.save_after_copy.take().is_some();
+                if saving {
+                    (buf.saving, buf.saving_to) = (false, None);
+                    buf.message.clear();
+                    self.cancel_pending_save(tab);
+                }
                 let name = self.tabs[i].full_name();
-                self.ask(tab, Ask::error(crate::diagnostics::Stage::Copy, e.raw_os_error(), format!("無法建立本機副本：{name}\n\n{e}")));
+                let note = if saving { "，未寫入目標檔案" } else { "" };
+                self.ask(tab, Ask::error(crate::diagnostics::Stage::Copy, e.raw_os_error(), format!("無法建立本機副本{note}：{name}\n\n{e}")));
+                return;
             }
         }
         self.after_copy(i, same);
@@ -751,7 +771,7 @@ impl App {
             buf.message = "正在比對移動後的檔案，核對完再儲存…".into();
             return;
         }
-        let same = buf.path.as_ref().is_some_and(|p| same_path(&p.to_string_lossy(), &path.to_string_lossy()));
+        let same = buf.same_name(&path);
         if same && copy {
             return self.give_up_saving(tab, "複本不能取代原檔，請換一個名稱。".into());
         }
@@ -775,7 +795,7 @@ impl App {
             // A reload belongs to the current document. A separate pending
             // open in this tab keeps its name even after saving the draft.
             if let Some(p) = buf.wanted.as_ref().filter(|_| !buf.reloading) {
-                if same_path(&p.to_string_lossy(), &path.to_string_lossy()) {
+                if files::name_key(p) == files::name_key(&path) {
                     return self.refuse_save(tab, &path);
                 }
                 loading.push(buf.probe(p));
@@ -806,7 +826,7 @@ impl App {
         let confirm_alias = !same && (!approved && buf.confirm_original || protected_name);
         let local_only = buf.local_only;
         let protection = if copy { Arc::default() } else { buf.protection.clone() };
-        let accept_owner = buf.owner_consent.as_ref() == Some(&path);
+        let accept_owner = buf.owns_approval(&path);
         if buf.stamp.is_some_and(|s| s.encrypted) || expect.is_some_and(|v| v.stamp.encrypted) {
             protection.require();
         }
@@ -893,9 +913,9 @@ impl App {
     }
 
     pub(crate) fn held_elsewhere(&self, tab: u64, path: &Path) -> bool {
-        let text = path.to_string_lossy();
+        let key = files::name_key(path);
         let mut held = self.tabs.iter().filter(|t| t.id != tab).flat_map(|t| t.buf.held_paths());
-        held.any(|p| same_path(&p.to_string_lossy(), &text))
+        held.any(|p| files::name_key(p) == key)
     }
     fn refuse_save(&mut self, tab: u64, path: &Path) {
         let name = plain(&path.to_string_lossy());
@@ -910,14 +930,18 @@ impl App {
         self.stop_save(tab, None, why);
     }
 
-    #[track_caller]
-    fn stop_save(&mut self, tab: u64, code: Option<i32>, why: String) {
+    fn cancel_pending_save(&mut self, tab: u64) {
         if let Some(i) = self.at(tab) {
             self.tabs[i].buf.after = None;
         }
         if self.round.as_ref().is_some_and(|r| r.plan.covers(tab)) {
             self.call_off();
         }
+    }
+
+    #[track_caller]
+    fn stop_save(&mut self, tab: u64, code: Option<i32>, why: String) {
+        self.cancel_pending_save(tab);
         self.ask(tab, Ask::error(crate::diagnostics::Stage::Save, code, why));
     }
     /// `id` and `token` tell which content was written.
@@ -963,10 +987,10 @@ impl App {
             }
             Ok(files::FileVersion { stamp, digest }) => {
                 buf.doc.saved(id);
-                if buf.owner_consent.as_ref() != Some(&path) {
+                if !buf.owns_approval(&path) {
                     buf.owner_consent = None;
                 }
-                buf.local_only &= buf.path.as_ref() == Some(&path);
+                buf.local_only &= buf.same_name(&path);
                 buf.path = Some(path.clone());
                 if !buf.omit_save && !buf.temporary {
                     self.recent_files.add(&path);
@@ -1067,9 +1091,20 @@ impl App {
         }
     }
     /// The answer to that question: save first, or drop the changes.
+    fn blocked_answer(&mut self, i: usize, after: &After) -> bool {
+        if !self.reload_blocked(i, after) {
+            return false;
+        }
+        let waiting = &mut self.tabs[i].buf.after;
+        if matches!((&*waiting, after), (Some(After::Open(a)), After::Open(b)) if a.as_os_str() == b.as_os_str()) {
+            *waiting = None;
+        }
+        true
+    }
+
     pub fn save_then(&mut self, tab: u64, after: After) {
         let Some(i) = self.at(tab) else { return };
-        if self.reload_blocked(i, &after) {
+        if self.blocked_answer(i, &after) {
             return;
         }
         self.tabs[i].buf.after = Some(after);
@@ -1084,7 +1119,7 @@ impl App {
             }
             return self.advance();
         }
-        if self.reload_blocked(i, &after) {
+        if self.blocked_answer(i, &after) {
             return;
         }
         let buf = &mut self.tabs[i].buf;
@@ -1109,7 +1144,7 @@ impl App {
         match buf.after.take() {
             Some(After::Close) => self.advance(),
             Some(After::Open(p)) => {
-                let keep = buf.path.as_ref() == Some(&p);
+                let keep = buf.same_name(&p);
                 self.open(tab, p, keep)
             }
             None => {}

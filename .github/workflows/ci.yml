@@ -2,7 +2,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, claude/project-thread-7lzq1r]
+    branches: [main]
 permissions:
   contents: read
 env:

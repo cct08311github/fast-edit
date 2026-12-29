@@ -132,9 +132,6 @@ pub struct Buffer {
     /// A move across volumes waits for a byte comparison before Save.
     pub comparing: bool,
     pub changing: Option<crate::conversion::Pending>,
-    /// Revision and the requested Save As name, if any, before the comparison.
-    waiting_revision: Option<(u64, Option<PathBuf>)>,
-    save_after_copy: Option<(PathBuf, bool)>,
     pub omit_open: Option<u64>,
     pub omit_save: bool,
     pub temporary: bool,
@@ -385,8 +382,6 @@ impl Tab {
             local_only: false,
             comparing: false,
             changing: None,
-            waiting_revision: None,
-            save_after_copy: None,
             omit_open: None,
             omit_save: false,
             temporary: false,
@@ -478,9 +473,6 @@ impl Tab {
             stop.store(true, Ordering::Relaxed);
         }
         b.count_retry = Retry::default();
-        if b.waiting_revision.take().is_some() || b.save_after_copy.take().is_some() {
-            (b.saving, b.saving_to) = (false, None);
-        }
         b.receipt = None;
         b.unconfirmed = None;
         b.unrestorable = None;
@@ -632,9 +624,8 @@ impl App {
                 let tab = *tab;
                 buf.state = State::ReadOnly;
                 buf.changing = None;
-                let saving = buf.save_after_copy.take().is_some();
+                let saving = buf.take_copy_first().is_some();
                 if saving {
-                    (buf.saving, buf.saving_to) = (false, None);
                     buf.message.clear();
                     self.cancel_pending_save(tab);
                 }
@@ -646,9 +637,7 @@ impl App {
         }
         self.after_copy(i, same);
         let b = &mut self.tabs[i].buf;
-        if let Some((to, copy)) = b.save_after_copy.take() {
-            b.saving = false;
-            b.saving_to = None;
+        if let Some((to, copy)) = b.take_copy_first() {
             let id = self.tabs[i].id;
             if !same || self.tabs[i].buf.state != State::Ready || self.tabs[i].view.pending_edits() {
                 return self.give_up_saving(id, "無法確認大型檔案在複製期間沒有變動，未寫入目標。".into());
@@ -736,9 +725,7 @@ impl App {
         } else {
             "無法確認移動前後內容相同，存檔前需確認".into()
         };
-        let Some((revision, to)) = b.waiting_revision.take() else { return };
-        b.saving = false;
-        b.saving_to = None;
+        let Some((to, revision)) = b.take_compare_first() else { return };
         if revision != b.doc.revision() || self.tabs[i].view.comp.is_some() {
             self.tabs[i].buf.message = "等候比對時內容已變更，請重新儲存".into();
             return self.cancel_pending_save(tab);
@@ -888,18 +875,14 @@ impl App {
                 return self.refuse_save(tab, &path);
             }
             let buf = &mut self.tabs[i].buf;
-            buf.saving = true;
-            buf.saving_to = Some(path.clone());
-            buf.save_after_copy = Some((path, copy));
+            buf.begin_copy_first(path, copy);
             return self.make_copy(tab);
         }
         if (copy && buf.comparing) || (to.is_some() && buf.state != State::Ready) {
             return self.give_up_saving(tab, "請先完成讀取、比對或建立本機副本，再另存複本。".into());
         }
         if buf.comparing {
-            buf.waiting_revision = Some((buf.doc.revision(), to));
-            buf.saving = true;
-            buf.saving_to = Some(path);
+            buf.begin_compare_first(path, to);
             buf.message = "正在比對移動後的檔案，核對完再儲存…".into();
             return;
         }

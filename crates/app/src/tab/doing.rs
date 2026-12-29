@@ -12,6 +12,10 @@ pub(crate) struct Op(u64);
 pub(crate) enum Doing {
     #[default]
     Idle,
+    /// A save that starts once a private copy exists.
+    CopyFirst { to: PathBuf, copy: bool },
+    /// A save that starts once the moved file has been compared.
+    CompareFirst { path: PathBuf, to: Option<PathBuf>, revision: u64 },
     /// A rename or an attribute change.
     FileAction { op: Op, change: Change, omit_recent: bool },
 }
@@ -19,7 +23,7 @@ pub(crate) enum Doing {
 impl Doing {
     fn op(&self) -> Option<Op> {
         match self {
-            Doing::Idle => None,
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => None,
             Doing::FileAction { op, .. } => Some(*op),
         }
     }
@@ -31,7 +35,7 @@ impl Buffer {
         self.saving
             || match self.doing {
                 Doing::Idle => false,
-                Doing::FileAction { .. } => true,
+                Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. } => true,
             }
     }
 
@@ -39,6 +43,8 @@ impl Buffer {
     pub(crate) fn saving_to(&self) -> Option<&PathBuf> {
         match &self.doing {
             Doing::Idle => self.saving_to.as_ref(),
+            Doing::CopyFirst { to, .. } => Some(to),
+            Doing::CompareFirst { path, .. } => Some(path),
             Doing::FileAction { change: Change::Rename(to), .. } => Some(to),
             Doing::FileAction { change: Change::ReadOnly(_), .. } => None,
         }
@@ -46,7 +52,7 @@ impl Buffer {
 
     pub(crate) fn changing_attribute(&self) -> bool {
         match &self.doing {
-            Doing::Idle => false,
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => false,
             Doing::FileAction { change: Change::ReadOnly(_), .. } => true,
             Doing::FileAction { change: Change::Rename(_), .. } => false,
         }
@@ -63,6 +69,38 @@ impl Buffer {
         op
     }
 
+    pub(super) fn begin_copy_first(&mut self, to: PathBuf, copy: bool) {
+        self.doing = Doing::CopyFirst { to, copy };
+    }
+
+    pub(super) fn begin_compare_first(&mut self, path: PathBuf, to: Option<PathBuf>) {
+        let revision = self.doc.revision();
+        self.doing = Doing::CompareFirst { path, to, revision };
+    }
+
+    /// The save that waits for a private copy, which is now over.
+    pub(super) fn take_copy_first(&mut self) -> Option<(PathBuf, bool)> {
+        match std::mem::take(&mut self.doing) {
+            Doing::CopyFirst { to, copy } => Some((to, copy)),
+            other @ (Doing::Idle | Doing::CompareFirst { .. } | Doing::FileAction { .. }) => {
+                self.doing = other;
+                None
+            }
+        }
+    }
+
+    /// The save that waits for the comparison, which is now over: where to, and the
+    /// revision it was asked for.
+    pub(super) fn take_compare_first(&mut self) -> Option<(Option<PathBuf>, u64)> {
+        match std::mem::take(&mut self.doing) {
+            Doing::CompareFirst { to, revision, .. } => Some((to, revision)),
+            other @ (Doing::Idle | Doing::CopyFirst { .. } | Doing::FileAction { .. }) => {
+                self.doing = other;
+                None
+            }
+        }
+    }
+
     /// Takes what is under way, leaving nothing, for the reply that belongs to it.
     /// A reply to an earlier operation gets nothing and changes nothing.
     fn settle(&mut self, op: Op) -> Option<Doing> {
@@ -73,7 +111,7 @@ impl Buffer {
     pub(crate) fn settle_file_action(&mut self, op: Op) -> Option<bool> {
         match self.settle(op)? {
             Doing::FileAction { omit_recent, .. } => Some(omit_recent),
-            Doing::Idle => None,
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => None,
         }
     }
 
@@ -81,7 +119,8 @@ impl Buffer {
     pub(crate) fn omit_recent(&mut self) {
         self.omit_save |= self.saving;
         match &mut self.doing {
-            Doing::Idle => {}
+            // The save they lead to starts over with the list.
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => {}
             Doing::FileAction { omit_recent, .. } => *omit_recent = true,
         }
     }
@@ -90,7 +129,7 @@ impl Buffer {
     pub(super) fn end_for_new_bytes(&mut self) {
         match self.doing {
             Doing::Idle => {}
-            Doing::FileAction { .. } => self.doing = Doing::Idle,
+            Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. } => self.doing = Doing::Idle,
         }
     }
 }
@@ -108,9 +147,27 @@ impl Buffer {
         (self.saving, self.saving_to) = (false, None);
     }
 
+    pub(crate) fn pretend_copy_first(&mut self, to: PathBuf, copy: bool) {
+        self.pretend_idle();
+        self.begin_copy_first(to, copy);
+    }
+
+    pub(crate) fn pretend_compare_first(&mut self, to: Option<PathBuf>) {
+        self.pretend_idle();
+        let path = to.clone().or_else(|| self.path.clone()).unwrap_or_default();
+        self.begin_compare_first(path, to);
+    }
+
+    pub(crate) fn copy_waits(&self) -> bool {
+        match self.doing {
+            Doing::CopyFirst { .. } => true,
+            Doing::Idle | Doing::CompareFirst { .. } | Doing::FileAction { .. } => false,
+        }
+    }
+
     pub(crate) fn file_action(&self) -> Option<&Change> {
         match &self.doing {
-            Doing::Idle => None,
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => None,
             Doing::FileAction { change, .. } => Some(change),
         }
     }

@@ -63,13 +63,11 @@ fn a_failed_private_copy_cancels_the_save_and_reports_the_original_error_once() 
         let b = &mut a.tabs[0].buf;
         b.after = Some(After::Close);
         b.state = State::Copying;
-        b.saving = true;
-        b.saving_to = Some("target".into());
-        b.save_after_copy = Some(("target".into(), false));
+        b.pretend_copy_first("target".into(), false);
         a.copy_ended(0, Err(io::Error::other("copy failure")), same);
         assert!(matches!(asked(&mut a).ask, Ask::Error(why) if why.contains("copy failure")));
         let b = &a.tabs[0].buf;
-        assert!(!b.writing() && b.saving_to().is_none() && b.save_after_copy.is_none());
+        assert!(!b.writing() && b.saving_to().is_none() && !b.copy_waits());
         assert!(b.after.is_none() && a.round.is_none() && b.doc.dirty());
         assert_eq!(b.state, State::ReadOnly);
         assert_eq!(content(&a, first), b"first");
@@ -181,8 +179,7 @@ fn cancelling_one_save_does_not_stop_another_tabs_close() {
         if comparing {
             let b = &mut a.tabs[0].buf;
             b.comparing = true;
-            b.saving = true;
-            b.waiting_revision = Some((b.doc.revision(), None));
+            b.pretend_compare_first(None);
             b.doc.edit(0, 0, b"!", 0, EditKind::Single);
             a.compared(0, true);
         } else {
@@ -305,7 +302,7 @@ fn a_dirty_unready_original_is_never_written_or_replaced_by_a_local_copy() {
         b.after = Some(After::Open("later.txt".into()));
         a.save(first, None, false);
         let b = &a.tabs[0].buf;
-        assert!(!b.writing() && b.after.is_none() && b.save_after_copy.is_none());
+        assert!(!b.writing() && b.after.is_none() && !b.copy_waits());
         assert!(b.message.contains("未寫入") && b.doc.dirty());
         assert_eq!(content(&a, first), b"first");
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
@@ -329,18 +326,17 @@ fn an_interrupted_copy_or_probe_releases_its_reservation_for_retry() {
         let (mut a, first, other) = two();
         let b = &mut a.tabs[0].buf;
         b.after = Some(After::Close);
-        b.saving = true;
-        b.saving_to = Some("target".into());
         if copy {
             b.state = State::Copying;
-            b.save_after_copy = Some(("target".into(), false));
+            b.pretend_copy_first("target".into(), false);
             a.copy_ended(0, file_read(|| panic!("copy interrupted")), false);
         } else {
+            b.pretend_writing(Some("target".into()));
             let err = file_read::<()>(|| panic!("probe interrupted")).unwrap_err();
             a.cannot_confirm(0, err);
         }
         let b = &a.tabs[0].buf;
-        assert!(b.can_save() && b.after.is_none() && b.saving_to().is_none() && b.save_after_copy.is_none());
+        assert!(b.can_save() && b.after.is_none() && b.saving_to().is_none() && !b.copy_waits());
         assert!(b.doc.dirty() && !b.writing());
         assert!(matches!(asked(&mut a).ask, Ask::Error(s) if s.contains("工作中斷")));
         assert_eq!(content(&a, first), b"first");
@@ -368,7 +364,7 @@ fn an_unusable_large_file_destination_never_starts_a_local_copy() {
         crate::resources::starved(|| a.save(first, Some(to), copy));
         let b = &a.tabs[a.at(first).unwrap()].buf;
         assert_eq!(b.state, State::ReadOnly);
-        assert!(!b.writing() && b.saving_to().is_none() && b.save_after_copy.is_none());
+        assert!(!b.writing() && b.saving_to().is_none() && !b.copy_waits());
         if copy || locked || taken {
             let Ask::Error(why) = asked(&mut a).ask else { panic!("missing refusal") };
             assert!(why.contains("複本不能") || why.contains("唯讀") || why.contains("頁籤使用"), "{why}");

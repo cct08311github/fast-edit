@@ -10,7 +10,18 @@ fastedit.exe        試作版編輯器
 fastedit-bench.exe  同一個程式，多了「量測」選單
 
 兩個檔案都不用安裝。請放在一般資料夾執行，不要放在別人也能寫入的共用資料夾。
-程式還沒有簽章，Windows 可能會先跳出警告。
+程式還沒有簽章，Windows 可能會先跳出警告。執行前，請在存放程式的資料夾開啟 PowerShell，
+只核對您下載的檔案。兩個執行檔分開提供，可分別執行以下指令。
+
+  Get-FileHash -Algorithm SHA256 .\fastedit.exe
+  Get-FileHash -Algorithm SHA256 .\fastedit-bench.exe
+
+請到專案官方 GitHub Actions 核對同一次建置、同一個提交的 build 記錄，
+逐字比對對應檔名的 SHA256。找不到可信的記錄或數字不符時，請不要執行。
+
+自動量測指令稿 tools/bench-ci.ps1 使用 PowerShell 7，限專案的拋棄式 GitHub 託管
+Windows 測試環境。它會控制視窗、記錄畫面與上傳測試產物，環境中只能使用自造資料。
+以下手動測試無須執行該指令稿。
 
 
 一、中文輸入（最重要，只能由您測）

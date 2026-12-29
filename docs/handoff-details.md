@@ -43,7 +43,7 @@
 | `0147178`、`1087beb` 百檔停頓 96.5／277.0 ms，後者有 276.5 ms 在 Direct2D 顯示 | 分開處理檔案釋放、限制每輪背景回呼、量到新畫面才結束。兩百檔開啟亦檢查 50 ms，`6617544` 改成同批次共用檔名查找表。繼續看逐次報告，無法排除雲端顯示停頓再發。 |
 | `c69385d` 跳尾 362.8 ms、百檔停頓 164.2 ms，其中顯示 163.7 ms | `358f4b8` 將末頁排入分頁讀取器，行號掃描被阻擋時仍可讀到。當次跳尾 4.0 ms、百檔停頓 22.8 ms。`816f061` 起量測取樣失敗不能當成零用量。畫面執行緒時間、程序分頁錯誤、工作集變化與同期完成掃描量分開列，無法從時間重疊斷定等待原因。 |
 | `07b16ef` 三台一台建立副本至跳到中段最長停頓 82.6 ms | `37efdc4` 副本及備份共用讀取流程，與索引都改為 1 MiB 一批。保留每 64 MiB 同步與原有測試負載，三台各繪製 2,461～2,488 次。副本區間最長 13.1 ms，全部停頓最長 48.1 ms，15 次跳尾最慢 35.5 ms。每台 77 項達標，未達或未完成 0。[#4](https://github.com/cct08311github/fast-edit/issues/4) 曾重開，複驗後結案。 |
-| `d6e14bf` 三台中一台建立 2 GB 副本至跳中段時停頓 212.2 ms，副本寫至 64 MiB，狀態列區段 211.0 ms | [#23](https://github.com/cct08311github/fast-edit/issues/23) 曾重開，複驗後結案。另兩台同項 23.6、25.8 ms。單憑處理器時間、分頁與寫入進度不能判斷起因。保留每 64 MiB 同步、繪製及量測節奏。重用上個畫面的短標籤排版，最多 256 項，每項最多 512 個 UTF-8 位元組，文字或大小不同就重排，換字型清除。 |
+| `d6e14bf` 三台中一台建立 2 GB 副本至跳中段時停頓 212.2 ms，副本寫至 64 MiB，狀態列區段 211.0 ms | [#23](https://github.com/cct08311github/fast-edit/issues/23) 曾重開，另兩台同項 23.6、25.8 ms。[複驗提交 `ca7ec5b`](https://github.com/cct08311github/fast-edit/actions/runs/52054656420) 三台同項各 9.2、9.9、9.2 ms，各 105 項通過，據此[結案](https://github.com/cct08311github/fast-edit/issues/23#issuecomment-8111773009)。單憑處理器時間、分頁與寫入進度不能判斷起因。保留每 64 MiB 同步、繪製及量測節奏。重用上個畫面的短標籤排版，最多 256 項，每項最多 512 個 UTF-8 位元組，文字或大小不同就重排，換字型清除。 |
 | 新增的快取頁面變動測試在修正前失敗 | `49d35a1` 先比對才發布，另測取消、容量不足和重試。`19edb05` 把讀取不完整與大型檔唯讀檢視分開。 |
 | 輸入法一次交付多段結果，不能用整批的版本變動證明每段成功 | `c375083` 逐段核對同一文件與排隊狀態，用隔離視窗測試同步回呼。共用模組接手時保留這些案例。 |
 
@@ -97,15 +97,20 @@ FASTEDIT_EDITS=1000000 FASTEDIT_ROUNDS=100000 cargo test --locked --release --wo
 cargo check --locked --target x86_64-pc-windows-msvc -p fastedit --all-targets
 cargo check --locked --target x86_64-pc-windows-msvc -p fastedit --all-targets --features bench
 cargo check --locked --target x86_64-pc-windows-msvc -p fastedit --all-targets --features efs-ci
+cargo check --locked --target x86_64-pc-windows-msvc -p fastedit --all-targets --features test-hooks
+cargo check --locked --target x86_64-pc-windows-msvc -p fastedit --all-targets --all-features
 python3 tools/licences.py --check
 python3 -m unittest discover -s tools
 git diff --check
 cargo deny --locked check
+cargo deny --locked --all-features check
 ```
 
-- 以上三組 Windows 型別檢查也用相同參數執行 `cargo clippy`。修正或更新依賴前，分清原有警告與新增警告。
+- 以上五組 Windows 型別檢查也用相同參數執行 `cargo clippy`。修正或更新依賴前，分清原有警告與新增警告。
 - Windows CI 用 `tools/test-with-share.ps1` 在測試機建立與清理僅限測試帳號的暫時分享及對應磁碟機，並測試鎖定的共用管道。`tools/test-efs-users.ps1` 只在經授權的一次性 GitHub 託管 Windows 環境執行。兩個身分先後核對自造檔案，臨時帳號、測試檔及設定檔都要清除，不能匯出私鑰。
-- 正式版和量測版各自建置，正式版須通過 `python tools/check_exe.py target/release/fastedit.exe`。`tools/bench-ci.ps1` 使用量測版。
+- 正式版和量測版各自建置，正式版須通過 `python tools/check_exe.py target/release/fastedit.exe`。量測版另須通過 `python tools/check_exe.py --bench target/fastedit-bench.exe`。兩者都檢查必要的防護、匯入與測試專用標記。
+- 普通版視窗移交只在授權的一次性隔離環境執行，明確設定 `FASTEDIT_TRANSFER_ISOLATED=1`。在 GitHub Actions 還要由執行環境提供 `FASTEDIT_TRANSFER_RUNNER`，確認為 `github-hosted`。另跑 `test-hooks` 隔離版，兩版均需通過。
+- `tools/bench-ci.ps1` 限 GitHub 託管的 Windows 量測機。由工作流程提供 `FASTEDIT_BENCH_ISOLATED=1` 及實際的 `FASTEDIT_BENCH_RUNNER`。不在個人桌面模擬託管機。
 - fast-common 另外要過 `cargo fmt --check` 與 `cargo clippy --locked --workspace --all-targets -- -D warnings`。
 
 ## 6. 不可違反的規則
@@ -114,7 +119,7 @@ cargo deny --locked check
 - 畫面執行緒不讀檔、不長時間運算；背景結果附頁籤編號與版本，過期就丟。
 - 每個功能只在指令表定義一次；同一件事只寫一次。
 - 速度目標不可放寬：200 個頁籤還原 0.5 秒內、按鍵 99% 在 16 毫秒內、單次停頓 50 毫秒內、2 GB 檔記憶體 150 MB 內。
-- FastEdit 的獨立審查、驗收、PR 合併和正式版規則見 [交接文件](HANDOFF.md) 開頭。
+- FastEdit 的獨立審查、驗收、PR 合併和正式版規則見 [交接文件](HANDOFF.md) 開頭。送審凍結期間若用量達 98% 而須在合併前交棒，停止開新工作，依 [AGENTS.md](../AGENTS.md) 先解除凍結。交接列明已驗、未驗及新提交須重新驗收與送審，改回「可接手」後推送。
 - 累積到功能完整（1.0）才請使用者測，中間版本不請測。
 - 兩個儲存庫都公開：程式、註解、提交、PR、測試資料、截圖都不可有公司名稱、個人資料或私人專案的名稱與資訊；未修好的安全弱點不公開寫可利用的細節；測試資料一律自造；提交信箱用 noreply。
 - 已推送的歷史不改寫、不強制推送。新增或改相依套件後要重跑 `licences.py`。
@@ -123,6 +128,7 @@ cargo deny --locked check
 - job 名稱 `engine`、`supply-chain`、`build` 不可更改（main 的保護規則會用到）。
 - `windows-tests` 先跑主程式、共用路徑、管道和雙使用者 EFS。`build` 先確認 `windows-tests` 成功，再從同一提交建置正式版與量測版，驗證元件和圖庫。兩份工作分別限 30 分鐘。若要重跑，核對同一次建置上傳及三台下載的摘要，不混用前次產物。
 - PR、main 和 `ci.yml` 的 `push` 清單列出的分支會觸發，`wip/` 分支不會跑；沒開 PR 時的做法見 [AGENTS.md](../AGENTS.md)。成組再推，節省用量。
+- 合併前由負責合併的人核對同一提交的全部檢查與三份量測，將結果記在 PR。主線規則列出的三項檢查未涵蓋全部驗收。缺報告、未通過或無法確認都不可合併。
 - `measure` 由三台 Windows 下載同一建置，先核對下載摘要一致。逐份看 `measurements-1`、`measurements-2`、`measurements-3` 的「未達標或未完成的項目」是否都是 0，再搜尋「未量測」，每一項都要核對原因；再核對兩種大視窗的打字數據、是否漏畫及重讀結果，依 [#25 的重開條件](HANDOFF.md#未解決與待確認)處理。打開 `ui-gallery` 和各份報告的截圖核對畫面。
 - 失敗先找根本原因，不跳過測試、不放寬斷言。
 - 雲端機器的數字不等於使用者電腦；多個編譯同時跑時的本機速度數字不可靠。

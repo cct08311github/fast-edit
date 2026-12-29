@@ -32,7 +32,7 @@ pub struct Field {
     /// At the right inside the box, such as one that clears; made with
     /// [`Button::icon_only`].
     pub button: Option<Button>,
-    /// Whether it can be used.
+    /// When true, this control ignores input.
     pub disabled: bool,
     /// Whether the edit control has the focus.
     pub focused: bool,

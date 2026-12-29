@@ -284,28 +284,27 @@ impl List {
 
     /// Follows the mouse, the wheel and the keys.
     pub fn event(&mut self, event: &Event, items: &dyn Items) -> Option<ListAction> {
+        match *event {
+            Event::Key(_) if self.focus == Focus::Pointer => self.focus = Focus::Keyboard,
+            Event::Down(x, y) | Event::DoubleClick(x, y)
+                if self.rect.contains(x, y) && self.focus == Focus::Keyboard =>
+            {
+                self.focus = Focus::Pointer;
+            }
+            _ => {}
+        }
         if self.count == 0 {
             let button = self.action.as_mut()?;
             return button.event(event).then_some(ListAction::EmptyAction);
         }
         match *event {
-            Event::Key(key) => {
-                if self.focus == Focus::Pointer {
-                    self.focus = Focus::Keyboard;
-                }
-                return self.key(key, items);
-            }
+            Event::Key(key) => return self.key(key, items),
             Event::Wheel(notches) => {
                 let by = f64::from(notches) * WHEEL * f64::from(self.row_height);
                 self.bar.scroll_to(self.bar.offset + by);
                 // What is under the pointer has changed; the next move says what it is.
                 self.press.hover = None;
                 return None;
-            }
-            Event::Down(x, y) | Event::DoubleClick(x, y)
-                if self.rect.contains(x, y) && self.focus == Focus::Keyboard =>
-            {
-                self.focus = Focus::Pointer;
             }
             _ => {}
         }

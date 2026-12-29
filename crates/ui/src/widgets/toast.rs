@@ -51,6 +51,12 @@ impl Toast {
 
     /// Puts it at the bottom middle of `bounds`.
     pub fn place(&mut self, bounds: Rect, m: &dyn Measure) {
+        self.place_at(bounds, m, Instant::now());
+    }
+
+    /// Like [`Toast::place`], using the same clock as [`Toast::tick`].
+    pub fn place_at(&mut self, bounds: Rect, m: &dyn Measure, now: Instant) {
+        let was = self.hovered();
         let pad = 3.0 * SPACE;
         let button = self.action.as_ref().map_or(0.0, |b| b.width(m));
         let gap = if button > 0.0 { pad } else { 0.0 };
@@ -63,8 +69,14 @@ impl Toast {
         let button = button.min((w - 2.0 * pad).max(0.0));
         if let Some(b) = &mut self.action {
             b.rect = Rect::new(self.rect.right() - pad - button, self.rect.y + 2.0 * SPACE, button, HEIGHT);
+            if let Some((x, y)) = self.pointer {
+                b.event(&Event::Move(x, y));
+            }
         }
         self.words = Rect::new(x + pad, self.rect.y, w - 2.0 * pad - button - gap, h);
+        if self.is_open() && was && !self.hovered() {
+            self.until = Some(now + self.stay());
+        }
     }
 
     /// Where it is.
@@ -177,6 +189,27 @@ mod tests {
         t.event(&Event::Leave, now + LONG);
         t.place(BOUNDS, &Fixed);
         assert!(t.tick(now + LONG + LONG));
+    }
+
+    #[test]
+    fn a_resize_that_moves_the_toast_away_starts_a_full_new_timeout() {
+        let now = Instant::now();
+        for (action, duration) in [(Some("復原"), LONG), (None, SHORT)] {
+            let mut t = Toast::default();
+            t.show("已刪除", action, now);
+            t.place(BOUNDS, &Fixed);
+            t.event(&Event::Move(400.0, t.rect().y + 1.0), now);
+            let later = now + LONG + SHORT;
+            assert!(!t.tick(later));
+            let small = Rect { w: 300.0, ..BOUNDS };
+            t.place_at(small, &Fixed, later);
+            assert_eq!(t.wake(), Some(later + duration));
+            t.place_at(small, &Fixed, later + Duration::from_secs(1));
+            assert!(!t.tick(later + duration - Duration::from_millis(1)));
+            assert!(t.tick(later + duration));
+            t.place(BOUNDS, &Fixed);
+            assert!(!t.is_open());
+        }
     }
 
     #[test]

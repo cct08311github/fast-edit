@@ -20,11 +20,38 @@ impl Measure for Fake {
 
 /// The colour of the last fill before `end` that covers a point.
 fn behind(shapes: &[Shape], end: usize, x: f32, y: f32) -> u32 {
-    let at = shapes[..end].iter().rev().find_map(|s| match s {
-        Shape::Fill { rect, color, .. } if rect.contains(x, y) => Some(*color),
-        _ => None,
-    });
+    let mut at = None;
+    let mut visible = vec![true];
+    for s in &shapes[..end] {
+        let inside = *visible.last().expect("unmatched unclip");
+        match s {
+            Shape::Clip(rect) => visible.push(inside && rect.contains(x, y)),
+            Shape::Unclip => {
+                assert!(visible.len() > 1, "unmatched unclip");
+                visible.pop();
+            }
+            Shape::Fill { rect, color, .. } if inside && rect.contains(x, y) => at = Some(*color),
+            _ => {}
+        }
+    }
     at.expect("the sheet has a background")
+}
+
+#[test]
+fn only_fills_inside_every_active_clip_can_be_the_background() {
+    let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let fill = |color| Shape::Fill { rect, radius: 0.0, color, mark: false };
+    let scene = [
+        fill(1), Shape::Clip(Rect { w: 8.0, ..rect }), fill(2),
+        Shape::Clip(Rect { h: 4.0, ..rect }), fill(3), Shape::Unclip, fill(4),
+        Shape::Unclip, fill(5),
+    ];
+    assert_eq!(behind(&scene, 5, 2.0, 2.0), 3);
+    assert_eq!(behind(&scene, 5, 2.0, 7.0), 2);
+    assert_eq!(behind(&scene, 5, 8.0, 2.0), 1);
+    assert_eq!(behind(&scene, 7, 2.0, 7.0), 4);
+    assert_eq!(behind(&scene, 7, 8.0, 2.0), 1);
+    assert_eq!(behind(&scene, 9, 8.0, 2.0), 5);
 }
 
 fn check(theme: Theme, scale: f32) -> usize {

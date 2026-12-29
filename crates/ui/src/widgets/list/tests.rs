@@ -93,6 +93,43 @@ fn the_button_of_an_empty_list() {
 }
 
 #[test]
+fn the_empty_action_shows_keyboard_focus_until_the_next_pointer_press() {
+    use crate::paint::{Measure, Shape};
+    use crate::theme::LIGHT;
+    struct Fixed;
+    impl Measure for Fixed {
+        fn measure(&self, _: &str, font: Font, _: Option<f32>) -> (f32, f32) {
+            (50.0, font.line())
+        }
+    }
+    let items = ids(0);
+    let mut l = List::new("空白").with_action("新增");
+    l.set_rect(Rect::new(0.0, 0.0, 300.0, 200.0));
+    l.update(&items);
+    let ring = |l: &List| {
+        let mut p = Painter::new(LIGHT, 1.0, &Fixed);
+        l.paint(&mut p, &items);
+        p.finish().iter().any(|s| matches!(s, Shape::Frame { color, width, .. } if *color == LIGHT.accent && *width == 2.0))
+    };
+    key(&mut l, &items, Key::Down);
+    assert_eq!(l.focus, Focus::None);
+    l.focus = Focus::Pointer;
+    assert!(!ring(&l));
+    assert_eq!(key(&mut l, &items, Key::Enter), Some(ListAction::EmptyAction));
+    assert_eq!(l.focus, Focus::Keyboard);
+    assert!(ring(&l));
+    l.event(&Event::Down(-1.0, 0.0), &items);
+    assert!(ring(&l));
+    assert_eq!(click(&mut l, &items, (150.0, 45.0)), Some(ListAction::EmptyAction));
+    assert_eq!(l.focus, Focus::Pointer);
+    assert!(!ring(&l));
+    key(&mut l, &items, Key::Down);
+    assert!(ring(&l));
+    l.event(&Event::DoubleClick(150.0, 45.0), &items);
+    assert!(!ring(&l));
+}
+
+#[test]
 fn a_million_rows() {
     let items = ids(1_000_000);
     let mut l = list(&items);

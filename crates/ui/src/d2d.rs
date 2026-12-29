@@ -341,3 +341,40 @@ pub fn system_theme() -> Option<Theme> {
         gray_text: get(COLOR_GRAYTEXT),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_cover_utf16_units_including_both_halves_of_an_emoji() {
+        let renderer = Renderer::new().unwrap();
+        let mut text = Text::new(Rect::new(0.0, 0.0, 160.0, 28.0), "甲📝乙丙", Font::Body, 0);
+        text.marked = vec![3..7, 10..13, 4..8, 7..7];
+        let layout = renderer.layout(&text).unwrap();
+        for (i, expected) in [false, true, true, false, true].into_iter().enumerate() {
+            let mut underlined = windows::core::BOOL::default();
+            let mut weight = DWRITE_FONT_WEIGHT_NORMAL;
+            // SAFETY: each index is inside the UTF-16 string and both outputs live through the calls.
+            unsafe {
+                layout.GetUnderline(i as u32, &mut underlined, None).unwrap();
+                layout.GetFontWeight(i as u32, &mut weight, None).unwrap();
+            }
+            assert_eq!(underlined.as_bool(), expected);
+            assert_eq!(weight == DWRITE_FONT_WEIGHT_BOLD, expected);
+        }
+    }
+
+    #[test]
+    fn edit_controls_and_shapes_use_the_same_rgb_channels() {
+        let theme = Theme { text: 0x123456, control: 0x9ABCDE, ..crate::theme::LIGHT };
+        let style = Renderer::new().unwrap().edit_style(&theme, 1.5);
+        assert_eq!((style.text.0, style.back.0), (0x563412, 0xDEBC9A));
+        let c = color(theme.text);
+        assert_eq!((c.r, c.g, c.b, c.a), (18.0 / 255.0, 52.0 / 255.0, 86.0 / 255.0, 1.0));
+        let r = Rect::new(2.0, 3.0, 4.0, 5.0);
+        for invalid in [Rect { h: -1.0, ..r }, Rect { x: f32::NAN, ..r }, Rect { y: f32::MAX, h: f32::MAX, ..r }] {
+            assert_eq!(rect(invalid).unwrap_err().code(), E_INVALIDARG);
+        }
+    }
+}

@@ -16,6 +16,8 @@ pub enum CommandAction {
     Picked(usize),
     /// Escape.
     Dismissed,
+    /// Show the input control and give it keyboard focus.
+    InputFocus,
     /// The button in the input box was pressed.
     InputButton,
 }
@@ -97,8 +99,10 @@ impl CommandList {
     /// Follows the mouse, the wheel and the keys.
     pub fn event(&mut self, event: &Event, items: &dyn Items) -> Option<CommandAction> {
         if let Some(input) = &mut self.input {
-            if input.event(event) == Some(FieldAction::Button) {
-                return Some(CommandAction::InputButton);
+            match input.event(event) {
+                Some(FieldAction::Focus) => return Some(CommandAction::InputFocus),
+                Some(FieldAction::Button) => return Some(CommandAction::InputButton),
+                None => {}
             }
         }
         let action = match *event {
@@ -153,6 +157,31 @@ mod tests {
         assert_eq!(l.event(&Event::DoubleClick(x, y), &items), None);
         assert_eq!(l.event(&Event::Up(x, y), &items), None);
         assert_eq!(l.selected(), Some(2));
+    }
+
+    #[test]
+    fn input_presses_buttons_and_rows_have_distinct_actions() {
+        let items = ids(3);
+        let mut l = CommandList::with_input("", "搜尋");
+        l.input.as_mut().unwrap().button = Some(crate::widgets::Button::icon_only(Icon::Close, "清除"));
+        l.set_rect(Rect::new(10.0, 20.0, 400.0, l.height(3, 8)));
+        l.update(&items);
+        let edit = l.edit_rect().unwrap();
+        let (x, y) = (edit.x + 1.0, edit.y + 1.0);
+        for press in [Event::Down(x, y), Event::DoubleClick(x, y)] {
+            assert_eq!(l.event(&press, &items), Some(CommandAction::InputFocus));
+            assert_eq!(l.event(&Event::Up(x, y), &items), None);
+        }
+        let b = l.input.as_ref().unwrap().button.as_ref().unwrap().rect;
+        assert_eq!(l.event(&Event::Down(b.x + 1.0, b.y + 1.0), &items), None);
+        assert_eq!(l.event(&Event::Up(b.x + 1.0, b.y + 1.0), &items), Some(CommandAction::InputButton));
+        assert_eq!(l.selected(), Some(0));
+        l.input.as_mut().unwrap().disabled = true;
+        assert_eq!(l.event(&Event::Down(x, y), &items), None);
+        assert_eq!(l.event(&Event::Up(x, y), &items), None);
+        let y = l.list.rect().y + 1.5 * HEIGHT;
+        assert_eq!(l.event(&Event::Down(x, y), &items), None);
+        assert_eq!(l.event(&Event::Up(x, y), &items), Some(CommandAction::Picked(1)));
     }
 
     #[test]

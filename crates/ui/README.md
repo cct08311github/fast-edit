@@ -63,7 +63,7 @@ let edit = bar.edit_rect();                        // EDIT 子視窗放這裡
 // 浮動清單：CommandList::new，位置用 place_at_caret；焦點留在原處，只轉送上下鍵、Enter、Tab、Esc。
 ```
 
-輸入框外框：`Field::new(提示)`，`place` 排版；`editing()` 為真時把 EDIT 放在 `edit_rect()`，否則隱藏；`event` 回傳 `Focus` 時顯示 EDIT 並給焦點。EDIT 的字型與顏色用 `renderer.edit_style(&theme, scale)`。
+輸入框外框：`Field::new(提示)`，`place` 排版；`editing()` 為真時把 EDIT 放在 `edit_rect()`，否則隱藏；`event` 回傳 `Focus` 時顯示 EDIT 並給焦點。指令清單回傳 `CommandAction::InputFocus` 時，同樣顯示搜尋框的 EDIT 並給焦點。EDIT 的字型與顏色用 `renderer.edit_style(&theme, scale)`。
 
 ## 呼叫端負責
 
@@ -74,7 +74,7 @@ let edit = bar.edit_rect();                        // EDIT 子視窗放這裡
 
 ## 範例與測試
 
-`cargo run -p fast-ui --example gallery`（Windows）開啟可操作的視窗，縮放依螢幕 DPI 決定。加 `-- --png out.png --theme dark --scale 1.5` 輸出全部狀態的圖。`--scale` 只用於 PNG，範圍為 0.5 到 4。`cargo test -p fast-ui` 在任何平台檢查狀態、位置與對比。
+`cargo run -p fast-ui --example gallery`（Windows）開啟可操作的視窗，縮放依螢幕 DPI 決定。刪除示範筆記後，可在復原訊息顯示期間按 Ctrl+Z，輸入框保留自己的復原操作。加 `-- --png out.png --theme dark --scale 1.5` 輸出全部狀態的圖。輸出檔必須使用新名稱，遇到同名檔案會停止並保留原檔。`--scale` 只用於 PNG，範圍為 0.5 到 4。`cargo test -p fast-ui` 在任何平台檢查狀態、位置與對比。
 
 ## 限制與不在範圍內
 

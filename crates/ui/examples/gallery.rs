@@ -41,6 +41,7 @@ fn options(
 
 #[cfg(windows)]
 fn prepare_output(path: &std::path::Path) -> windows::core::Result<()> {
+    let path = offscreen::output_path(path)?;
     if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
         std::fs::create_dir_all(folder)?;
     }
@@ -67,7 +68,7 @@ fn main() -> windows::core::Result<()> {
     let image = offscreen::render(size, 96.0 * scale, |t| drawn = renderer.draw(t, &shapes))?;
     drawn?;
     prepare_output(&path)?;
-    offscreen::save(&image, &path)
+    offscreen::save(&image, &path).map(drop)
 }
 
 #[cfg(not(windows))]

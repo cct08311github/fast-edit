@@ -1,7 +1,7 @@
 //! The widgets in a window, to try them: buttons with Tab, a command bar (Ctrl+P), a
 //! text field where typing `@` opens a mention list, a list whose selected note the
 //! delete button removes, both scrollbars, tooltips and messages.
-use crate::interaction::{decode, EditText, ListClick};
+use crate::interaction::{decode, paint_with_retry, EditText, ListClick, ToastPress};
 use crate::scene::{commands, notes, people, Sample};
 use fast_ui::d2d::{system_theme, EditStyle, Renderer};
 use fast_ui::icons::Icon;
@@ -16,7 +16,7 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect, HDC};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect, HDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -26,7 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const PALETTE: usize = 0;
 const THEME: usize = 1;
 const DELETE: usize = 2;
+const ADD: usize = 3;
 const TIMER: usize = 1;
+const VIEW: Rect = Rect { x: 520.0, y: 128.0, w: 228.0, h: 160.0 };
 
 struct App {
     hwnd: HWND,
@@ -43,6 +45,7 @@ struct App {
     query: HWND,
     restore_note: bool,
     list_click: ListClick,
+    toast_press: ToastPress,
     toolbar: Vec<Button>,
     focus: Option<usize>,
     card: Card,
@@ -156,9 +159,8 @@ impl App {
         self.card.place(24.0, 176.0, 460.0, &self.renderer);
         self.list.set_rect(Rect::new(520.0, 320.0, 240.0, 3.0 * self.list.row_height()));
         self.toast.place(bounds, &self.renderer);
-        let (bx, by) = (520.0, 128.0);
-        self.bars[0].rect = Rect::new(bx + 228.0, by, Scrollbar::WIDTH, 160.0);
-        self.bars[1].rect = Rect::new(bx, by + 160.0, 228.0, Scrollbar::WIDTH);
+        self.bars[0].rect = Rect::new(VIEW.right(), VIEW.y, Scrollbar::WIDTH, VIEW.h);
+        self.bars[1].rect = Rect::new(VIEW.x, VIEW.bottom(), VIEW.w, Scrollbar::WIDTH);
         if self.field.editing() && !self.palette_open {
             self.show(self.note, self.field.edit_rect());
         } else {
@@ -168,8 +170,11 @@ impl App {
         if self.palette_open {
             let height = self.palette.height(self.found.0.len(), 8);
             self.palette.set_rect(place_center(bounds, 560.0, height));
-            if let Some(r) = self.palette.edit_rect() {
-                self.show(self.query, r);
+            if let Some(input) = self.palette.input.as_ref().filter(|field| field.editing()) {
+                self.show(self.query, input.edit_rect());
+            } else {
+                // SAFETY: the palette owns the live query EDIT.
+                let _ = unsafe { ShowWindow(self.query, SW_HIDE) };
             }
         }
         if self.mention_open {
@@ -199,15 +204,21 @@ impl App {
         self.found = filtered(&self.all, "");
         self.palette.update(&self.found);
         if let Some(i) = &mut self.palette.input {
-            i.focused = true;
             i.value.clear();
         }
         self.field.focused = false;
         // SAFETY: a window of this thread.
         let _ = unsafe { SetWindowTextW(self.query, w!("")) };
-        self.layout();
-        // SAFETY: as above.
-        let _ = unsafe { SetFocus(Some(self.query)) };
+        self.focus_query();
+    }
+
+    fn focus_query(&mut self) {
+        if let Some(input) = &mut self.palette.input {
+            input.focused = true;
+            self.layout();
+            // SAFETY: the open palette owns the live query EDIT.
+            let _ = unsafe { SetFocus(Some(self.query)) };
+        }
     }
 
     fn close_lists(&mut self) {
@@ -261,6 +272,9 @@ impl App {
     }
 
     fn done(&mut self, words: &str, undo: bool) {
+        if !undo {
+            self.deleted = None;
+        }
         self.toast.show(words, undo.then_some("復原"), Instant::now());
         self.layout();
     }
@@ -273,8 +287,21 @@ impl App {
                 self.retheme();
             }
             DELETE => self.delete(),
-            _ => self.done("已新增", false),
+            ADD => {
+                let last = self.notes.0.iter().map(|row| row.0).max().unwrap_or(0);
+                let Some(id) = last.checked_add(1) else { return };
+                let note = Row { text: format!("新筆記 {id}"), icon: Some(Icon::File), ..Row::default() };
+                self.notes.0.push((id, note, true));
+                self.list.update(&self.notes);
+                self.list.select(self.notes.0.len() - 1, &self.notes);
+                self.done("已新增", false);
+            }
+            _ => {}
         }
+    }
+
+    fn card_action(&mut self, button: usize) {
+        self.done(if button == 0 { "已重新載入" } else { "保留了目前的版本" }, false);
     }
 
     fn delete(&mut self) {
@@ -372,7 +399,7 @@ impl App {
     }
 
     /// An event for whichever list is open; true if a list took it.
-    fn to_list(&mut self, event: &Event) -> bool {
+    fn dispatch_list(&mut self, event: &Event) -> bool {
         let (palette, action) = if self.palette_open {
             (true, self.palette.event(event, &self.found))
         } else if self.mention_open {
@@ -384,6 +411,7 @@ impl App {
         match action {
             Some(CommandAction::Picked(i)) => self.picked(palette, i),
             Some(CommandAction::Dismissed) => self.close_lists(),
+            Some(CommandAction::InputFocus) => self.focus_query(),
             Some(CommandAction::InputButton) | None => {}
         }
         true
@@ -408,16 +436,32 @@ impl App {
             if matches!(event, Event::Down(x, y) | Event::DoubleClick(x, y) if !self.over_list(x, y)) {
                 self.close_lists();
             } else {
-                self.to_list(&event);
+                self.dispatch_list(&event);
             }
             if !self.palette_open && !self.mention_open && matches!(event, Event::Down(..) | Event::Up(..)) {
                 self.list_click = ListClick::Closed;
             }
             return;
         }
+        let covered = self.toast_press.absorbs(event, self.toast.is_open().then(|| self.toast.rect()));
         if self.toast.event(&event, now) {
             self.restore();
         }
+        if covered {
+            // Clear stale hover/press state without giving any covered control the click.
+            self.controls(Event::Leave, now);
+            if !matches!(event, Event::Move(..)) {
+                self.controls(Event::CaptureLost, now);
+            }
+            if matches!(event, Event::Up(..)) {
+                self.list_click = ListClick::Closed;
+            }
+            return;
+        }
+        self.controls(event, now);
+    }
+
+    fn controls(&mut self, event: Event, now: Instant) {
         let action = self.list.event(&event, &self.notes);
         self.listed(action);
         match self.field.event(&event) {
@@ -464,7 +508,7 @@ impl App {
             bar.event(&event);
         }
         if let Some(i) = self.card.event(&event) {
-            self.done(if i == 0 { "已重新載入" } else { "保留了目前的版本" }, false);
+            self.card_action(i);
         }
         if let Some(i) = clicked {
             self.act(i);
@@ -504,7 +548,20 @@ impl App {
         if pressed && at < n {
             self.act(at);
         } else if pressed {
-            self.done("已執行", false);
+            self.card_action(at - n);
+        }
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, notches: f32) {
+        let event = Event::Wheel(notches);
+        if self.dispatch_list(&event) || (self.toast.is_open() && self.toast.rect().contains(x, y)) {
+            return;
+        }
+        if self.list.rect().contains(x, y) {
+            self.list.event(&event, &self.notes);
+        } else if VIEW.contains(x, y) || self.bars.iter().any(|bar| bar.rect.contains(x, y)) {
+            let bar = &mut self.bars[0];
+            bar.scroll_to(bar.offset + f64::from(notches) * 60.0);
         }
     }
 
@@ -520,19 +577,16 @@ impl App {
         }
         let now = Instant::now();
         let shapes = self.frame(now);
-        let Some(target) = &self.target else { return Ok(()) };
+        let target = self.target.as_ref().ok_or(E_FAIL)?;
         // SAFETY: drawing is between BeginDraw and EndDraw.
         unsafe {
             target.SetDpi(96.0 * self.scale, 96.0 * self.scale);
-            let _ = target.Resize(&size);
+            target.Resize(&size)?;
             target.BeginDraw();
             let drawn = self.renderer.draw(target, &shapes);
-            // A lost device: the next frame makes a new target.
-            if target.EndDraw(None, None).is_err() {
-                self.target = None;
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-            drawn
+            // Pair every BeginDraw, even when a shape failed to render.
+            let ended = target.EndDraw(None, None);
+            drawn.and(ended)
         }
     }
 
@@ -547,7 +601,7 @@ impl App {
         self.field.paint(&mut p);
         self.card.paint(&mut p);
         self.list.paint(&mut p, &self.notes);
-        let view = Rect::new(520.0, 128.0, 228.0, 160.0);
+        let view = VIEW;
         p.fill(view, 0.0, t.surface);
         p.clip(view, |p| {
             let (x, y) = (self.bars[1].offset as f32, self.bars[0].offset as f32);
@@ -591,6 +645,20 @@ impl App {
     }
 }
 
+fn paint_window(mut paint: impl FnMut(&mut App) -> Result<()>) -> Option<Result<()>> {
+    with(|app| {
+        paint_with_retry(
+            |retry| {
+                if retry {
+                    app.target = None;
+                }
+                paint(app)
+            },
+            |error| error.code() == D2DERR_RECREATE_TARGET,
+        )
+    })
+}
+
 fn key_of(code: u16) -> Option<Key> {
     Some(match VIRTUAL_KEY(code) {
         VK_UP => Key::Up,
@@ -613,12 +681,26 @@ fn take_key(message: &MSG) -> bool {
     if message.message != WM_KEYDOWN {
         return false;
     }
-    let code = message.wParam.0 as u16;
-    let repeat = message.lParam.0 & (1 << 30) != 0;
     // SAFETY: no pointers.
     let (shift, ctrl) = unsafe { (GetKeyState(VK_SHIFT.0.into()) < 0, GetKeyState(VK_CONTROL.0.into()) < 0) };
+    take_key_with(message, shift, ctrl)
+}
+
+fn take_key_with(message: &MSG, shift: bool, ctrl: bool) -> bool {
+    let code = message.wParam.0 as u16;
+    let repeat = message.lParam.0 & (1 << 30) != 0;
     with(|app| {
-        if ctrl && code == u16::from(b'P') {
+        if ctrl && !shift && code == VK_Z.0 {
+            // EDIT owns its undo history. Never turn its shortcut into a list edit.
+            if message.hwnd != app.hwnd || app.palette_open || app.mention_open
+                || app.deleted.is_none() || !app.toast.is_open()
+            {
+                return false;
+            }
+            if !repeat {
+                app.restore();
+            }
+        } else if ctrl && code == u16::from(b'P') {
             if !repeat {
                 app.open_palette();
             }
@@ -635,7 +717,7 @@ fn take_key(message: &MSG) -> bool {
                 return true;
             }
             if listing {
-                app.to_list(&Event::Key(key));
+                app.dispatch_list(&Event::Key(key));
             } else {
                 app.key(key, shift);
             }
@@ -661,10 +743,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
     };
     match message {
         WM_PAINT => {
-            // Validated first, so that painting can ask for another frame.
             // SAFETY: a window of this thread.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
-            if with(|app| app.paint()).is_some() {
+            if let Some(result) = paint_window(App::paint) {
+                if let Err(error) = result {
+                    // SAFETY: return the failed HRESULT through this thread's message loop.
+                    unsafe { PostQuitMessage(error.code().0) };
+                }
                 return LRESULT(0);
             }
         }
@@ -675,8 +760,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }),
         WM_SETFOCUS => update(|app| {
             if app.palette_open {
-                // SAFETY: the query is the live EDIT of the open palette.
-                let _ = unsafe { SetFocus(Some(app.query)) };
+                app.focus_query();
             } else if std::mem::take(&mut app.restore_note) {
                 app.edit_note();
             }
@@ -695,8 +779,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             // Moving focus first would dismiss a mention before it can consume the click.
             let focus_parent = with(|app| {
+                let (x, y) = at(app);
                 !app.palette_open
                     && !app.mention_open
+                    && !(app.toast.is_open() && app.toast.rect().contains(x, y))
                     && !(message == WM_LBUTTONDBLCLK && app.list_click == ListClick::Closed)
             });
             // SAFETY: a window of this thread.
@@ -716,15 +802,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         // 0x02A3 is WM_MOUSELEAVE.
         0x02A3 => update(|app| app.mouse(Event::Leave)),
         WM_CAPTURECHANGED => update(|app| app.mouse(Event::CaptureLost)),
-        WM_MOUSEWHEEL => update(|app| {
-            let notches = -f32::from((wparam.0 >> 16) as u16 as i16) / 120.0;
-            if !app.to_list(&Event::Wheel(notches)) {
-                let bar = &mut app.bars[0];
-                bar.scroll_to(bar.offset + f64::from(notches) * 60.0);
+        WM_MOUSEWHEEL => {
+            let mut p = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+            // SAFETY: the window is live and the signed screen point outlives the call.
+            if unsafe { ScreenToClient(hwnd, &mut p) }.as_bool() {
+                let notches = -f32::from((wparam.0 >> 16) as u16 as i16) / 120.0;
+                update(|app| app.wheel(p.x as f32 / app.scale, p.y as f32 / app.scale, notches));
             }
-        }),
+            return LRESULT(0);
+        }
         WM_TIMER => update(|app| {
-            app.toast.tick(Instant::now());
+            if app.toast.tick(Instant::now()) {
+                app.deleted = None;
+            }
         }),
         WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => update(|app| app.typed(HWND(lparam.0 as *mut _))),
         WM_COMMAND if matches!((wparam.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => update(|app| {
@@ -734,6 +824,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     app.focus_control(None, Focus::None);
                 } else {
                     app.mention_open = false;
+                }
+                app.layout();
+            } else if app.palette_open && lparam.0 == app.query.0 as isize {
+                if let Some(input) = &mut app.palette.input {
+                    input.focused = (wparam.0 >> 16) as u32 == EN_SETFOCUS;
                 }
                 app.layout();
             }
@@ -751,10 +846,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             update(|app| {
                 app.scale = dpi_scale(u32::from(wparam.0 as u16));
                 app.retheme();
+                app.layout();
             });
             // SAFETY: a window of this thread.
             let _ = unsafe {
-                SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER)
+                SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE)
             };
         }
         WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => update(App::retheme),
@@ -816,7 +912,7 @@ pub fn run(theme: Theme) -> Result<()> {
         let result = loop {
             match has_message(GetMessageW(&mut message, None, 0, 0).0) {
                 Ok(true) => {}
-                Ok(false) => break Ok(()),
+                Ok(false) => break windows::core::HRESULT(message.wParam.0 as i32).ok(),
                 Err(error) => break Err(error),
             }
             if !take_key(&message) {
@@ -874,6 +970,7 @@ fn build(hwnd: HWND, instance: HINSTANCE, theme: Theme) -> Result<App> {
             query,
             restore_note: false,
             list_click: ListClick::default(),
+            toast_press: ToastPress::default(),
             toolbar: vec![
                 Button { icon: Some(Icon::Search), ..Button::new("萬用搜尋", ButtonKind::Primary) },
                 Button::new("淺色／深色", ButtonKind::Normal),
@@ -957,6 +1054,198 @@ mod tests {
         check(handles.0, handles.1, handles.2);
         drop(controls);
         APP.with(|slot| slot.borrow_mut().take());
+    }
+
+    #[test]
+    fn an_undo_or_toast_body_press_never_reaches_the_controls_underneath() {
+        gallery(|app| {
+            app.focus_control(Some(THEME), Focus::Keyboard);
+            let original = app.notes.0.len();
+            app.delete();
+            let r = app.toast.rect();
+            let (x, y) = (r.right() - 25.0, r.y + r.h / 2.0);
+            app.toolbar[DELETE].rect = r;
+            app.list.set_rect(Rect::new(x - 8.0, y - 50.0, 200.0, 132.0));
+            app.mouse(Event::Down(r.x + 4.0, y));
+            app.mouse(Event::Up(r.x + 4.0, y));
+            assert_eq!(app.focus, Some(THEME));
+            assert_eq!(app.notes.0.len(), original - 1);
+            assert!(app.deleted.is_some());
+            app.mouse(Event::Down(x, y));
+            app.mouse(Event::Up(x, y));
+            assert!(app.deleted.is_none());
+            assert_eq!(app.notes.0.len(), original);
+            assert_eq!(app.list.selected(), Some(0));
+            assert_eq!(app.focus, Some(THEME));
+            assert_eq!(app.toolbar[THEME].focus, Focus::Keyboard);
+            app.toolbar[DELETE].rect = r;
+            app.mouse(Event::DoubleClick(x, y));
+            app.mouse(Event::Up(x, y));
+            assert_eq!(app.notes.0.len(), original);
+            app.delete();
+            app.mouse(Event::Down(x, y));
+            app.mouse(Event::CaptureLost);
+            app.mouse(Event::Up(x, y));
+            assert_eq!(app.notes.0.len(), original - 1);
+            app.mouse(Event::Down(x, y));
+            app.mouse(Event::Up(26.0, 25.0));
+            assert!(!app.palette_open && app.deleted.is_some());
+        });
+    }
+
+    #[test]
+    fn a_paint_message_reports_nonrecoverable_failures_and_retries_only_device_loss() {
+        routed(|_, _, _| {
+            for (first, second, expected, attempts) in [
+                (E_OUTOFMEMORY, S_OK, E_OUTOFMEMORY, 1),
+                (E_INVALIDARG, S_OK, E_INVALIDARG, 1),
+                (D2DERR_RECREATE_TARGET, S_OK, S_OK, 2),
+                (D2DERR_RECREATE_TARGET, E_FAIL, E_FAIL, 2),
+                (D2DERR_RECREATE_TARGET, D2DERR_RECREATE_TARGET, D2DERR_RECREATE_TARGET, 2),
+            ] {
+                let mut calls = 0;
+                let result = paint_window(|_| {
+                    calls += 1;
+                    if calls == 1 { first.ok() } else { second.ok() }
+                }).unwrap();
+                assert_eq!(calls, attempts);
+                assert_eq!(result.err().map_or(S_OK, |e| e.code()), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn dpi_changes_do_not_activate_the_background_gallery() {
+        routed(|hwnd, _, _| {
+            let rect = RECT { left: 20, top: 25, right: 920, bottom: 725 };
+            // SAFETY: this thread owns the hidden window and the suggested rectangle.
+            unsafe {
+                let active = GetActiveWindow();
+                procedure(hwnd, WM_DPICHANGED, WPARAM(144 | (144 << 16)), LPARAM(std::ptr::from_ref(&rect) as isize));
+                assert_eq!(with(|app| app.scale), Some(1.5));
+                assert_eq!(GetActiveWindow(), active);
+                let mut actual = RECT::default();
+                GetWindowRect(hwnd, &mut actual).unwrap();
+                assert_eq!(actual, rect);
+            }
+        });
+    }
+
+    #[test]
+    fn wheel_screen_coordinates_are_routed_in_client_dips_only_to_the_hit_region() {
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        routed(|hwnd, _, _| {
+            // SAFETY: a hidden, owned window. Use negative screen positions and a non-unit scale.
+            unsafe { SetWindowPos(hwnd, None, -1200, -800, 1280, 960, SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+            with(|app| {
+                app.scale = 1.5;
+                app.layout();
+            }).unwrap();
+            let wheel = |x, y| {
+                let mut at = POINT { x, y };
+                // SAFETY: the point is live and the message uses signed 16-bit coordinates.
+                unsafe {
+                    assert!(ClientToScreen(hwnd, &mut at).as_bool());
+                    let xy = at.x as u16 as u32 | ((at.y as u16 as u32) << 16);
+                    procedure(hwnd, WM_MOUSEWHEEL, WPARAM(((-120i16) as u16 as usize) << 16), LPARAM(xy as isize));
+                }
+            };
+            wheel(15, 15);
+            wheel(795, 495);
+            with(|app| {
+                assert_eq!(app.bars[0].offset, 0.0);
+                app.mouse(Event::Down(530.0, 330.0));
+                app.mouse(Event::Up(530.0, 330.0));
+                assert_eq!(app.list.selected(), Some(1));
+            }).unwrap();
+            wheel(795, 225);
+            assert_eq!(with(|app| app.bars[0].offset), Some(60.0));
+            with(App::open_palette).unwrap();
+            wheel(795, 225);
+            assert_eq!(with(|app| app.bars[0].offset), Some(60.0));
+        });
+    }
+
+    #[test]
+    fn keyboard_undo_restores_one_deletion_and_leaves_edit_shortcuts_alone() {
+        routed(|hwnd, note, query| {
+            let key = |hwnd, code: VIRTUAL_KEY, ctrl, repeat| {
+                let msg = MSG {
+                    hwnd, message: WM_KEYDOWN, wParam: WPARAM(code.0.into()),
+                    lParam: LPARAM(if repeat { 1 << 30 } else { 0 }), ..Default::default()
+                };
+                take_key_with(&msg, false, ctrl)
+            };
+            let original = with(|app| app.notes.0.len()).unwrap();
+            for _ in 0..=DELETE {
+                assert!(key(hwnd, VK_TAB, false, false));
+            }
+            assert!(key(hwnd, VK_RETURN, false, false));
+            assert_eq!(with(|app| app.notes.0.len()), Some(original - 1));
+            for edit in [note, query] {
+                assert!(!key(edit, VK_Z, true, false));
+            }
+            assert!(!key(hwnd, VK_Z, false, false));
+            assert!(key(hwnd, VK_Z, true, true));
+            assert_eq!(with(|app| app.notes.0.len()), Some(original - 1));
+            assert!(key(hwnd, VK_Z, true, false));
+            assert_eq!(with(|app| app.notes.0.len()), Some(original));
+            assert!(!key(hwnd, VK_Z, true, false));
+            with(|app| {
+                app.delete();
+                app.done("其他操作", false);
+            }).unwrap();
+            assert!(!key(hwnd, VK_Z, true, false));
+        });
+    }
+
+    #[test]
+    fn adding_a_note_and_both_card_actions_agree_for_mouse_and_keyboard() {
+        use fast_ui::paint::Shape;
+        gallery(|app| {
+            let toolbar = app.toolbar.len();
+            let original = app.notes.0.len();
+            for (i, words) in [(0, "已重新載入"), (1, "保留了目前的版本")] {
+                for keyboard in [false, true] {
+                    let n = app.notes.0.len();
+                    if keyboard {
+                        app.focus_control(Some(ADD), Focus::Keyboard);
+                        app.key(Key::Enter, false);
+                    } else {
+                        let r = app.toolbar[ADD].rect;
+                        app.mouse(Event::Down(r.x + 5.0, r.y + 5.0));
+                        app.mouse(Event::Up(r.x + 5.0, r.y + 5.0));
+                    }
+                    assert_eq!((app.notes.0.len(), app.list.selected()), (n + 1, Some(n)));
+                    assert!(app.notes.0[..n].iter().all(|row| row.0 != app.notes.0[n].0));
+                    if keyboard {
+                        app.focus_control(Some(toolbar + i), Focus::Keyboard);
+                        app.key(Key::Space, false);
+                    } else {
+                        let r = app.card.buttons[i].rect;
+                        app.mouse(Event::Down(r.x + 5.0, r.y + 5.0));
+                        app.mouse(Event::Up(r.x + 5.0, r.y + 5.0));
+                    }
+                    assert!(app.frame(Instant::now()).iter().any(|s| matches!(s, Shape::Text(t) if t.text == words)));
+                }
+            }
+            assert_eq!(app.notes.0.len(), original + 4);
+        });
+    }
+
+    #[test]
+    fn the_command_input_can_request_its_edit_focus_again() {
+        gallery(|app| {
+            app.open_palette();
+            app.palette.input.as_mut().unwrap().focused = false;
+            // SAFETY: both windows belong to this test.
+            let _ = unsafe { SetFocus(Some(app.hwnd)) };
+            let r = app.palette.edit_rect().unwrap();
+            app.mouse(Event::Down(r.x + 1.0, r.y + 1.0));
+            assert!(app.palette_open && app.palette.input.as_ref().unwrap().focused);
+            // SAFETY: no pointers.
+            assert_eq!(unsafe { GetFocus() }, app.query);
+        });
     }
 
     #[test]

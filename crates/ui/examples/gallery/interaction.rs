@@ -1,5 +1,40 @@
 //! Input decisions that need no Windows handles.
 use fast_ui::input::Event;
+use fast_ui::paint::Rect;
+
+/// The overlay owns the whole press, even after a resize or a timeout.
+#[derive(Default)]
+pub(super) struct ToastPress(bool);
+
+impl ToastPress {
+    pub(super) fn absorbs(&mut self, event: Event, toast: Option<Rect>) -> bool {
+        let hit = |x, y| toast.is_some_and(|rect| rect.contains(x, y));
+        match event {
+            Event::Down(x, y) | Event::DoubleClick(x, y) => {
+                self.0 = hit(x, y);
+                self.0
+            }
+            Event::Move(x, y) => self.0 || hit(x, y),
+            Event::Up(x, y) => std::mem::take(&mut self.0) || hit(x, y),
+            Event::CaptureLost => {
+                self.0 = false;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Only device loss warrants an immediate retry, and then only once.
+pub(super) fn paint_with_retry<E>(
+    mut draw: impl FnMut(bool) -> Result<(), E>,
+    lost: impl FnOnce(&E) -> bool,
+) -> Result<(), E> {
+    match draw(false) {
+        Err(error) if lost(&error) => draw(true),
+        result => result,
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum EditText {
@@ -44,6 +79,47 @@ impl ListClick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_target_gets_one_retry() {
+        for (first, second, expected, retries) in [
+            (Ok(()), Ok(()), Ok(()), 0),
+            (Err("create"), Ok(()), Err("create"), 0),
+            (Err("resize"), Ok(()), Err("resize"), 0),
+            (Err("draw"), Ok(()), Err("draw"), 0),
+            (Err("end"), Ok(()), Err("end"), 0),
+            (Err("lost"), Ok(()), Ok(()), 1),
+            (Err("lost"), Err("lost"), Err("lost"), 1),
+            (Err("lost"), Err("create"), Err("create"), 1),
+        ] {
+            let mut calls = 0;
+            let result = paint_with_retry(|new_target| {
+                assert_eq!(new_target, calls == 1);
+                calls += 1;
+                if new_target { second } else { first }
+            }, |error| *error == "lost");
+            assert_eq!(result, expected);
+            assert_eq!(calls, retries + 1);
+        }
+    }
+
+    #[test]
+    fn toast_presses_absorb_the_release_even_if_the_message_moves_or_closes() {
+        let mut press = ToastPress::default();
+        let toast = Some(Rect::new(10.0, 10.0, 60.0, 20.0));
+        assert!(!press.absorbs(Event::Move(2.0, 4.0), toast));
+        assert!(press.absorbs(Event::Move(11.0, 12.0), toast));
+        assert!(press.absorbs(Event::Down(11.0, 12.0), toast));
+        assert!(press.absorbs(Event::Move(2.0, 4.0), None));
+        assert!(!press.absorbs(Event::Leave, None));
+        assert!(press.absorbs(Event::Up(2.0, 4.0), None));
+        assert!(!press.absorbs(Event::Up(2.0, 4.0), toast));
+        assert!(press.absorbs(Event::DoubleClick(12.0, 12.0), toast));
+        assert!(!press.absorbs(Event::CaptureLost, toast));
+        assert!(!press.absorbs(Event::Up(2.0, 4.0), None));
+        assert!(!press.absorbs(Event::Down(5.0, 5.0), toast));
+        assert!(press.absorbs(Event::Up(12.0, 12.0), toast));
+    }
 
     #[test]
     fn only_a_trailing_high_surrogate_can_wait_for_the_next_change() {

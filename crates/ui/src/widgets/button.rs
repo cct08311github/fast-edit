@@ -28,7 +28,7 @@ pub struct Button {
     pub kind: ButtonKind,
     /// Where it is, set by the caller.
     pub rect: Rect,
-    /// Whether it can be used.
+    /// When true, this control ignores input.
     pub disabled: bool,
     /// Keyboard focus, set by the caller.
     pub focus: Focus,

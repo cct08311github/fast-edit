@@ -342,7 +342,10 @@ mod tests {
         let long = "字".repeat(1_000_000);
         let t = Text::new(r, &long, Font::Body, 0).marked(&[0..3, 1..3, 3..9_999_999]);
         assert_eq!(t.text.chars().count(), MOST_CHARS);
-        assert_eq!(t.marked, [0..3]);
+        assert_eq!(t.marked.len(), 1);
+        assert_eq!(t.marked[0], 0..3);
+        let emoji = Text::new(r, "甲📝乙", Font::Body, 0).marked(&[3..7, 4..7, 7..10]);
+        assert_eq!(emoji.marked, [3..7, 7..10]);
         let mut p = Painter::new(LIGHT, 1.0, &Fixed);
         p.text(Text::new(r, "", Font::Body, 0));
         p.text(Text::new(Rect::new(0.0, 0.0, -5.0, 20.0), "a", Font::Body, 0));

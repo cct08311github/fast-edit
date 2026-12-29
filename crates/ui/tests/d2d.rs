@@ -136,3 +136,80 @@ fn text_is_measured() {
     }
     let _ = fast_ui::d2d::system_theme();
 }
+
+#[test]
+fn png_paths_exclude_devices_pipes_and_alternate_streams() {
+    use std::path::Path;
+    for path in [r"\\.\pipe\output.png", r"\\host\pipe\output.png", r"C:\old.txt:output.png"] {
+        assert!(offscreen::output_path(Path::new(path)).is_err(), "{path}");
+    }
+    for path in [r"C:\圖例.png", r"\\?\C:\images\demo.png", r"\\host\share\output.png"] {
+        assert_eq!(offscreen::output_path(Path::new(path)).unwrap(), Path::new(path));
+    }
+}
+
+#[test]
+fn saved_png_round_trips_and_failures_preserve_other_files() {
+    use std::io::{Read, Seek, Write};
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::Graphics::Imaging::*;
+
+    offscreen::com().unwrap();
+    let renderer = Renderer::new().unwrap();
+    let bitmap = offscreen::render((4, 2), 96.0, |t| {
+        let fill = |x, color| Shape::Fill { rect: Rect::new(x, 0.0, 2.0, 2.0), radius: 0.0, color, mark: false };
+        renderer.draw(t, &[fill(0.0, 0xFF0000), fill(2.0, 0x0000FF)]).unwrap();
+    }).unwrap();
+    let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work");
+    std::fs::create_dir_all(&work).unwrap();
+    let path = work.join(format!("gallery-{}-圖例.png", std::process::id()));
+    let mut file = offscreen::save(&bitmap, &path).unwrap();
+    let mut bytes = Vec::new();
+    file.rewind().unwrap();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    // SAFETY: this stream reads only from the live PNG bytes. The stride and
+    // destination have room for exactly the dimensions checked below.
+    unsafe {
+        let wic = offscreen::wic().unwrap();
+        let stream = wic.CreateStream().unwrap();
+        stream.InitializeFromMemory(&bytes).unwrap();
+        let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad).unwrap();
+        assert_eq!(decoder.GetFrameCount().unwrap(), 1);
+        let frame = decoder.GetFrame(0).unwrap();
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h).unwrap();
+        assert_eq!((w, h), (4, 2));
+        let converter = wic.CreateFormatConverter().unwrap();
+        converter.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).unwrap();
+        let mut decoded = [0u8; 32];
+        converter.CopyPixels(std::ptr::null(), 16, &mut decoded).unwrap();
+        assert_eq!(decoded.as_slice(), offscreen::pixels(&bitmap).unwrap().0);
+        assert_eq!(&decoded[..4], &[0, 0, 255, 255]);
+        assert_eq!(&decoded[28..], &[255, 0, 0, 255]);
+    }
+    offscreen::disposition(&file, true).unwrap();
+    drop(file);
+    assert!(!path.exists());
+
+    // Allow other writers so this tests create-new, independent of the share lock.
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+    let mut existing = std::fs::OpenOptions::new().create_new(true).read(true).write(true)
+        .access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0).open(&path).unwrap();
+    existing.write_all(b"existing").unwrap();
+    assert!(offscreen::save(&bitmap, &path).is_err());
+    existing.rewind().unwrap();
+    let mut kept = Vec::new();
+    existing.read_to_end(&mut kept).unwrap();
+    assert_eq!(kept, b"existing");
+    offscreen::disposition(&existing, true).unwrap();
+    drop(existing);
+
+    let error = offscreen::publish(&path, |f| {
+        f.write_all(b"partial")?;
+        Err(E_FAIL.into())
+    }).unwrap_err();
+    assert_eq!(error.code(), E_FAIL);
+    assert!(!path.exists());
+}

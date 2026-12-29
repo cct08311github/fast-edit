@@ -753,7 +753,7 @@ fn a_pending_original_check_blocks_file_changes_even_after_save_as() {
         for target in [None, Some(renamed.clone())] {
             a.change_file(target);
             let b = &a.tab().buf;
-            assert!(!b.writing() && b.saving_to().is_none() && b.file_action.is_none() && !b.locked);
+            assert!(!b.writing() && b.saving_to().is_none() && b.file_action().is_none() && !b.locked);
             assert!(b.message.contains("未變更檔案") && a.modals.is_empty());
             assert_eq!(b.path.as_ref(), Some(path));
             assert!(!fs::metadata(path).unwrap().permissions().readonly() && !renamed.exists());
@@ -779,7 +779,7 @@ fn queued_edits_prevent_a_windows_attribute_change_until_they_finish() {
         a.tab_mut().view.queue.push_back(edit);
         assert!(a.tab().view.pending_edits() && !a.can_manage_file());
         a.change_file(None);
-        assert!(!a.tab().buf.writing() && a.tab().buf.file_action.is_none());
+        assert!(!a.tab().buf.writing() && a.tab().buf.file_action().is_none());
         assert!(a.tab_mut().view.queue.pop_front().is_some());
     }
     // The paste is still a pending edit after conversion has been dispatched.
@@ -1048,12 +1048,15 @@ fn replacing_a_document_releases_only_its_own_file_action() {
     let _one = posted_alone();
     for action in [Some(Change::Rename("new.txt".into())), Some(Change::ReadOnly(true)), None] {
         let mut t = Tab::new();
-        t.buf.saving = true;
-        t.buf.saving_to = Some("reserved.txt".into());
-        t.buf.file_action = action.clone();
+        match &action {
+            Some(change) => {
+                t.buf.begin_file_action(change.clone());
+            }
+            None => t.buf.pretend_writing(Some("reserved.txt".into())),
+        }
         let src = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
         t.reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
-        assert!(t.buf.file_action.is_none());
+        assert!(t.buf.file_action().is_none());
         assert_eq!(t.buf.writing(), action.is_none());
         assert_eq!(t.buf.saving_to().is_some(), action.is_none());
     }
@@ -1120,19 +1123,24 @@ fn stale_reply(dir: &Area, stale: StaleBy, action: Option<Change>, reply: Change
     };
     let locked = matches!(reply, Change::ReadOnly(false));
     let b = &mut a.tab_mut().buf;
-    b.saving = true;
-    b.file_action = action.clone();
-    b.saving_to = reserved.clone();
+    // The reply belongs to an earlier operation than the one now under way.
+    let earlier = b.begin_file_action(reply.clone());
+    match &action {
+        Some(change) => {
+            b.begin_file_action(change.clone());
+        }
+        None => b.pretend_writing(reserved.clone()),
+    }
     b.message = "new work".into();
     b.locked = locked;
     b.stamp = None;
     let renamed = error.is_none() && matches!(reply, Change::Rename(_));
     let unknown = matches!(error, Some(operations::ChangeError::Unconfirmed(_)));
     let result = error.map_or(Ok(old), Err);
-    a.receive(a.id(), Version::Any, move |a, i| a.change_finished(i, token, from, reply, result));
+    a.receive(a.id(), Version::Any, move |a, i| a.change_finished(i, earlier, from, reply, result));
     let b = &a.tab().buf;
     assert!(b.writing() && !b.confirm_original && b.stamp.is_none());
-    assert!(b.file_action == action);
+    assert!(b.file_action() == action.as_ref());
     assert_eq!(b.changing_attribute(), reserved.is_none());
     assert_eq!(b.locked, locked);
     assert_eq!(b.saving_to(), reserved.as_ref());
@@ -1163,19 +1171,17 @@ fn a_successful_attribute_write_without_confirmation_protects_the_document() {
         a.recent_files.add(&from);
         let change = Change::ReadOnly(target);
         let b = &mut a.tab_mut().buf;
-        let token = b.token;
         b.locked = !target;
-        b.file_action = Some(change.clone());
-        b.pretend_writing(None);
+        let op = b.begin_file_action(change.clone());
         let e = io::Error::other("test");
         let error = if unconfirmed {
             operations::ChangeError::Unconfirmed(e)
         } else {
             operations::ChangeError::Rejected(e)
         };
-        a.change_finished(a.active, token, from.clone(), change, Err(error));
+        a.change_finished(a.active, op, from.clone(), change, Err(error));
         let b = &a.tab().buf;
-        assert!(!b.writing() && b.saving_to().is_none() && b.file_action.is_none());
+        assert!(!b.writing() && b.saving_to().is_none() && b.file_action().is_none());
         assert_eq!(b.path.as_ref(), Some(&from));
         assert_eq!(b.locked, unconfirmed || !target);
         assert_eq!(b.confirm_original, unconfirmed);

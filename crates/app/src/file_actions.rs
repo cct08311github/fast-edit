@@ -3,7 +3,7 @@ use crate::app::{deliver, App, Ask};
 use crate::background;
 use crate::files::{self, operations, Stamp};
 use crate::memory::Parked;
-use crate::tab::{State, Tab, Version};
+use crate::tab::{Op, State, Tab, Version};
 use crate::watch;
 use std::collections::VecDeque;
 #[cfg(test)]
@@ -269,28 +269,24 @@ impl App {
         }
         let b = &mut self.tab_mut().buf;
         let (Some(from), Some(stamp)) = (b.path.clone(), b.stamp) else { return };
-        let token = b.token;
-        b.saving = true;
-        b.saving_to = new.clone();
-        b.omit_save = false;
         b.message = if new.is_some() { "正在重新命名…" } else { "正在變更 Windows 唯讀屬性…" }.into();
         let change = new.map_or(Change::ReadOnly(!b.locked), Change::Rename);
-        b.file_action = Some(change.clone());
+        let op = b.begin_file_action(change.clone());
         let started = background::spawn(move || {
             let result = match &change {
                 Change::Rename(to) => operations::rename(&from, to, stamp).map_err(operations::ChangeError::Rejected),
                 Change::ReadOnly(target) => operations::attribute(&from, stamp, *target),
             };
-            deliver(tab, Version::Any, move |a, i| a.change_finished(i, token, from, change, result));
+            deliver(tab, Version::Any, move |a, i| a.change_finished(i, op, from, change, result));
         });
         if let Err(e) = started {
-            b.end_file_action();
+            b.settle_file_action(op);
             b.message.clear();
             self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, e.raw_os_error(), format!("無法啟動檔案操作，未變更檔案。\n\n{e}")));
         }
     }
 
-    fn change_finished(&mut self, i: usize, token: u64, from: PathBuf, change: Change, result: Result<Stamp, operations::ChangeError>) {
+    fn change_finished(&mut self, i: usize, op: Op, from: PathBuf, change: Change, result: Result<Stamp, operations::ChangeError>) {
         use operations::ChangeError::{Rejected, Unconfirmed};
         if result.is_ok() && matches!(change, Change::Rename(_)) {
             let old = files::name_key(&from);
@@ -303,9 +299,9 @@ impl App {
         let t = &mut self.tabs[i];
         let tab = t.id;
         let b = &mut t.buf;
-        // A reply still merits a notice, but the in-flight save and its
+        // A reply still merits a notice, but what is under way and its
         // reserved name may now belong to a different document.
-        if b.token != token || b.path.as_ref() != Some(&from) || b.file_action.as_ref() != Some(&change) {
+        let Some(omit_recent) = b.settle_file_action(op) else {
             let (code, why) = match result {
                 Ok(_) => (None, match change {
                     Change::Rename(to) => format!("檔案已從「{}」重新命名為「{}」。頁籤在操作期間已更換，請確認目前的檔案。",
@@ -317,8 +313,7 @@ impl App {
             };
             self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, code, why));
             return;
-        }
-        b.end_file_action();
+        };
         b.message.clear();
         let stamp = match result {
             Err(Unconfirmed(e)) => {
@@ -344,7 +339,7 @@ impl App {
         };
         let path = match change {
             Change::Rename(to) => {
-                if !b.omit_save {
+                if !omit_recent {
                     self.recent_files.add(&to);
                 }
                 b.path = Some(to.clone());
@@ -360,7 +355,7 @@ impl App {
         b.local_only = true;
         b.stamp = Some(stamp);
         b.external = None;
-        if !watch::watch(tab, token, path, stamp, true) {
+        if !watch::watch(tab, b.token, path, stamp, true) {
             b.message += "。目前無法監看外部變更";
         }
     }

@@ -2,6 +2,7 @@
 //! Work for it runs on other threads and comes back with the tab's number and the
 //! version it was started for.
 mod doing;
+pub(crate) use doing::Op;
 
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
@@ -177,7 +178,9 @@ pub struct Buffer {
     pub locked: bool,
     /// The user's editing restriction follows the document across Save As.
     pub read_only: bool,
-    pub(crate) file_action: Option<crate::file_actions::Change>,
+    doing: doing::Doing,
+    /// Numbers the operations; never starts over.
+    next_op: u64,
     pub message: String,
     /// Opening warnings which still apply after a verified eviction.
     pub resume_notice: String,
@@ -211,18 +214,6 @@ pub enum Version {
 }
 
 impl Buffer {
-    pub(crate) fn changing_attribute(&self) -> bool {
-        matches!(self.file_action, Some(crate::file_actions::Change::ReadOnly(_)))
-    }
-
-    /// Only a reservation made by a rename or attribute change is ours to release.
-    pub(crate) fn end_file_action(&mut self) {
-        if self.file_action.take().is_some() {
-            self.saving = false;
-            self.saving_to = None;
-        }
-    }
-
     /// Undo can reach the last acknowledged revision after a different
     /// one has replaced it on disk. Keep the visible bytes recoverable.
     pub(crate) fn needs_backup(&self) -> bool {
@@ -422,7 +413,8 @@ impl Tab {
             stale: false,
             locked: false,
             read_only: false,
-            file_action: None,
+            doing: Default::default(),
+            next_op: 0,
             message: String::new(),
             resume_notice: String::new(),
             pending_back: None,
@@ -474,7 +466,7 @@ impl Tab {
         b.cancel = Default::default();
         b.progress = Default::default();
         b.token += 1;
-        b.end_file_action();
+        b.end_for_new_bytes();
         b.location_origin = None;
         b.location_pending = None;
         b.publishing = None;

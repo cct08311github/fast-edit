@@ -408,9 +408,7 @@ impl App {
             if t.buf.wanted.is_some() {
                 t.buf.omit_open = Some(t.buf.opening);
             }
-            if t.buf.writing() {
-                t.buf.omit_save = true;
-            }
+            t.buf.omit_recent();
         }
         if self.journal.settings_unavailable {
             self.kept = Some("設定無法讀取，未清除磁碟上的最近檔案紀錄，也未寫入新備份。".into());

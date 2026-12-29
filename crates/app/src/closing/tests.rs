@@ -435,3 +435,63 @@ fn a_batch_close_of_only_pinned_tabs_says_why_nothing_happened() {
     assert_eq!(a.tabs.len(), 5);
     assert!(a.tab().buf.message.contains("釘選"), "{}", a.tab().buf.message);
 }
+
+#[test]
+fn a_failed_restore_stops_closing_and_leaves_one_retry_for_the_draft() {
+    use crate::session::tests::Area;
+    use crate::window::{posted_alone, run_posted};
+
+    let _one = posted_alone();
+    for switch_back in [false, true] {
+        let d = Area::new();
+        let start = || {
+            let mut a = App::new(HWND::default(), 96.0).unwrap();
+            a.begin_session(Some(d.0.clone()));
+            run_posted(&mut a, |a| !a.journal.starting() && !a.tab().buf.restoring);
+            assert!(a.backup_enabled());
+            a
+        };
+        let mut a = start();
+        a.tab_mut().buf.doc.edit(0, 0, b"first draft", 0, EditKind::Single);
+        a.new_tab();
+        a.tab_mut().buf.doc.edit(0, 0, b"next draft", 0, EditKind::Single);
+        a.checkpoint(true);
+        run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.protected()));
+        drop(a);
+
+        let mut a = start();
+        let ids = open_ids(&a);
+        assert_eq!((ids.len(), a.active), (2, 1));
+        assert!(a.tabs[0].buf.dormant_draft());
+        // Switching tabs starts the first restore. On a second close the
+        // failed tab is already on screen, so the close itself starts it.
+        for expected in [1, 2] {
+            crate::resources::starved(|| a.close_tab(ids[0]));
+            assert_eq!(a.id(), ids[0]);
+            let b = &a.tab().buf;
+            assert_eq!(b.opening, expected);
+            assert!(b.dormant_draft() && !b.restoring && b.unrestorable.is_some());
+            assert!(a.round.is_none() && !a.quit);
+            assert_eq!(open_ids(&a), ids);
+            assert_eq!(a.modals.len(), 1);
+            let m = a.modals.pop_front().unwrap();
+            assert_eq!(m.tab, ids[0]);
+            assert!(matches!(m.ask, Ask::Unrestorable { disabling: false, .. }));
+        }
+
+        if switch_back {
+            a.activate(ids[1]);
+        }
+        a.close_tab(ids[0]);
+        assert!(a.round.is_some() && a.tab().buf.restoring && a.modals.is_empty());
+        assert_eq!(a.tab().buf.opening, 3);
+        a.advance();
+        assert_eq!(a.tab().buf.opening, 3);
+        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        assert_eq!(put(&mut a), ids[0]);
+        assert_eq!(text(&a, ids[0]), b"first draft");
+        assert_eq!(text(&a, ids[1]), b"next draft");
+        a.stay(ids[0]);
+        assert_eq!(open_ids(&a), ids);
+    }
+}

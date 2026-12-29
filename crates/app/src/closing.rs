@@ -109,9 +109,11 @@ impl App {
             // carried out: "save as", overwriting, and so on.
             Step::Ask(tab) => {
                 if self.at(tab).is_some_and(|i| self.tabs[i].buf.dormant_draft()) {
-                    // Show the actual content before a save/discard question.
+                    // Switching tabs already asks for the draft in shown().
+                    // A rejected start cancels this round synchronously.
+                    let already_active = self.id() == tab;
                     self.activate(tab);
-                    if !self.tab().buf.restoring {
+                    if already_active && !self.tab().buf.restoring {
                         self.resume_file();
                     }
                     if !self.tab().buf.restoring {

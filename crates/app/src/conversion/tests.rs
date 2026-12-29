@@ -368,3 +368,104 @@ fn converting_a_paged_original_first_creates_an_independent_undo_source() {
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::SaveChanged(_)));
     assert_eq!(std::fs::read(&path).unwrap(), b"outside changed");
 }
+
+#[test]
+fn the_read_only_commands_skip_the_file_being_copied_converted_or_confirmed() {
+    let _one = posted_alone();
+    for paged in [false, true] {
+        let d = Area::new();
+        let path = d.0.join("extension.txt");
+        let data = [0xa3, 0xe1];
+        std::fs::write(&path, data).unwrap();
+        let mut a = document(Enc::Big5, data.to_vec());
+        let original = a.id();
+        let other = a.add_tab();
+        let b = &mut a.tab_mut().buf;
+        b.path = Some(path.clone());
+        b.stamp = Some(Stamp::of_path(&path).unwrap());
+        if paged {
+            b.state = State::ReadOnly;
+        }
+        assert!(a.can_manage_file());
+        let blocked = |a: &mut App| {
+            assert_eq!(a.id(), original);
+            assert!(a.tab().buf.changing.is_some());
+            a.set_read_only(false, true);
+            assert!(!a.tab().buf.read_only);
+            a.set_read_only(true, true);
+            assert!(!a.tab().buf.read_only && a.tabs[a.at(other).unwrap()].buf.read_only);
+            a.set_read_only(true, false);
+            assert!(!a.can_manage_file());
+            a.change_file(None);
+            let b = &a.tab().buf;
+            assert!(!b.locked && !b.saving && !b.changing_attribute());
+            assert!(!b.doc.dirty() && b.changing.is_some());
+            assert_eq!(bytes(a), data);
+        };
+        a.change_format(Action::Rewrite(UTF16));
+        assert_eq!(a.tab().buf.state, if paged { State::Copying } else { State::Ready });
+        blocked(&mut a);
+        run_posted(&mut a, |a| !a.modals.is_empty());
+        let Ask::Conversion(warning) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert!(a.check_warning(original, &warning));
+        blocked(&mut a);
+        a.confirm_conversion(original, *warning, true);
+        blocked(&mut a);
+        finish(&mut a);
+        assert_eq!(bytes(&a), Enc::Utf16Be.encode("\u{feff}€").unwrap());
+        assert!(a.tab().buf.doc.dirty() && !a.tab().buf.read_only);
+        a.set_read_only(false, true);
+        assert!(a.tab().buf.read_only);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(!std::fs::metadata(&path).unwrap().permissions().readonly());
+    }
+}
+
+#[test]
+fn a_paged_reread_rechecks_the_original_after_waiting_for_the_drive() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _one = posted_alone();
+    for local_only in [false, true] {
+        let d = Area::new();
+        let path = d.0.join("growing.txt");
+        let data = b"first\n";
+        std::fs::write(&path, data).unwrap();
+        let o = files::open_scoped(&path, Arc::new(|| {}), local_only).unwrap();
+        assert!(o.source.build_index(o.enc, 1, &Default::default(), &|_| {}));
+        let mut a = document(o.enc, vec![]);
+        let t = a.tab_mut();
+        t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source);
+        t.buf.path = Some(path.clone());
+        t.buf.local_only = local_only;
+        t.buf.stamp = Some(o.stamp);
+        t.buf.state = State::ReadOnly;
+        let before = t.buf.doc.snapshot().clone();
+
+        // Occupy the same scan slot until the file has changed. Dropping
+        // the sender on a failed assertion releases the worker as well.
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        background::scan_job(&path, a.id(), false, move || {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        }).unwrap();
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        a.change_format(Action::Read(Enc::Windows1252));
+        assert!(a.tab().buf.changing.is_some());
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"next").unwrap();
+        release.send(()).unwrap();
+        finish(&mut a);
+
+        let Ask::Error(message) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert!(message.contains("原檔已有變更"));
+        let b = &a.tab().buf;
+        assert_eq!(b.state, State::ReadOnly);
+        assert!(b.doc.snapshot().same_as(&before));
+        assert!(!b.doc.dirty() && !b.doc.has_history());
+        assert_eq!(bytes(&a), data);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\nnext");
+    }
+}

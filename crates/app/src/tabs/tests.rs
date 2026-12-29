@@ -83,8 +83,14 @@ fn a_short_window_shows_fewer_rows_and_keeps_room_for_text() {
 
 #[test]
 fn a_name_that_cannot_be_laid_out_keeps_its_place_in_the_row() {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNLAID.set(self.0.take());
+        }
+    }
     let mut a = app(3);
-    UNLAID.set(Some("b.txt".into()));
+    let fail = Restore(UNLAID.replace(Some("b.txt".into())));
     for (i, name) in ["a.txt", "b.txt", "c.txt"].into_iter().enumerate() {
         a.tabs[i].buf.path = Some(name.into());
     }
@@ -94,7 +100,23 @@ fn a_name_that_cannot_be_laid_out_keeps_its_place_in_the_row() {
     assert!(a.strip.items[1].text.is_none() && a.strip.items[2].text.is_some());
     let (x, y, _) = a.strip.rect_of(ids[2]).expect("in sight");
     assert_eq!(a.strip.hit(x + 10.0, y + 14.0), Some(Hit::Tab(ids[2])));
-    UNLAID.set(None);
+    let initial = a.strip.version;
+    assert!(a.strip.retry_after.is_some());
+    a.strip.retry_after = Some(Instant::now() + Duration::from_secs(60));
+    for _ in 0..3 {
+        a.lay_strip();
+    }
+    assert_eq!(a.strip.version, initial);
+    a.strip.retry_after = Some(Instant::now());
+    a.lay_strip();
+    assert_eq!(a.strip.version, initial + 1);
+    assert!(a.strip.items[1].text.is_none() && a.strip.retry_after.is_some());
+    drop(fail);
+    a.strip.retry_after = Some(Instant::now());
+    a.lay_strip();
+    assert!(a.strip.items.iter().all(|t| t.text.is_some()) && a.strip.retry_after.is_none());
+    a.lay_strip();
+    assert_eq!(a.strip.version, initial + 2);
 }
 
 /// Where the button goes down on a tab, and where its middle is, in pixels.

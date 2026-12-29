@@ -41,6 +41,10 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static FIND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    // The native control is also used for line numbers.
+    static LAST_FIND: RefCell<String> = const { RefCell::new(String::new()) };
+    // Replacing this invalidates queued work, even if App is already borrowed.
+    static SIGN_OUT: RefCell<std::sync::Arc<()>> = RefCell::new(Default::default());
     /// The height of the tabs when the find box was last placed.
     static FIND_BELOW: Cell<i32> = const { Cell::new(0) };
     /// A high surrogate belongs only to the tab and document that received it.
@@ -728,19 +732,49 @@ pub fn pick_folder(h: HWND) -> Option<PathBuf> {
 const UNICODE_TEXT: u32 = windows::Win32::System::Ole::CF_UNICODETEXT.0 as u32;
 
 pub fn set_clipboard(h: HWND, text: &[u16]) -> bool {
-    let copied = offer_text(text, |m| unsafe {
+    set_clipboard_if(h, text, None) == ClipboardWrite::Done
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardWrite {
+    Done,
+    Changed,
+    Failed,
+}
+
+pub(crate) fn clipboard_sequence() -> u32 {
+    // SAFETY: no pointers or handles. Zero cannot authorize a delayed write.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+pub(crate) fn write_if_current(expected: Option<u32>, current: impl FnOnce() -> u32, write: impl FnOnce() -> bool) -> ClipboardWrite {
+    if expected.is_some_and(|old| old == 0 || old != current()) {
+        ClipboardWrite::Changed
+    } else if write() {
+        ClipboardWrite::Done
+    } else {
+        ClipboardWrite::Failed
+    }
+}
+
+pub(crate) fn set_clipboard_if(h: HWND, text: &[u16], expected: Option<u32>) -> ClipboardWrite {
+    let mut result = ClipboardWrite::Failed;
+    offer_text(text, |m| unsafe {
         // SAFETY: the block is unlocked and belongs to us until SetClipboardData succeeds.
         if OpenClipboard(Some(h)).is_err() {
             return false;
         }
-        let ok = EmptyClipboard().is_ok() && SetClipboardData(UNICODE_TEXT, Some(HANDLE(m.0))).is_ok();
+        // Check while we own the clipboard, before erasing any newer data.
+        result = write_if_current(expected, clipboard_sequence, || {
+            EmptyClipboard().is_ok() && SetClipboardData(UNICODE_TEXT, Some(HANDLE(m.0))).is_ok()
+        });
         let _ = CloseClipboard();
-        ok
+        result == ClipboardWrite::Done
     });
-    if !copied {
+    if result == ClipboardWrite::Failed {
         crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
     }
-    copied
+    result
 }
 
 /// The receiver owns the memory only after accepting it.
@@ -819,18 +853,73 @@ pub fn clipboard(h: HWND) -> Option<Vec<u16>> {
     }
 }
 
-fn find_text() -> String {
-    let mut b = [0u16; 1024];
-    let n = unsafe { GetWindowTextW(FIND.get(), &mut b) };
-    String::from_utf16_lossy(&b[..n as usize])
+fn decode_find(expected: i32, read: i32, buf: &[u16]) -> Option<String> {
+    if expected != read {
+        return None;
+    }
+    String::from_utf16(buf.get(..usize::try_from(read).ok()?)?).ok()
 }
+
+fn find_text() -> Option<String> {
+    let edit = FIND.get();
+    if edit.is_invalid() {
+        return None;
+    }
+    // SAFETY: the buffer fits a signed character count, including one
+    // extra unit to detect growth between the two calls and the terminator.
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let len = GetWindowTextLengthW(edit);
+        if len < 0 || (len == 0 && GetLastError() != ERROR_SUCCESS) {
+            return None;
+        }
+        let size = len.checked_add(2)? as usize;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).ok()?;
+        buf.resize(size, 0);
+        SetLastError(ERROR_SUCCESS);
+        let n = GetWindowTextW(edit, &mut buf);
+        if n == 0 && GetLastError() != ERROR_SUCCESS {
+            return None;
+        }
+        decode_find(len, n, &buf)
+    }
+}
+
+fn find_problem(h: HWND) {
+    with(|a| {
+        let tab = a.tab_mut();
+        tab.view.invalidate_find();
+        tab.buf.message = "無法讀取完整文字，請重新輸入".into();
+    });
+    invalidate(h);
+}
+
 pub fn show_find(h: HWND, goto: Option<bool>) {
-    act(h, |a| a.find_open = goto);
+    let Some(previous) = with(|a| a.find_open) else { return };
+    if previous == Some(false) && goto != Some(false) {
+        let text = find_text();
+        if text.is_none() {
+            find_problem(h);
+        }
+        LAST_FIND.set(text.unwrap_or_default());
+    }
+    display_find(h, goto, "");
+}
+
+fn display_find(h: HWND, goto: Option<bool>, text: &str) -> bool {
+    // SAFETY: the window owns the edit and the string lives through WM_SETTEXT.
     unsafe {
         let e = FIND.get();
+        if goto.is_some() && SetWindowTextW(e, PCWSTR(wide(text).as_ptr())).is_err() {
+            find_problem(h);
+            return false;
+        }
+        if with(|a| a.find_open = goto).is_none() {
+            return false;
+        }
         if goto.is_some() {
             place_find(h);
-            let _ = SetWindowTextW(e, w!(""));
             let _ = ShowWindow(e, SW_SHOW);
             let _ = SetFocus(Some(e));
         } else {
@@ -838,6 +927,8 @@ pub fn show_find(h: HWND, goto: Option<bool>) {
             let _ = SetFocus(Some(h));
         }
     }
+    invalidate(h);
+    true
 }
 /// The find box lies below the tabs, however many rows they take.
 fn place_find(h: HWND) {
@@ -847,40 +938,81 @@ fn place_find(h: HWND) {
     let _ = unsafe { MoveWindow(FIND.get(), s(8), s(below + 7), s(310), s(24), true) };
 }
 pub fn find(h: HWND, back: bool) {
-    let t = find_text();
-    match with(|a| a.find_open).flatten() {
-        Some(true) => {
+    let Some(mode) = with(|a| a.find_open) else { return };
+    if mode != Some(false) {
+        let query = LAST_FIND.take();
+        if !display_find(h, Some(false), &query) {
+            LAST_FIND.set(query);
+            return;
+        }
+        if query.is_empty() {
+            return;
+        }
+    }
+    match find_text() {
+        Some(t) => act(h, |a| a.find(t, back)),
+        None => find_problem(h),
+    }
+}
+
+fn find_key(h: HWND, vk: VIRTUAL_KEY, system: bool, shift: bool, ctrl: bool) -> bool {
+    match vk {
+        VK_RETURN if with(|a| a.find_open) == Some(Some(true)) => {
+            let Some(t) = find_text() else {
+                find_problem(h);
+                return true;
+            };
             if let Ok(n) = t.trim().replace(',', "").parse() {
                 act(h, |a| a.push(Cmd::GotoLine(n)));
             }
             show_find(h, None);
         }
-        Some(false) => act(h, |a| a.find(t, back)),
-        None if t.is_empty() => show_find(h, Some(false)),
-        None => act(h, |a| {
-            a.find_open = Some(false);
-            a.find(t, back)
-        }),
+        VK_RETURN | VK_F3 => find(h, shift),
+        VK_ESCAPE => show_find(h, None),
+        VK_C if system && !ctrl && with(|a| a.find_open) == Some(Some(false)) => {
+            act(h, |a| a.match_case = !a.match_case);
+            find(h, false);
+        }
+        _ => return false,
     }
+    true
 }
 
 pub fn zoom(h: HWND, d: f32) {
     act(h, |a| a.zoom(d));
 }
 
+enum KeyAction {
+    Editing(Cmd),
+    Command(&'static commands::Command),
+}
+
+fn shortcut(vk: VIRTUAL_KEY, mods: Mods, right_alt: bool) -> Option<KeyAction> {
+    // AltGr arrives as Ctrl+Right Alt. Its character belongs to WM_CHAR.
+    if mods.ctrl && right_alt {
+        return None;
+    }
+    if !mods.alt {
+        if let Some(c) = editing_key(vk, mods.ctrl, mods.shift) {
+            return Some(KeyAction::Editing(c));
+        }
+    }
+    commands::for_keys(Chord { mods, key: vk.0 }).map(KeyAction::Command)
+}
+
 fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
-    if let Some(c) = editing_key(vk, ctrl, shift) {
-        if with(|a| a.tab().view.comp.is_some()) == Some(true) {
-            return false;
+    let mods = Mods { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) };
+    match shortcut(vk, mods, down(VK_RMENU)) {
+        Some(KeyAction::Editing(c)) => {
+            if with(|a| a.tab().view.comp.is_some()) == Some(true) {
+                return false;
+            }
+            act(h, |a| a.push(c));
         }
-        act(h, |a| a.push(c));
-        return true;
+        Some(KeyAction::Command(c)) => commands::invoke(h, c),
+        None => return false,
     }
-    let mods = Mods { ctrl, shift, alt };
-    let Some(c) = commands::for_keys(Chord { mods, key: vk.0 }) else { return false };
-    commands::invoke(h, c);
     true
 }
 
@@ -1138,6 +1270,9 @@ pub(crate) fn flagged(title: String, failures: u32) -> String {
 #[cfg(all(test, not(feature = "bench")))]
 mod requests_test;
 
+#[cfg(test)]
+mod operation_tests;
+
 pub(crate) fn dialog_open() -> bool {
     BUSY.get()
 }
@@ -1185,6 +1320,10 @@ fn dropped_paths(count: u32, mut query: impl FnMut(u32, Option<&mut [u16]>) -> u
         }
         Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
     }).collect()
+}
+
+pub(crate) fn sign_out_request() -> std::sync::Weak<()> {
+    SIGN_OUT.with_borrow(std::sync::Arc::downgrade)
 }
 
 fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
@@ -1255,6 +1394,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             background::kick();
             jobs(h);
             with(|a| {
+                #[cfg(feature = "bench")]
+                crate::boot::check_open(a);
                 a.blink = !a.blink || !a.focused;
                 a.in_background(|a| {
                     a.pump();
@@ -1505,15 +1646,27 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_QUERYENDSESSION => {
             // Signing out must not throw away changes or stop in the middle of a save.
+            SIGN_OUT.set(Default::default());
             let unsaved = with(|a| a.unsaved()) != Some(false);
             if unsaved {
+                let request = sign_out_request();
                 let _ = unsafe { ShutdownBlockReasonCreate(h, w!("還有內容沒有存檔")) };
                 // No dialog inside this message: Windows is waiting for the answer to it.
-                post(|a| a.session_ending());
+                post(move |a| {
+                    if request.upgrade().is_some() {
+                        a.session_ending();
+                    }
+                });
             }
             return Some(!unsaved as isize);
         }
         WM_ENDSESSION => {
+            SIGN_OUT.set(Default::default());
+            // Windows need not let the message loop run again. Wait only for
+            // the session writer, never pump other window messages or dialogs.
+            if w.0 != 0 && with(|a| a.finish_sign_out(Duration::from_secs(2))) != Some(true) {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Session, None);
+            }
             let _ = unsafe { ShutdownBlockReasonDestroy(h) };
         }
         WM_DESTROY => {
@@ -1805,8 +1958,21 @@ pub fn run(mut startup: crate::instance::Start) {
     }
     if let Err(e) = result {
         crate::diagnostics::failure(crate::diagnostics::Stage::Start, Some(e.code().0));
+        #[cfg(feature = "bench")]
+        if automation_startup_error(std::env::args_os().nth(1).as_deref(), &e, crate::bench::automation_error) {
+            return;
+        }
         message(HWND::default(), &format!("無法啟動\n\n{e}"), MB_ICONERROR);
     }
+}
+
+#[cfg(any(test, feature = "bench"))]
+fn automation_startup_error(flag: Option<&std::ffi::OsStr>, error: &windows::core::Error, report: impl FnOnce(&str)) -> bool {
+    if !flag.is_some_and(|f| f == "--bench" || f == "--bench-start") {
+        return false;
+    }
+    report(&format!("無法啟動（{:#010X}）：{error}", error.code().0));
+    true
 }
 
 /// GetMessageW uses -1 for failure, even though BOOL treats it as true.
@@ -1912,25 +2078,9 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
             }
             if m.hwnd == edit && matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                match VIRTUAL_KEY(m.wParam.0 as u16) {
-                    VK_RETURN => {
-                        find(h, shift);
-                        continue;
-                    }
-                    VK_ESCAPE => {
-                        show_find(h, None);
-                        continue;
-                    }
-                    VK_F3 => {
-                        find(h, shift);
-                        continue;
-                    }
-                    VK_C if m.message == WM_SYSKEYDOWN => {
-                        act(h, |a| a.match_case = !a.match_case);
-                        find(h, false);
-                        continue;
-                    }
-                    _ => {}
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                if find_key(h, VIRTUAL_KEY(m.wParam.0 as u16), m.message == WM_SYSKEYDOWN, shift, ctrl) {
+                    continue;
                 }
             }
             let _ = TranslateMessage(&m);
@@ -1975,6 +2125,20 @@ mod tests {
         assert_eq!(handle(h, WM_DPICHANGED, WPARAM(144), LPARAM(0)), Some(0));
         #[cfg(feature = "bench")]
         assert_eq!(handle(h, WM_GETMINMAXINFO, WPARAM(0), LPARAM(0)), Some(0));
+    }
+
+    #[test]
+    fn clipboard_checks_the_sequence_before_offering_the_block() {
+        for (expected, current, allowed) in [(Some(1), 1, true), (Some(1), 2, false), (Some(1), 0, false), (Some(0), 0, false), (None, 0, true)] {
+            let mut offered = false;
+            let result = write_if_current(expected, || current, || {
+                offered = true;
+                true
+            });
+            assert_eq!(offered, allowed);
+            assert_eq!(result, if allowed { ClipboardWrite::Done } else { ClipboardWrite::Changed });
+        }
+        assert_eq!(write_if_current(None, || panic!("foreground write"), || false), ClipboardWrite::Failed);
     }
 
     #[test]

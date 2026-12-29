@@ -68,6 +68,9 @@ pub fn fingerprint(source: &Source) -> Option<[u8; 32]> {
         return None;
     }
     let bytes = source.chunk(0, Access::Cached)?;
+    if bytes.len() as u64 != source.len() {
+        return None;
+    }
     sha256(&bytes).ok()
 }
 
@@ -93,6 +96,8 @@ impl Tab {
         let b = &self.buf;
         b.parked.is_none()
             && b.path.is_some()
+            // A temporary source can disappear and has no recovery record.
+            && !b.temporary_file()
             && b.stamp.is_some()
             && b.fixed.is_none()
             && b.wanted.is_none()

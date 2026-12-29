@@ -107,7 +107,7 @@ impl Gfx {
         // Even a successful Resize to the *same* size invalidates the pixels.
         if let Some(t) = &mut self.target {
             t.buffer.invalidate();
-            if unsafe { t.rt.Resize(&pixels((w, h))) }.is_err() {
+            if !t.resize(&pixels((w, h))) {
                 self.target = None;
                 if self.on_card {
                     self.leave_card();
@@ -143,8 +143,12 @@ impl Gfx {
     /// the next frame, which should be drawn at once.
     pub fn switch(&mut self, size: (u32, u32)) -> bool {
         let Some(set) = self.card.take() else { return false };
+        self.switch_to(set, size)
+    }
+
+    fn switch_to(&mut self, set: crate::card::Set, size: (u32, u32)) -> bool {
         let want = pixels(size);
-        if unsafe { set.target.rt.GetPixelSize() } != want && unsafe { set.target.rt.Resize(&want) }.is_err() {
+        if unsafe { set.target.rt.GetPixelSize() } != want && !set.target.resize(&want) {
             self.card.failed();
             return false;
         }
@@ -161,8 +165,8 @@ impl Gfx {
         self.card.lost();
     }
 
-    pub(crate) fn has_frame(&self) -> bool {
-        self.target.as_ref().is_some_and(|t| matches!(t.buffer, BackBuffer::Ready))
+    pub(crate) fn has_frame(&self, dpi: f32) -> bool {
+        self.target.as_ref().is_some_and(|t| t.buffer.ready(dpi))
     }
 
     /// Draws one frame. If the graphics card is lost, it is drawn again in software at
@@ -190,13 +194,13 @@ impl Gfx {
                         crate::boot::drawn_by(&t.rt);
                     }
                 }
-                let Target { rt: t, brush, buffer } = self.target.as_mut().unwrap();
+                let Target { rt: t, brush, buffer, .. } = self.target.as_mut().unwrap();
                 t.SetDpi(dpi, dpi);
                 t.BeginDraw();
                 crate::window::trace::mark(if self.on_card { "顯示卡起繪" } else { "軟體起繪" });
                 let canvas = Canvas {
                     rt: t.cast().unwrap(), brush, dw: &self.shaper.dw, ui: &self.ui,
-                    retained: matches!(buffer, BackBuffer::Ready),
+                    retained: buffer.ready(dpi),
                     labels: RefCell::new(&mut self.labels), used: Cell::new(0), faint: OnceCell::new(),
                 };
                 draw(&canvas);
@@ -228,8 +232,8 @@ impl Gfx {
                     }.record();
                 }
                 if end.is_ok() {
-                    if matches!(buffer, BackBuffer::Empty) {
-                        *buffer = BackBuffer::Ready;
+                    if !matches!(buffer, BackBuffer::Discard) {
+                        *buffer = BackBuffer::Ready(dpi);
                     }
                     return true;
                 }
@@ -250,12 +254,17 @@ fn pixels((w, h): (u32, u32)) -> D2D_SIZE_U {
 enum BackBuffer {
     Discard,
     Empty,
-    Ready,
+    /// DPI of the last successful frame on this target.
+    Ready(f32),
 }
 
 impl BackBuffer {
+    fn ready(&self, dpi: f32) -> bool {
+        matches!(self, Self::Ready(previous) if *previous == dpi)
+    }
+
     fn invalidate(&mut self) {
-        if matches!(self, Self::Ready) {
+        if matches!(self, Self::Ready(_)) {
             *self = Self::Empty;
         }
     }
@@ -267,6 +276,19 @@ pub struct Target {
     pub rt: ID2D1HwndRenderTarget,
     pub brush: ID2D1SolidColorBrush,
     buffer: BackBuffer,
+    #[cfg(test)]
+    fail_resize: bool,
+}
+
+impl Target {
+    fn resize(&self, want: &D2D_SIZE_U) -> bool {
+        #[cfg(test)]
+        if self.fail_resize {
+            return false;
+        }
+        // SAFETY: the target is live and the call reads only this pixel size.
+        unsafe { self.rt.Resize(want) }.is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -309,7 +331,11 @@ fn make_target(
     unsafe {
         let t = d2d.CreateHwndRenderTarget(&kind, &window)?;
         let b = t.CreateSolidColorBrush(&rgb(0), None)?;
-        Ok(Target { rt: t, brush: b, buffer: if retain { BackBuffer::Empty } else { BackBuffer::Discard } })
+        Ok(Target {
+            rt: t, brush: b, buffer: if retain { BackBuffer::Empty } else { BackBuffer::Discard },
+            #[cfg(test)]
+            fail_resize: false,
+        })
     }
 }
 
@@ -370,6 +396,11 @@ fn clusters(l: &IDWriteTextLayout) -> Vec<(usize, usize, f32, f32)> {
     if unsafe { l.GetClusterMetrics(Some(&mut v), &mut n) }.is_err() {
         return vec![];
     }
+    cluster_metrics(&v, n)
+}
+
+fn cluster_metrics(metrics: &[DWRITE_CLUSTER_METRICS], n: u32) -> Vec<(usize, usize, f32, f32)> {
+    let Some(v) = metrics.get(..n as usize) else { return vec![] };
     let (mut at, mut x) = (0, 0.0);
     v.iter()
         .map(|c| {
@@ -584,6 +615,7 @@ impl Line {
 
     /// X of a text position. That of the end is the width of the row.
     pub fn x_of(&self, unit: usize) -> f32 {
+        let unit = unit.min(self.text.len());
         if self.pieces.len() > 1 && unit >= self.text.len() {
             return self.start(self.pieces.len());
         }
@@ -616,11 +648,13 @@ impl Line {
         match self.layout(k) {
             Some(l) => p.start + unit_at(l, x),
             None => {
-                let mut at = p.start;
-                while at < p.end && self.shaper.estimate(&self.text[p.start..=at]) <= x {
-                    at += 1;
-                }
-                at
+                // Estimate each advance once, in the same order as x_of.
+                let widths = self.shaper.widths.borrow();
+                let mut end = 0.0;
+                p.start + self.text[p.start..p.end].iter().take_while(|u| {
+                    end += widths.get(*u).copied().unwrap_or(self.shaper.char_width);
+                    end <= x
+                }).count()
             }
         }
     }
@@ -776,7 +810,9 @@ impl Canvas<'_> {
     }
 
     pub fn text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, c: D2D1_COLOR_F) {
-        if s.is_empty() || w <= 0.0 || h <= 0.0 { return }
+        if s.is_empty() || !(w > 0.0 && h > 0.0 && [x, y, x + w, y + h].into_iter().all(f32::is_finite)) {
+            return;
+        }
         #[cfg(feature = "bench")]
         let started = Instant::now();
         let layout = self.label(s, (w, h));

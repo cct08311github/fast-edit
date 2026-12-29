@@ -57,12 +57,19 @@ impl App {
     }
 
     fn close_these(&mut self, mut ids: Vec<u64>) {
-        ids.retain(|&t| self.at(t).is_some());
         // A tab is never closed while its file is being written.
-        let all = ids.len();
-        ids.retain(|&t| self.at(t).is_some_and(|i| !self.tabs[i].buf.saving));
-        if ids.len() < all {
-            self.tab_mut().buf.message = "正在存檔的頁籤沒有關閉，存完後請再關一次".into();
+        let mut skipped = None;
+        ids.retain(|&t| {
+            let Some(i) = self.at(t) else { return false };
+            if self.tabs[i].buf.saving {
+                skipped.get_or_insert(i);
+                return false;
+            }
+            true
+        });
+        if let Some(i) = skipped {
+            let visible = if ids.contains(&self.id()) { i } else { self.active };
+            self.tabs[visible].buf.message = "正在存檔的頁籤沒有關閉，存完後請再關一次".into();
         }
         if ids.is_empty() {
             return;

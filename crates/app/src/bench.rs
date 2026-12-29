@@ -34,6 +34,24 @@ const IDLE: u8 = 0;
 const RUNNING: u8 = 1;
 const CLOSING: u8 = 2;
 static CONTROL: Control = Control::new();
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn automation_failed() -> bool {
+    FAILED.load(Ordering::Acquire)
+}
+
+pub(crate) fn automation_error(message: &str) {
+    FAILED.store(true, Ordering::Release);
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+fn automated_output<T>(failed: &AtomicBool, result: io::Result<T>) -> io::Result<T> {
+    if let Err(e) = &result {
+        failed.store(true, Ordering::Release);
+        let _ = writeln!(io::stderr(), "無法寫入量測報告（{e}）");
+    }
+    result
+}
 
 /// Leave the window and its job queue alive while the worker clears its files.
 /// The UI thread alone starts a run, requests closure and resumes normal quit.
@@ -105,6 +123,24 @@ fn free_space(p: &Path) -> u64 {
     let _ = unsafe { GetDiskFreeSpaceExW(PCWSTR(wide(p).as_ptr()), Some(&mut n), None, None) };
     n
 }
+
+fn enough_space(free: u64, scale: f64, far: bool) -> bool {
+    // Local runs have a fixed 100 x 3 MiB batch even at the smallest scale.
+    // At full scale a private edit copy can coexist with 5.5 GiB of files.
+    let gib = 1_073_741_824.0 * scale;
+    let batch = if far { 0.0 } else { 6.0 * gib + (320 << 20) as f64 };
+    free >= (8.0 * gib).max(batch).ceil() as u64
+}
+
+fn scale_for(far: bool, args: &[std::ffi::OsString]) -> Result<f64, &'static str> {
+    let maximum = if far { 0.1 } else { 1.0 };
+    match args {
+        [] => Ok(maximum),
+        [s] => s.to_str().and_then(|s| s.parse().ok()).filter(|x| (0.01..=maximum).contains(x))
+            .ok_or(if far { "網路量測比例須介於 0.01 與 0.1" } else { "本機量測比例須介於 0.01 與 1" }),
+        _ => Err("量測只接受資料夾和一個比例"),
+    }
+}
 fn known() -> Vec<(String, Option<PathBuf>, Vec<&'static str>)> {
     let roots: Vec<PathBuf> =
         ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os)
@@ -159,7 +195,7 @@ pub fn choose(h: HWND) {
     let Some(dir) = pick_folder(h) else { return };
     let far = remote(&dir);
     let scale = if far { 0.1 } else { 1.0 };
-    if free_space(&dir) < (8.0e9 * scale) as u64 {
+    if !enough_space(free_space(&dir), scale, far) {
         message(h, "這個位置的空間不足，請換一個資料夾。", MB_ICONWARNING);
         return;
     }
@@ -184,19 +220,49 @@ pub fn choose(h: HWND) {
 
 /// `--bench <folder> [scale]`, for automated runs.
 pub fn from_args(args: &[std::ffi::OsString]) {
-    let Some(dir) = args.first() else { return };
-    let scale = args.get(1).and_then(|s| s.to_str()?.parse().ok()).unwrap_or(1.0f64);
-    let scale = if scale.is_finite() { scale.clamp(0.01, 1.0) } else { 1.0 };
-    let editors = known().into_iter().filter_map(|(n, p, a)| Some((n, p?, a))).collect();
-    let Ok(dir) = files::disk_path(Path::new(dir)) else {
-        post(|a| a.quit = true);
-        return;
+    let stop = |why: &str| {
+        automation_error(why);
+        post(|a| a.quit = !a.unsaved());
+    };
+    let Some((dir, rest)) = args.split_first().filter(|(d, _)| !d.is_empty()) else {
+        return stop("請指定量測資料夾");
+    };
+    let Ok(dir) = files::disk_path(Path::new(dir)) else { return stop("無法辨識量測資料夾") };
+    let far = remote(&dir);
+    let scale = match scale_for(far, rest) {
+        Ok(scale) => scale,
+        Err(e) => return stop(e),
+    };
+    if !enough_space(free_space(&dir), scale, far) {
+        return stop("量測資料夾的可用空間不足或無法確認");
+    }
+    let editors = if far {
+        vec![]
+    } else {
+        known().into_iter().filter_map(|(n, p, a)| Some((n, p?, a))).collect()
     };
     start(Plan { dir, scale, editors, quit: true });
 }
 
+fn finish_sample(a: &mut App, paths: &[PathBuf]) -> bool {
+    a.stats.want = None;
+    let measured = a.stats.measured.take();
+    let t = a.tab();
+    let ours = t.file().is_some_and(|path| paths.contains(path));
+    if a.tabs.len() != 1 || !(t.buf.is_blank() || ours) || !can_clear(t, measured.filter(|_| ours)) {
+        return false;
+    }
+    a.new_file(a.id());
+    !a.unsaved()
+}
+
 fn start(p: Plan) {
-    let Some(active) = CONTROL.begin() else { return };
+    let Some(active) = CONTROL.begin() else {
+        if p.quit {
+            automation_error("已有進行中的量測");
+        }
+        return;
+    };
     let quit = p.quit;
     let worker = std::thread::Builder::new().spawn(move || {
         let dir = p.dir.join(FOLDER);
@@ -205,20 +271,20 @@ fn start(p: Plan) {
         let made = std::fs::create_dir(&dir).map_err(|e| e.to_string());
         let ours = made.is_ok();
         let mut samples = Samples::default();
+        let recent = call(|a| (a.recent_files.files.clone(), a.closed.generation())).ok();
         if let Err(e) = made.and_then(|_| run(&p, &dir, &mut r, &mut samples)) {
+            if quit {
+                automation_error(&e);
+            }
             r.line(&format!("\r\n量測中斷：{e}"));
             r.bad += 1;
         }
         let paths: Vec<_> = samples.0.iter().map(|(path, _)| path.clone()).collect();
         let safe = call(move |a| {
-            let t = a.tab();
-            let ours = t.file().is_some_and(|path| paths.iter().any(|p| p == path));
-            if !a.unsaved() && can_clear(t, None) && (t.buf.is_blank() || ours) {
-                a.new_file(a.id());
-                true
-            } else {
-                false
+            if let Some((files, _)) = recent.filter(|(_, generation)| a.recent_files.on && a.closed.generation() == *generation) {
+                a.recent_files.files = files;
             }
+            finish_sample(a, &paths)
         }).unwrap_or(false);
         if !safe {
             r.fact("量測結束時仍有輸入或其他頁籤內容，已保留", false);
@@ -226,7 +292,7 @@ fn start(p: Plan) {
         std::thread::sleep(Duration::from_millis(300));
         if ours {
             let cleaned = samples.cleanup();
-            let removed = std::fs::remove_dir(&dir);
+            let removed = retry_cleanup(|| std::fs::remove_dir(&dir));
             if let Err(e) = cleaned.and(removed) {
                 r.fact(&format!("量測暫存未能清理（{e}）"), false);
             }
@@ -239,6 +305,7 @@ fn start(p: Plan) {
         }
         r.text += &crate::key_timing::ending(&r.unmeasured, r.bad);
         let written = save_report(&p.dir, format!("\u{FEFF}{}", r.text).as_bytes(), quit);
+        let written = if quit { automated_output(&FAILED, written) } else { written };
         post(move |a| {
             let closing = CONTROL.cancelled();
             drop(active);
@@ -255,6 +322,9 @@ fn start(p: Plan) {
         });
     });
     if let Err(e) = worker {
+        if quit {
+            automation_error(&format!("無法啟動量測（{e}）"));
+        }
         post(move |a| {
             a.tab_mut().buf.message = format!("無法啟動量測（{e}）");
             a.quit = quit && !a.unsaved();
@@ -279,7 +349,7 @@ fn save_report(dir: &Path, bytes: &[u8], automated: bool) -> io::Result<PathBuf>
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = OpenOptions::new().write(true).create_new(true).share_mode(0)
         .access_mode((FILE_GENERIC_WRITE | DELETE).0).open(files::disk_path(path)?)?;
-    if let Err(e) = f.write_all(bytes) {
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
         let _ = files::delete(&f);
         return Err(e);
     }
@@ -293,6 +363,8 @@ pub struct Stats {
     pub want: Option<fn(&App, bool) -> bool>,
     pub shown: Option<Instant>,
     typing: Option<KeyFrames>,
+    // Content is verified separately from the success of a timing sample.
+    measured: Option<MeasuredEdit>,
     pub stall: f32,
     pub stall_at: String,
     pub external_at: Option<Instant>,
@@ -443,6 +515,12 @@ struct MeasuredEdit {
     revision: u64,
 }
 
+impl MeasuredEdit {
+    fn of(t: &crate::tab::Tab) -> Self {
+        Self { tab: t.id, token: t.buf.token, revision: t.buf.doc.revision() }
+    }
+}
+
 fn can_clear(t: &crate::tab::Tab, measured: Option<MeasuredEdit>) -> bool {
     !t.buf.saving && t.buf.changing.is_none() && !t.view.pending_edits()
         && (!t.buf.doc.dirty() || measured.is_some_and(|m| {
@@ -455,6 +533,7 @@ fn clear_sample(a: &mut App, measured: Option<MeasuredEdit>) -> Result<(), Strin
         return Err("量測期間有其他內容，已保留並停止量測".into());
     }
     a.new_file(a.id());
+    a.stats.measured = None;
     Ok(())
 }
 
@@ -497,7 +576,9 @@ fn retry_cleanup(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let since = Instant::now();
     loop {
         match action() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(fastedit_core::watchplan::unreachable) => {
+                return Ok(());
+            }
             // Access denied, sharing or lock violation, or a directory still
             // being emptied. Never retry our own rejected identity check.
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) && since.elapsed() < Duration::from_secs(1) => {
@@ -513,6 +594,10 @@ fn retry_cleanup(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
 #[derive(Default)]
 struct Samples(Vec<(PathBuf, files::Stamp)>);
 
+fn identifiable(stamp: files::Stamp) -> bool {
+    stamp.identity_hint(&stamp)
+}
+
 fn same_file(a: files::Stamp, b: files::Stamp) -> bool {
     match (a.identity, b.identity) {
         (Some(x), Some(y)) => x == y,
@@ -526,7 +611,7 @@ impl Samples {
         let f = OpenOptions::new().write(true).create_new(true)
             .access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0).open(path)?;
         match files::Stamp::of(&f) {
-            Ok(stamp) if same_file(stamp, stamp) => self.0.push((path.to_owned(), stamp)),
+            Ok(stamp) if identifiable(stamp) => self.0.push((path.to_owned(), stamp)),
             _ => {
                 let _ = files::delete(&f);
                 return Err(io::Error::other("無法辨識量測檔案"));
@@ -841,7 +926,8 @@ fn child(r: &mut Report, how: &str, file: &Path, out: &Path) -> Result<(), Strin
     let out = fresh_output(out)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut s = spawn(Command::new(exe).arg("--bench-start").arg(&out).arg(file).arg(how)).map_err(|e| e.to_string())?;
-    reap(&mut s.child, LIMIT)?;
+    // Leave time for the driven child to write its own timeout diagnostic and exit.
+    reap(&mut s.child, LIMIT + Duration::from_secs(15))?;
     let text = child_report(&out, s.child.id()).map_err(|e| format!("未取得本次子行程的結果（{e}）"))?;
     let (head, lines) = text.split_once('\n').ok_or("結果不完整")?;
     let (bad, unmeasured) = crate::key_timing::read_child_head(head).ok_or("結果不完整")?;
@@ -890,14 +976,19 @@ pub fn drive(args: &[std::ffi::OsString]) {
             r.bad += 1;
         }
         let text = format!("{}\n{}", crate::key_timing::child_head(r.bad, &r.unmeasured), r.text);
-        let _ = write_child(&out, &text);
+        let opening_failed = automation_failed();
+        if !opening_failed {
+            let _ = automated_output(&FAILED, write_child(&out, &text));
+        }
         post(move |a| {
             drop(active);
-            a.quit = true;
+            // A report failure must still end a driven run with its synthetic input.
+            a.quit = !opening_failed || !a.unsaved();
         });
     });
-    if worker.is_err() {
-        post(|a| a.quit = true);
+    if let Err(e) = worker {
+        automation_error(&format!("無法啟動子行程量測（{e}）"));
+        post(|a| a.quit = !a.unsaved());
     }
 }
 
@@ -1317,7 +1408,7 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<Measur
 /// well as the revision count before using the timing samples.
 fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: u64) -> Result<MeasuredEdit, String> {
     let targets = targets.iter().map(|p| files::disk_path(p)).collect::<std::io::Result<Vec<_>>>().map_err(|e| e.to_string())?;
-    let hwnd = call(move |a| {
+    let (hwnd, before) = call(move |a| {
         let t = a.tab();
         let doc = &t.buf.doc;
         let snap = doc.snapshot();
@@ -1327,17 +1418,21 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
         {
             return None;
         }
-        a.stats.typing = Some(KeyFrames::new((t.id, t.buf.token), doc.revision()));
-        Some(a.hwnd.0 as isize)
+        let before = MeasuredEdit::of(t);
+        a.stats.measured = None;
+        a.stats.typing = Some(KeyFrames::new((before.tab, before.token), before.revision));
+        Some((a.hwnd.0 as isize, before))
     })?.ok_or("輸入前的檔案、編碼或游標位置與測試資料不符")?;
     let mut expected = String::new();
     let mut sent = Vec::with_capacity(KEYS);
+    let mut posted = Ok(());
     for i in 0..KEYS {
         if let Err(e) = continuing() {
-            call(|a| a.stats.typing = None)?;
-            return Err(e);
+            posted = Err(e);
+            break;
         }
         let c = if i % 50 == 49 { '\r' } else { ['a', '中', ' ', 'z'][i % 4] };
+        let prior = expected.len();
         if c == '\r' {
             expected.push_str("\r\n");
         } else {
@@ -1347,26 +1442,34 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
         // SAFETY: the benchmark's own window, with a single UTF-16 unit and no pointer.
         let result = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_CHAR, WPARAM(c as usize), LPARAM(0)) };
         if let Err(e) = result {
-            call(|a| a.stats.typing = None)?;
-            return Err(format!("無法送出測試按鍵（{e}）"));
+            expected.truncate(prior);
+            sent.pop();
+            posted = Err(format!("無法送出測試按鍵（{e}）"));
+            break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let complete = wait("最後一個按鍵的畫面", Duration::from_secs(5), |a| {
+    let complete = posted.and_then(|_| wait("最後一個按鍵的畫面", Duration::from_secs(5), |a| {
         let t = a.tab();
         t.view.pending() == 0 && a.stats.typing.as_ref().is_some_and(|s| s.complete((t.id, t.buf.token), t.buf.doc.revision()))
-    });
-    let (sample, id, revision, typed, snap, (pause, detail)) = call(|a| {
+    }));
+    let (sample, after, typed, snap, (pause, detail)) = call(|a| {
         let sample = a.stats.typing.take();
         let t = a.tab();
         let doc = &t.buf.doc;
-        (sample, (t.id, t.buf.token), doc.revision(), doc.dirty(), doc.snapshot().clone(), take_stall(a))
+        (sample, MeasuredEdit::of(t), doc.dirty(), doc.snapshot().clone(), take_stall(a))
     })?;
+    // A timeout can follow a perfectly intact edit. Keep its receipt before
+    // checking frame counts, and never adopt another revision during cleanup.
+    let verified = checked_keys(before, after, sent.len(), &snap, start, len, expected.as_bytes());
+    if typed && verified.is_ok() {
+        call(move |a| a.stats.measured = Some(after))?;
+    }
     complete?;
-    let Some((mut keys, mut frames)) = sample.and_then(|s| s.elapsed(&sent, id, revision)) else {
+    verified?;
+    let Some((mut keys, mut frames)) = sample.and_then(|s| s.elapsed(&sent, (after.tab, after.token), after.revision)) else {
         return Err("未能核對每次按鍵和顯示畫面".into());
     };
-    verify_typed(&snap, start, len, expected.as_bytes())?;
     if !typed || frames.len() < 100 {
         return Err("輸入測試未完成或內容不符".into());
     }
@@ -1378,7 +1481,19 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
     r.line(&format!("參考  逐鍵反應時間中位數 {:.1} 毫秒", keys[keys.len() / 2]));
     r.check("輸入期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
-    Ok(MeasuredEdit { tab: id.0, token: id.1, revision })
+    Ok(after)
+}
+
+fn checked_keys(
+    before: MeasuredEdit, after: MeasuredEdit, count: usize, snap: &fastedit_core::Snapshot, start: u64, len: u64, bytes: &[u8],
+) -> Result<MeasuredEdit, String> {
+    if count == 0 || (before.tab, before.token) != (after.tab, after.token)
+        || after.revision.checked_sub(before.revision) != Some(count as u64)
+    {
+        return Err("輸入測試的文件或版本不符".into());
+    }
+    verify_typed(snap, start, len, bytes)?;
+    Ok(after)
 }
 
 fn verify_typed(snap: &fastedit_core::Snapshot, start: u64, len: u64, bytes: &[u8]) -> Result<(), String> {
@@ -1460,6 +1575,19 @@ fn system() -> Result<PathBuf, String> {
     let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
     system_folder(&b, n)
 }
+fn hold_sample(path: &Path, original: files::Stamp) -> io::Result<crate::instance::local::Pinned> {
+    // The local pin requires data access and denies deletion, including on
+    // the parent directories, for the duration of the name-based ACL check.
+    let held = crate::instance::local::pin(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: held owns the live file and info is writable for this call.
+    unsafe { GetFileInformationByHandle(HANDLE(held.file().as_raw_handle()), &mut info) }?;
+    if info.nNumberOfLinks != 1 || !same_file(original, files::Stamp::of(held.file())?) {
+        return Err(io::Error::other("存檔量測檔案身分不符"));
+    }
+    Ok(held)
+}
+
 fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), String> {
     r.head("存檔");
     let e = |e: std::io::Error| e.to_string();
@@ -1467,14 +1595,10 @@ fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), S
     continuing()?;
     samples.create(&p).and_then(|mut f| f.write_all("原始內容\r\n".as_bytes())).map_err(e)?;
     let original = samples.owned(&p).map_err(e)?.1;
-    // Deny replacement of the sample while icacls uses its name.
-    let hold = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&p).map_err(e)?;
-    if !same_file(original, files::Stamp::of(&hold).map_err(e)?) {
-        return Err("存檔量測檔案身分不符".into());
-    }
+    let hold = hold_sample(&p, original).map_err(e)?;
     // A permission of its own, so a save that lost it would show.
-    let granted = Command::new(system()?.join("icacls.exe")).arg(&p).args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
+    let granted = Command::new(system()?.join("icacls.exe")).arg(hold.path())
+        .args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
     std::thread::sleep(Duration::from_millis(50));
     let look = |p: &Path| std::fs::metadata(p).map(|m| (m.creation_time(), m.file_attributes())).map_err(e);
     let (before, acl) = (look(&p)?, files::access_list(&p).ok());
@@ -1492,7 +1616,13 @@ fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), S
             return None;
         }
         let target = (a.id(), b.token);
+        let before = MeasuredEdit::of(a.tab());
         a.push(Cmd::Insert("新增 ".into(), fastedit_core::EditKind::Single));
+        let t = a.tab();
+        if t.buf.doc.revision().checked_sub(before.revision) != Some(1) || t.view.pending_edits() {
+            return None;
+        }
+        a.stats.measured = Some(MeasuredEdit::of(t));
         a.save(target.0, None, false);
         Some(target)
     })?.ok_or("存檔量測已中斷或檔案已變更")?;
@@ -1618,31 +1748,38 @@ fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) {
         let v = if name == "FastEdit" { env!("CARGO_PKG_VERSION").into() } else { version(&exe) };
         r.line(&format!("{name} {v}"));
         for (what, file) in [("小檔案".to_string(), small), (crate::text::size(size), big)] {
-            let mut all = vec![];
-            for _ in 0..3 {
-                match launch(&exe, &args, file) {
-                    Ok(l) => all.push(l),
-                    Err(e) => {
-                        r.line(&format!("    {what}：未能量測，{e}"));
-                        break;
-                    }
-                }
-            }
-            if let [_, _, last] = &all[..] {
-                let mid = |f: fn(&Launch) -> f64| median(all.iter().map(f).collect());
-                let ms = mid(|l| l.ms);
-                r.line(&format!("    {what}：{ms:.0} 毫秒，記憶體 {:.0} MB", last.mb));
-                r.line(&format!(
-                    "    {what}分段：呼叫前到行程建立 {:.1} 毫秒，到呼叫返回 {:.1} 毫秒，總時間 {ms:.0} 毫秒",
-                    mid(|l| l.created),
-                    mid(|l| l.returned)
-                ));
-            }
+            comparison(r, &name, &what, || launch(&exe, &args, file));
         }
     }
     if p.editors.is_empty() {
         r.line("（沒有找到 Notepad++ 或 UltraEdit）");
     }
+}
+
+fn comparison(r: &mut Report, name: &str, what: &str, mut sample: impl FnMut() -> Result<Launch, String>) {
+    let mut all = vec![];
+    for _ in 0..3 {
+        match sample() {
+            Ok(l) => all.push(l),
+            Err(e) => {
+                r.line(&format!("    {what}：未能量測，{e}"));
+                if name == "FastEdit" {
+                    r.bad += 1;
+                } else {
+                    r.unmeasured.push(format!("{name} {what}"));
+                }
+                return;
+            }
+        }
+    }
+    let mid = |f: fn(&Launch) -> f64| median(all.iter().map(f).collect());
+    let ms = mid(|l| l.ms);
+    r.line(&format!("    {what}：{ms:.0} 毫秒，記憶體 {:.0} MB", mid(|l| l.mb)));
+    r.line(&format!(
+        "    {what}分段：呼叫前到行程建立 {:.1} 毫秒，到呼叫返回 {:.1} 毫秒，總時間 {ms:.0} 毫秒",
+        mid(|l| l.created),
+        mid(|l| l.returned)
+    ));
 }
 
 fn machine(r: &mut Report) {
@@ -1661,6 +1798,78 @@ fn machine(r: &mut Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_typing_releases_only_an_exact_synthetic_edit() {
+        for change in ["timeout", "extra", "wrong bytes", "wrong count", "other file"] {
+            let mut a = App::new(HWND::default(), 96.0).unwrap();
+            let path = PathBuf::from("sample.txt");
+            a.tab_mut().buf.path = Some(path.clone());
+            let before = MeasuredEdit::of(a.tab());
+            a.tab_mut().buf.doc.edit(0, 0, b"a", 0, fastedit_core::EditKind::Single);
+            let expected = if change == "wrong bytes" { b"b" } else { b"a" };
+            let count = if change == "wrong count" { 2 } else { 1 };
+            let after = MeasuredEdit::of(a.tab());
+            a.stats.measured = checked_keys(before, after, count, a.tab().buf.doc.snapshot(), 0, 0, expected).ok();
+            if change == "extra" {
+                a.tab_mut().buf.doc.edit(1, 1, b"b", 0, fastedit_core::EditKind::Single);
+            }
+            if change == "other file" {
+                a.tab_mut().buf.path = Some("other.txt".into());
+            }
+            assert_eq!(finish_sample(&mut a, &[path]), change == "timeout", "{change}");
+            assert_eq!(a.unsaved(), change != "timeout", "{change}");
+        }
+    }
+
+    #[test]
+    fn comparisons_count_failures_and_take_the_median_for_memory_too() {
+        let mut r = Report::default();
+        comparison(&mut r, "FastEdit", "small", || Err("failure".into()));
+        comparison(&mut r, "Other", "big", || Err("unavailable".into()));
+        assert_eq!(r.bad, 1);
+        assert_eq!(r.unmeasured.len(), 1);
+        assert!(r.unmeasured[0].contains("Other") && r.unmeasured[0].contains("big"));
+        let mut memory = [11.0, 3.0, 101.0].into_iter();
+        comparison(&mut r, "FastEdit", "file", || Ok(Launch {
+            ms: 1.0, mb: memory.next().unwrap(), created: 0.2, returned: 0.3,
+        }));
+        assert!(r.text.contains("記憶體 11 MB"));
+        assert!(memory.next().is_none());
+    }
+
+    #[test]
+    fn automated_scales_respect_network_and_capacity_limits() {
+        assert_eq!(scale_for(true, &[]).unwrap(), 0.1);
+        assert_eq!(scale_for(false, &[]).unwrap(), 1.0);
+        assert_eq!(scale_for(true, &["0.01".into()]).unwrap(), 0.01);
+        assert!(scale_for(true, &["1".into()]).is_err());
+        assert!(scale_for(false, &["1".into(), "0.1".into()]).is_err());
+        for s in ["", "0", "-1", "0.001", "2", "NaN", "inf", "typo"] {
+            assert!(scale_for(false, &[s.into()]).is_err(), "{s}");
+        }
+        assert!(!enough_space(8_000_000_000, 1.0, false));
+        assert!(enough_space(8 << 30, 1.0, false));
+        assert!(!enough_space(100 << 20, 0.01, false)); // 100 fixed-size memory samples
+        assert!(enough_space(1 << 30, 0.1, true));
+    }
+
+    #[test]
+    fn acl_sample_hold_denies_renames_and_deletion_but_allows_opening() {
+        let dir = crate::session::tests::Area::new();
+        let path = dir.0.join("acl.txt");
+        let mut samples = Samples::default();
+        samples.create(&path).unwrap().write_all(b"sample").unwrap();
+        let stamp = samples.owned(&path).unwrap().1;
+        let hold = hold_sample(&path, stamp).unwrap();
+        assert_eq!(std::fs::rename(&path, dir.0.join("moved")).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(std::fs::remove_file(&path).unwrap_err().raw_os_error(), Some(32));
+        assert!(files::open(&path, std::sync::Arc::new(|| {})).is_ok());
+        drop(hold);
+        std::fs::rename(&path, dir.0.join("moved")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(hold_sample(&path, stamp).is_err());
+    }
 
     #[test]
     fn clearing_synthetic_edits_requires_the_exact_measured_revision() {
@@ -1725,7 +1934,9 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let first = save_report(&dir, b"original", true).unwrap();
         assert_eq!(first, dir.join(format!("FastEdit-量測結果-{}.txt", std::process::id())));
-        assert!(save_report(&dir, b"automated", true).is_err());
+        let failed = AtomicBool::new(false);
+        assert!(automated_output(&failed, save_report(&dir, b"automated", true)).is_err());
+        assert!(failed.load(Ordering::Acquire));
         let later = save_report(&dir, b"interactive", false).unwrap();
         assert_ne!(first, later);
         assert_eq!(std::fs::read(&first).unwrap(), b"original");
@@ -1794,6 +2005,11 @@ mod tests {
             if std::mem::take(&mut busy) { Err(io::Error::from_raw_os_error(32)) } else { Ok(()) }
         }).unwrap();
         retry_cleanup(|| Err(io::ErrorKind::NotFound.into())).unwrap();
+        assert_eq!(retry_cleanup(|| Err(io::Error::from_raw_os_error(53))).unwrap_err().raw_os_error(), Some(53));
+        let mut busy = true;
+        retry_cleanup(|| {
+            if std::mem::take(&mut busy) { Err(io::Error::from_raw_os_error(145)) } else { Ok(()) }
+        }).unwrap();
     }
 
     #[test]

@@ -3,12 +3,21 @@
 mod unicode;
 #[cfg(test)]
 mod paste;
+#[cfg(test)]
+mod queued;
+#[cfg(test)]
+mod copying;
 
 use crate::app::{deliver, App, Ask, Modal};
 use crate::background;
 use crate::tab::{State, Version};
 use crate::text::{self, class};
 use crate::view::{Pane, Point, Shift, Span, UI};
+use crate::window::ClipboardWrite;
+#[cfg(not(test))]
+use crate::window::{clipboard_sequence, set_clipboard_if};
+#[cfg(test)]
+use copying::{clipboard_sequence, set_clipboard_if};
 use fastedit_core::{EditKind, Enc, Snapshot};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +26,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Clipboard limit; more would need several times this much memory.
 const COPY_MAX: u64 = 100 * 1024 * 1024;
+const COPYING: &str = "正在複製…";
+const CUTTING: &str = "正在剪下…";
+
+thread_local! {
+    // All tabs submit copies and receive their results on one window thread.
+    static LAST_COPY: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+struct CopyRequest {
+    a: u64,
+    b: u64,
+    token: u64,
+    revision: u64,
+    cut: bool,
+    sequence: Option<u32>,
+}
 
 /// Up to this many bytes of clipboard are pasted at once; more is made ready elsewhere.
 const PASTE_NOW: usize = 1 << 20;
@@ -118,6 +143,10 @@ pub enum Move {
 
 pub enum Cmd {
     Move(Move, bool),
+    /// Repeat each step with its own selection and page checks.
+    Repeat(Move, bool, u8),
+    /// The last accepted navigation command before the queue filled up.
+    StopAfter(Box<Cmd>),
     Insert(String, EditKind),
     /// Clipboard text as Windows gave it.
     Paste(Arc<Vec<u16>>),
@@ -141,6 +170,7 @@ impl Cmd {
     fn point(&mut self) -> Option<&mut Point> {
         match self {
             Cmd::Click { point, .. } | Cmd::Word(point) => Some(point),
+            Cmd::StopAfter(last) => last.point(),
             _ => None,
         }
     }
@@ -241,6 +271,18 @@ impl Pane<'_> {
         }
         // Only the latest drag position matters; wheel steps add up.
         match (self.view.queue.back_mut(), &c) {
+            (Some(last @ Cmd::Move(..)), Cmd::Move(m, extend))
+                if self.buf.state != State::Ready && matches!(&*last, Cmd::Move(old, e) if old == m && e == extend) =>
+            {
+                *last = Cmd::Repeat(*m, *extend, 2);
+                return self.drain();
+            }
+            (Some(Cmd::Repeat(old, e, n)), Cmd::Move(m, extend))
+                if self.buf.state != State::Ready && old == m && e == extend && *n < 64 =>
+            {
+                *n += 1;
+                return self.drain();
+            }
             (Some(last @ Cmd::Click { extend: true, .. }), Cmd::Click { extend: true, .. }) => {
                 *last = c;
                 return Input::Normal;
@@ -255,10 +297,17 @@ impl Pane<'_> {
             }
             _ => {}
         }
-        if self.view.queue.len() >= 64 && !self.view.pending_edits() && self.buf.state != State::Ready {
-            // Coalesce stale navigation only. Never drop queued typing or the
-            // positioning commands that determine where it will be inserted.
-            self.view.queue.clear();
+        if self.view.queue.len() >= 64 && self.buf.state != State::Ready && !c.changes_text() && !self.view.pending_edits() {
+            // Do not guess which earlier move or copy is dispensable. Keep
+            // all accepted commands and rescue text typed past this point.
+            if !matches!(self.view.queue.back(), Some(Cmd::StopAfter(_))) {
+                if let Some(last) = self.view.queue.pop_back() {
+                    self.view.queue.push_back(Cmd::StopAfter(Box::new(last)));
+                    let why = "等待載入期間的操作過多，無法繼續定位。後續操作已停止，等待中的新輸入將另存於未儲存頁籤。";
+                    self.modals.push_back(Modal { tab: self.tab, ask: Ask::Error(why.into()), background: true });
+                }
+            }
+            return self.drain();
         }
         self.view.queue.push_back(c);
         self.drain()
@@ -274,6 +323,11 @@ impl Pane<'_> {
                 self.view.queue.push_front(c);
                 break;
             };
+            // A move to the first byte still overrides the old reload
+            // position, even after a paint and further queued typing.
+            if !c.changes_text() && !matches!(c, Cmd::Copy { .. }) {
+                self.view.reload_position = false;
+            }
             discard(c);
             match done {
                 Input::Normal => *self.blink = true,
@@ -312,7 +366,7 @@ impl Pane<'_> {
             State::ReadOnly => {
                 if !self.buf.copy_asked {
                     self.buf.copy_asked = true;
-                    self.modals.push_back(Modal { tab: self.tab, ask: Ask::Copy, background: false });
+                    self.modals.push_back(Modal { tab: self.tab, ask: Ask::Copy, background: self.background });
                 }
                 None
             }
@@ -367,9 +421,6 @@ impl Pane<'_> {
             return Some(true);
         }
         let n = self.view.queue.len();
-        if self.buf.doc.history_target(undo).is_none() {
-            return Some(true);
-        }
         self.resolve_clicks()?;
         let doc = &self.buf.doc;
         let (id, target) = doc.history_target(undo)?;
@@ -396,14 +447,22 @@ impl Pane<'_> {
         Some(true)
     }
 
-    fn edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<()> {
+    /// None waits for a page. A rejected edit leaves the reason in the tab.
+    fn edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<bool> {
+        if a > b || b > self.snap().len() {
+            self.buf.message = "修改範圍錯誤或超出文件，已保留原文".into();
+            return Some(false);
+        }
         if !self.snap().can_splice(a, b, text, UI)? {
             self.buf.message = "此修改會切斷或合併相鄰字元或換行，已保留原文".into();
-            return Some(());
+            return Some(false);
         }
         self.shift_clicks((a, b, a + text.len() as u64), kind)?;
+        if let Err(e) = self.buf.doc.try_edit(a, b, text, self.view.caret, kind) {
+            self.buf.message = e.to_string();
+            return Some(false);
+        }
         self.buf.cancel_change();
-        self.buf.doc.edit(a, b, text, self.view.caret, kind);
         self.view.invalidate_find();
         self.view.caret = a + text.len() as u64;
         self.view.anchor = self.view.caret;
@@ -411,7 +470,7 @@ impl Pane<'_> {
         self.view.reveal = true;
         self.buf.message.clear();
         self.shrunk();
-        Some(())
+        Some(true)
     }
     fn shrunk(&mut self) {
         let len = self.snap().len();
@@ -419,18 +478,34 @@ impl Pane<'_> {
     }
 
     fn run(&mut self, c: &mut Cmd) -> Option<Input> {
-        if !matches!(c, Cmd::Move(Move::Up | Move::Down | Move::PageUp | Move::PageDown, _) | Cmd::Scroll(_) | Cmd::ScrollTo(_)) {
+        if !matches!(c, Cmd::Move(Move::Up | Move::Down | Move::PageUp | Move::PageDown, _)
+            | Cmd::Repeat(Move::Up | Move::Down | Move::PageUp | Move::PageDown, ..)
+            | Cmd::StopAfter(_) | Cmd::Scroll(_) | Cmd::ScrollTo(_)) {
             self.view.goal_x = None;
         }
         let (a, b) = self.view.selection();
         match c {
             Cmd::Move(m, extend) => self.travel(*m, *extend)?,
+            Cmd::Repeat(m, extend, left) => {
+                while *left > 0 {
+                    self.travel(*m, *extend)?;
+                    *left -= 1;
+                }
+            }
+            Cmd::StopAfter(last) => {
+                if matches!(self.run(last)?, Input::Normal) && self.buf.message.is_empty() {
+                    self.buf.message = "等待載入期間的操作過多，後續操作已停止".into();
+                }
+                return Some(Input::Rescue);
+            }
             Cmd::Insert(s, kind) => {
                 if !self.may_edit()? {
                     return Some(Input::Normal);
                 }
                 match encoded(self.enc(), self.eol(), s) {
-                    Ok(t) => self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?,
+                    Ok(t) => {
+                        self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?;
+                    }
                     Err(why) => self.buf.message = format!("{why}，未輸入"),
                 }
             }
@@ -450,6 +525,7 @@ impl Pane<'_> {
             Cmd::Pasting(p) => {
                 let ready = p.ready.as_ref()?;
                 if !self.may_edit()? {
+                    self.not_pasted(format!("{}，沒有貼上", self.buf.message));
                     return Some(Input::Normal);
                 }
                 if (p.enc, p.eol) != (self.enc(), self.eol()) {
@@ -457,7 +533,11 @@ impl Pane<'_> {
                     return Some(Input::Normal);
                 }
                 match ready {
-                    Ok(t) => self.edit(a, b, t, EditKind::Single)?,
+                    Ok(t) => {
+                        if !self.edit(a, b, t, EditKind::Single)? {
+                            self.not_pasted(format!("{}，沒有貼上", self.buf.message));
+                        }
+                    }
                     Err(why) => self.not_pasted(format!("{why}，沒有貼上")),
                 }
             }
@@ -488,11 +568,22 @@ impl Pane<'_> {
                     self.buf.message = "文件尚未就緒，不能復原或重做".into();
                     return Some(Input::Normal);
                 }
-                self.buf.cancel_change();
                 let undo = matches!(c, Cmd::Undo);
-                if !self.history_clicks(undo)? {
+                if self.buf.doc.history_target(undo).is_none() {
+                    self.buf.message = if undo { "沒有可復原的步驟" } else { "沒有可重做的步驟" }.into();
+                    if self.buf.changing.is_some() {
+                        self.buf.message.push_str("，轉換仍在進行");
+                    }
+                    return Some(Input::Normal);
+                }
+                let clicks = self.history_clicks(undo);
+                if clicks == Some(false) {
                     return Some(Input::Rescue);
                 }
+                // A valid history step takes precedence even while it waits
+                // for pages. An immediately rejected one changes nothing.
+                self.buf.cancel_change();
+                clicks?;
                 let to = if undo { self.buf.doc.undo(self.view.caret) } else { self.buf.doc.redo(self.view.caret) };
                 if to.is_some() {
                     self.view.invalidate_find();
@@ -564,23 +655,35 @@ impl Pane<'_> {
                 let (snap, enc) = (self.snap().clone(), self.enc());
                 let cut = *cut;
                 let put = move |bytes: Vec<u8>| clipboard_text(enc, &bytes, cut);
-                if b - a < 1 << 20 {
+                let tab = self.tab;
+                let ticket = LAST_COPY.get().0.wrapping_add(1);
+                LAST_COPY.set((ticket, tab));
+                let sequence = (b - a >= 1 << 20).then(clipboard_sequence);
+                let request = CopyRequest { a, b, token: self.buf.token, revision: self.buf.doc.revision(), cut, sequence };
+                if sequence == Some(0) {
+                    crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+                    self.buf.message = "無法確認剪貼簿狀態，沒有複製或剪下".into();
+                } else if sequence.is_none() {
                     let t = put(snap.read(a, b, UI)?);
-                    self.copied(t, a, b, cut);
+                    self.copied(t, request);
                 } else {
-                    let (id, token, tab) = (self.buf.doc.revision(), self.buf.token, self.tab);
+                    self.buf.message = if cut { CUTTING } else { COPYING }.into();
                     let started = background::spawn(move || {
                         let mut v = vec![];
                         let t = snap.read_into(a, b, &mut v).map(|_| put(v));
                         deliver(tab, Version::Any, move |app, i| {
+                            #[cfg(test)]
+                            copying::FINISHED.set(copying::FINISHED.get() + 1);
                             let mut p = app.pane(i);
-                            match t {
-                                // Only cut what is still there.
-                                Ok(t) => {
-                                    let same = (p.buf.doc.revision(), p.buf.token) == (id, token)
-                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready && !p.buf.read_only && !p.buf.locked && !p.buf.changing_attribute();
-                                    p.copied(t, a, b, cut && same);
+                            let (latest, owner) = LAST_COPY.get();
+                            if latest != ticket {
+                                if owner != tab && matches!(p.buf.message.as_str(), COPYING | CUTTING) {
+                                    p.buf.message = "已有較新的剪貼簿操作，本次沒有複製或剪下".into();
                                 }
+                                return;
+                            }
+                            match t {
+                                Ok(t) => p.copied(t, request),
                                 Err(e) => {
                                     crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
                                     p.buf.message = "讀取失敗，沒有複製".into();
@@ -649,7 +752,7 @@ impl Pane<'_> {
     }
 
     /// Puts text on the clipboard; what is cut goes away only after that worked.
-    fn copied(&mut self, t: Result<Vec<u16>, &'static str>, a: u64, b: u64, cut: bool) {
+    fn copied(&mut self, t: Result<Vec<u16>, &'static str>, request: CopyRequest) {
         let t = match t {
             Ok(text) => text,
             Err(reason) => {
@@ -658,11 +761,36 @@ impl Pane<'_> {
                 return;
             }
         };
-        if !crate::window::set_clipboard(self.hwnd, &t) {
-            self.buf.message = "剪貼簿正被其他程式使用，沒有複製".into();
-        } else if cut && self.edit(a, b, b"", EditKind::Single).is_none() {
+        let CopyRequest { a, b, token, revision, cut, sequence } = request;
+        match set_clipboard_if(self.hwnd, &t, sequence) {
+            ClipboardWrite::Failed => {
+                self.buf.message = "無法寫入剪貼簿，沒有複製或剪下".into();
+                return;
+            }
+            ClipboardWrite::Changed => {
+                self.buf.message = "剪貼簿已變更或無法核對，沒有複製或剪下".into();
+                return;
+            }
+            ClipboardWrite::Done => {}
+        }
+        if !cut {
+            if matches!(self.buf.message.as_str(), COPYING | CUTTING) {
+                self.buf.message.clear();
+            }
+            return;
+        }
+        let same = (self.buf.doc.revision(), self.buf.token) == (revision, token)
+            && self.view.selection() == (a, b)
+            && self.buf.state == State::Ready
+            && !self.buf.read_only
+            && !self.buf.locked
+            && self.buf.fixed.is_none()
+            && !self.buf.changing_attribute();
+        if !same {
+            self.buf.message = "已複製，但文件、選取範圍或編輯狀態已變更，未剪下".into();
+        } else if self.edit(a, b, b"", EditKind::Single) != Some(true) {
             crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
-            self.buf.message = "已複製，但無法核對選取範圍，已保留原文".into();
+            self.buf.message = "已複製，但無法安全刪除選取範圍，已保留原文，未剪下".into();
         }
     }
     fn left(&mut self, p: u64) -> Option<u64> {

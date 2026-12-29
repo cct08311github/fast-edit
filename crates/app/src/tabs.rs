@@ -1,5 +1,5 @@
-//! The row of tabs. Text is measured and laid out only when a name, the set of tabs or
-//! the width changes, never for typing. Marks and states are captured per frame.
+//! The row of tabs. Text is measured on changes to the names, tabs or width,
+//! or when retrying a failed label. Marks and states are captured per frame.
 use crate::gfx::{self, rgb, Canvas, Gfx};
 use crate::tab::{State, Tab};
 use crate::text::plain;
@@ -9,6 +9,7 @@ use fastedit_core::tabstrip::{self, Gap, Place, Press};
 use fastedit_core::theme::LIGHT as COLOR;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
 pub const ROW: f32 = 28.0;
@@ -109,6 +110,9 @@ pub struct Strip {
     names: Vec<(u64, Option<PathBuf>, u32, Option<&'static str>)>,
     /// Laid out labels by name and folder.
     cache: HashMap<(String, Option<String>), (IDWriteTextLayout, f32)>,
+    /// A missing label is retried on a later frame, at most once per second
+    /// while the tabs and their geometry stay unchanged.
+    retry_after: Option<Instant>,
     first: usize,
     /// All tabs in one row that scrolls sideways, instead of as many as it takes.
     pub single: bool,
@@ -175,7 +179,7 @@ impl Strip {
         let same = self.width == width
             && self.names.len() == tabs.len()
             && self.names.iter().zip(tabs).all(|(n, t)| n.0 == t.id && n.1.as_ref() == t.file() && n.2 == t.buf.untitled && n.3 == t.buf.fixed);
-        if !same {
+        if !same || self.retry_after.is_some_and(|at| Instant::now() >= at) {
             self.relayout(tabs, width, gfx);
         }
         self.first = tabstrip::clamp_scroll(self.first, self.rows(), self.shown());
@@ -211,6 +215,7 @@ impl Strip {
         }
         let measure = |s: &str| gfx.ui_layout(s).map_or(8.0 * s.len() as f32, |l| gfx::width(&l));
         let mut texts = vec![];
+        let mut missing = false;
         for (t, folder) in tabs.iter().zip(folders) {
             let key = (t.name(), folder.map(|f| plain(&f)));
             if !self.cache.contains_key(&key) {
@@ -223,12 +228,14 @@ impl Strip {
             }
             // One entry for every tab: drawing and hitting go by position.
             let (layout, w) = self.cache.get(&key).map_or((None, 0.0), |(l, w)| (Some(l.clone()), *w));
+            missing |= layout.is_none();
             let wide = (((w + AROUND) / 4.0).ceil() * 4.0).clamp(NARROWEST, WIDEST);
             texts.push((t.id, layout, wide));
         }
         let widths: Vec<f32> = texts.iter().map(|t| t.2).collect();
         let places = tabstrip::layout(&widths, if self.single { f32::MAX } else { width - MORE });
         self.items = texts.into_iter().zip(places).map(|((id, text, _), place)| Item { id, place, text }).collect();
+        self.retry_after = missing.then(|| Instant::now() + Duration::from_secs(1));
     }
 
     /// Brings a drag up to date with the tabs and the layout as they now are. `scale`

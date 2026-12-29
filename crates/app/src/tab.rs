@@ -200,7 +200,7 @@ impl Buffer {
 
     /// A newly observed EFS requirement belongs to the source, even if
     /// the write fails. Never import a different file's identity.
-    fn observed_encryption(&mut self, token: u64, path: Option<&Path>, stamp: Option<Stamp>) {
+    pub(crate) fn observed_encryption(&mut self, token: u64, path: Option<&Path>, stamp: Option<Stamp>) {
         let same = self.path.as_deref().zip(path).is_some_and(|(a, b)| a.as_os_str() == b.as_os_str());
         if self.token == token && same && self.stamp == stamp {
             self.stamp.get_or_insert_with(|| fastedit_core::session::FileState::default().into()).encrypted = true;

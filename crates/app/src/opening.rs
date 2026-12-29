@@ -2,7 +2,6 @@
 //! The disk is only touched on other threads.
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
-use crate::edit::Cmd;
 use crate::files::{self, Opened, Probe, Scan};
 use crate::instance::Destination;
 use crate::session::Room;
@@ -18,8 +17,19 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-#[cfg(not(test))]
 use std::sync::{Arc, Mutex};
+
+const OPENING: &str = "正在開啟…";
+
+fn append_notice(message: &mut String, notice: &str) {
+    if notice.is_empty() || message.contains(notice) {
+        return;
+    }
+    if !message.is_empty() {
+        message.push('；');
+    }
+    message.push_str(notice);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Load {
@@ -49,6 +59,12 @@ struct Arrival {
     checked: Vec<(u64, Probe, Option<bool>)>,
     /// Those being compared now.
     asked: Vec<(u64, Probe)>,
+}
+
+enum Reload {
+    None,
+    At { top: u64, caret: u64 },
+    Unreadable,
 }
 
 #[cfg(test)]
@@ -252,7 +268,7 @@ impl App {
         let of = Version::Opening(buf.opening);
         buf.wanted = Some(path.clone());
         buf.reloading = how == Load::Here;
-        buf.message = "正在開啟…".into();
+        buf.message = OPENING.into();
         let (cancel, asked) = (buf.cancel.clone(), path.clone());
         let local_only = match how {
             Load::Here => buf.local_only,
@@ -304,6 +320,11 @@ impl App {
                 if unused && !(shown && composing) {
                     let back = if shown { self.recent.previous(tab).unwrap_or(tab) } else { self.id() };
                     self.remove_tabs(&[tab], back);
+                }
+                #[cfg(feature = "bench")]
+                if matches!(how, Load::Asked { .. }) && crate::boot::open_failed(&path) && !self.unsaved() {
+                    self.quit = true;
+                    return;
                 }
                 self.open_failed(plain(&path.to_string_lossy()), e.to_string(), e.raw_os_error());
                 return;
@@ -363,8 +384,10 @@ impl App {
         let composing = self.tab().view.comp.is_some();
         let unused = how.made() && self.tabs[i].is_unused();
         let destination = std::mem::take(&mut self.tabs[i].buf.destination);
-        if let Some(other) = found {
+        if self.tabs[i].buf.message == OPENING {
             self.tabs[i].buf.message.clear();
+        }
+        if let Some(other) = found {
             // A confirmed alias was compared under the local-only rule
             // as well. Keep that rule during the actual activation.
             if o.local_only {
@@ -382,7 +405,7 @@ impl App {
             if let Some(n) = self.at(other) {
                 self.request_position(n, destination.at);
                 let name = self.tabs[n].name();
-                self.tabs[n].buf.message = format!("要開啟的就是「{name}」這個檔案，沒有另開頁籤");
+                append_notice(&mut self.tabs[n].buf.message, &format!("要開啟的就是「{name}」這個檔案，沒有另開頁籤"));
             }
             return;
         }
@@ -405,7 +428,7 @@ impl App {
         }
         self.opened(n, o, at);
         if let Some(note) = note {
-            self.tabs[n].buf.message = note;
+            append_notice(&mut self.tabs[n].buf.message, &note);
         }
         if let Load::Back(back) = how {
             self.restored(n, back);
@@ -420,33 +443,28 @@ impl App {
         self.tabs[i].buf.wanted = Some(a.path.clone());
         let paths: Vec<Probe> = suspects.iter().map(|s| s.1.clone()).collect();
         a.asked = suspects;
-        // Tests have no window to bring the answer back through.
+        // Only synthetic in-memory fixtures have no files to compare.
         #[cfg(test)]
-        let _ = (tab, of, paths);
-        #[cfg(test)]
-        {
+        if a.o.source.in_memory() {
             let found = vec![tests::VERDICT.get(); a.asked.len()];
-            self.identified(i, a, found);
+            return self.identified(i, a, found);
         }
-        #[cfg(not(test))]
-        {
-            let (path, count) = (Probe::new(&a.o.path, a.o.local_only), paths.len());
-            // Shared, so that it is still here if no thread can be had.
-            let held = Arc::new(Mutex::new(Some(a)));
-            let there = held.clone();
-            let started = background::spawn(move || {
-                let found = files::which_are(path, paths);
-                deliver(tab, of, move |app, i| {
-                    if let Some(a) = there.lock().unwrap().take() {
-                        app.identified(i, a, found);
-                    }
-                });
-            });
-            if started.is_err() {
-                let a = held.lock().unwrap().take();
-                if let Some(a) = a {
-                    self.identified(i, a, vec![None; count]);
+        let (path, count) = (Probe::new(&a.o.path, a.o.local_only), paths.len());
+        // Shared, so that it is still here if no thread can be had.
+        let held = Arc::new(Mutex::new(Some(a)));
+        let there = held.clone();
+        let started = background::spawn(move || {
+            let found = files::which_are(path, paths);
+            deliver(tab, of, move |app, i| {
+                if let Some(a) = there.lock().unwrap().take() {
+                    app.identified(i, a, found);
                 }
+            });
+        });
+        if started.is_err() {
+            let a = held.lock().unwrap().take();
+            if let Some(a) = a {
+                self.identified(i, a, vec![None; count]);
             }
         }
     }
@@ -476,26 +494,29 @@ impl App {
         buf.state = State::Loading;
         (buf.start, buf.crlf) = files::header(buf.doc.snapshot(), UI).unwrap_or((0, true));
         (view.caret, view.anchor) = (buf.start, buf.start);
-        if at != (0, 0) {
-            // Offsets may have moved; row_start snaps them to something valid.
-            view.queue.push_back(Cmd::ScrollTo(at.0 as f64 / buf.doc.snapshot().len().max(1) as f64));
-        }
-        if self.defer_scan(i, o.head_hash) {
+        // A reload with a position must finish its scan to restore it.
+        view.reload_position = at != (0, 0);
+        if !view.reload_position && self.defer_scan(i, o.head_hash) {
             discard(o);
             return;
         }
-        self.start_scan(i, o);
+        self.scan_from(i, o, at);
     }
 
     pub(crate) fn start_scan(&mut self, i: usize, o: Opened) {
+        self.scan_from(i, o, (0, 0));
+    }
+
+    fn scan_from(&mut self, i: usize, o: Opened, at: (u64, u64)) {
         self.trim_files();
         let tab = self.tabs[i].id;
         let buf = &mut self.tabs[i].buf;
         buf.guessing = o.guess;
         let of = Version::Content(buf.token);
         if !watch::watch(tab, buf.token, o.path.clone(), o.stamp, buf.local_only) {
-            buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
+            append_notice(&mut buf.message, "系統資源不足，暫時無法監看這個檔案的外部變更");
         }
+        let start = buf.start;
         let (cancel, progress) = (buf.cancel.clone(), buf.progress.clone());
         let (path, large) = (o.path.clone(), o.stamp.len > SMALL_FILE);
         // Submit to the nonblocking screen reader before queuing the
@@ -514,7 +535,19 @@ impl App {
                 crate::window::trace::scanned(o.source.len());
             }
             let digest = crate::memory::fingerprint(&o.source);
-            deliver(tab, of, move |a, i| a.scanned(i, r, digest));
+            // The final decoder and character map are only known now.
+            // Reading the surrounding rows may block, so do it here.
+            let position = match &r {
+                Scan::Done { enc, .. } if at != (0, 0) => {
+                    let snap = Snapshot::from_source(o.source.clone(), *enc);
+                    match crate::session::position(&snap, start, (at.0, at.1, at.1)) {
+                        Some((top, caret, _)) => Reload::At { top, caret },
+                        None => Reload::Unreadable,
+                    }
+                }
+                _ => Reload::None,
+            };
+            deliver(tab, of, move |a, i| a.finish_scan(i, r, digest, position));
         });
         match queued {
             Err(e) => self.scan_failed(i, format!("{e}目前只能檢視，稍後按 F5 重新載入")),
@@ -524,15 +557,36 @@ impl App {
     }
 
     pub(crate) fn scanned(&mut self, i: usize, r: Scan, digest: Option<[u8; 32]>) {
+        self.finish_scan(i, r, digest, Reload::None);
+    }
+
+    fn finish_scan(&mut self, i: usize, r: Scan, digest: Option<[u8; 32]>, position: Reload) {
         match r {
             Scan::Done { enc, stray } => {
                 if enc != self.tabs[i].buf.doc.snapshot().enc {
                     self.tabs[i].set_encoding(enc);
-                    self.tabs[i].buf.message = format!("內容不是 UTF-8，已改用 {}", enc.name());
+                    append_notice(&mut self.tabs[i].buf.message, &format!("內容不是 UTF-8，已改用 {}", enc.name()));
                 } else if stray {
-                    self.tabs[i].buf.message = "檔案中有無法辨識的位元組，存檔時會原樣保留".into();
+                    append_notice(&mut self.tabs[i].buf.message, "檔案中有無法辨識的位元組，存檔時會原樣保留");
                 }
-                let buf = &mut self.tabs[i].buf;
+                let Tab { buf, view, .. } = &mut self.tabs[i];
+                // Navigation and an IME composition win. Pending typing is
+                // applied only after the insertion point is safe.
+                if std::mem::take(&mut view.reload_position)
+                    && view.comp.is_none()
+                    && (view.top, view.caret, view.anchor) == (0, buf.start, buf.start)
+                {
+                    match position {
+                        Reload::None => {}
+                        Reload::At { top, caret } => {
+                            (view.top, view.caret, view.anchor) = (top, caret, caret);
+                            view.reveal = false;
+                        }
+                        Reload::Unreadable => {
+                            return self.scan_failed(i, "無法核對游標位置，目前只能檢視，按 F5 重新載入".into());
+                        }
+                    }
+                }
                 if let Some(crlf) = buf.source.index().and_then(|ix| ix.first_crlf) {
                     buf.crlf = crlf;
                 }
@@ -550,9 +604,11 @@ impl App {
 
     fn scan_failed(&mut self, i: usize, message: String) {
         crate::diagnostics::failure(crate::diagnostics::Stage::Read, None);
+        self.tabs[i].view.reload_position = false;
         let buf = &mut self.tabs[i].buf;
         buf.state = State::Incomplete;
-        buf.message = message;
+        let previous = std::mem::replace(&mut buf.message, message);
+        append_notice(&mut buf.message, &previous);
         buf.destination.at = None;
         self.rescue_typing(i);
     }

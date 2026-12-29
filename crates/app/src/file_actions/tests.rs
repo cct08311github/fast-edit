@@ -32,6 +32,11 @@ fn bytes(t: &Tab) -> Vec<u8> {
     s.read(0, s.len(), Access::Block).unwrap()
 }
 
+fn rejected(a: &mut App, why: &str) {
+    let Ask::Error(message) = a.modals.pop_front().expect("rejection").ask else { panic!("expected {why}") };
+    assert!(message.contains(why), "expected {why} in {message}");
+}
+
 #[test]
 fn background_save_keeps_its_exact_undo_boundary() {
     let _one = posted_alone();
@@ -399,6 +404,8 @@ fn waiting_tabs_and_edits_made_after_save_all_are_not_silently_written() {
     assert!(a.tabs.iter().all(|t| t.buf.doc.dirty()));
     assert_eq!(bytes(&a.tabs[0]), b"more edited");
     assert_eq!(bytes(&a.tabs[1]), b"more edited");
+    assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("已儲存 0 份，仍需處理 3 份")
+        && ["one.txt", "two.txt", "three.txt"].iter().all(|name| s.contains(name)))));
 }
 
 #[test]
@@ -425,6 +432,9 @@ fn cancelled_or_stale_names_do_not_lose_untitled_changes_or_block_other_saves() 
         assert_eq!(fs::read(other).unwrap(), b"edited");
         assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
         assert_eq!(bytes(&a.tabs[0]), if edit { &b"draft!"[..] } else { &b"draft"[..] });
+        let draft = a.tabs[0].name();
+        assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s)
+            if s.contains("已儲存 1 份，仍需處理 1 份") && s.contains(&draft))));
     }
 }
 
@@ -448,10 +458,10 @@ fn save_copy_never_rebinds_the_original_or_changes_undo_recent_and_dirty_state()
     assert!(a.tab().buf.doc.dirty());
     a.push(Cmd::Undo);
     assert_eq!(bytes(a.tab()), b"initial");
-    for name in [&copy, &original] {
+    for (name, why) in [(&copy, "目標已存在"), (&original, "複本不能取代原檔")] {
         a.save(a.id(), Some(name.clone()), true);
         run_posted(&mut a, |a| !a.tab().buf.saving);
-        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+        rejected(&mut a, why);
     }
     assert_eq!(fs::read(copy).unwrap(), b"edited");
     assert_eq!(fs::read(original).unwrap(), b"initial");
@@ -487,7 +497,11 @@ fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
             assert_eq!(fs::read(&dest).unwrap(), b"edited");
             assert_eq!(a.tab().buf.path, Some(dest));
         } else {
-            assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+            rejected(&mut a, match change {
+                "edit" => "確認時文件或位置已變更",
+                "opening" => "正在開啟",
+                _ => "確認後目標已變更",
+            });
             assert_eq!(a.tab().buf.path, Some(original));
             match change {
                 "edit" => {
@@ -532,8 +546,18 @@ fn permission_to_replace_a_changed_original_is_bound_to_both_revisions() {
                 "same stamp" => overwrite_without_changing_stamp(&path, b"latest"),
                 "removed" => fs::remove_file(&path).unwrap(),
                 "other file" => {
-                    fs::remove_file(&path).unwrap();
-                    fs::write(&path, b"other").unwrap();
+                    // Only the identity differs. Keep the old file alive to prevent ID reuse.
+                    let old = Stamp::of_path(&path).unwrap();
+                    let other = dir.0.join("replacement.txt");
+                    fs::write(&other, b"theirs").unwrap();
+                    fs::File::options().write(true).open(&other).unwrap()
+                        .set_modified(fs::metadata(&path).unwrap().modified().unwrap()).unwrap();
+                    let new = Stamp::of_path(&other).unwrap();
+                    assert!(old.identity_hint(&old) && new.identity_hint(&new) && !old.identity_hint(&new));
+                    assert_eq!(new, Stamp { id: new.id, identity: new.identity, ..old });
+                    fs::rename(&path, dir.0.join("held.txt")).unwrap();
+                    fs::rename(&other, &path).unwrap();
+                    assert_eq!(Stamp::of_path(&path).unwrap(), new);
                 }
                 _ => {}
             }
@@ -548,7 +572,11 @@ fn permission_to_replace_a_changed_original_is_bound_to_both_revisions() {
                 assert!(a.modals.is_empty());
                 assert_eq!(fs::read(&path).unwrap(), b"edited");
             } else {
-                assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+                rejected(&mut a, match change {
+                    "reappeared" => "目標已存在",
+                    "edited" => "確認時文件或位置已變更",
+                    _ => "確認後目標已變更",
+                });
                 assert_eq!(fs::read(&path).ok(), before);
             }
         }
@@ -855,6 +883,7 @@ fn stale_file_action_replies_do_not_release_the_next_documents_save() {
                 let source = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
                 a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
                 assert_ne!(a.tab().buf.token, token);
+                assert_eq!(a.tab().buf.path.as_ref(), Some(&from));
             } else {
                 // The token still matches, but the name no longer does.
                 a.tab_mut().buf.path = Some(dir.0.join("other.txt"));
@@ -932,7 +961,7 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     fs::write(&taken, "not mine").unwrap();
     a.change_file(Some(taken.clone()));
     run_posted(&mut a, |a| !a.tab().buf.saving);
-    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    rejected(&mut a, "這個名稱已存在");
     assert_eq!(fs::read(taken).unwrap(), b"not mine");
     assert_eq!(a.tab().buf.path.as_ref(), Some(&original));
     a.change_file(Some(final_name.clone()));
@@ -1086,6 +1115,42 @@ fn closing_during_save_all_drops_the_batch_and_asks_again() {
     }
 }
 
+const PAGE_BYTES: usize = fastedit_core::source::PAGE;
+
+fn numbered_page(i: u64) -> Vec<u8> {
+    let mut block = b"abcdefg\n".repeat(PAGE_BYTES / 8);
+    block[..8].copy_from_slice(format!("{i:07}\n").as_bytes());
+    block
+}
+
+fn saved_in_order(mut input: impl std::io::Read, count: u64) -> std::io::Result<bool> {
+    let mut page = vec![0; PAGE_BYTES];
+    input.read_exact(&mut page[..5])?;
+    if &page[..5] != b"edit " {
+        return Ok(false);
+    }
+    for i in 0..count {
+        input.read_exact(&mut page)?;
+        if page != numbered_page(i) {
+            return Ok(false);
+        }
+    }
+    Ok(input.read(&mut page[..1])? == 0)
+}
+
+#[test]
+fn large_save_check_detects_reordered_truncated_and_extra_bytes() {
+    let mut bytes = b"edit ".to_vec();
+    bytes.extend(numbered_page(1));
+    bytes.extend(numbered_page(0));
+    assert!(!saved_in_order(&bytes[..], 2).unwrap());
+    bytes[5..].rotate_left(PAGE_BYTES);
+    assert!(saved_in_order(&bytes[..], 2).unwrap());
+    assert!(saved_in_order(&bytes[..bytes.len() - 1], 2).is_err());
+    bytes.push(0);
+    assert!(!saved_in_order(&bytes[..], 2).unwrap());
+}
+
 #[test]
 fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
     use std::io::Write;
@@ -1093,14 +1158,13 @@ fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
     let dir = Area::new();
     let (old, new) = (dir.0.join("large.txt"), dir.0.join("renamed.txt"));
     // Too large to be held in memory, so pages are read from the file as needed.
-    let block = b"abcdefg\n".repeat(128 * 1024);
-    let blocks = fastedit_core::SMALL_FILE / block.len() as u64 + 2;
+    let blocks = (fastedit_core::SMALL_FILE + (2 << 20)) / PAGE_BYTES as u64;
     let mut file = fs::File::create(&old).unwrap();
-    for _ in 0..blocks {
-        file.write_all(&block).unwrap();
+    for i in 0..blocks {
+        file.write_all(&numbered_page(i)).unwrap();
     }
     drop(file);
-    let len = blocks * block.len() as u64;
+    let len = blocks * PAGE_BYTES as u64;
     let mut a = app();
     a.open_file(old.clone());
     run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.can_manage_file());
@@ -1109,9 +1173,9 @@ fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert_eq!(a.tab().buf.path.as_ref(), Some(&new));
     // A page from the middle, which the cache does not keep after counting lines.
-    let middle = len / 2;
+    let middle = (blocks / 2) * PAGE_BYTES as u64;
     let page = a.tab().buf.doc.snapshot().read(middle, middle + 8, Access::Block).unwrap();
-    assert_eq!(page, b"abcdefg\n");
+    assert_eq!(page, &numbered_page(blocks / 2)[..8]);
     a.push(Cmd::Insert("edit ".into(), EditKind::Typing));
     // The first change to such a file asks for a local copy, and waits for it.
     assert!(matches!(a.modals.pop_front().map(|m| m.ask), Some(Ask::Copy)));
@@ -1124,4 +1188,5 @@ fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
     assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
     assert!(!old.exists());
     assert_eq!(fs::metadata(&new).unwrap().len(), len + 5);
+    assert!(saved_in_order(fs::File::open(&new).unwrap(), blocks).unwrap());
 }

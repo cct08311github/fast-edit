@@ -144,6 +144,8 @@ pub struct View {
     pub anchor: u64,
     pub goal_x: Option<f32>,
     pub reveal: bool,
+    /// A reload will restore the old caret after scanning unless the user has moved it.
+    pub reload_position: bool,
     pub queue: VecDeque<Cmd>,
     /// Laid out rows by their exact bytes, with the frame that last used them.
     texts: HashMap<Vec<u8>, (u64, Rc<Text>)>,
@@ -177,6 +179,7 @@ impl Default for View {
             anchor: 0,
             goal_x: None,
             reveal: false,
+            reload_position: false,
             queue: VecDeque::new(),
             texts: HashMap::new(),
             units: 0,
@@ -214,6 +217,7 @@ impl View {
         self.queue.clear();
         self.goal_x = None;
         self.reveal = false;
+        self.reload_position = false;
         self.comp = None;
     }
     pub(crate) fn forget_frame(&mut self) {
@@ -393,6 +397,7 @@ pub struct Pane<'a> {
     pub head: f32,
     pub blink: &'a mut bool,
     pub modals: &'a mut VecDeque<Modal>,
+    pub background: bool,
     /// Mouse commands counted from the back of the current queue drain.
     pub(crate) clicks: Option<Vec<usize>>,
 }
@@ -466,16 +471,20 @@ impl Pane<'_> {
     /// An edit since the last paint can move a word cut past the old top.
     /// Keep the old byte visible without inventing a short first row.
     pub(crate) fn align_top(&mut self) -> Option<()> {
-        let top = self.view.top;
-        if top > 0 && self.view.reveal {
-            self.view.top = self.snap().row_start(top, UI)?;
-        }
+        self.view.top = self.aligned_top()?;
         Some(())
     }
 
+    fn aligned_top(&self) -> Option<u64> {
+        let top = self.view.top;
+        if top > 0 && self.view.reveal {
+            return self.snap().row_start(top, UI);
+        }
+        Some(top)
+    }
+
     /// First row below the viewport, or Some(None) when the end fits.
-    fn below(&self) -> Option<Option<u64>> {
-        let mut at = self.view.top;
+    fn below_from(&self, mut at: u64) -> Option<Option<u64>> {
         for _ in 0..self.visible() {
             match self.snap().next_row(at, UI)? {
                 Some(n) => at = n,
@@ -495,7 +504,7 @@ impl Pane<'_> {
         let direction = steps.signum();
         // Walk the bottom edge with the top instead of rescanning the
         // entire screen for each step of a wheel gesture.
-        let mut below = if direction > 0 { self.below()? } else { None };
+        let mut below = if direction > 0 { self.below_from(self.view.top)? } else { None };
         while *steps != 0 {
             let next = if direction < 0 {
                 self.snap().prev_row(self.view.top, UI)?
@@ -522,14 +531,14 @@ impl Pane<'_> {
     pub fn show_caret(&mut self) -> Option<()> {
         let row = self.snap().row_start(self.view.caret, UI)?;
         let n = self.visible().max(1);
-        if row > self.view.top {
-            self.align_top()?;
-        }
-        if row < self.view.top {
-            let near = (0..3).try_fold(row, |at, _| self.snap().next_row(at, UI)?.or(Some(at)))? >= self.view.top;
-            self.view.top = self.up(row, if near { 0 } else { n / 2 })?;
+        // A miss must retry the whole scroll, including filling the last
+        // screen. A partially committed top would make the caret look visible.
+        let mut top = if row > self.view.top { self.aligned_top()? } else { self.view.top };
+        if row < top {
+            let near = (0..3).try_fold(row, |at, _| self.snap().next_row(at, UI)?.or(Some(at)))? >= top;
+            top = self.up(row, if near { 0 } else { n / 2 })?;
         } else {
-            let (mut at, mut i) = (self.view.top, 0);
+            let (mut at, mut i) = (top, 0);
             while at < row && i < n + 3 {
                 match self.snap().next_row(at, UI)? {
                     Some(t) => at = t,
@@ -538,17 +547,18 @@ impl Pane<'_> {
                 i += 1;
             }
             if at != row {
-                self.view.top = self.up(row, n / 2)?;
-                if self.view.top > 0 && self.below()?.is_none() {
+                top = self.up(row, n / 2)?;
+                if top > 0 && self.below_from(top)?.is_none() {
                     // Near the end, fill the screen instead of centering.
                     let last = self.snap().row_start(self.snap().len(), UI)?;
-                    self.view.top = self.up(last, n - 1)?;
+                    top = self.up(last, n - 1)?;
                 }
             } else if i >= n {
-                self.view.top = self.up(row, n - 1)?;
+                top = self.up(row, n - 1)?;
             }
         }
         let x = self.row(row)?.x(self.view.caret);
+        self.view.top = top;
         let w = (self.dip(self.size.0) - self.view.gutter - 2.0 * PAD).max(0.0);
         let margin = (self.gfx.char_width * 4.0).min(w / 4.0);
         if x - self.view.x < 0.0 {
@@ -759,6 +769,58 @@ mod tests {
         let weak = p.view.previous[1].text.clone();
         p.view.drop_layouts();
         assert!(weak.upgrade().is_none() && p.view.previous.is_empty());
+    }
+
+    #[test]
+    fn a_miss_while_filling_the_last_screen_retries_from_the_original_top() {
+        use fastedit_core::{rows::CUT, source::PAGE};
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("last-view");
+        let len = PAGE as u64 + 2 * CUT;
+        std::fs::write(&path, vec![b'a'; len as usize]).unwrap();
+        let source = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), len, Arc::new(|| {}));
+        assert!(source.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
+        source.drop_pages();
+        source.chunk(0, Access::Block).unwrap();
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        app.size = (720, 540);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source.clone());
+        let mut p = app.here();
+        let n = p.visible() as u64;
+        assert!((16..64).contains(&n));
+        let at = PAGE as u64 - 4 * CUT;
+        (p.view.caret, p.view.anchor, p.view.reveal) = (at, at, true);
+        assert_eq!(p.snap().row_start(at, UI), Some(at));
+        assert!(p.show_caret().is_none());
+        assert!(p.view.reveal);
+        assert_eq!(p.view.top, 0);
+        source.chunk(PAGE as u64, Access::Block).unwrap();
+        p.show_caret().unwrap();
+        let retried = p.view.top;
+        assert!(!p.view.reveal);
+        assert_eq!(retried, len - n * CUT);
+        (p.view.top, p.view.reveal) = (0, true);
+        p.show_caret().unwrap();
+        assert_eq!(p.view.top, retried);
+    }
+
+    #[test]
+    fn reinterpreting_the_same_source_and_a_late_scan_both_retire_layouts() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let bytes = vec![0xA4, 0xA4, 0xA4, 0xE5];
+        let source = Source::from_bytes(bytes.clone(), Enc::Gb18030);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Gb18030)), source);
+        let old = app.here().row(0).unwrap().text;
+        assert_eq!(old.dec.text, Enc::Gb18030.decode(&bytes).text);
+        app.tab_mut().set_encoding(Enc::Big5);
+        let new = app.here().row(0).unwrap().text;
+        assert_eq!(new.dec.text, Enc::Big5.decode(&bytes).text);
+        assert_ne!(old.dec.text, new.dec.text);
+        assert!(!Rc::ptr_eq(&old, &new));
+        app.scanned(0, crate::files::Scan::Done { enc: Enc::Gb18030, stray: false }, None);
+        let detected = app.here().row(0).unwrap().text;
+        assert_eq!(detected.dec.text, old.dec.text);
+        assert!(!Rc::ptr_eq(&new, &detected));
     }
 
     #[test]

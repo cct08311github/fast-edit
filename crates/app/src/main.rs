@@ -90,6 +90,10 @@ fn main() {
         diagnostics::install_native();
         window::run(startup);
         diagnostics::finish();
+        #[cfg(feature = "bench")]
+        if bench::automation_failed() {
+            std::process::exit(1);
+        }
     }
 }
 

@@ -6,7 +6,7 @@ use fastedit_core::{watchplan, Document, Source};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const LINGER: Duration = Duration::from_secs(2);
@@ -35,17 +35,57 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) -> io::Result<()> {
     allowed().and_then(|_| std::thread::Builder::new().spawn(f).map(|_| ())).map_err(explain)
 }
 
-/// Stale replies may own the last handle of a share, without a path by
-/// which to group them. Keep them off the opener and local release queues.
+fn stale() -> &'static Arc<Releases> {
+    static STALE: OnceLock<Arc<Releases>> = OnceLock::new();
+    STALE.get_or_init(|| Arc::new(Releases::new(Pool::with_spawner(2, 2, LINGER, start), 256)))
+}
+
+/// Values the UI already owns have no sender to return them to. This
+/// best-effort path can still release synchronously under resource pressure.
 pub fn release(t: impl Send + 'static) {
-    static STALE: OnceLock<Releases> = OnceLock::new();
-    STALE.get_or_init(|| Releases::new(Pool::with_spawner(2, 2, LINGER, start), 256)).submit(t);
+    stale().submit(t);
+}
+
+/// Called by producers, before posting to the UI. A stale reply might
+/// own the last handle of a share. Reserve space for its disposal first.
+pub fn offer<T: Send + 'static>(value: T, post: impl FnOnce(Reply<T>)) {
+    stale().offer(value, post);
+}
+
+enum Return<T> {
+    Reserved(Arc<Releases>, Slot),
+    Sender(mpsc::Sender<T>),
+}
+
+pub struct Reply<T: Send + 'static>(Option<(T, Return<T>)>);
+
+impl<T: Send + 'static> Reply<T> {
+    pub fn take(mut self) -> T {
+        // Release the reservation or signal the sender before invoking
+        // a callback that might start more work.
+        self.0.take().unwrap().0
+    }
+}
+
+impl<T: Send + 'static> Drop for Reply<T> {
+    fn drop(&mut self) {
+        if let Some((value, route)) = self.0.take() {
+            match route {
+                Return::Reserved(q, slot) => q.schedule(Box::new(move || {
+                    drop(value);
+                    drop(slot);
+                })),
+                Return::Sender(tx) => { let _ = tx.send(value); }
+            }
+        }
+    }
 }
 
 struct Releases {
     pool: Pool,
     pending: Arc<AtomicUsize>,
     limit: usize,
+    retry: Mutex<Vec<Job>>,
 }
 
 struct Slot(Arc<AtomicUsize>);
@@ -57,18 +97,54 @@ impl Drop for Slot {
 
 impl Releases {
     fn new(pool: Pool, limit: usize) -> Self {
-        Self { pool, pending: Arc::default(), limit }
+        Self { pool, pending: Arc::default(), limit, retry: Mutex::default() }
+    }
+
+    fn reserve(&self) -> Option<Slot> {
+        self.pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < self.limit).then(|| n + 1)).ok()?;
+        Some(Slot(self.pending.clone()))
+    }
+
+    fn offer<T: Send + 'static>(self: &Arc<Self>, value: T, post: impl FnOnce(Reply<T>)) {
+        if let Some(slot) = self.reserve() {
+            post(Reply(Some((value, Return::Reserved(self.clone(), slot)))));
+        } else {
+            // Backpressure only on the producer. The window can still take
+            // a current result immediately, even if both workers are stuck.
+            let (tx, rx) = mpsc::channel();
+            post(Reply(Some((value, Return::Sender(tx)))));
+            drop(rx.recv());
+        }
+    }
+
+    fn schedule(&self, job: Job) {
+        // Pool::submit drops a rejected closure. Keep the job and its
+        // slot until a worker actually takes it. Never close under a lock.
+        let held = Arc::new(Mutex::new(Some(job)));
+        let next = held.clone();
+        let result = allowed().and_then(|_| self.pool.submit("", 0, move || {
+            let job = next.lock().unwrap().take().unwrap();
+            job();
+        }));
+        if result.is_err() {
+            let job = held.lock().unwrap().take().unwrap();
+            self.retry.lock().unwrap().push(job);
+        }
+    }
+
+    fn kick(&self) {
+        self.pool.kick();
+        let retry = std::mem::take(&mut *self.retry.lock().unwrap());
+        for job in retry {
+            self.schedule(job);
+        }
     }
 
     fn submit(&self, value: impl Send + 'static) {
         // Count running drops too. An exhausted queue or a rejected job
         // releases the value here without starting an extra thread.
-        if allowed().is_err() ||
-            self.pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < self.limit).then(|| n + 1)).is_err()
-        {
-            return;
-        }
-        let slot = Slot(self.pending.clone());
+        if allowed().is_err() { return }
+        let Some(slot) = self.reserve() else { return };
         let _ = self.pool.submit("", 0, move || {
             drop(value);
             drop(slot);
@@ -128,6 +204,7 @@ pub fn kick() {
     openers().kick();
     scanners().kick();
     releasers().kick();
+    stale().kick();
     fastedit_core::source::kick_readers();
 }
 /// The tab on screen does not wait behind the others.
@@ -247,6 +324,103 @@ mod tests {
             assert_eq!(q.pending.load(Ordering::Relaxed), 0);
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn exhausted_reply_capacity_returns_the_stale_value_to_its_sender() {
+        let q = Arc::new(Releases::new(Pool::new(1, 1, LINGER), 1));
+        let (tx, rx) = channel();
+        let (send, receive) = channel();
+        let (resume, hold) = channel();
+        struct Blocked(Receiver<()>, Sender<ThreadId>, ThreadId);
+        impl Drop for Blocked {
+            fn drop(&mut self) {
+                let here = current().id();
+                let _ = self.1.send(here);
+                if here != self.2 {
+                    let _ = self.0.recv();
+                }
+            }
+        }
+        let caller = current().id();
+        q.offer(Blocked(hold, tx, caller), drop);
+        assert_ne!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), caller);
+        let (gone, done) = channel();
+        let producer = q.clone();
+        let sender = std::thread::spawn(move || {
+            producer.offer(Ticket(1, gone.clone()), |r| send.send(r).unwrap());
+            producer.offer(Ticket(2, gone), |r| send.send(r).unwrap());
+        });
+        let thread = sender.thread().id();
+        drop(receive.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert_eq!(done.recv_timeout(Duration::from_secs(10)).unwrap(), (1, thread));
+        let live = receive.recv_timeout(Duration::from_secs(10)).unwrap().take();
+        sender.join().unwrap();
+        assert_eq!(q.pending.load(Ordering::Relaxed), 1);
+        assert_eq!(q.pool.threads(), 1);
+        drop(resume);
+        drop(live);
+        assert_eq!(done.try_recv().unwrap(), (2, caller));
+        assert!(done.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_rejected_release_waits_for_the_timer_without_losing_the_reply() {
+        use std::sync::atomic::AtomicBool;
+        static REFUSE: AtomicBool = AtomicBool::new(true);
+        fn transient(f: Job) -> io::Result<()> {
+            if REFUSE.swap(false, Ordering::Relaxed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            start(f)
+        }
+        let q = Arc::new(Releases::new(Pool::with_spawner(1, 1, LINGER, transient), 2));
+        let (tx, rx) = channel();
+        q.offer(Ticket(1, tx.clone()), drop);
+        crate::resources::starved(|| q.offer(Ticket(2, tx), drop));
+        assert_eq!(q.pending.load(Ordering::Relaxed), 2);
+        assert!(rx.try_recv().is_err());
+        q.kick();
+        q.kick();
+        for n in [1, 2] {
+            let (got, worker) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(n, got);
+            assert_ne!(worker, current().id());
+        }
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err());
+        let (tx, rx) = channel();
+        q.pool.submit("", 0, move || tx.send(()).unwrap()).unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(q.pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_second_releaser_can_be_started_after_a_transient_failure() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn transient(f: Job) -> io::Result<()> {
+            if CALLS.fetch_add(1, Ordering::Relaxed) == 1 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            start(f)
+        }
+        let q = Arc::new(Releases::new(Pool::with_spawner(2, 2, LINGER, transient), 2));
+        let (seen, waiting) = channel();
+        let (resume, hold) = channel::<()>();
+        q.pool.submit("", 0, move || {
+            seen.send(current().id()).unwrap();
+            let _ = hold.recv();
+        }).unwrap();
+        let blocked = waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (tx, rx) = channel();
+        q.offer(Ticket(8, tx), drop);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert!(rx.try_recv().is_err());
+        q.kick();
+        let (n, released) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(n, 8);
+        assert_ne!(blocked, released);
+        assert_ne!(released, current().id());
+        drop(resume);
     }
 
     #[test]

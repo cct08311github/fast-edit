@@ -39,35 +39,30 @@ pub enum Stage {
 /// A static source location is reduced to a known unit and a line number
 /// before crossing the logging boundary. Dependencies may embed build paths.
 fn unit(path: &str) -> &'static str {
-    match path.rsplit(['/', '\\']).next() {
-        Some("main.rs") => "main",
-        Some("window.rs") => "window",
-        Some("app.rs") => "app",
-        Some("closing.rs") => "closing",
-        Some("opening.rs") => "opening",
-        Some("tab.rs") => "tab",
-        Some("files.rs") => "files",
-        Some("file_actions.rs") => "file_actions",
-        Some("conversion.rs") => "conversion",
-        Some("commands.rs") => "commands",
-        Some("session.rs") => "session",
-        Some("shelving.rs") => "shelving",
-        Some("manual.rs") => "manual",
-        Some("checkpoint.rs") => "checkpoint",
-        Some("draft.rs") => "draft",
-        Some("store.rs") => "store",
-        Some("diagnostics.rs") => "diagnostics",
-        Some("edit.rs") => "edit",
-        Some("memory.rs") => "memory",
-        Some("watch.rs") => "watch",
-        Some("find.rs") => "find",
-        Some("draw.rs") => "draw",
-        Some("open.rs") => "open",
-        Some("movement.rs") => "movement",
-        Some("launch.rs") => "launch",
-        Some("compare.rs") => "compare",
-        _ => "other",
+    macro_rules! known {
+        ($($name:literal),+ $(,)?) => {
+            match path.rsplit(['/', '\\']).next() {
+                $(Some(concat!($name, ".rs")) => $name,)+
+                _ => "other",
+            }
+        };
     }
+    known!(
+        "access", "app", "background", "backup", "batch", "bench", "boot", "button", "card",
+        "characters", "checkpoint", "closing", "command", "commands", "compare", "conversion",
+        "convert", "copying", "crash", "d2d", "diagnostics", "document", "draft", "drag", "draw", "edit",
+        "efs", "encoding", "field", "file_actions", "filelist", "files", "find", "font_files",
+        "gfx", "icons", "input", "instance", "interruption", "key_timing", "keys", "launch",
+        "lib", "list", "listener", "local", "location", "main", "manual", "memory", "mod",
+        "modules", "mouse", "move_commit", "movement", "native", "network", "open", "opening",
+        "operation_tests", "operations", "paint", "paste", "pieces", "place", "platform", "pool",
+        "process_usage", "protection", "queued", "race", "redirect", "reparse", "replay", "requests_test", "resolve",
+        "resources", "restore", "retained", "rows", "samples", "save_link", "scrollbar",
+        "search", "separate", "session", "settings", "shelf", "shelving", "source", "stall",
+        "status", "store", "streams", "switching", "tab", "tabs", "tabstrip", "tests", "text",
+        "theme", "timing", "toast", "tooltip", "transform", "tree", "unicode", "view", "watch",
+        "watchplan", "window",
+    )
 }
 
 /// A failing page can be painted many times and retried in the background.
@@ -165,6 +160,35 @@ pub(crate) fn example(crash: bool) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_sources_have_known_units_without_disclosing_directory_names() {
+        use std::path::Path;
+        fn check(dir: &Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                let path = entry.path();
+                if kind.is_dir() {
+                    check(&path);
+                } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                    let file = path.file_name().unwrap().to_str().unwrap();
+                    let name = path.file_stem().unwrap().to_str().unwrap();
+                    for prefix in ["private/", "private\\"] {
+                        let at = unit(&format!("{prefix}{file}"));
+                        assert_eq!(at, name);
+                        assert_ne!(at, "other");
+                    }
+                    assert_eq!(unit(&format!("{file}\nmessage")), "other");
+                    assert_eq!(unit(&format!("unexpected-{file}")), "other");
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for package in ["app", "core", "ui"] {
+            check(&crates.join(package).join("src"));
+        }
+    }
 
     #[test]
     fn diagnostics_only_include_known_code_units_and_relative_frames() {

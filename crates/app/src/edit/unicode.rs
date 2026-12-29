@@ -11,6 +11,26 @@ fn bytes(a: &App) -> Vec<u8> {
 }
 
 #[test]
+fn a_rejected_edit_does_not_move_the_caret_or_destroy_redo() {
+    use fastedit_core::EditKind;
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.push(Cmd::Insert("中b".into(), EditKind::Single));
+    a.push(Cmd::Insert("!".into(), EditKind::Single));
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(&a), "中b".as_bytes());
+    let revision = a.tab().buf.doc.revision();
+    let pos = (a.tab().view.anchor, a.tab().view.caret);
+    for (from, to) in [(2, 2), (4, 1), (0, 5), (u64::MAX, u64::MAX)] {
+        assert_eq!(a.here().edit(from, to, b"x", EditKind::Single), Some(false));
+        assert_eq!(a.tab().buf.doc.revision(), revision);
+        assert_eq!((a.tab().view.anchor, a.tab().view.caret), pos);
+        assert!(a.tab().buf.message.contains("保留原文"));
+    }
+    a.push(Cmd::Redo);
+    assert_eq!(bytes(&a), "中b!".as_bytes());
+}
+
+#[test]
 fn end_and_far_right_click_stop_on_the_last_whole_cluster_of_a_cut_row() {
     use fastedit_core::rows::CUT;
     let mut a = App::new(HWND::default(), 96.0).unwrap();
@@ -365,6 +385,46 @@ fn conversion_positions_respect_the_bom_multibyte_units_and_read_limit() {
 }
 
 #[test]
+fn an_unavailable_undo_or_redo_keeps_the_conversion_running() {
+    use crate::conversion::Action;
+    use fastedit_core::convert::Target;
+
+    let _one = crate::window::posted_alone();
+    for step in [Cmd::Undo, Cmd::Redo] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let source = Source::from_bytes(b"abc".to_vec(), Enc::Utf8);
+        a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        a.change_format(Action::Rewrite(Target::Encoding { enc: Enc::Utf16Le, bom: true }));
+        assert!(a.tab().buf.changing.is_some());
+        a.push(step);
+        assert!(a.tab().buf.changing.is_some() && a.tab().buf.message.contains("沒有可"));
+        crate::window::run_posted(&mut a, |a| a.tab().buf.changing.is_none());
+        assert_eq!(a.here().enc(), Enc::Utf16Le);
+    }
+}
+
+#[test]
+fn an_immediately_unmappable_history_click_does_not_cancel_conversion() {
+    use crate::conversion::Action;
+    use fastedit_core::{batch::Change, convert::Target};
+
+    let _one = crate::window::posted_alone();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let source = Source::from_bytes(b"abc def".to_vec(), Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    let edits = [Change { start: 0, end: 1, text: "hi" }, Change { start: 5, end: 6, text: "" }];
+    assert!(a.tab_mut().buf.doc.edit_many(&edits, 0).unwrap());
+    a.change_format(Action::Rewrite(Target::Encoding { enc: Enc::Utf16Le, bom: true }));
+    assert!(a.tab().buf.changing.is_some());
+    a.tab_mut().view.queue.extend([Cmd::Undo, Cmd::Word(Point::tracked(0))]);
+    a.pump();
+    assert!(a.tab().buf.changing.is_some() && a.tab().buf.message.contains("未變更"));
+    assert_eq!(bytes(&a), b"hibc df");
+    crate::window::run_posted(&mut a, |a| a.tab().buf.changing.is_none());
+    assert_eq!(a.here().enc(), Enc::Utf16Le);
+}
+
+#[test]
 fn a_conversion_waits_for_each_target_page_only_once() {
     use crate::conversion::Action;
     use fastedit_core::{convert::{Eol, Target}, source::PAGE, tree::Format};
@@ -445,6 +505,26 @@ fn the_next_paint_restores_hits_after_many_unpainted_edits() {
     assert_eq!(a.here().hit_byte(&p), Some(0));
     a.here().push(Cmd::Undo);
     assert!(bytes(&a).is_empty());
+}
+
+#[test]
+fn repeated_moves_resume_at_the_first_unfinished_step_after_a_page_miss() {
+    use fastedit_core::{rows::CUT, source::PAGE};
+
+    let (mut a, source) = paged(&vec![b'a'; 3 * PAGE]);
+    let page = PAGE as u64;
+    source.chunk(page, Access::Block).unwrap();
+    let from = page + 6 * CUT;
+    a.here().push(Cmd::Select(from, from));
+    a.here().push(Cmd::Repeat(Move::Up, true, 8));
+    let reached = a.tab().view.caret;
+    assert!((page..from).contains(&reached));
+    let remaining = 8 - (from - reached) / CUT;
+    assert!(matches!(a.tab().view.queue.front(), Some(Cmd::Repeat(Move::Up, true, n)) if u64::from(*n) == remaining));
+    source.chunk(0, Access::Block).unwrap();
+    a.here().pump();
+    assert!(a.tab().view.queue.is_empty());
+    assert_eq!((a.tab().view.anchor, a.tab().view.caret), (from, from - 8 * CUT));
 }
 
 #[test]

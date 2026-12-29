@@ -121,6 +121,20 @@ fn ready(a: &App) -> bool {
 }
 
 fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>) -> Result<(), String> {
+    measure_with(r, previous, paths, || {
+        stall()?;
+        // timed() starts before opening the store. Only a complete frame
+        // meeting all the conditions above sets stats.shown.
+        let elapsed = timed(move |a| a.begin_session(Some(base)), |a, visible| visible && ready(a));
+        Ok((elapsed, stall()?))
+    })
+}
+
+type Timing = (Result<f64, String>, (f64, String));
+
+fn measure_with(
+    r: &mut Report, previous: PathBuf, paths: Vec<PathBuf>, sample: impl FnOnce() -> Result<Timing, String>,
+) -> Result<(), String> {
     // Only the file made by sharing() should remain in this window.
     // Never empty a tab that has changed since the benchmark started.
     let saved = call(move |a| {
@@ -142,11 +156,8 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
         r.fact("此視窗另有內容，未量測還原。請用 --bench 在獨立視窗執行", false);
         return Ok(());
     };
-    stall()?;
-    // timed() starts before opening the store. draw::paint only records
-    // stats.shown after a complete frame meeting all the conditions above.
-    let elapsed = timed(move |a| a.begin_session(Some(base)), |a, visible| visible && ready(a));
-    let (pause, detail) = stall()?;
+    // Even if either stall sample fails, restore the window before propagating it.
+    let observed = sample();
     let ours: HashSet<_> = paths.iter().cloned().collect();
     let (order, unread, loaded, settings, cleared) = call(move |a| {
         let order = ready(a) && a.tabs.iter().zip(&paths).all(|(t, p)| t.buf.path.as_ref() == Some(p));
@@ -198,6 +209,7 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
         }
         (order, unread, loaded, settings, a.tabs.len() == 1 && a.tab().buf.is_blank())
     })?;
+    let (elapsed, (pause, detail)) = observed?;
     r.check("還原期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
     r.fact("已依設定檔關閉最近開啟紀錄", settings);
@@ -224,7 +236,7 @@ fn cleanup(base: &Path, owned: Vec<(PathBuf, Stamp)>) -> io::Result<()> {
                 .share_mode(0)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(&path)?;
-            if !super::same_file(stamp, stamp) || Stamp::of(&file)? != stamp {
+            if !super::identifiable(stamp) || Stamp::of(&file)? != stamp {
                 return Err(io::Error::other("量測檔案身分不符，已保留"));
             }
             files::delete(&file)
@@ -236,4 +248,53 @@ fn cleanup(base: &Path, owned: Vec<(PathBuf, Stamp)>) -> io::Result<()> {
     retry_cleanup(|| fs::remove_dir(app.join(store::FOLDER)))?;
     retry_cleanup(|| fs::remove_dir(&app))?;
     retry_cleanup(|| fs::remove_dir(base))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window::{posted_alone, run_posted};
+    use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn failed_stall_samples_still_restore_the_window() {
+        let _one = posted_alone();
+        for started in [false, true] {
+            let mut a = App::new(HWND::default(), 96.0).unwrap();
+            a.recent_files.add(Path::new("before.txt"));
+            let saved = (a.recent_files.clone(), a.strip.single, a.gfx.font_size);
+            let worker = std::thread::spawn(move || {
+                measure_with(&mut Report::default(), "previous.txt".into(), vec!["tab.txt".into()], || {
+                    if started {
+                        call(|a| {
+                            a.tab_mut().buf.path = Some("tab.txt".into());
+                            a.strip.set_single(!a.strip.single);
+                            a.zoom(1.0);
+                            a.stats.want = Some(|_, _| false);
+                        })?;
+                    }
+                    Err("stall".into())
+                })
+            });
+            run_posted(&mut a, |_| worker.is_finished());
+            assert_eq!(worker.join().unwrap(), Err("stall".into()));
+            assert_eq!((a.recent_files.clone(), a.strip.single, a.gfx.font_size), saved);
+            assert!(a.stats.want.is_none() && a.tab().buf.is_blank() && a.closed.is_empty());
+        }
+    }
+
+    #[test]
+    fn cleanup_never_deletes_a_replacement_or_an_unidentified_file() {
+        let dir = crate::session::tests::Area::new();
+        let path = dir.0.join("sample.txt");
+        fs::write(&path, b"sample").unwrap();
+        let stamp = Stamp::of_path(&path).unwrap();
+        let unknown = Stamp { id: (0, 0), identity: None, ..stamp };
+        assert!(!super::super::identifiable(unknown));
+        assert!(cleanup(&dir.0, vec![(path.clone(), unknown)]).is_err());
+        fs::rename(&path, dir.0.join("held.txt")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(cleanup(&dir.0, vec![(path.clone(), stamp)]).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+    }
 }

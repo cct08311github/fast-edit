@@ -38,6 +38,223 @@ fn change(a: &mut App, target: Target) {
 
 const UTF16: Target = Target::Encoding { enc: Enc::Utf16Be, bom: true };
 
+fn pending_conversion(a: &mut App) -> Request {
+    let t = a.tab_mut();
+    let pending = Pending { action: Action::Rewrite(UTF16), cancel: Default::default() };
+    let request = Request::new(t, &pending);
+    t.buf.changing = Some(pending);
+    request
+}
+
+#[test]
+fn disk_output_checks_encryption_and_honours_an_existing_requirement() {
+    let mut a = document(Enc::Utf8, b"abc".to_vec());
+    let mut request = pending_conversion(&mut a);
+    assert!(!request.output_encrypted(SMALL_FILE, |_| panic!("memory only")).unwrap());
+    let err = request.output_encrypted(SMALL_FILE + 1, |_| Err(io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(err.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(!request.output_encrypted(SMALL_FILE + 1, |_| Ok(false)).unwrap());
+    a.tab().buf.protection.require();
+    assert!(request.output_encrypted(SMALL_FILE + 1, |_| Ok(false)).unwrap());
+    assert!(!request.observed);
+}
+
+#[test]
+fn source_encryption_is_not_lost_when_writing_or_applying_a_conversion_fails() {
+    let _one = posted_alone();
+    for case in ["no space", "invalid result", "cancelled", "success"] {
+        let mut a = document(Enc::Utf8, b"abc".to_vec());
+        let stamp = Stamp { len: 3, modified: 7, id: (1, 2), identity: None, encrypted: false };
+        let b = &mut a.tab_mut().buf;
+        b.path = Some("synthetic.txt".into());
+        b.stamp = Some(stamp);
+        let source = b.source.id();
+        let input = b.doc.snapshot().clone();
+        let mut request = pending_conversion(&mut a);
+        assert!(request.output_encrypted(SMALL_FILE + 1, |r| {
+            assert_eq!(r.stamp, Some(stamp));
+            Ok(true)
+        }).unwrap());
+        assert!(a.tab().buf.protection.required());
+        assert_eq!(a.tab().buf.stamp, Some(stamp));
+        let result = match case {
+            "no space" => Err(io::ErrorKind::StorageFull.into()),
+            "cancelled" => {
+                assert!(a.tab_mut().buf.cancel_change());
+                Err(io::ErrorKind::Interrupted.into())
+            }
+            _ => {
+                let enc = Enc::Utf16Be;
+                let s = Snapshot::from_source(Source::from_bytes(enc.encode("\u{feff}abc").unwrap(), enc), enc);
+                let start = if case == "success" { 2 } else { 1 };
+                Ok(Output::Ready(s, Format { start, eol: Eol::CrLf }, [0, 2, 2]))
+            }
+        };
+        a.changed_format(0, request, input, result);
+        let b = &a.tab().buf;
+        assert_eq!(b.stamp, Some(Stamp { encrypted: true, ..stamp }));
+        assert!(b.confirm_original && b.changing.is_none());
+        assert_eq!(b.doc.has_history(), case == "success");
+        assert_eq!(b.doc.dirty(), case == "success");
+        if case == "success" {
+            assert_eq!(b.doc.snapshot().enc, Enc::Utf16Be);
+            assert_ne!(b.source.id(), source);
+        } else {
+            assert_eq!(bytes(&a), b"abc");
+            assert_eq!(b.source.id(), source);
+        }
+        assert_eq!(a.modals.is_empty(), matches!(case, "success" | "cancelled"));
+    }
+}
+
+#[test]
+fn a_late_observation_cannot_mark_a_replacement_document_or_cancel_its_work() {
+    let _one = posted_alone();
+    let mut a = document(Enc::Utf8, b"abc".to_vec());
+    let stamp = Stamp { len: 3, modified: 7, id: (1, 2), identity: None, encrypted: false };
+    a.tab_mut().buf.path = Some("synthetic.txt".into());
+    a.tab_mut().buf.stamp = Some(stamp);
+    let input = a.tab().buf.doc.snapshot().clone();
+    let mut old = pending_conversion(&mut a);
+    let source = Source::from_bytes(b"xyz".to_vec(), Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    a.tab_mut().buf.path = Some("synthetic.txt".into());
+    a.tab_mut().buf.stamp = Some(stamp);
+    let next = pending_conversion(&mut a);
+    assert!(old.output_encrypted(SMALL_FILE + 1, |_| Ok(true)).unwrap());
+    a.changed_format(0, old, input, Err(io::ErrorKind::Interrupted.into()));
+    assert!(a.current_change(0, &next));
+    let b = &a.tab().buf;
+    assert!(!b.protection.required() && !b.confirm_original);
+    assert_eq!(b.stamp, Some(stamp));
+    assert_eq!(bytes(&a), b"xyz");
+    assert!(a.modals.is_empty());
+}
+
+#[test]
+fn scrolling_during_a_rewrite_or_reread_uses_the_mapped_caret_row() {
+    let _one = posted_alone();
+    for (action, enc, expected) in [
+        (Action::Rewrite(UTF16), Enc::Utf16Be, [6, 10, 8]),
+        (Action::Read(Enc::Big5), Enc::Big5, [2, 4, 3]),
+    ] {
+        let mut a = document(Enc::Utf8, b"a\nxy\nz".to_vec());
+        a.push(Cmd::Select(3, 4));
+        a.change_format(action);
+        a.push(Cmd::ScrollTo(1.0));
+        assert_eq!(position(a.tab()), [5, 4, 3]);
+        assert!(!a.tab().view.reveal);
+        finish(&mut a);
+        assert!(a.modals.is_empty());
+        let t = a.tab();
+        let s = t.buf.doc.snapshot();
+        assert_eq!(s.enc, enc);
+        assert_eq!(position(t), expected);
+        assert_eq!(s.row_start(t.view.caret, Access::Block), Some(t.view.top));
+        assert!(t.view.reveal);
+    }
+}
+
+#[test]
+fn a_cold_mapped_caret_retries_from_a_valid_row_only_after_a_scroll() {
+    let area = Area::new();
+    let path = area.0.join("rows.txt");
+    let data = b"a\nxy\nz";
+    std::fs::write(&path, data).unwrap();
+    let src = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), data.len() as u64, Arc::new(|| {}));
+    let s = Snapshot::from_source(src.clone(), Enc::Utf8);
+    let mut a = document(Enc::Utf8, data.to_vec());
+    let v = &mut a.tab_mut().view;
+    v.top = 2;
+    v.reveal = false;
+    place(v, &s, 2, [5, 4, 3]);
+    assert_eq!((v.top, v.reveal), (5, false));
+    place(v, &s, 2, [5, 4, 3]);
+    assert_eq!((v.top, v.reveal, v.caret, v.anchor), (0, true, 4, 3));
+    src.chunk(0, Access::Block).unwrap();
+    place(v, &s, 2, [5, 4, 3]);
+    assert_eq!(v.top, 2);
+}
+
+#[test]
+fn scrolling_before_big5_confirmation_keeps_the_original_two_pass_check() {
+    let _one = posted_alone();
+    let mut a = document(Enc::Big5, vec![0xa3, 0xe1, b'\n', b'a', b'\n', b'z']);
+    let id = a.id();
+    a.push(Cmd::Select(3, 4));
+    a.change_format(Action::Rewrite(UTF16));
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    let Ask::Conversion(warning) = a.modals.pop_front().unwrap().ask else { panic!() };
+    a.push(Cmd::ScrollTo(1.0));
+    assert_eq!(position(a.tab()), [5, 4, 3]);
+    assert!(a.check_warning(id, &warning));
+    a.confirm_conversion(id, *warning, true);
+    finish(&mut a);
+    assert!(a.modals.is_empty());
+    assert_eq!(bytes(&a), Enc::Utf16Be.encode("\u{feff}€\na\nz").unwrap());
+    assert_eq!(position(a.tab()), [6, 8, 6]);
+}
+
+#[test]
+fn format_only_changes_are_undoable_even_for_ascii_without_newlines() {
+    let _one = posted_alone();
+    let mut a = document(Enc::Utf8, b"abc".to_vec());
+    a.push(Cmd::Select(3, 3));
+    change(&mut a, Target::Newlines(Eol::Cr));
+    assert_eq!(a.tab().buf.format().eol, Eol::Cr);
+    a.push(Cmd::Insert("\r\n".into(), EditKind::Typing));
+    assert_eq!(bytes(&a), b"abc\r");
+    a.push(Cmd::Undo);
+    assert_eq!(bytes(&a), b"abc");
+    assert_eq!(a.tab().buf.format().eol, Eol::Cr);
+    a.push(Cmd::Undo);
+    assert_eq!(a.tab().buf.format().eol, Eol::CrLf);
+    a.push(Cmd::Redo);
+    assert_eq!(a.tab().buf.format().eol, Eol::Cr);
+    a.push(Cmd::Redo);
+    assert_eq!(bytes(&a), b"abc\r");
+
+    let mut a = document(Enc::Utf8, b"abc".to_vec());
+    change(&mut a, Target::Encoding { enc: Enc::Big5, bom: false });
+    assert_eq!(bytes(&a), b"abc");
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+    assert!(a.tab().buf.doc.dirty());
+    a.push(Cmd::Undo);
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Utf8);
+    assert!(!a.tab().buf.doc.dirty());
+    a.push(Cmd::Redo);
+    assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+}
+
+#[test]
+fn a_copy_that_cannot_start_and_a_cancelled_rewrite_allow_a_later_conversion() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("paged.txt");
+    std::fs::write(&path, b"x\n").unwrap();
+    let mut a = document(Enc::Utf8, b"x\n".to_vec());
+    let b = &mut a.tab_mut().buf;
+    b.state = State::ReadOnly;
+    b.stamp = Some(Stamp::of_path(&path).unwrap());
+    b.path = Some(path.clone());
+    crate::resources::starved(|| a.change_format(Action::Rewrite(UTF16)));
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    assert!(a.tab().buf.changing.is_none() && a.can_change_format());
+    assert_eq!(a.tab().buf.state, State::ReadOnly);
+    a.change_format(Action::Rewrite(UTF16));
+    assert_eq!(a.tab().buf.state, State::Copying);
+    assert!(a.tab_mut().buf.cancel_change());
+    a.change_format(Action::Rewrite(UTF16));
+    assert!(a.tab().buf.changing.is_none());
+    run_posted(&mut a, |a| a.tab().buf.state != State::Copying);
+    assert_eq!(a.tab().buf.state, State::Ready);
+    assert!(a.tab().buf.changing.is_none() && !a.tab().buf.doc.dirty());
+    assert_eq!(bytes(&a), b"x\n");
+    change(&mut a, Target::Newlines(Eol::Cr));
+    assert_eq!(bytes(&a), b"x\r");
+    assert_eq!(std::fs::read(path).unwrap(), b"x\n");
+}
+
 #[test]
 fn queued_clicks_cross_encoding_and_line_ending_history_by_text_position() {
     use crate::view::Point;

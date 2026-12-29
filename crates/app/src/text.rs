@@ -121,7 +121,11 @@ pub fn class(c: u16) -> u8 {
     match c {
         0..=32 | 0x3000 | 0xA0 => 0,
         c if c < 128 && ((c as u8).is_ascii_alphanumeric() || c as u8 == b'_') => 1,
-        0x3001..=0x303F | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 => 2,
+        // Keep iteration marks, ideographic zero and the fullwidth low
+        // line with their script, even between neighbouring punctuation.
+        0x3005..=0x3007 | 0xFF3F => 3,
+        0x2010..=0x2027 | 0x2030..=0x205E | 0x3001..=0x303F
+        | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65 => 2,
         c if c < 128 => 2,
         _ => 3,
     }
@@ -138,11 +142,15 @@ pub fn commas(n: u64) -> String {
     o
 }
 pub fn size(n: u64) -> String {
+    const KB: u64 = 1 << 10;
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    // One decimal place rounds up within 0.05 of the next whole unit.
     match n {
         0..=1023 => format!("{n} 位元組"),
-        1024..=1048575 => format!("{:.1} KB", n as f64 / 1024.0),
-        1048576..=1073741823 => format!("{:.1} MB", n as f64 / 1048576.0),
-        _ => format!("{:.2} GB", n as f64 / 1073741824.0),
+        _ if n < MB - KB / 20 => format!("{:.1} KB", n as f64 / KB as f64),
+        _ if n < GB - MB / 20 => format!("{:.1} MB", n as f64 / MB as f64),
+        _ => format!("{:.2} GB", n as f64 / GB as f64),
     }
 }
 
@@ -187,6 +195,32 @@ mod tests {
         assert_eq!(size(2 << 30), "2.00 GB");
         assert_eq!(size(513 << 20), "513.0 MB");
         assert_eq!(" 1,字".encode_utf16().map(class).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn common_chinese_punctuation_separates_words_and_iteration_marks_stay_with_them() {
+        let classes = |s: &str| s.encode_utf16().map(class).collect::<Vec<_>>();
+        assert_eq!(classes("你好“世界”"), [3, 3, 2, 3, 3, 2]);
+        for word in ["人々", "二〇二六", "〆切", "甲＿乙"] {
+            assert!(classes(word).iter().all(|&v| v == 3), "{word}");
+        }
+        for c in "“”‘’…—［］｛｝～、。！【】「」".encode_utf16() {
+            assert_eq!(class(c), 2, "{c:04x}");
+        }
+        assert_eq!(classes("a_b 1,字"), [1, 1, 1, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn displayed_size_promotes_only_when_the_rounded_unit_would_reach_1024() {
+        assert_eq!(size(1023), "1023 位元組");
+        assert_eq!(size(1024), "1.0 KB");
+        for (limit, before, after) in [(1 << 20, "1023.9 KB", "1.0 MB"), (1 << 30, "1023.9 MB", "1.00 GB")] {
+            let round_up = limit - limit / 1024 / 20;
+            assert_eq!(size(round_up - 1), before);
+            for n in [round_up, limit - 1, limit, limit + 1] {
+                assert_eq!(size(n), after, "{n}");
+            }
+        }
     }
 
     #[test]

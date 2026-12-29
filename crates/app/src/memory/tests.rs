@@ -189,6 +189,79 @@ fn typing_during_manual_reload_of_a_parked_tab_never_gets_stuck() {
 }
 
 #[test]
+fn closing_the_source_of_a_temporary_file_does_not_lose_its_bytes() {
+    let _one = posted_alone();
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("temporary.txt");
+    std::fs::write(&path, b"kept").unwrap();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.open_requested(path.clone(), crate::instance::Destination { temporary: true, ..Default::default() });
+    run_posted(&mut a, |a| a.tab().buf.digest.is_some());
+    let (id, token) = (a.id(), a.tab().buf.token);
+    a.new_tab();
+    a.trim_to(0);
+    assert!(a.tabs[0].buf.parked.is_none() && watch::registered(id, token, &path));
+    std::fs::remove_file(&path).unwrap();
+    a.activate(id);
+    assert_eq!(a.tab().buf.token, token);
+    assert!(a.tab().buf.wanted.is_none() && a.tab().buf.temporary_file());
+    assert!(a.recent_files.files.is_empty() && a.tab().session_entry().unwrap().is_none());
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"kept");
+}
+
+#[test]
+fn a_deferred_first_scan_rechecks_the_header_and_detects_the_final_encoding() {
+    let _one = posted_alone();
+    let mut bytes = vec![b'x'; 64 * 1024];
+    bytes.extend_from_slice(&[0xa4, 0x40, b'Z']);
+    let f = TestFile::new(&bytes);
+    for temporary in [false, true] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let first = a.id();
+        let o = files::open(&f.0, repaint_later()).unwrap();
+        assert!(o.guess && o.enc == Enc::Utf8);
+        let head = o.head_hash.unwrap();
+        a.tab_mut().buf.destination.temporary = temporary;
+        a.new_tab();
+        // Reserve the budget with an unrelated foreground read in progress.
+        let busy = &mut a.tab_mut().buf;
+        busy.parked = Some(Parked::First([0; 32]));
+        busy.wanted = Some(f.0.with_extension("busy"));
+        busy.stamp = Some(Stamp { len: RESIDENT_LIMIT, ..o.stamp });
+        a.open_ended(0, Ok(o), f.0.clone(), 0, (0, 0), crate::opening::Load::Asked { made: false });
+        assert_eq!(a.tabs[0].buf.parked, (!temporary).then_some(Parked::First(head)));
+        a.tab_mut().buf.wanted = None;
+        a.activate(first);
+        run_posted(&mut a, |a| a.tab().buf.state == State::Ready);
+        let b = &a.tab().buf;
+        assert!(b.wanted.is_none() && b.parked.is_none());
+        assert_eq!(b.temporary, temporary);
+        assert_eq!(b.doc.snapshot().enc, Enc::Big5);
+        assert_eq!(b.digest, Some(sha256(&bytes).unwrap()));
+        assert_eq!(b.doc.snapshot().read(0, bytes.len() as u64, Access::Cached).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn a_resumed_scan_keeps_watch_failure_and_encoding_notices_together() {
+    let _one = posted_alone();
+    for (enc, stray, expected) in [
+        (Enc::Utf8, true, "無法辨識的位元組"),
+        (Enc::Big5, false, "已改用"),
+    ] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let f = TestFile::new(b"text");
+        let mut o = files::open(&f.0, repaint_later()).unwrap();
+        // No worker can start for this unique group. Never probe this path.
+        o.path = format!(r"unused-{}\file", a.id()).into();
+        crate::resources::starved(|| a.resumed(0, Ok((o, Scan::Done { enc, stray }, None))));
+        let b = &a.tab().buf;
+        assert!(watch::unavailable(a.id(), b.token));
+        assert!(b.message.find("無法監看").unwrap() < b.message.find(expected).unwrap());
+    }
+}
+
+#[test]
 fn a_deferred_header_cannot_be_swapped_even_with_the_same_metadata() {
     let f = TestFile::new(b"\xef\xbb\xbftext");
     let first = files::open(&f.0, repaint_later()).unwrap();
@@ -371,6 +444,16 @@ fn a_digest_covers_every_block_of_a_large_input() {
 }
 
 #[test]
+fn a_near_limit_resident_chunk_is_fingerprinted_through_its_last_byte() {
+    let mut bytes = vec![b'x'; SMALL_FILE as usize - 1];
+    *bytes.last_mut().unwrap() = b'y';
+    let expected = sha256(&bytes).unwrap();
+    let source = Source::from_bytes(bytes, Enc::Utf8);
+    assert_eq!(source.chunk(0, Access::Cached).unwrap().len() as u64, source.len());
+    assert_eq!(fingerprint(&source), Some(expected));
+}
+
+#[test]
 #[allow(clippy::mem_replace_option_with_some, clippy::mem_replace_option_with_none)]
 fn only_a_clean_checked_unused_file_is_reclaimable() {
     let _one = posted_alone();
@@ -389,6 +472,7 @@ fn only_a_clean_checked_unused_file_is_reclaimable() {
     held!(path, None);
     held!(stamp, None);
     held!(fixed, Some("built in"));
+    held!(temporary, true);
     held!(wanted, Some(f.0.clone()));
     held!(after, Some(crate::tab::After::Close));
     held!(saving, true);

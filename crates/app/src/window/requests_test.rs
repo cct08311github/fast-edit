@@ -5,6 +5,35 @@ use crate::instance::{request, Listener};
 use fast_protocol::{Action, Code, Receiver};
 use std::sync::Arc;
 
+#[path = "../../tests/support/process.rs"]
+mod process;
+
+pub(super) fn window_result(
+    child: &mut std::process::Child, limit: Duration,
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use std::io::{self, Read};
+    let guard = process::ChildGuard(child);
+    let stdout = guard.0.stdout.take().expect("test output pipe");
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut data = Vec::new();
+        stdout.take(1024 * 1024).read_to_end(&mut data)?;
+        io::Result::Ok(data)
+    })?;
+    let start = Instant::now();
+    let result = loop {
+        match guard.0.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Err(e) => break Err(e),
+            Ok(None) if start.elapsed() >= limit => break Err(io::ErrorKind::TimedOut.into()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    // Killing and reaping our own child also closes its output on timeout.
+    drop(guard);
+    let output = reader.join().expect("window test stdout");
+    Ok((result?, output?))
+}
+
 const CLASS: PCWSTR = w!("FastEditShowRequestTest");
 
 // Exercise the real handlers, including messages sent inside SW_RESTORE.
@@ -70,7 +99,7 @@ fn internal_refresh_never_consumes_an_invalidated_region_as_unchanged() {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let _ = UpdateWindow(h);
         let at = a.paint();
-        assert!(at.is_some() && a.frame_complete && a.gfx.has_frame());
+        assert!(at.is_some() && a.frame_complete && a.gfx.has_frame(a.dpi));
         let mut next = || {
             let mut msg = MSG::default();
             assert!(PeekMessageW(&mut msg, Some(h), WM_PAINT, WM_PAINT, PM_REMOVE).as_bool());
@@ -105,6 +134,21 @@ fn internal_refresh_never_consumes_an_invalidated_region_as_unchanged() {
 }
 
 #[test]
+fn a_stuck_window_test_is_stopped_and_reaped() {
+    const NAME: &str = "window::requests_test::a_stuck_window_test_is_stopped_and_reaped";
+    if std::env::var_os("FASTEDIT_STUCK_WINDOW_TEST").is_some_and(|value| value == NAME) {
+        std::thread::sleep(Duration::from_secs(15));
+        return;
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", NAME, "--nocapture"]).env("FASTEDIT_STUCK_WINDOW_TEST", NAME);
+    let mut child = cmd.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let error = window_result(&mut child, Duration::from_secs(1)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(child.try_wait().unwrap().is_some());
+}
+
+#[test]
 fn show_restores_the_minimized_window_and_updates_the_editor() {
     // Other tests have background workers that can still post to the global
     // queue after their assertions. Give this window its own queue and timer.
@@ -116,12 +160,15 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
     ];
     const DONE: &str = "editor window queue verified";
     if !std::env::args_os().skip(1).eq(ARGS) {
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(ARGS)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
-            .output()
+            .spawn()
             .unwrap();
-        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains(DONE));
+        let (status, output) = window_result(&mut child, Duration::from_secs(60)).unwrap();
+        assert!(status.success() && String::from_utf8_lossy(&output).contains(DONE));
         return;
     }
     assert!(!pending_jobs());

@@ -277,7 +277,7 @@ mod system {
                 let fonts = fonts.unwrap();
                 let (mut index, mut found) = (0, BOOL(0));
                 fonts.FindFamilyName(windows::core::PCWSTR(name.as_ptr()), &mut index, &mut found).unwrap();
-                assert!(found.as_bool(), "{family} is not installed");
+                assert!(found.as_bool(), "Windows 字型驗收需要 {family}，請核對測試環境的字型");
                 let font = fonts
                     .GetFontFamily(index)
                     .and_then(|f| f.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL))

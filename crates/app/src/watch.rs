@@ -8,18 +8,24 @@ use crate::tab::Version;
 use fastedit_core::watchplan::{self, FRONT, GAP};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-struct File {
+struct Probe {
     token: u64,
     path: PathBuf,
     was: Stamp,
     local_only: bool,
     group: String,
+}
+struct File {
+    // A registration can be replaced even with the same path, token and stamp.
+    probe: Arc<Probe>,
     due: Instant,
     /// What the tab was last told; a new watch starts over.
     told: Option<&'static str>,
+    /// A previous watch may have left a warning on the tab.
+    refresh: bool,
 }
 #[derive(Default)]
 struct Watched {
@@ -50,7 +56,57 @@ impl Watched {
         ok
     }
     fn behind(&self, group: &str) -> Duration {
-        watchplan::behind(self.files.values().filter(|f| f.group == group).count())
+        watchplan::behind(self.files.values().filter(|f| f.probe.group == group).count())
+    }
+
+    fn register(&mut self, tab: u64, probe: Arc<Probe>, now: Instant) {
+        let due = now + if self.front == tab { FRONT } else { self.behind(&probe.group) };
+        let refresh = self.files.contains_key(&tab);
+        self.files.insert(tab, File { probe, due, told: None, refresh });
+    }
+
+    fn current(&self, tab: u64, probe: &Arc<Probe>) -> bool {
+        self.files.get(&tab).is_some_and(|f| Arc::ptr_eq(&f.probe, probe))
+    }
+
+    /// Some(None) explicitly clears a previous warning. None leaves the tab alone.
+    fn report(
+        &mut self,
+        tab: u64,
+        probe: &Arc<Probe>,
+        found: &std::io::Result<Stamp>,
+        wait: &mut Duration,
+        now: Instant,
+    ) -> Option<Option<&'static str>> {
+        // A late result must not even reschedule this group.
+        if !self.current(tab, probe) {
+            return None;
+        }
+        let away = found.as_ref().is_err_and(|e| e.raw_os_error().is_some_and(watchplan::unreachable));
+        let note = match found {
+            Ok(now) if *now == probe.was => None,
+            Ok(now) if now.id != probe.was.id => Some("檔案已被換成另一個新檔"),
+            Ok(now) if now.len > probe.was.len => Some("檔案有新增內容"),
+            Ok(now) if now.len < probe.was.len => Some("檔案已被截短"),
+            Ok(_) => Some(CHANGED),
+            Err(e) if !away && e.kind() == std::io::ErrorKind::NotFound => Some("檔案已被移除或改名"),
+            Err(_) => Some("目前連不上這個檔案"),
+        };
+        let back = *wait > FRONT;
+        *wait = if away { watchplan::longer(*wait) } else { FRONT };
+        if away || back {
+            // One attempt speaks for the whole group, both ways.
+            for f in self.files.values_mut().filter(|f| f.probe.group == probe.group) {
+                f.due = if away { now + *wait } else { now };
+            }
+        }
+        let delay = if self.front == tab { FRONT } else { self.behind(&probe.group) };
+        let f = self.files.get_mut(&tab)?;
+        if !away {
+            f.due = now + delay;
+        }
+        let refresh = std::mem::take(&mut f.refresh);
+        (watchplan::news(&mut f.told, note) || refresh).then_some(note)
     }
 }
 
@@ -60,8 +116,7 @@ pub const CHANGED: &str = "檔案已被其他程式修改";
 pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp, local_only: bool) -> bool {
     let group = watchplan::group(&path.to_string_lossy());
     let ok = with(|w| {
-        let due = Instant::now() + if w.front == tab { FRONT } else { w.behind(&group) };
-        w.files.insert(tab, File { token, path, was, local_only, group: group.clone(), due, told: None });
+        w.register(tab, Arc::new(Probe { token, path, was, local_only, group: group.clone() }), Instant::now());
         w.start(&group)
     });
     WAKE.notify_all();
@@ -77,7 +132,7 @@ pub fn unavailable(tab: u64, token: u64) -> bool {
     with(|w| {
         w.files
             .get(&tab)
-            .is_some_and(|f| f.token == token && !w.threads.contains(&f.group))
+            .is_some_and(|f| f.probe.token == token && !w.threads.contains(&f.probe.group))
     })
 }
 
@@ -88,7 +143,7 @@ pub fn unwatch(tab: u64) {
 
 #[cfg(test)]
 pub(crate) fn registered(tab: u64, content: u64, path: &std::path::Path) -> bool {
-    with(|w| w.files.get(&tab).is_some_and(|f| content == f.token && f.path == path))
+    with(|w| w.files.get(&tab).is_some_and(|f| content == f.probe.token && f.probe.path == path))
 }
 
 /// The tab now on screen is looked at without waiting for its turn.
@@ -98,7 +153,7 @@ pub fn focus(tab: u64) {
         if let Some(f) = w.files.get_mut(&tab) {
             f.due = Instant::now();
             // Tried again if no thread could be had before.
-            let group = f.group.clone();
+            let group = f.probe.group.clone();
             w.start(&group);
         }
     });
@@ -107,7 +162,7 @@ pub fn focus(tab: u64) {
 
 /// Sleeps until a file of this group is due. `None` when the group has none left.
 /// `last` is when a tab behind was last looked at, which sets their pace.
-fn next(group: &str, last: &mut Instant) -> Option<(u64, u64, PathBuf, Stamp, bool)> {
+fn next(group: &str, last: &mut Instant) -> Option<(u64, Arc<Probe>)> {
     let mut lock: MutexGuard<Option<Watched>> = WATCHED.lock().unwrap();
     loop {
         let w = lock.get_or_insert_with(Default::default);
@@ -116,7 +171,7 @@ fn next(group: &str, last: &mut Instant) -> Option<(u64, u64, PathBuf, Stamp, bo
         let paced = *last + GAP;
         // The one on screen does not wait for the pace, and goes first of those due.
         let when = |tab: u64, f: &File| if tab == front { f.due } else { f.due.max(paced) };
-        let soonest = w.files.iter().filter(|f| f.1.group == group).min_by_key(|(&tab, f)| (when(tab, f).max(now), tab != front, f.due));
+        let soonest = w.files.iter().filter(|f| f.1.probe.group == group).min_by_key(|(&tab, f)| (when(tab, f).max(now), tab != front, f.due));
         let Some((&tab, f)) = soonest else {
             w.threads.remove(group);
             return None;
@@ -126,7 +181,7 @@ fn next(group: &str, last: &mut Instant) -> Option<(u64, u64, PathBuf, Stamp, bo
             if tab != front {
                 *last = now;
             }
-            return Some((tab, f.token, f.path.clone(), f.was, f.local_only));
+            return Some((tab, f.probe.clone()));
         }
         lock = WAKE.wait_timeout(lock, at - now).unwrap().0;
     }
@@ -136,51 +191,23 @@ fn run(group: String) {
     // Longer than usual while the drive or server does not answer.
     let mut wait = FRONT;
     let mut last = Instant::now();
-    while let Some((tab, token, path, was, local_only)) = next(&group, &mut last) {
-        let found = Stamp::probe(&path, local_only);
-        let away = found.as_ref().is_err_and(|e| e.raw_os_error().is_some_and(watchplan::unreachable));
-        let note = match &found {
-            Ok(now) if *now == was => None,
-            Ok(now) if now.id != was.id => Some("檔案已被換成另一個新檔"),
-            Ok(now) if now.len > was.len => Some("檔案有新增內容"),
-            Ok(now) if now.len < was.len => Some("檔案已被截短"),
-            Ok(_) => Some(CHANGED),
-            Err(e) if !away && e.kind() == std::io::ErrorKind::NotFound => Some("檔案已被移除或改名"),
-            Err(_) => Some("目前連不上這個檔案"),
-        };
-        let news = with(|w| {
-            let now = Instant::now();
-            let back = wait > FRONT;
-            wait = if away { watchplan::longer(wait) } else { FRONT };
-            // One attempt speaks for the whole group, both ways.
-            for f in w.files.values_mut().filter(|f| f.group == group) {
-                if away {
-                    f.due = now + wait;
-                } else if back {
-                    f.due = now;
-                }
-            }
-            let front = w.front == tab;
-            let behind = w.behind(&group);
-            // The file may have been saved or replaced while we were looking.
-            let Some(f) = w.files.get_mut(&tab).filter(|f| (f.token, f.was) == (token, was) && f.path == path) else { return false };
-            if !away {
-                f.due = now + if front { FRONT } else { behind };
-            }
-            watchplan::news(&mut f.told, note)
-        });
-        if !news {
+    while let Some((tab, probe)) = next(&group, &mut last) {
+        let found = Stamp::probe(&probe.path, probe.local_only);
+        let Some(note) = with(|w| w.report(tab, &probe, &found, &mut wait, Instant::now())) else {
             continue;
-        }
+        };
         if let Err(e) = found {
-            if away || e.kind() != std::io::ErrorKind::NotFound {
+            if e.raw_os_error().is_some_and(watchplan::unreachable) || e.kind() != std::io::ErrorKind::NotFound {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Watch, e.raw_os_error());
             }
         }
-        deliver(tab, Version::Content(token), move |a, i| {
+        deliver(tab, Version::Content(probe.token), move |a, i| {
+            if !with(|w| w.current(tab, &probe)) {
+                return;
+            }
             let buf = &mut a.tabs[i].buf;
             let note = note.or(buf.stale.then_some(CHANGED));
-            if buf.stamp == Some(was) && buf.path.as_ref() == Some(&path) && buf.external != note {
+            if buf.stamp == Some(probe.was) && buf.path.as_ref() == Some(&probe.path) && buf.external != note {
                 buf.external = note;
                 #[cfg(feature = "bench")]
                 {
@@ -194,6 +221,89 @@ fn run(group: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample() -> Probe {
+        Probe {
+            token: 42,
+            path: PathBuf::from("D:/sample"),
+            was: Stamp { len: 5, modified: 1, id: (1, 2), identity: None, encrypted: false },
+            local_only: true,
+            group: "d:".into(),
+        }
+    }
+
+    #[test]
+    fn the_same_file_can_grow_shrink_change_be_replaced_or_disappear() {
+        let mut files = Watched::default();
+        let mut wait = FRONT;
+        let now = Instant::now();
+        let probe = Arc::new(sample());
+        files.register(1, probe.clone(), now);
+        let was = probe.was;
+        for (found, note) in [
+            (Ok(was), None),
+            (Ok(Stamp { len: 6, ..was }), Some(Some("檔案有新增內容"))),
+            (Ok(Stamp { len: 1, ..was }), Some(Some("檔案已被截短"))),
+            (Ok(Stamp { modified: 2, ..was }), Some(Some(CHANGED))),
+            (Ok(Stamp { id: (2, 3), len: 8, ..was }), Some(Some("檔案已被換成另一個新檔"))),
+            (Err(std::io::ErrorKind::NotFound.into()), Some(Some("檔案已被移除或改名"))),
+            (Ok(was), Some(None)),
+        ] {
+            assert_eq!(files.report(1, &probe, &found, &mut wait, now), note);
+            assert_eq!(files.report(1, &probe, &found, &mut wait, now), None);
+            assert_eq!(wait, FRONT);
+        }
+    }
+
+    #[test]
+    fn temporary_loss_and_return_of_a_drive_reschedules_only_its_group() {
+        let mut files = Watched { front: 1, ..Default::default() };
+        let mut wait = FRONT;
+        let now = Instant::now();
+        let probe = Arc::new(sample());
+        files.register(1, probe.clone(), now);
+        files.register(2, Arc::new(sample()), now);
+        files.register(3, Arc::new(Probe { group: "z:".into(), ..sample() }), now);
+        let other = files.files[&3].due;
+        let offline = Err(std::io::Error::from_raw_os_error(53));
+        for (i, secs) in [2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+            let reply = files.report(1, &probe, &offline, &mut wait, now);
+            assert_eq!(reply, (i == 0).then_some(Some("目前連不上這個檔案")));
+            assert_eq!(wait, Duration::from_secs(secs));
+            assert_eq!(files.files[&1].due, now + wait);
+            assert_eq!(files.files[&2].due, now + wait);
+            assert_eq!(files.files[&3].due, other);
+        }
+        assert_eq!(files.report(1, &probe, &Ok(probe.was), &mut wait, now), Some(None));
+        assert_eq!(wait, FRONT);
+        assert_eq!(files.files[&1].due, now + FRONT);
+        assert_eq!(files.files[&2].due, now);
+        assert_eq!(files.files[&3].due, other);
+    }
+
+    #[test]
+    fn watching_again_clears_a_warning_even_if_the_same_path_and_stamp_are_reused() {
+        let mut files = Watched::default();
+        let mut wait = FRONT;
+        let now = Instant::now();
+        let old = Arc::new(sample());
+        files.register(1, old.clone(), now);
+        files.register(2, Arc::new(sample()), now);
+        let peer = files.files[&2].due;
+        let changed = Ok(Stamp { modified: 2, ..old.was });
+        assert_eq!(files.report(1, &old, &changed, &mut wait, now), Some(Some(CHANGED)));
+        let new = Arc::new(sample());
+        files.register(1, new.clone(), now);
+        assert!(!files.current(1, &old));
+        let lost = Err(std::io::Error::from_raw_os_error(53));
+        assert_eq!(files.report(1, &old, &lost, &mut wait, now), None);
+        assert_eq!(wait, FRONT);
+        assert_eq!(files.files[&2].due, peer);
+        assert_eq!(files.report(1, &new, &Ok(new.was), &mut wait, now), Some(None));
+        assert_eq!(files.report(1, &new, &Ok(new.was), &mut wait, now), None);
+        files.register(1, Arc::new(Probe { token: 43, ..sample() }), now);
+        assert_eq!(files.report(1, &new, &changed, &mut wait, now), None);
+    }
 
     /// No other test uses this tab or this group.
     const TAB: u64 = u64::MAX - 1;

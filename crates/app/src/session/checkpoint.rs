@@ -5,6 +5,7 @@ use crate::files::{self, store::backup::{BatchFiles, Saved}};
 use fastedit_core::session::recordable;
 use crate::tab::{Buffer, Version};
 use fastedit_core::SMALL_FILE;
+use std::sync::{Weak, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug)]
@@ -30,12 +31,20 @@ impl Buffer {
 }
 
 /// What is left to do for a sign-out once the write under way has ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ending {
     /// That write began earlier: make another one.
-    Again,
+    Again(Weak<()>),
     /// Ask about whatever it did not protect.
-    Ask,
+    Ask(Weak<()>),
+}
+
+type Completion = Box<dyn FnOnce(&mut App) + Send>;
+
+/// The normal queue wake and the final sign-out may race to collect the
+/// same write. A late wake must not take a newer writer's completion.
+struct Writer {
+    ticket: Arc<()>,
+    reply: mpsc::Receiver<Completion>,
 }
 
 #[derive(Default)]
@@ -43,6 +52,7 @@ pub(super) struct Schedule {
     pending: Vec<(u64, u64, u64)>,
     first: Option<Instant>,
     change: Option<Instant>,
+    writer: Option<Writer>,
 }
 
 impl Schedule {
@@ -505,7 +515,12 @@ impl App {
         self.journal.writing = true;
         self.journal.purge_recent = false;
         self.journal.purge_backups = false;
-        self.journal.schedule = Schedule::default();
+        let (send, reply) = mpsc::channel::<Completion>();
+        let ticket = Arc::new(());
+        self.journal.schedule = Schedule {
+            writer: Some(Writer { ticket: ticket.clone(), reply }),
+            ..Default::default()
+        };
         let started = files::write_job(move || {
             let (mut recorded, mut configured) = (!session, !prefs);
             let mut config_error = None;
@@ -555,8 +570,10 @@ impl App {
                 }
                 io::Result::Ok(())
             })();
-            post(move |a| {
-                if !a.journal.store.as_ref().is_some_and(|active| Arc::ptr_eq(active, &store)) {
+            let owner = Arc::downgrade(&store);
+            drop(store);
+            let finish: Completion = Box::new(move |a| {
+                if !a.journal.store.as_ref().is_some_and(|active| owner.ptr_eq(&Arc::downgrade(active))) {
                     return;
                 }
                 a.journal.writing = false;
@@ -627,11 +644,20 @@ impl App {
                 if let Some(e) = config_error {
                     a.settings_error(e, held);
                 }
-                a.writing_ended();
-                a.advance();
             });
+            if send.send(finish).is_ok() {
+                post(move |a| {
+                    if a.journal.schedule.writer.as_ref().is_some_and(|w| Arc::ptr_eq(&w.ticket, &ticket))
+                        && a.receive_checkpoint(Duration::ZERO)
+                    {
+                        a.writing_ended();
+                        a.advance();
+                    }
+                });
+            }
         });
         if let Err(e) = started {
+            self.journal.schedule.writer = None;
             self.journal.writing = false;
             self.journal.purge_recent |= recent;
             self.journal.purge_backups |= purge;
@@ -639,6 +665,50 @@ impl App {
             self.writing_ended();
         }
         false
+    }
+
+    fn receive_checkpoint(&mut self, wait: Duration) -> bool {
+        let Some(writer) = self.journal.schedule.writer.as_ref() else { return false };
+        let finish = if wait.is_zero() {
+            writer.reply.try_recv().ok()
+        } else {
+            writer.reply.recv_timeout(wait).ok()
+        };
+        let Some(finish) = finish else { return false };
+        self.journal.schedule.writer = None;
+        finish(self);
+        !self.journal.writing
+    }
+
+    /// One budget for both an earlier write and the latest snapshot. A timeout
+    /// leaves its normal delivery intact. No locks on the store, dialogs or
+    /// unrelated callbacks on the UI thread.
+    pub(crate) fn finish_sign_out(&mut self, limit: Duration) -> bool {
+        let start = Instant::now();
+        self.journal.ending = None;
+        if self.journal.loading.is_some() || self.journal.allow_failed_exit {
+            return false;
+        }
+        if self.journal.store.is_none() {
+            return !self.unsaved();
+        }
+        if self.journal.writing && !self.receive_checkpoint(limit.saturating_sub(start.elapsed())) {
+            return false;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        // Even a successful older write says nothing about edits since it
+        // started. Verify receipts just as for the original sign-out request.
+        let done = self.run_checkpoint(true, true);
+        (done || (self.journal.writing && self.receive_checkpoint(limit.saturating_sub(start.elapsed()))))
+            && !self.journal.failed
+            && self.journal.settings == Some(self.settings())
+            && self.journal.unrecorded.is_empty()
+            && !self.journal.manual_writing()
+            && self.tabs.iter().all(|t| {
+                !t.buf.saving && !t.view.pending_edits() && (!t.buf.doc.dirty() || t.buf.protected())
+            })
     }
 
     /// Say once, for each tab and reason, why the record does not have it as it is.
@@ -657,14 +727,15 @@ impl App {
     /// Make a checkpoint for a sign-out, then ask about what it could not
     /// protect. A successful one never closes the window.
     pub(crate) fn checkpoint_for_sign_out(&mut self) {
+        let request = crate::window::sign_out_request();
         if self.journal.writing {
-            self.journal.ending = Some(Ending::Again);
+            self.journal.ending = Some(Ending::Again(request));
             return;
         }
         // A Windows sign-out is not necessarily part of a quit round.
         self.run_checkpoint(true, true);
         if self.journal.writing {
-            self.journal.ending = Some(Ending::Ask);
+            self.journal.ending = Some(Ending::Ask(request));
         } else {
             self.ask_unprotected();
         }
@@ -672,9 +743,9 @@ impl App {
 
     fn writing_ended(&mut self) {
         match self.journal.ending.take() {
-            Some(Ending::Again) => self.checkpoint_for_sign_out(),
-            Some(Ending::Ask) => self.ask_unprotected(),
-            None => {}
+            Some(Ending::Again(request)) if request.upgrade().is_some() => self.checkpoint_for_sign_out(),
+            Some(Ending::Ask(request)) if request.upgrade().is_some() => self.ask_unprotected(),
+            _ => {}
         }
     }
 
@@ -708,6 +779,124 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edit::Cmd;
+    use crate::session::tests::Area;
+    use crate::window::{posted_alone, run_posted};
+    use fastedit_core::{Access, EditKind};
+    use windows::Win32::Foundation::HWND;
+
+    fn start(d: &Area) -> App {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        a.begin_session(Some(d.0.clone()));
+        run_posted(&mut a, |a| a.journal.loading.is_none() && !a.tab().buf.restoring && a.tab().buf.state == State::Ready);
+        a
+    }
+
+    #[test]
+    fn final_sign_out_includes_edits_after_an_earlier_write_without_pumping_unrelated_jobs() {
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = start(&d);
+        a.push(Cmd::Insert("a".into(), EditKind::Typing));
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        post(move |_| flag.store(true, Ordering::Relaxed));
+        files::interruption::before_reply(|| { a.checkpoint(true); });
+        a.push(Cmd::Insert("b".into(), EditKind::Typing));
+        assert!(a.journal.writing);
+        assert!(a.finish_sign_out(Duration::from_secs(20)));
+        assert!(!ran.load(Ordering::Relaxed));
+        assert!(!a.journal.writing && a.tab().buf.protected());
+        assert!(!a.quit && a.modals.is_empty());
+        drop(a);
+        let a = start(&d);
+        assert!(ran.load(Ordering::Relaxed));
+        let snap = a.tab().buf.doc.snapshot();
+        assert_eq!(snap.read(0, snap.len(), Access::Block).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn a_wake_already_taken_at_sign_out_cannot_collect_a_later_reply() {
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = start(&d);
+        a.push(Cmd::Insert("old".into(), EditKind::Typing));
+        files::interruption::before_reply(|| { a.checkpoint(true); });
+        assert!(a.receive_checkpoint(Duration::ZERO));
+        let between = Arc::new(AtomicBool::new(false));
+        let flag = between.clone();
+        post(move |_| flag.store(true, Ordering::Relaxed));
+        a.push(Cmd::Insert(" new".into(), EditKind::Typing));
+        files::interruption::before_reply(|| { a.checkpoint(true); });
+        run_posted(&mut a, |_| between.load(Ordering::Relaxed));
+        assert!(a.journal.writing && !a.tab().buf.protected());
+        run_posted(&mut a, |a| !a.journal.writing);
+        assert!(a.tab().buf.protected());
+    }
+
+    #[test]
+    fn final_sign_out_verifies_a_current_receipt_again() {
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = start(&d);
+        a.push(Cmd::Insert("only copy".into(), EditKind::Typing));
+        a.checkpoint(true);
+        run_posted(&mut a, |a| !a.journal.writing);
+        let original = a.tab().buf.receipt.unwrap().saved.id;
+        let drafts = d.0.join("FastEdit").join(files::store::FOLDER).join("backups");
+        let path = std::fs::read_dir(drafts).unwrap().next().unwrap().unwrap().path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(a.finish_sign_out(Duration::from_secs(20)));
+        assert_ne!(a.tab().buf.receipt.unwrap().saved.id, original);
+        drop(a);
+        let a = start(&d);
+        let snap = a.tab().buf.doc.snapshot();
+        assert_eq!(snap.read(0, snap.len(), Access::Block).unwrap(), b"only copy");
+    }
+
+    #[test]
+    fn final_sign_out_records_the_selected_clean_tab_without_waiting_for_a_timer() {
+        let _one = posted_alone();
+        let d = Area::new();
+        d.seed(&Session { tabs: vec![d.entry(0), d.entry(1)], ..Default::default() });
+        let mut a = start(&d);
+        assert_eq!(a.active, 0);
+        a.activate_at(1);
+        run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted.is_none());
+        assert!(!a.unsaved());
+        assert!(a.finish_sign_out(Duration::from_secs(20)));
+        drop(a);
+        let a = start(&d);
+        assert_eq!(a.active, 1);
+    }
+
+    #[test]
+    fn timeout_and_worker_start_failure_never_count_as_protection() {
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        a.begin_session(Some(d.0.clone()));
+        assert!(!a.finish_sign_out(Duration::from_secs(20)));
+        assert!(!a.journal.writing);
+        run_posted(&mut a, |a| !a.journal.starting());
+        a.push(Cmd::Insert("first".into(), EditKind::Typing));
+        let store = a.journal.store.clone().unwrap();
+        let hold = store.lock().unwrap();
+        a.checkpoint(true);
+        assert!(!a.finish_sign_out(Duration::from_millis(20)));
+        assert!(a.journal.writing && !a.tab().buf.protected());
+        drop(hold);
+        run_posted(&mut a, |a| !a.journal.writing);
+        assert!(a.tab().buf.protected());
+        a.push(Cmd::Insert(" second".into(), EditKind::Typing));
+        crate::resources::starved(|| assert!(!a.finish_sign_out(Duration::from_secs(20))));
+        assert!(a.journal.failed && !a.journal.writing && !a.tab().buf.protected());
+        assert!(a.modals.is_empty());
+        assert!(a.finish_sign_out(Duration::from_secs(20)));
+        assert!(a.tab().buf.protected());
+    }
 
     #[test]
     fn continuous_typing_cannot_starve_a_checkpoint() {

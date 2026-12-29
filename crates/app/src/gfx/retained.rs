@@ -2,6 +2,105 @@
 use super::*;
 
 #[test]
+fn a_frame_cannot_reuse_pixels_painted_at_another_dpi() {
+    let size = (240, 125);
+    let (hwnd, _window) = owned_test_window(240, 125);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    for (dpi, retained) in [(96.0, false), (96.0, true), (144.0, false), (144.0, true), (96.0, false)] {
+        assert_eq!(g.has_frame(dpi), retained);
+        assert!(g.frame(size, dpi, |c| {
+            assert_eq!(c.retained, retained);
+            c.clear(rgb(0xFFFFFF));
+        }));
+        assert!(g.has_frame(dpi));
+    }
+}
+
+#[test]
+fn rejected_dimensions_leave_no_labels_and_only_existing_numbers_are_kept() {
+    let (hwnd, _window) = owned_test_window(240, 125);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    assert!(g.frame((240, 125), 96.0, |c| {
+        c.keep_numbers(usize::MAX);
+        assert_eq!(c.used.get(), 0);
+        for n in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            c.text("x", n, 0.0, 40.0, 18.0, rgb(0));
+            c.text("y", 0.0, n, 40.0, 18.0, rgb(0));
+        }
+        for n in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            c.text("w", 0.0, 0.0, n, 18.0, rgb(0));
+            c.text("h", 0.0, 0.0, 40.0, n, rgb(0));
+        }
+        c.text("overflow", f32::MAX, 0.0, f32::MAX, 18.0, rgb(0));
+        assert_eq!(c.used.get(), 0);
+        c.text("1", 0.0, 0.0, 40.0, 18.0, rgb(0));
+        c.keep_numbers(usize::MAX);
+        assert_eq!(c.used.get(), 1);
+    }));
+    assert_eq!(g.labels.len(), 1);
+    assert_eq!(g.labels[0].text, "1");
+}
+
+#[test]
+fn a_failed_resize_rejects_the_prepared_target_or_retires_the_active_one() {
+    let size = (240, 125);
+    let (hwnd, _window) = owned_test_window(240, 125);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    assert!(g.frame(size, 96.0, |c| c.clear(rgb(0xFFFFFF))));
+    let old = g.target.as_ref().unwrap().rt.clone();
+    let factory = g.d2d.clone();
+    let mut target = make_target(&factory, hwnd, D2D1_RENDER_TARGET_TYPE_SOFTWARE, size, true).unwrap();
+    target.fail_resize = true;
+    assert!(!g.switch_to(crate::card::Set { factory, target }, (300, 150)));
+    assert!(!g.on_card && g.has_frame(96.0));
+    assert_eq!(g.target.as_ref().unwrap().rt, old);
+    g.on_card = true;
+    g.card.active();
+    g.target.as_mut().unwrap().fail_resize = true;
+    g.resize(300, 150);
+    assert!(!g.on_card && g.target.is_none());
+    assert!(g.frame((300, 150), 96.0, |c| {
+        assert!(!c.retained);
+        c.clear(rgb(0xFFFFFF));
+    }));
+    assert_eq!(g.pixel_size(), Some((300, 150)));
+}
+
+#[test]
+fn failed_layout_hit_testing_keeps_the_estimated_geometry_of_a_long_piece() {
+    let g = Gfx::new(HWND::default(), 15.0).unwrap();
+    let _fail = fail_layout_on(0x05d0);
+    // RTL keeps this a single piece even for a long synthetic input.
+    let mut text = vec![0x05d0; 32 * 1024];
+    text[1] = b'x' as u16;
+    g.shaper.widths.borrow_mut().insert(b'x' as u16, 2.0);
+    let n = text.len();
+    let l = g.line(text);
+    assert_eq!(l.pieces.len(), 1);
+    assert!(l.layout_failed());
+    assert_eq!(l.unit_at(-1.0), 0);
+    assert_eq!(l.unit_at(f32::NAN), 0);
+    assert_eq!(l.x_of(2), g.char_width + 2.0);
+    for i in [0, 1, 2, n / 2, n - 1, n] {
+        assert_eq!(l.unit_at(l.x_of(i)), i);
+        assert_eq!(l.cluster(i), (i, 1));
+    }
+    assert_eq!(l.x_of(usize::MAX), l.x_of(n));
+    assert_eq!(l.unit_at(f32::INFINITY), n);
+}
+
+#[test]
+fn only_reported_clusters_contribute_to_geometry() {
+    let mut metrics = [DWRITE_CLUSTER_METRICS::default(); 3];
+    metrics[0].length = 2;
+    metrics[0].width = 4.0;
+    metrics[1].length = 1;
+    metrics[1].width = 2.0;
+    assert_eq!(cluster_metrics(&metrics, 2), [(0, 2, 0.0, 4.0), (2, 1, 4.0, 2.0)]);
+    assert!(cluster_metrics(&metrics, 4).is_empty());
+}
+
+#[test]
 fn software_pixels_survive_only_an_uninterrupted_successful_frame() {
     let (hwnd, _window) = owned_test_window(240, 125);
     let mut g = Gfx::new(hwnd, 15.0).unwrap();
@@ -66,7 +165,7 @@ fn readable_target(g: &mut Gfx, size: (u32, u32)) {
     // SAFETY: the hidden window outlives the target and its brush.
     let t = unsafe { g.d2d.CreateHwndRenderTarget(&kind, &window) }.unwrap();
     let brush = unsafe { t.CreateSolidColorBrush(&rgb(0), None) }.unwrap();
-    g.target = Some(Target { rt: t, brush, buffer: BackBuffer::Empty });
+    g.target = Some(Target { rt: t, brush, buffer: BackBuffer::Empty, fail_resize: false });
 }
 
 fn read_pixels(g: &Gfx) -> Vec<u32> {
@@ -464,10 +563,42 @@ fn only_an_unchanged_internal_refresh_can_keep_the_entire_frame() {
 }
 
 #[test]
+fn loaded_text_waits_for_a_missing_line_number_before_reuse() {
+    use fastedit_core::{rows::CUT, source::PAGE, Access, Document, EditKind, Enc, Snapshot, Source};
+    use std::sync::Arc;
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("page");
+    let bytes = b"z\n".repeat(PAGE);
+    std::fs::write(&path, &bytes).unwrap();
+    let source = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+    assert!(source.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
+    source.chunk(0, Access::Block).unwrap();
+    let mut doc = Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
+    // The later piece's line count needs its starting offset on page zero.
+    doc.edit(3, 3, b"x", 3, EditKind::Single);
+    assert!(doc.snapshot().newlines().is_some());
+    let mut owned = editor(96.0, "a");
+    let a = &mut owned.app;
+    let tab = a.tab_mut();
+    tab.reset(doc, source.clone());
+    let top = PAGE as u64 + 8 * CUT + 1;
+    (tab.view.top, tab.view.caret, tab.view.anchor, tab.view.reveal) = (top, top, top, false);
+    source.drop_pages();
+    source.chunk(PAGE as u64, Access::Block).unwrap();
+    assert!(a.paint().is_some());
+    assert!(!a.tab().view.rows.is_empty());
+    assert!(!a.frame_complete && a.painted.is_none());
+    source.chunk(0, Access::Block).unwrap();
+    assert!(a.paint().is_some());
+    assert!(a.frame_complete && a.painted.is_some());
+}
+
+#[test]
 fn a_narrow_window_keeps_the_backup_and_recent_files_warning_visible() {
     use crate::session::DELAYED_CLEAR;
     for dpi in [96.0, 144.0, 192.0] {
-        let (_window, mut a) = editor(dpi, "a");
+        let mut owned = editor(dpi, "a");
+        let a = &mut owned.app;
         a.tab_mut().buf.message = "頁籤提示".into();
         a.kept = Some(format!("{DELAYED_CLEAR}無法儲存設定。"));
         a.paint();
@@ -754,8 +885,14 @@ fn reusing_the_document_matches_a_full_repaint_pixel_for_pixel() {
     compare(&mut a);
 }
 
+/// Field order drops the render target before its hidden window.
+struct Editor<W> {
+    app: crate::app::App,
+    _window: W,
+}
+
 /// A window-sized editor on a target whose pixels can be read back.
-fn editor(dpi: f32, text: &str) -> (impl Drop, crate::app::App) {
+fn editor(dpi: f32, text: &str) -> Editor<impl Drop> {
     let (hwnd, window) = owned_test_window(432, 200);
     let mut a = crate::app::App::new(hwnd, dpi).unwrap();
     a.size = (432, 200);
@@ -763,7 +900,7 @@ fn editor(dpi: f32, text: &str) -> (impl Drop, crate::app::App) {
     a.tab_mut().buf.doc.edit(0, 0, text.as_bytes(), 0, fastedit_core::EditKind::Single);
     a.tab_mut().view.reveal = false;
     readable_target(&mut a.gfx, a.size);
-    (window, a)
+    Editor { app: a, _window: window }
 }
 
 /// Restore the previous injection even if a test unwinds.
@@ -788,23 +925,25 @@ fn colours(a: &crate::app::App, pixels: &[u32], columns: std::ops::Range<f32>, t
 #[test]
 fn a_caret_scrolled_off_to_the_left_is_not_drawn() {
     // Only spaces: whatever is dark in the row is the caret.
-    let (_window, mut a) = editor(96.0, &" ".repeat(400));
+    let mut owned = editor(96.0, &" ".repeat(400));
+    let a = &mut owned.app;
     let (top, lh) = (a.head(), a.gfx.line_height);
     a.tab_mut().view.x = 500.0;
     let at = a.paint().unwrap();
     let gutter = a.tab().view.gutter;
-    let shown = colours(&a, &read_pixels(&a.gfx), gutter..432.0, top);
+    let shown = colours(a, &read_pixels(&a.gfx), gutter..432.0, top);
     assert_eq!(shown.len(), 1, "no caret at the edge of the line numbers");
     assert_eq!(at.0, gutter as i32, "the input method stays in view");
     assert!(lh > 0.0);
     a.tab_mut().view.x = 0.0;
     a.paint();
-    assert!(colours(&a, &read_pixels(&a.gfx), gutter..432.0, top).len() > 1);
+    assert!(colours(a, &read_pixels(&a.gfx), gutter..432.0, top).len() > 1);
 }
 
 #[test]
 fn a_row_that_cannot_be_laid_out_says_so_and_the_rows_below_are_shown() {
-    let (_window, mut a) = editor(96.0, "first\nbad ¤\nthird");
+    let mut owned = editor(96.0, "first\nbad ¤\nthird");
+    let a = &mut owned.app;
     a.focused = false;
     {
         let _fail = fail_layout_on(0xa4);
@@ -816,7 +955,7 @@ fn a_row_that_cannot_be_laid_out_says_so_and_the_rows_below_are_shown() {
     let (lh, gutter) = (a.gfx.line_height, a.tab().view.gutter);
     let pixels = read_pixels(&a.gfx);
     for row in [1, 2] {
-        assert!(colours(&a, &pixels, gutter..432.0, a.head() + row as f32 * lh).len() > 1, "row {row}");
+        assert!(colours(a, &pixels, gutter..432.0, a.head() + row as f32 * lh).len() > 1, "row {row}");
     }
     // The next frame tries again, and succeeds.
     a.paint();
@@ -872,11 +1011,12 @@ fn stand_ins_are_faint_and_look_alike_spaces_get_a_dot() {
         ("\0\0\0", true, false),
         ("\u{2400}\u{2400}\u{2400}", true, true),
     ] {
-        let (_window, mut a) = editor(96.0, text);
+        let mut owned = editor(96.0, text);
+        let a = &mut owned.app;
         a.focused = false;
         a.paint();
         let (top, gutter) = (a.head(), a.tab().view.gutter);
-        let found = colours(&a, &read_pixels(&a.gfx), gutter..432.0, top);
+        let found = colours(a, &read_pixels(&a.gfx), gutter..432.0, top);
         assert_eq!(found.len() > 1, drawn, "{text:?}");
         let dark = |c: &u32| (c & 0xff) + (c >> 8 & 0xff) + (c >> 16 & 0xff) < 0x100;
         assert_eq!(found.iter().any(dark), ink, "{text:?}: {found:x?}");

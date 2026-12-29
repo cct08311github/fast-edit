@@ -1,0 +1,208 @@
+//! Only synthetic content and sequence numbers. Never touch the user's clipboard.
+use super::{clipboard_text, Cmd};
+use crate::app::App;
+use crate::session::tests::Area;
+use crate::window::{posted_alone, run_posted, write_if_current, ClipboardWrite};
+use fastedit_core::{Access, Document, EditKind, Enc, Snapshot, Source};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use windows::Win32::Foundation::HWND;
+
+const LARGE: usize = 1 << 20;
+
+thread_local! {
+    static CONTENTS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    static SEQUENCE: Cell<u32> = const { Cell::new(1) };
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+    pub(super) static FINISHED: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn clipboard_sequence() -> u32 {
+    SEQUENCE.get()
+}
+
+pub(super) fn set_clipboard_if(_: HWND, text: &[u16], expected: Option<u32>) -> ClipboardWrite {
+    write_if_current(expected, clipboard_sequence, || {
+        if BUSY.get() {
+            return false;
+        }
+        CONTENTS.replace(text.to_vec());
+        SEQUENCE.set(SEQUENCE.get() + 1);
+        true
+    })
+}
+
+fn document(source: Arc<Source>) -> App {
+    FINISHED.set(0);
+    SEQUENCE.set(1);
+    BUSY.set(false);
+    CONTENTS.replace(vec![]);
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    a.push(Cmd::Select(0, LARGE as u64));
+    a
+}
+
+fn large() -> App {
+    let mut bytes = vec![b'a'; LARGE];
+    bytes.extend_from_slice(b"new");
+    document(Source::from_bytes(bytes, Enc::Utf8))
+}
+
+fn copy(a: &mut App, cut: bool) {
+    a.push(Cmd::Copy { cut });
+    assert!(a.tab().buf.message.contains(if cut { "正在剪下" } else { "正在複製" }));
+}
+
+fn finish(a: &mut App, count: usize) {
+    run_posted(a, |_| FINISHED.get() == count);
+}
+
+#[test]
+fn a_smaller_copy_supersedes_a_background_cut() {
+    let _one = posted_alone();
+    let mut a = large();
+    copy(&mut a, true);
+    a.push(Cmd::Select(LARGE as u64, LARGE as u64 + 3));
+    a.push(Cmd::Copy { cut: false });
+    finish(&mut a, 1);
+    assert_eq!(CONTENTS.take(), "new".encode_utf16().collect::<Vec<_>>());
+    assert_eq!(SEQUENCE.get(), 2);
+    assert!(!a.tab().buf.doc.dirty());
+}
+
+#[test]
+fn a_copy_in_another_tab_retires_the_older_progress_notice() {
+    let _one = posted_alone();
+    let mut a = large();
+    copy(&mut a, true);
+    a.new_tab();
+    a.push(Cmd::Insert("new".into(), EditKind::Typing));
+    a.push(Cmd::SelectAll);
+    a.push(Cmd::Copy { cut: false });
+    finish(&mut a, 1);
+    assert_eq!(CONTENTS.take(), "new".encode_utf16().collect::<Vec<_>>());
+    assert!(a.tabs[0].buf.message.contains("沒有複製或剪下"));
+    assert!(!a.tabs[0].buf.doc.dirty());
+    assert!(a.tab().buf.message.is_empty());
+}
+
+#[test]
+fn only_the_latest_of_two_large_copies_can_write() {
+    let _one = posted_alone();
+    let mut a = large();
+    copy(&mut a, true);
+    a.push(Cmd::Select(3, LARGE as u64 + 3));
+    copy(&mut a, false);
+    finish(&mut a, 2);
+    let result = CONTENTS.take();
+    assert_eq!(&result[LARGE - 3..], &[110, 101, 119]);
+    assert_eq!(SEQUENCE.get(), 2);
+    assert!(!a.tab().buf.doc.dirty());
+}
+
+#[test]
+fn an_external_change_or_a_busy_clipboard_prevents_deletion() {
+    let _one = posted_alone();
+    for (sequence, busy) in [(2, false), (0, false), (1, true)] {
+        let mut a = large();
+        copy(&mut a, true);
+        CONTENTS.replace(vec![88]);
+        SEQUENCE.set(sequence);
+        BUSY.set(busy);
+        finish(&mut a, 1);
+        assert_eq!(CONTENTS.take(), [88]);
+        assert_eq!(SEQUENCE.get(), sequence);
+        assert!(!a.tab().buf.doc.dirty());
+        assert!(a.tab().buf.message.contains("沒有複製"));
+    }
+}
+
+#[test]
+fn an_unknown_sequence_refuses_background_work_but_not_a_foreground_copy() {
+    let _one = posted_alone();
+    let mut a = large();
+    SEQUENCE.set(0);
+    a.push(Cmd::Copy { cut: true });
+    assert!(a.tab().buf.message.contains("無法確認剪貼簿"));
+    assert!(CONTENTS.take().is_empty() && !a.tab().buf.doc.dirty());
+    a.push(Cmd::Select(0, 1));
+    a.push(Cmd::Copy { cut: false });
+    assert_eq!(CONTENTS.take(), [97]);
+}
+
+#[test]
+fn a_large_cut_reports_copy_only_if_its_range_is_no_longer_editable() {
+    let _one = posted_alone();
+    for change in 0..6 {
+        let mut a = large();
+        copy(&mut a, true);
+        match change {
+            0 => a.push(Cmd::Select(0, 0)),
+            1 => a.tab_mut().buf.read_only = true,
+            2 => a.tab_mut().buf.locked = true,
+            3 => a.tab_mut().buf.fixed = Some("help"),
+            4 => a.tab_mut().buf.state = crate::tab::State::ReadOnly,
+            _ => {
+                let end = a.tab().buf.doc.snapshot().len();
+                a.tab_mut().buf.doc.edit(end, end, b"!", end, EditKind::Single);
+            }
+        }
+        let before = a.tab().buf.doc.snapshot().clone();
+        finish(&mut a, 1);
+        assert!(a.tab().buf.doc.snapshot().same_as(&before));
+        assert_eq!(CONTENTS.take().len(), LARGE);
+        let notice = &a.tab().buf.message;
+        assert!(notice.contains("已複製") && notice.contains("未剪下"), "{notice}");
+    }
+}
+
+#[test]
+fn only_a_successful_current_large_cut_removes_the_selection() {
+    let _one = posted_alone();
+    let mut a = large();
+    copy(&mut a, true);
+    assert!(!a.tab().buf.doc.dirty());
+    finish(&mut a, 1);
+    let s = a.tab().buf.doc.snapshot();
+    assert_eq!(s.read(0, s.len(), Access::Block).unwrap(), b"new");
+    assert_eq!(CONTENTS.take(), vec![97; LARGE]);
+    assert!(a.tab().buf.message.is_empty());
+    a.push(Cmd::Undo);
+    assert_eq!(a.tab().buf.doc.snapshot().len(), (LARGE + 3) as u64);
+}
+
+#[test]
+fn a_failed_read_or_unavailable_worker_never_offers_text_or_cuts() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let path = area.0.join("short");
+    std::fs::write(&path, b"short").unwrap();
+    let source = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), LARGE as u64, Arc::new(|| {}));
+    let mut a = document(source);
+    copy(&mut a, true);
+    finish(&mut a, 1);
+    assert!(a.tab().buf.message.contains("讀取失敗"));
+    assert!(CONTENTS.take().is_empty() && !a.tab().buf.doc.dirty());
+    let mut a = large();
+    crate::resources::starved(|| a.push(Cmd::Copy { cut: true }));
+    assert!(a.tab().buf.message.contains("沒有複製"));
+    assert!(CONTENTS.take().is_empty() && !a.tab().buf.doc.dirty());
+}
+
+#[test]
+fn the_clipboard_never_splits_a_character_at_32_kib_or_silently_truncates() {
+    for (enc, character) in [(Enc::Utf8, "😀"), (Enc::Utf16Le, "😀"), (Enc::Utf16Be, "😀"), (Enc::Big5, "界")] {
+        let prefix = "x".repeat(32 * 1024 / enc.unit() - 1);
+        let text = format!("{prefix}{character}z");
+        let bytes = enc.encode(&text).unwrap();
+        for cut in [false, true] {
+            assert_eq!(clipboard_text(enc, &bytes, cut).unwrap(), text.encode_utf16().collect::<Vec<_>>());
+            let nul = enc.encode(&format!("{text}\0tail")).unwrap();
+            assert!(clipboard_text(enc, &nul, cut).unwrap_err().contains("NUL"));
+        }
+    }
+    for (enc, tail) in [(Enc::Utf8, &b"\xf0\x9f"[..]), (Enc::Utf16Le, b"X"), (Enc::Big5, b"\xa4")] {
+        assert!(clipboard_text(enc, tail, true).unwrap_err().contains("沒有剪下"));
+    }
+}

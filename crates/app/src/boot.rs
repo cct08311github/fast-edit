@@ -1,9 +1,11 @@
 //! When each step of starting up happened, on the clock Windows stamps new processes with.
 use crate::card::Card;
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
@@ -35,6 +37,7 @@ pub const DRAWN_BY: &str = "繪圖方式";
 static TIMES: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 /// A file was named on the command line: an empty window is not yet the first frame.
 static WANTS_FILE: AtomicBool = AtomicBool::new(false);
+static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
 static OUT: OnceLock<PathBuf> = OnceLock::new();
 static RENDERER: OnceLock<&str> = OnceLock::new();
 
@@ -87,9 +90,78 @@ pub fn arguments(args: &[OsString]) -> Option<OsString> {
     if let Some(out) = report {
         let _ = OUT.set(out);
     }
-    let plain = args.first().is_some_and(|a| a != "--bench" && a != "--bench-start" && a != "--bench-window");
-    WANTS_FILE.store(plain || file.is_some(), Ordering::Relaxed);
+    if let Some(opening) = Opening::new(args, file.as_ref()) {
+        *OPENING.lock().unwrap() = Some(opening);
+        WANTS_FILE.store(true, Ordering::Relaxed);
+    }
     file
+}
+
+struct Opening {
+    files: HashSet<OsString>,
+    timed: bool,
+    started: Instant,
+    limit: Duration,
+}
+
+impl Opening {
+    fn key(path: &Path) -> OsString {
+        crate::files::name_key(&std::path::absolute(path).unwrap_or_else(|_| path.to_owned()))
+    }
+
+    fn new(args: &[OsString], file: Option<&OsString>) -> Option<Self> {
+        let files = match file {
+            Some(path) => std::slice::from_ref(path),
+            None if args.first().is_some_and(|a| a != "--bench" && a != "--bench-start" && a != "--bench-window") => args,
+            None => return None,
+        };
+        Some(Self {
+            files: files.iter().map(|p| Self::key(Path::new(p))).collect(),
+            timed: file.is_some(),
+            started: Instant::now(),
+            limit: Duration::from_secs(if how(args).is_some_and(driven) { 180 } else { 30 }),
+        })
+    }
+
+    /// Some only after the last file requested at startup has failed.
+    fn failed(&mut self, path: &Path) -> Option<bool> {
+        (self.files.remove(&Self::key(path)) && self.files.is_empty()).then_some(self.timed)
+    }
+
+    fn expired(&self, elapsed: Duration) -> bool {
+        elapsed >= self.limit
+    }
+}
+
+fn failed(timed: bool) -> bool {
+    WANTS_FILE.store(false, Ordering::Relaxed);
+    if timed {
+        crate::bench::automation_error("量測啟動時未能開啟指定檔案或等到首個完整畫面");
+    }
+    timed
+}
+
+pub(crate) fn open_failed(path: &Path) -> bool {
+    if !awaiting_frame() || !WANTS_FILE.load(Ordering::Relaxed) {
+        return false;
+    }
+    OPENING.lock().unwrap().as_mut().and_then(|o| o.failed(path)).is_some_and(failed)
+}
+
+/// A cancelled request or an early refusal may have no worker result. Check
+/// from the window's existing timer, without adding a thread to startup.
+pub(crate) fn check_open(a: &mut crate::app::App) {
+    if !awaiting_frame() || !WANTS_FILE.load(Ordering::Relaxed) {
+        return;
+    }
+    let pending = OPENING.lock().unwrap();
+    let Some(opening) = pending.as_ref() else { return };
+    if !opening.timed && a.tabs.iter().any(|t| t.buf.wanted.is_some()) {
+        return;
+    }
+    if opening.expired(opening.started.elapsed()) && failed(opening.timed) && !a.unsaved() {
+        a.quit = true;
+    }
 }
 
 fn target(args: &[OsString]) -> (Option<OsString>, Option<PathBuf>) {
@@ -146,17 +218,44 @@ pub fn frame(has_file: bool, pending: usize) -> bool {
     }
     mark(At::Frame);
     crate::modules::first_frame();
+    OPENING.lock().unwrap().take();
     let Some(out) = OUT.get() else { return false };
+    if crate::bench::automation_failed() {
+        return false;
+    }
     let mut text: String = NAMES.iter().zip(own()).filter_map(|(n, ms)| Some(format!("{n}\t{:.3}\r\n", ms?))).collect();
     text += &format!("{DRAWN_BY}\t{}\r\n", renderer());
     text += &crate::modules::lines();
-    let _ = crate::bench::write_child(out, &text);
+    if let Err(e) = crate::bench::write_child(out, &text) {
+        crate::bench::automation_error(&format!("無法寫入啟動量測報告（{e}）"));
+    }
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_initial_measurement_file_can_end_a_timed_start_on_error() {
+        let args = ["--bench-start", "out", "missing.txt"].map(OsString::from);
+        let mut timed = Opening::new(&args, target(&args).0.as_ref()).unwrap();
+        assert_eq!(timed.failed(Path::new("another.txt")), None);
+        assert!(!timed.expired(Duration::ZERO));
+        assert!(timed.expired(Duration::from_secs(30)));
+        let driven = ["--bench-start", "out", "sample.txt", "switch"].map(OsString::from);
+        let driver = Opening::new(&driven, target(&driven).0.as_ref()).unwrap();
+        assert!(!driver.expired(Duration::from_secs(30)));
+        assert!(driver.expired(Duration::from_secs(180)));
+        assert_eq!(timed.failed(Path::new("missing.txt")), Some(true));
+        assert_eq!(timed.failed(Path::new("missing.txt")), None);
+        let mut plain = Opening::new(&["a".into(), "b".into()], None).unwrap();
+        assert_eq!(plain.failed(Path::new("b")), None);
+        assert_eq!(plain.failed(Path::new("a")), Some(false));
+        for flag in ["--bench", "--bench-window"] {
+            assert!(Opening::new(&[flag.into()], None).is_none());
+        }
+    }
 
     #[test]
     fn missing_process_times_do_not_become_elapsed_milliseconds() {

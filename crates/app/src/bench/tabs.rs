@@ -34,6 +34,7 @@ fn name(i: usize) -> String {
 
 pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
     r.head(&format!("{COUNT} 個頁籤"));
+    let recent = call(|a| a.recent_files.files.clone())?;
     let sub = dir.join(SUB);
     std::fs::create_dir(&sub).map_err(|e| e.to_string())?;
     let files: Vec<PathBuf> = (0..COUNT).map(|i| sub.join(name(i))).collect();
@@ -41,28 +42,46 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
     let result = measure(r, &sub, &files, &mut samples);
     // Even if the window has already gone, finish clearing our own files.
     let paths: std::collections::HashSet<_> = samples.0.iter().map(|(path, _)| path.clone()).collect();
-    let verified = result.as_ref().ok().copied();
-    let closed = call(move |a| {
-        let ids: Vec<_> = a.tabs.iter().filter(|t| {
-            t.file().is_some_and(|p| paths.contains(p)) && can_clear(t, verified)
-        }).map(|t| t.id).collect();
-        a.remove_tabs(&ids, a.id());
-        !a.unsaved()
-    });
+    let closed = call(move |a| close_samples(a, paths, recent));
     std::thread::sleep(Duration::from_millis(500));
     let cleaned = samples.cleanup();
-    let removed = std::fs::remove_dir(&sub);
-    cleaned.and(removed).map_err(|e| format!("頁籤量測暫存未能清理（{e}）"))?;
-    let safe = closed?;
-    result?;
-    if !safe {
-        return Err("其他頁籤仍有修改，已保留並停止量測".into());
-    }
+    let removed = retry_cleanup(|| std::fs::remove_dir(&sub));
+    finish_batch(result, closed, cleaned.and(removed))?;
     memory::run(r, dir)?;
     session::run(r, dir)
 }
 
-fn measure(r: &mut Report, sub: &Path, files: &[PathBuf], samples: &mut Samples) -> Result<MeasuredEdit, String> {
+fn close_samples(a: &mut App, paths: std::collections::HashSet<PathBuf>, recent: Vec<PathBuf>) -> bool {
+    let verified = a.stats.measured.take();
+    let ids: Vec<_> = a.tabs.iter().filter(|t| {
+        t.file().is_some_and(|p| paths.contains(p)) && can_clear(t, verified)
+    }).map(|t| t.id).collect();
+    let closed = std::mem::take(&mut a.closed);
+    a.remove_tabs(&ids, a.id());
+    a.closed = closed;
+    if a.recent_files.on {
+        a.recent_files.files = recent;
+    }
+    !a.unsaved()
+}
+
+fn finish_batch(result: Result<(), String>, closed: Result<bool, String>, cleanup: io::Result<()>) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if let Err(e) = result {
+        errors.push(e);
+    }
+    match closed {
+        Err(e) => errors.push(e),
+        Ok(false) => errors.push("其他頁籤仍有修改，已保留並停止量測".into()),
+        Ok(true) => {}
+    }
+    if let Err(e) = cleanup {
+        errors.push(format!("頁籤量測暫存未能清理（{e}）"));
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\r\n")) }
+}
+
+fn measure(r: &mut Report, sub: &Path, files: &[PathBuf], samples: &mut Samples) -> Result<(), String> {
     let text = "第一行 line one\r\n".repeat(200);
     for f in files {
         continuing()?;
@@ -121,9 +140,9 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf], samples: &mut Samples)
     std::thread::sleep(Duration::from_millis(200));
     let (scrolling, _) = stall()?;
     r.check("捲動期間畫面最長停頓", scrolling, "毫秒", 50.0);
-    let edit = type_keys(r, "200 個頁籤時", files, text.len() as u64, 0)?;
+    type_keys(r, "200 個頁籤時", files, text.len() as u64, 0)?;
     r.fact("打字與捲動時頁籤列沒有重新排版", call(|a| a.strip.layouts_made)? == before);
-    Ok(edit)
+    Ok(())
 }
 
 /// The threads this program has now.
@@ -139,4 +158,29 @@ fn threads() -> usize {
     }
     let _ = unsafe { CloseHandle(all) };
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_measurement_tabs_keeps_history_and_reports_both_errors() {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        a.tab_mut().buf.doc.edit(0, 0, b"kept", 0, fastedit_core::EditKind::Single);
+        let first = a.id();
+        a.remove_tabs(&[first], first);
+        assert!(!a.closed.is_empty());
+        a.recent_files.add(Path::new("before.txt"));
+        let recent = a.recent_files.files.clone();
+        let path = PathBuf::from("sample.txt");
+        a.tab_mut().buf.path = Some(path.clone());
+        a.recent_files.add(&path);
+        assert!(close_samples(&mut a, [path].into_iter().collect(), recent.clone()));
+        assert!(matches!(a.closed.pop(), Some((_, fastedit_core::shelf::Content::Kept(text))) if text == b"kept"));
+        assert!(a.closed.is_empty());
+        assert_eq!(a.recent_files.files, recent);
+        let error = finish_batch(Err("primary".into()), Ok(true), Err(io::Error::other("cleanup"))).unwrap_err();
+        assert!(error.starts_with("primary") && error.contains("cleanup"));
+    }
 }

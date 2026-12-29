@@ -188,11 +188,15 @@ impl Card {
         self.lost_at(Instant::now());
     }
     fn lost_at(&mut self, now: Instant) {
-        match self.state {
-            // Not looking for the card at all.
-            State::Off => return,
-            State::Active(since) if now.saturating_duration_since(since) >= STEADY => self.failures = 0,
-            _ => {}
+        match &self.state {
+            State::Preparing(p) => {
+                // The worker may still use the HWND. Keep its receiver until poll drains it.
+                p.cancel.store(true, Ordering::Release);
+                return;
+            }
+            State::Off | State::Waiting(_) | State::Ready(_) => return,
+            State::Active(since) if now.saturating_duration_since(*since) >= STEADY => self.failures = 0,
+            State::Active(_) => {}
         }
         self.failed();
     }
@@ -387,6 +391,22 @@ mod tests {
         assert_eq!(card.failures, 0);
         unsafe { DestroyWindow(hwnd) }.unwrap();
         assert!(may_prepare(hwnd, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn loss_during_preparation_preserves_the_worker_until_it_finishes() {
+        let mut card = Card::new();
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        card.state = State::Preparing(Preparation { rx, cancel: cancel.clone() });
+        card.lost();
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!card.ready_to_close());
+        assert!(tx.send((Err(windows::Win32::Foundation::E_ABORT.into()), Duration::ZERO)).is_ok());
+        assert!(card.ready_to_close());
+        assert!(matches!(card.state, State::Waiting(_)));
+        card.lost();
+        assert_eq!(card.failures, 0);
     }
 
     #[test]

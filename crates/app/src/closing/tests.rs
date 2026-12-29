@@ -174,6 +174,16 @@ fn a_tab_being_saved_is_not_closed() {
 }
 
 #[test]
+fn closing_all_leaves_the_explanation_on_a_surviving_tab() {
+    let (mut a, ids) = five(&[]);
+    a.tabs[1].buf.saving = true;
+    a.close(Which::All);
+    assert_eq!(open_ids(&a), [ids[1]]);
+    assert_eq!(a.id(), ids[1]);
+    assert!(a.tab().buf.message.contains("正在存檔的頁籤沒有關閉"));
+}
+
+#[test]
 fn closing_one_shows_the_one_to_its_right_else_to_its_left() {
     let (mut a, ids) = five(&[]);
     a.activate(ids[2]);

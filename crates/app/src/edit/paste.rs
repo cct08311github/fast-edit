@@ -112,6 +112,26 @@ fn a_large_paste_is_given_up_when_the_line_ending_or_encoding_changes() {
 }
 
 #[test]
+fn a_refused_large_splice_stays_visible_after_the_next_key() {
+    let _one = posted_alone();
+    let mut a = app("");
+    let source = fastedit_core::Source::from_bytes(b"\xa4 ".to_vec(), Enc::Big5);
+    let snap = fastedit_core::Snapshot::from_source(source.clone(), Enc::Big5);
+    a.tab_mut().reset(fastedit_core::Document::new(snap), source);
+    a.push(Cmd::Select(1, 1));
+    // The first @ would join the orphan Big5 lead, while ! is safe.
+    let mut units = vec![b'@' as u16; PASTE_NOW / 2 + 1];
+    units.push(0);
+    paste(&mut a, units);
+    assert!(waiting(&a));
+    typing(&mut a, "!");
+    run_posted(&mut a, settled);
+    assert_eq!(bytes(&a), b"\xa4! ");
+    assert_eq!(a.modals.len(), 1);
+    assert!(matches!(&a.modals[0].ask, Ask::Error(s) if s.contains("保留原文") && s.contains("沒有貼上")));
+}
+
+#[test]
 fn replacing_the_document_cancels_the_paste_and_says_so() {
     let _one = posted_alone();
     let mut a = app("abc");

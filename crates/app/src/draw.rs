@@ -176,18 +176,23 @@ impl App {
         // surfaces the error in the status bar if verification fails.
         let mut waiting = (!loaded && p.buf.wanted.is_some()).then_some(y0);
         let mut unreadable = false;
+        let mut number_pending = false;
         while y < y0 + body {
             let Some(start) = at else { break };
             let (row, failed) = fastedit_core::source::cached_read(|| p.row(start));
             let Some(row) = row else {
-                unreadable = failed;
+                unreadable |= failed;
                 waiting = Some(y);
                 complete = false;
                 break;
             };
-            let u = p.enc().unit() as u64;
-            let first = start == 0 || p.snap().read(start - u, start, UI).is_some_and(|b| p.enc().count_breaks(&b, p.snap().cr_only()) == 1);
-            let number = if first { p.snap().line_of(start, UI).map(|n| n + 1) } else { None };
+            let (number, failed) = fastedit_core::source::cached_read(|| line_number(p.snap(), start));
+            let number = number.unwrap_or_else(|| {
+                unreadable |= failed;
+                number_pending = true;
+                complete = false;
+                None
+            });
             at = row.next;
             out.push(Line { y, number, row });
             y += lh;
@@ -220,19 +225,9 @@ impl App {
                 .find(|l| l.row.start <= p.view.caret && l.row.next.map_or(p.view.caret <= len, |n| p.view.caret < n))
                 .map(|l| (tx + l.row.x(p.view.caret), l.y));
         }
-        let (left, mut right) = p.status(notice, kept, closing);
-        // Reserve at least 200 DIPs for a session warning before showing
-        // the position and encoding. All widths here already account for DPI.
-        const RIGHT: f32 = 380.0;
-        if w < RIGHT + 200.0 && notice.is_some() {
-            right.clear();
-        }
-        let status_width = if right.is_empty() {
-            w - PAD * 2.0
-        } else {
-            w - RIGHT
-        };
-        if p.view.read_warning.update(unreadable.then_some(p.buf.source.id())) {
+        let (left, mut right, urgent) = p.status(notice, kept, closing);
+        let status_width = status_width(w, urgent, &mut right);
+        if report_read(&mut p.view.read_warning, p.buf.source.id(), waiting.is_some() || number_pending, unreadable) {
             crate::diagnostics::failure(crate::diagnostics::Stage::Read, None);
         }
         let wait_text = if unreadable { "目前讀不到這一段，連線恢復後會自動顯示" } else { "載入中…" };
@@ -289,7 +284,7 @@ impl App {
         let same_right = status.is_some_and(|(_, r)| r == &right);
         let layout_failed = || out.iter().any(|l| l.row.text.line.layout_failed());
         if internal && same && keep_strip && same_left && same_right
-            && self.frame_complete && self.gfx.has_frame() && !layout_failed()
+            && self.frame_complete && self.gfx.has_frame(dpi) && !layout_failed()
         {
             #[cfg(any(test, feature = "bench"))]
             {
@@ -420,6 +415,111 @@ impl App {
     }
 }
 
+// Only a cache miss prevents reuse. A continuation has no number, and
+// a file still being indexed must be displayable before the scan ends.
+fn line_number(s: &fastedit_core::Snapshot, start: u64) -> Option<Option<u64>> {
+    if start != 0 {
+        let prev = start.checked_sub(s.enc.unit() as u64)?;
+        if s.enc.count_breaks(&s.read(prev, start, UI)?, s.cr_only()) != 1 {
+            return Some(None);
+        }
+    }
+    match s.line_of(start, UI) {
+        Some(n) => Some(Some(n + 1)),
+        None if s.newlines().is_none() => Some(None),
+        None => None,
+    }
+}
+
+fn report_read(warning: &mut crate::diagnostics::ReadWarning, source: u64, waiting: bool, failed: bool) -> bool {
+    // An in-flight retry is not evidence of recovery.
+    if waiting && !failed {
+        return false;
+    }
+    warning.update(failed.then_some(source))
+}
+
+fn status_width(w: f32, urgent: bool, right: &mut String) -> f32 {
+    // Reserve 200 DIPs for warnings before showing position and encoding.
+    const RIGHT: f32 = 380.0;
+    if w < RIGHT + 200.0 && urgent {
+        right.clear();
+    }
+    (w - if right.is_empty() { 2.0 * PAD } else { RIGHT }).max(0.0)
+}
+
+#[test]
+fn status_reserves_space_for_warnings_only_when_needed() {
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    for width in [4.0, 300.0, 380.0, 400.0, 580.0] {
+        for external in [None, Some("原檔已被更換")] {
+            a.tab_mut().buf.external = external;
+            let (left, mut right, urgent) = a.here().status(None, None, false);
+            let room = status_width(width, urgent, &mut right);
+            assert!(room >= 0.0);
+            assert_eq!(left.contains("F5"), external.is_some());
+            assert_eq!(right.is_empty(), width < 580.0 && external.is_some());
+            if right.is_empty() {
+                assert_eq!(room, (width - 2.0 * PAD).max(0.0));
+            }
+        }
+    }
+    a.tab_mut().buf.external = None;
+    assert!(a.here().status(Some("工作階段提示"), None, false).2);
+    assert!(a.here().status(None, None, true).2);
+    a.tab_mut().buf.backup_warning = Some("無法備份".into());
+    assert!(a.here().status(None, None, false).2);
+    a.tab_mut().buf.backup_warning = None;
+    a.tab_mut().buf.state = State::Incomplete;
+    assert!(a.here().status(None, None, false).2);
+}
+
+#[test]
+fn a_watch_failure_is_a_priority_notice_even_without_a_session_warning() {
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    let (tab, token) = (a.id(), a.tab().buf.token);
+    let stamp = crate::files::Stamp { len: 1, modified: 1, id: (1, 1), identity: None, encrypted: false };
+    let path = format!(r"no-watch-{tab}\file").into();
+    crate::resources::starved(|| assert!(!crate::watch::watch(tab, token, path, stamp, false)));
+    let (left, mut right, urgent) = a.here().status(None, None, false);
+    assert!(left.contains("無法監看") && urgent);
+    assert!(status_width(300.0, urgent, &mut right) > 200.0 && right.is_empty());
+}
+
+#[test]
+fn a_retry_in_progress_does_not_clear_a_read_failure() {
+    let mut warning = crate::diagnostics::ReadWarning::default();
+    assert!(report_read(&mut warning, 7, true, true));
+    assert!(!report_read(&mut warning, 7, true, false));
+    assert!(!report_read(&mut warning, 7, true, true));
+    assert!(report_read(&mut warning, 8, true, true));
+    assert!(!report_read(&mut warning, 8, false, false));
+    assert!(report_read(&mut warning, 8, true, true));
+}
+
+#[test]
+fn missing_line_number_pages_are_distinct_from_a_continuation_or_an_unbuilt_index() {
+    use fastedit_core::{Access, Enc, Snapshot, Source};
+    use std::sync::Arc;
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("numbers");
+    let bytes = b"z\n".repeat(PAGE as usize);
+    std::fs::write(&path, &bytes).unwrap();
+    let source = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+    source.chunk(0, Access::Block).unwrap();
+    let pending = Snapshot::from_source(source.clone(), Enc::Utf8);
+    assert_eq!(line_number(&pending, 0), Some(Some(1)));
+    assert_eq!(line_number(&pending, 2), Some(None));
+    assert!(source.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
+    let indexed = Snapshot::from_source(source.clone(), Enc::Utf8);
+    source.drop_pages();
+    source.chunk(PAGE, Access::Block).unwrap();
+    assert_eq!(line_number(&indexed, PAGE), None);
+    source.chunk(0, Access::Block).unwrap();
+    assert_eq!(line_number(&indexed, PAGE), Some(Some(PAGE / 2 + 1)));
+    assert_eq!(line_number(&indexed, PAGE + 1), Some(None));
+}
+
 #[test]
 fn a_column_waits_for_the_page_and_counts_code_points_after_the_signature() {
     use fastedit_core::{Access, Document, Enc, Snapshot, Source};
@@ -448,7 +548,7 @@ fn a_column_waits_for_the_page_and_counts_code_points_after_the_signature() {
 }
 
 impl Pane<'_> {
-    fn status(&self, notice: Option<&str>, kept: Option<&str>, closing: bool) -> (String, String) {
+    fn status(&self, notice: Option<&str>, kept: Option<&str>, closing: bool) -> (String, String, bool) {
         let pct = || {
             let bytes = self.buf.progress.load(Ordering::Relaxed);
             #[cfg(feature = "bench")]
@@ -468,6 +568,9 @@ impl Pane<'_> {
         if let Some(e) = self.buf.external {
             left.push(format!("⚠ {e}，按 F5 重新載入"));
         }
+        let urgent = !left.is_empty() || self.buf.state == State::Incomplete
+            || self.buf.temporary || self.buf.backup_warning.is_some()
+            || (self.buf.message.is_empty() && kept.is_some());
         match self.buf.state {
             State::Loading if self.buf.source.len() > 1 << 20 => left.push(format!("背景載入 {}%", pct())),
             State::Copying => left.push(copy_status(pct())),
@@ -496,7 +599,7 @@ impl Pane<'_> {
             left.push("部分診斷日誌未能寫入".into());
         }
         if self.buf.parked.is_some() {
-            return (left.join("　"), self.enc().name().to_string());
+            return (left.join("　"), self.enc().name().to_string(), urgent);
         }
         let line = self.snap().line_of(self.view.caret, UI);
         // Match open requests: one-based Unicode code points after the BOM.
@@ -527,6 +630,6 @@ impl Pane<'_> {
             "LF"
         };
         let signature = if self.buf.start > 0 { " BOM" } else { "" };
-        (left.join("　"), format!("{col}{sel}　{}　{}{signature}　{eol}", size(self.snap().len()), self.enc().name()))
+        (left.join("　"), format!("{col}{sel}　{}　{}{signature}　{eol}", size(self.snap().len()), self.enc().name()), urgent)
     }
 }

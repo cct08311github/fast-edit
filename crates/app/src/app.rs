@@ -1,6 +1,7 @@
 //! What belongs to the window: its drawing, the tabs, the questions waiting to be
-//! asked and the way background results find their tab. Runs on the UI thread and never
-//! waits for a disk: a command that needs a missing page stays queued until it arrives.
+//! asked and the way background results find their tab. A command that
+//! needs a missing page stays queued until it arrives. A stale reply
+//! always has a background owner to dispose of it.
 use crate::background;
 use crate::card;
 use crate::closing::Round;
@@ -90,9 +91,59 @@ fn list(failed: &[(String, String)]) -> String {
 pub fn repaint_later() -> Arc<dyn Fn() + Send + Sync> {
     Arc::new(|| post(|_| {}))
 }
-/// The one way a background result comes back: see `App::receive`.
+/// From a worker only. The sender may have to take its own result back.
 pub fn deliver(tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
-    post(move |a| a.receive(tab, of, f));
+    background::offer(f, move |reply| post(move |a| a.receive_reply(tab, of, reply)));
+}
+
+#[test]
+fn a_background_question_keeps_its_origin_when_an_older_one_leaves() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let id = a.id();
+    a.ask(id, Ask::Error("first".into()));
+    a.in_background(|a| {
+        assert!(a.next_question(None).is_ok());
+        a.in_background(|a| a.ask(id, Ask::Error("nested".into())));
+        a.ask(id, Ask::Error("later".into()));
+    });
+    assert!(a.modals.iter().all(|m| m.background));
+    a.ask(id, Ask::Error("now".into()));
+    let typed = Some(Duration::ZERO);
+    a.tab_mut().view.comp = Some((vec![0x4e2d], 1));
+    assert!(matches!(a.next_question(typed), Err(Some(timing::LOOK_AGAIN))));
+    a.quit = true;
+    assert!(a.next_question(typed).is_err());
+    a.tab_mut().view.comp = None;
+    a.quit = false;
+    let now = a.next_question(typed).ok().unwrap();
+    assert!(matches!(now.ask, Ask::Error(s) if s == "now"));
+    assert!(matches!(a.next_question(typed), Err(Some(timing::QUIET))));
+    a.quit = true;
+    for expected in ["nested", "later"] {
+        assert!(matches!(a.next_question(typed), Ok(Modal { ask: Ask::Error(s), .. }) if s == expected));
+    }
+    assert!(matches!(a.next_question(None), Err(None)));
+}
+
+#[test]
+fn many_failed_opens_list_ten_names_and_start_again_after_the_notice() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    assert_eq!(LISTED, 10);
+    a.in_background(|a| {
+        for i in 0..13 {
+            a.open_failed(format!("sample-{i}.txt"), "test".into(), None);
+        }
+    });
+    assert_eq!(a.modals.len(), 1);
+    let m = a.next_question(None).ok().unwrap();
+    assert!(m.background);
+    let Ask::Error(why) = m.ask else { panic!() };
+    assert!(why.contains("另有 3 個沒有列出"));
+    for i in 0..13 {
+        assert_eq!(why.contains(&format!("sample-{i}.txt")), i < LISTED);
+    }
+    a.open_failed("later.txt".into(), "test".into(), None);
+    assert!(matches!(a.next_question(None), Ok(Modal { ask: Ask::Error(s), .. }) if s.contains("later.txt") && !s.contains("sample-")));
 }
 
 pub struct App {
@@ -127,6 +178,7 @@ pub struct App {
     pub find_open: Option<bool>,
     pub match_case: bool,
     pub modals: VecDeque<Modal>,
+    background: bool,
     pub requests: VecDeque<crate::instance::Batch>,
     pub front_requested: bool,
     /// The tab whose changes are being asked about in a dialog open now.
@@ -194,6 +246,7 @@ impl App {
             find_open: None,
             match_case: false,
             modals: VecDeque::new(),
+            background: false,
             requests: VecDeque::new(),
             front_requested: false,
             asking: None,
@@ -252,17 +305,21 @@ impl App {
     pub fn at(&self, tab: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == tab)
     }
-    /// Hands a background result to the tab it was computed for. It is dropped if the
-    /// tab is gone or has moved on from that version, and what it carries, which may
-    /// hold the last handle of a file, is let go away from the screen.
+    #[cfg(test)]
     pub fn receive(&mut self, tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
+        background::offer(f, |reply| self.receive_reply(tab, of, reply));
+    }
+    /// A changed or closed tab discards its result without closing the
+    /// last file handle on the screen thread.
+    fn receive_reply<F>(&mut self, tab: u64, of: Version, reply: background::Reply<F>)
+    where F: FnOnce(&mut App, usize) + Send + 'static {
         self.in_background(|a| {
             match a.at(tab).filter(|&i| a.tabs[i].is(of)) {
                 Some(i) => {
-                    f(a, i);
+                    reply.take()(a, i);
                     a.trim_undo();
                 }
-                None => background::release(f),
+                None => drop(reply),
             }
             a.count_lines();
             // A round may have been waiting for just this.
@@ -271,11 +328,9 @@ impl App {
     }
     /// Runs `f`, marking what it asks as not asked for by hand.
     pub fn in_background(&mut self, f: impl FnOnce(&mut App)) {
-        let before = self.modals.len();
+        let before = std::mem::replace(&mut self.background, true);
         f(self);
-        for m in self.modals.iter_mut().skip(before) {
-            m.background = true;
-        }
+        self.background = before;
     }
     /// Height of what lies above the text: the tabs, and the find bar when open.
     pub fn head(&self) -> f32 {
@@ -299,13 +354,18 @@ impl App {
         let head = self.head();
         let Tab { id, buf, view, .. } = &mut self.tabs[i];
         let (gfx, blink, modals) = (&self.gfx, &mut self.blink, &mut self.modals);
-        Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head, blink, modals, clicks: None }
+        Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head, blink, modals, background: self.background, clicks: None }
     }
     /// The one on screen.
     pub fn here(&mut self) -> Pane<'_> {
         self.pane(self.active)
     }
     pub fn push(&mut self, c: Cmd) {
+        // Manual navigation changes the search origin, even without an edit.
+        // A search selecting its own match calls Pane::submit directly.
+        if matches!(c, Cmd::Move(..) | Cmd::Click { .. } | Cmd::Word(_) | Cmd::GotoLine(_) | Cmd::Select(..) | Cmd::SelectAll) {
+            self.tab_mut().view.invalidate_find();
+        }
         let b = &mut self.tab_mut().buf;
         b.location_ticket += 1;
         b.location_pending = None;
@@ -334,7 +394,7 @@ impl App {
         }
     }
     pub fn ask(&mut self, tab: u64, ask: Ask) {
-        self.modals.push_back(Modal { tab, ask, background: false });
+        self.modals.push_back(Modal { tab, ask, background: self.background });
     }
     /// Adds to the one list of files that could not be opened, until it has been shown.
     #[track_caller]
@@ -348,7 +408,10 @@ impl App {
         self.failed.push((file, why));
         let ask = Ask::Error(list(&self.failed));
         match waiting {
-            Some(i) => self.modals[i].ask = ask,
+            Some(i) => {
+                self.modals[i].ask = ask;
+                self.modals[i].background |= self.background;
+            }
             None => self.ask(GATHERED, ask),
         }
     }

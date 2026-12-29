@@ -78,6 +78,18 @@ fn position(t: &Tab) -> [u64; 3] {
     [t.view.top, t.view.caret, t.view.anchor]
 }
 
+fn place(v: &mut View, s: &Snapshot, old_top: u64, [top, caret, anchor]: [u64; 3]) {
+    v.top = if v.top == old_top {
+        top
+    } else {
+        // The newly scrolled byte offset belongs to the old encoding.
+        // Reveal the mapped caret, retrying on paint if its page is cold.
+        v.reveal = true;
+        s.row_start(caret, crate::view::UI).unwrap_or(0)
+    };
+    (v.caret, v.anchor) = (caret, anchor);
+}
+
 fn ready(t: &Tab) -> bool {
     let b = &t.buf;
     b.fixed.is_none()
@@ -104,6 +116,8 @@ struct Request {
     before: Format,
     path: Option<PathBuf>,
     stamp: Option<Stamp>,
+    protection: Arc<crate::protection::Protection>,
+    observed: bool,
     local_only: bool,
     source: u64,
     paged_original: bool,
@@ -137,7 +151,7 @@ enum Output {
     Warn(Report),
     Unchanged,
     Read(Snapshot, Format, [u64; 3]),
-    Ready(Snapshot, Format, [u64; 3], bool),
+    Ready(Snapshot, Format, [u64; 3]),
 }
 
 fn indexed_format(s: &Snapshot, default: Eol) -> io::Result<Format> {
@@ -167,6 +181,8 @@ impl Request {
             before: b.format(),
             path: b.path.clone(),
             stamp: b.stamp,
+            protection: b.protection.clone(),
+            observed: false,
             local_only: b.local_only,
             source: b.source.id(),
             paged_original: b.state == State::ReadOnly,
@@ -181,7 +197,7 @@ impl Request {
             && self.path == b.path
             && self.stamp == b.stamp
             && self.local_only == b.local_only
-            && self.positions == position(t)
+            && self.positions[1..] == position(t)[1..]
             && self.before == b.format()
             && ready(t)
             && self.paged_original == (b.state == State::ReadOnly)
@@ -197,7 +213,21 @@ impl Request {
         Ok(())
     }
 
-    fn run(&self, s: &Snapshot, confirmed: Option<Report>) -> io::Result<Output> {
+    fn output_encrypted(&mut self, bytes: u64, probe: impl FnOnce(&Self) -> io::Result<bool>) -> io::Result<bool> {
+        if bytes <= SMALL_FILE {
+            return Ok(false);
+        }
+        let encrypted = probe(self)?;
+        if encrypted && !self.stamp.is_some_and(|s| s.encrypted) {
+            // The requirement belongs to the original, even if the private
+            // copy, indexing or the eventual history step fails.
+            self.protection.require();
+            self.observed = true;
+        }
+        Ok(encrypted || self.protection.required())
+    }
+
+    fn run(&mut self, s: &Snapshot, confirmed: Option<Report>) -> io::Result<Output> {
         let target = match self.action {
             Action::Read(enc) => {
                 self.unchanged()?;
@@ -231,11 +261,9 @@ impl Request {
             }
             r
         };
-        let encrypted = if report.bytes.max(s.len()) > SMALL_FILE {
-            files::must_encrypt(self.stamp, self.path.as_deref(), self.local_only)?
-        } else {
-            false
-        };
+        let encrypted = self.output_encrypted(report.bytes.max(s.len()), |r| {
+            files::must_encrypt(r.stamp, r.path.as_deref(), r.local_only)
+        })?;
         let src = files::converted(s, target, self.positions, &report, &self.cancel, repaint_later(), encrypted)?;
         let (enc, default) = match target {
             Target::Encoding { enc, .. } => (enc, self.before.eol),
@@ -243,7 +271,7 @@ impl Request {
         };
         let result = Snapshot::from_source(src, enc);
         let format = indexed_format(&result, default)?;
-        Ok(Output::Ready(result, format, report.positions, encrypted))
+        Ok(Output::Ready(result, format, report.positions))
     }
 }
 
@@ -289,10 +317,15 @@ impl App {
         self.queue_change(i, None);
     }
 
-    fn queue_change(&mut self, i: usize, confirmed: Option<Report>) {
+    fn queue_change(&mut self, i: usize, confirmed: Option<Warning>) {
         let t = &mut self.tabs[i];
         let Some(pending) = &t.buf.changing else { return };
-        let request = Request::new(t, pending);
+        // Both passes must map the same offsets, including the original
+        // viewport. A scroll during confirmation must not change the report.
+        let (mut request, confirmed) = match confirmed {
+            Some(Warning { request, report }) => (request, Some(report)),
+            None => (Request::new(t, pending), None),
+        };
         let input = t.buf.doc.snapshot().clone();
         let path = request.path.clone().unwrap_or_default();
         let tab = t.id;
@@ -304,7 +337,7 @@ impl App {
         .into();
         let started = background::scan_job(&path, tab, input.len() > SMALL_FILE, move || {
             let result = request.run(&input, confirmed);
-            if !request.cancel.load(Ordering::Relaxed) {
+            if request.observed || !request.cancel.load(Ordering::Relaxed) {
                 deliver(tab, Version::Content(request.token), move |a, i| a.changed_format(i, request, input, result));
             }
         });
@@ -338,14 +371,20 @@ impl App {
             return;
         }
         if yes {
-            self.queue_change(i, Some(warning.report));
+            self.queue_change(i, Some(warning));
         } else {
             self.tabs[i].buf.cancel_change();
         }
     }
 
     fn changed_format(&mut self, i: usize, request: Request, input: Snapshot, result: io::Result<Output>) {
-        if !self.current_change(i, &request) {
+        // Validate against the old stamp first. A cancelled operation may
+        // still have observed encryption on this same source.
+        let current = self.current_change(i, &request);
+        if request.observed {
+            self.tabs[i].buf.observed_encryption(request.token, request.path.as_deref(), request.stamp);
+        }
+        if !current {
             background::release((input, result));
             return;
         }
@@ -379,7 +418,7 @@ impl App {
                 b.location_ticket += 1;
                 b.destination.at = None;
                 refresh(&mut t.view);
-                [t.view.top, t.view.caret, t.view.anchor] = pos;
+                place(&mut t.view, b.doc.snapshot(), request.positions[0], pos);
                 b.message = format!("已用 {} 重新解讀，檔案內容不變", enc.name());
                 if let (Some(path), Some(stamp)) = (&b.path, b.stamp) {
                     if !crate::watch::watch(tab, b.token, path.clone(), stamp, b.local_only) {
@@ -388,19 +427,14 @@ impl App {
                 }
                 background::release(input);
             }
-            Ok(Output::Ready(s, format, pos, encrypted)) => {
-                if encrypted {
-                    if let Some(stamp) = &mut b.stamp {
-                        stamp.encrypted = true;
-                    }
-                }
+            Ok(Output::Ready(s, format, pos)) => {
                 let held = s.base().cloned();
                 if let Err(e) = b.doc.converted(&input, s, request.before, format, v.caret) {
                     background::release(held);
                     return self.ask(tab, Ask::error(crate::diagnostics::Stage::Convert, None, format!("{name}\n\n{e}")));
                 }
                 b.follow_format(v);
-                [v.top, v.caret, v.anchor] = pos;
+                place(v, b.doc.snapshot(), request.positions[0], pos);
                 b.message = "已轉換，可用 Ctrl+Z 復原。尚未儲存".into();
             }
         }

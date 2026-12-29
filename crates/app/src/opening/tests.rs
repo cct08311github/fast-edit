@@ -1,7 +1,10 @@
 //! Which tab a file ends up in.
 use super::*;
 use crate::app::Modal;
+use crate::edit::Cmd;
 use crate::files::Stamp;
+use crate::session::tests::Area;
+use crate::window::{posted_alone, run_posted};
 use fastedit_core::{EditKind, Enc, Source};
 use windows::Win32::Foundation::HWND;
 
@@ -227,8 +230,194 @@ fn typing_in_the_waiting_tab_is_kept_and_the_file_gets_another() {
     arrive(&mut a, first, file("a.txt", 1), "a.txt", Load::Asked { made: false });
     assert_eq!((a.tabs.len(), a.active), (2, 1));
     assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
+    assert!(a.tabs[0].buf.message.is_empty());
     assert_eq!(a.tabs[1].buf.path, Some(path("a.txt")));
     assert!(a.modals.is_empty());
+}
+
+#[test]
+fn moving_the_open_to_a_new_tab_keeps_newer_messages_and_composition() {
+    for composing in [false, true] {
+        let mut a = app();
+        let first = a.id();
+        a.open_file("arriving.txt".into());
+        a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+        if composing {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+            a.tab_mut().buf.message = "newer".into();
+        }
+        arrive(&mut a, first, file("arriving.txt", 1), "arriving.txt", Load::Asked { made: false });
+        assert_eq!(a.tabs.len(), 2);
+        assert_eq!(a.active, if composing { 0 } else { 1 });
+        assert_eq!(a.tabs[0].buf.message, if composing { "newer" } else { "" });
+        assert_eq!(a.tabs[0].view.comp.is_some(), composing);
+        assert_eq!(a.tabs[0].buf.doc.snapshot().read(0, 5, UI).unwrap(), b"typed");
+    }
+}
+
+#[test]
+fn a_reload_restores_the_row_and_an_editable_character_boundary() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let path = area.0.join("reload.txt");
+    for (bytes, top, caret, expected) in [
+        (&b"first\r\nsecond"[..], 7, 9, (7, 9)),
+        (b"short", 7, 9, (0, 5)),
+        ("a你x".as_bytes(), 0, 2, (0, 1)),
+        (b"\xef\xbb\xbfx", 0, 1, (0, 3)),
+        (b"a\r\nb", 0, 2, (0, 1)),
+        (b"\xff\xfe\x3d\xd8\x00\xdeX\0", 0, 4, (0, 2)),
+    ] {
+        std::fs::write(&path, b"first\r\nsecond").unwrap();
+        let mut a = app();
+        a.open_file(path.clone());
+        run_posted(&mut a, |a| a.tab().buf.digest.is_some());
+        let t = a.tab_mut();
+        let token = t.buf.token;
+        (t.view.top, t.view.caret, t.view.anchor) = (top, caret, 0);
+        std::fs::write(&path, bytes).unwrap();
+        a.open(a.id(), path.clone(), true);
+        run_posted(&mut a, |a| a.tab().buf.token != token && a.tab().buf.state == State::Ready);
+        a.pump();
+        let t = a.tab();
+        assert_eq!((t.view.top, t.view.caret), expected, "{bytes:?}");
+        assert_eq!(t.view.anchor, expected.1);
+        assert!(!t.buf.doc.dirty() && t.view.queue.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn reload_uses_the_final_encoding_before_typing_and_never_replays_the_old_position() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let path = area.0.join("late.txt");
+    let prefix = 64 * 1024;
+    let mut bytes = vec![b'x'; prefix];
+    bytes.extend_from_slice(&[0xa4, 0x40, b'Z']);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut a = app();
+    let o = files::open(&path, repaint_later()).unwrap();
+    assert!(o.guess && o.enc == Enc::Utf8);
+    a.open_ended(0, Ok(o), path.clone(), 0, (0, prefix as u64 + 1), Load::Here);
+    a.push(Cmd::Insert("K".into(), EditKind::Typing));
+    assert!(a.tab().view.pending_edits());
+    run_posted(&mut a, |a| a.tab().buf.state == State::Ready);
+    assert!(!a.tab().view.reveal && !a.tab().view.reload_position);
+    a.pump();
+    let snap = a.tab().buf.doc.snapshot();
+    assert_eq!(snap.enc, Enc::Big5);
+    assert_eq!(snap.read(prefix as u64, snap.len(), UI).unwrap(), [b'K', 0xa4, 0x40, b'Z']);
+    assert_eq!(a.tab().view.selection(), (prefix as u64 + 1, prefix as u64 + 1));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn new_navigation_and_composition_win_while_the_reload_is_scanning() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let path = area.0.join("move.txt");
+    std::fs::write(&path, b"first\nsecond").unwrap();
+    for selection in [None, Some(0), Some(2)] {
+        let mut a = app();
+        let o = files::open(&path, repaint_later()).unwrap();
+        a.open_ended(0, Ok(o), path.clone(), 0, (6, 9), Load::Here);
+        if let Some(n) = selection {
+            a.push(Cmd::Select(n, n));
+            // Painting the selection has consumed the reveal request.
+            a.tab_mut().view.reveal = false;
+            a.push(Cmd::Insert("K".into(), EditKind::Typing));
+        } else {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        }
+        run_posted(&mut a, |a| a.tab().buf.state == State::Ready);
+        let n = selection.unwrap_or(0);
+        assert_eq!(a.tab().view.selection(), (n, n));
+        assert_eq!(a.tab().view.comp.is_some(), selection.is_none());
+        if selection.is_some() {
+            a.pump();
+            assert_eq!(a.tab().buf.doc.snapshot().read(n, n + 1, UI).unwrap(), b"K");
+        }
+    }
+}
+
+#[test]
+fn a_stale_scan_cannot_consume_the_new_reload_position() {
+    let mut a = app();
+    let stale = Version::Content(a.tab().buf.token);
+    a.tab_mut().view.reload_position = true;
+    a.new_file(a.id());
+    assert!(!a.tab().view.reload_position);
+    a.tab_mut().view.reload_position = true;
+    a.receive(a.id(), stale, |a, i| {
+        a.finish_scan(i, Scan::Done { enc: Enc::Utf8, stray: false }, None, Reload::Unreadable);
+    });
+    assert!(a.tab().view.reload_position);
+    assert_eq!(a.tab().buf.state, State::Ready);
+}
+
+#[test]
+fn an_unreadable_reload_position_never_puts_queued_input_at_the_start() {
+    let mut a = app();
+    let o = file("document", 1).unwrap();
+    a.tab_mut().reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source);
+    a.tab_mut().buf.state = State::Loading;
+    a.tab_mut().view.reload_position = true;
+    a.push(Cmd::Insert("draft".into(), EditKind::Typing));
+    a.finish_scan(0, Scan::Done { enc: Enc::Utf8, stray: false }, None, Reload::Unreadable);
+    assert_eq!(a.tabs[0].buf.state, State::Incomplete);
+    assert!(!a.tabs[0].view.reload_position);
+    assert!(a.tabs[0].buf.message.contains("無法核對游標位置"));
+    assert_eq!(a.tabs[0].buf.doc.snapshot().read(0, 9, UI).unwrap(), b"from disk");
+    assert!(!a.tabs[0].buf.can_save());
+    assert_eq!(a.tabs.len(), 2);
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 5, UI).unwrap(), b"draft");
+}
+
+#[test]
+fn real_alias_checks_return_to_the_right_tab_or_release_the_stale_result() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let (first, link) = (area.0.join("first"), area.0.join("link"));
+    std::fs::write(&first, b"kept").unwrap();
+    std::fs::hard_link(&first, &link).unwrap();
+    for close in [false, true] {
+        let mut a = app();
+        a.open_file(first.clone());
+        run_posted(&mut a, |a| a.tab().buf.digest.is_some());
+        let original = a.id();
+        a.new_tab();
+        let second = a.id();
+        let o = files::open(&link, repaint_later()).unwrap();
+        let source = std::sync::Arc::downgrade(&o.source);
+        a.open_ended(1, Ok(o), link.clone(), 0, (0, 0), ASKED);
+        assert_eq!(a.tabs[1].buf.wanted.as_ref(), Some(&link));
+        if close {
+            a.close_tab(second);
+            assert!(a.at(second).is_none());
+        }
+        run_posted(&mut a, |_| source.upgrade().is_none());
+        assert_eq!((a.tabs.len(), a.id()), (1, original));
+        assert_eq!(a.tab().buf.message.contains("沒有另開頁籤"), !close);
+        assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, UI).unwrap(), b"kept");
+    }
+}
+
+#[test]
+fn failed_identification_and_scan_keep_the_actionable_failure_first() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let path = area.0.join("file.txt");
+    std::fs::write(&path, b"sample").unwrap();
+    let mut a = app();
+    a.open_file(path.clone());
+    run_posted(&mut a, |a| a.tab().buf.digest.is_some());
+    a.new_tab();
+    let o = files::open(&path, repaint_later()).unwrap();
+    crate::resources::starved(|| a.open_ended(1, Ok(o), path, 0, (0, 0), ASKED));
+    let b = &a.tabs[1].buf;
+    assert!(b.wanted.is_none() && b.state == State::Incomplete && !b.can_save());
+    assert!(b.message.find("F5").unwrap() < b.message.find("無法確認是否與").unwrap());
 }
 
 #[test]

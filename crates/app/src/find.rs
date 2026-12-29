@@ -39,7 +39,11 @@ impl App {
         let Tab { id: tab, buf, view, .. } = self.tab_mut();
         view.invalidate_find();
         view.find_cancel = Default::default();
-        if text.is_empty() || buf.parked.is_some() {
+        if text.is_empty() {
+            return;
+        }
+        if buf.parked.is_some() {
+            view.find_note = "內容尚未載入，暫時無法搜尋".into();
             return;
         }
         let enc = buf.doc.snapshot().enc;
@@ -213,6 +217,52 @@ fn a_match_cannot_select_over_pending_typing_or_composition() {
     assert_eq!(a.tab().view.selection(), (1, 1));
     assert_eq!(a.tab().view.comp, Some((vec![0x4E2D], 1)));
     assert!(a.tab().view.find_cancel.load(Ordering::Relaxed));
+}
+
+#[test]
+fn new_navigation_cancels_an_earlier_search_without_an_edit() {
+    use crate::edit::Move;
+    use crate::view::Point;
+    use crate::window::{posted_alone, run_posted};
+    use windows::Win32::Foundation::HWND;
+    let _one = posted_alone();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tab_mut().buf.doc.edit(0, 0, b"abc xyz abc", 0, fastedit_core::EditKind::Single);
+    let version = a.tab().buf.doc.revision();
+    for cmd in [
+        Cmd::Move(Move::DocEnd, false), Cmd::Move(Move::Left, true), Cmd::Select(1, 2),
+        Cmd::SelectAll, Cmd::GotoLine(1), Cmd::Click { point: Point::tracked(3), extend: false },
+        Cmd::Word(Point::tracked(6)),
+    ] {
+        a.find("abc".into(), false);
+        let cancel = a.tab().view.find_cancel.clone();
+        assert!(!cancel.load(Ordering::Relaxed));
+        a.push(cmd);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(a.tab().view.find_note.is_empty());
+        assert_eq!(a.tab().buf.doc.revision(), version);
+    }
+    a.push(Cmd::Select(0, 0));
+    a.find("abc".into(), false);
+    let cancel = a.tab().view.find_cancel.clone();
+    a.push(Cmd::Scroll(1));
+    run_posted(&mut a, |a| a.tab().view.find_note.starts_with("共 2 筆"));
+    assert!(!cancel.load(Ordering::Relaxed));
+    assert_eq!(a.tab().view.selection(), (0, 3));
+}
+
+#[test]
+fn a_search_on_a_parked_tab_explains_why_it_cannot_start() {
+    use windows::Win32::Foundation::HWND;
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tab_mut().buf.parked = Some(crate::memory::Parked::Session(None));
+    let previous = a.tab().view.find_cancel.clone();
+    a.find("abc".into(), false);
+    assert!(previous.load(Ordering::Relaxed));
+    assert!(a.tab().view.find_note.contains("無法搜尋"));
+    assert!(a.tab().buf.parked.is_some());
+    a.find(String::new(), false);
+    assert!(a.tab().view.find_note.is_empty());
 }
 
 #[test]

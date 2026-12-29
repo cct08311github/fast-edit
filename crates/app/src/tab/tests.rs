@@ -1072,6 +1072,74 @@ fn refusing_or_a_late_answer_takes_over_nothing() {
 }
 
 #[test]
+fn pending_input_does_not_authorize_a_later_owner_change() {
+    let _one = crate::window::posted_alone();
+    for all in [false, true] {
+        for composing in [false, true] {
+            let area = crate::session::tests::Area::new();
+            let (mut a, first, other) = two();
+            let path = area.0.join("theirs.txt");
+            std::fs::write(&path, "theirs").unwrap();
+            // Save As on the unnamed first tab, with a target chosen for replacement.
+            if all {
+                a.save_all();
+            } else {
+                a.save(first, None, false);
+            }
+            let prompt = asked(&mut a);
+            assert!(prompt.tab == first && matches!(prompt.ask, Ask::SaveAs));
+            let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
+            let target = Stamp::of_path(&path).unwrap().into();
+            let owner = SaveError::Owner(Some(Box::new(target)), files::OwnerSid::example());
+            a.save_ended(0, Err(owner), path.clone(), false, id, token);
+            let question = a.next_question(None).unwrap();
+            assert!(question.tab == first && a.present(first, &question.ask));
+            let Ask::Owner(request) = question.ask else { panic!("expected the owner question") };
+            a.tabs[0].buf.after = Some(After::Close);
+            if composing {
+                a.tabs[0].view.comp = Some((vec![0x3105], 1));
+            } else {
+                a.tabs[0].view.queue.push_back(Cmd::Insert("late ".into(), EditKind::Typing));
+            }
+            a.answer(|a| a.accept_owner(first, *request));
+            let t = &a.tabs[0];
+            assert!(t.buf.owner_consent.is_none() && t.buf.after.is_none() && !t.buf.saving);
+            assert!(t.view.pending_edits() && t.buf.doc.dirty() && t.buf.path.is_none());
+            assert_eq!(content(&a, first), b"first");
+            assert_eq!(std::fs::read(path).unwrap(), b"theirs");
+            assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(s) if s.contains("沒有寫入")));
+            untouched(&a, other);
+            if all {
+                let next = asked(&mut a);
+                assert!(next.tab == other && matches!(next.ask, Ask::SaveAs));
+            }
+            assert!(a.modals.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_late_owner_question_cannot_authorize_a_revision_that_was_never_submitted() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let (mut a, first, other) = two();
+    let path = area.0.join("theirs.txt");
+    std::fs::write(&path, "theirs").unwrap();
+    let b = &mut a.tabs[0].buf;
+    b.path = Some(path.clone());
+    let (id, token) = (b.doc.revision(), b.token);
+    b.doc.edit(0, 0, b"new ", 0, EditKind::Single);
+    a.save_ended(0, Err(SaveError::Owner(None, files::OwnerSid::example())), path.clone(), false, id, token);
+    let request = owner_question(&mut a);
+    a.accept_owner(first, request);
+    assert!(a.tabs[0].buf.owner_consent.is_none() && !a.tabs[0].buf.saving);
+    assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("沒有寫入")));
+    assert_eq!(std::fs::read(path).unwrap(), b"theirs");
+    assert_eq!(content(&a, first), b"new first");
+    untouched(&a, other);
+}
+
+#[test]
 fn closing_waits_for_the_answer_about_the_owner() {
     let (mut a, first, _) = two();
     a.close_tab(first);

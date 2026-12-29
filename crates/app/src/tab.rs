@@ -757,7 +757,10 @@ impl App {
     pub(crate) fn accept_owner(&mut self, tab: u64, request: Replacement) {
         let Some(i) = self.at(tab) else { return };
         let t = &self.tabs[i];
-        if !t.is(request.version) || t.buf.path != request.original || t.buf.saving || t.buf.state != State::Ready {
+        // Consent survives the retry. Reject stale answers before recording it.
+        if !t.is(request.version) || t.buf.path != request.original || t.buf.saving || t.buf.state != State::Ready
+            || t.view.pending_edits() || !self.save_answer_is_current(tab)
+        {
             return self.give_up_saving(tab, "確認時文件或位置已變更，沒有寫入。".into());
         }
         let Some(owner) = request.owner else {
@@ -1188,7 +1191,7 @@ impl App {
             Err(SaveError::Changed) => self.changed_target(i, path, Version::Revision(token, id)),
             Err(SaveError::Owner(target, owner)) => {
                 buf.owner_consent = None;
-                let version = Version::Revision(buf.token, buf.doc.revision());
+                let version = Version::Revision(token, id);
                 let original = buf.path.clone();
                 self.ask(tab, Ask::Owner(Box::new(Replacement { path, target: target.map(|v| *v), owner: Some(owner), original, version })));
             }

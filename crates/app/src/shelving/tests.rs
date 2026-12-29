@@ -31,6 +31,36 @@ fn discard(a: &mut App) {
 }
 
 #[test]
+fn closing_after_undo_waits_for_the_save_reply_and_keeps_the_visible_bytes() {
+    use crate::edit::Cmd;
+    use crate::files::interruption::before_reply;
+    use crate::window::{posted_alone, run_posted};
+    let _one = posted_alone();
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("before.txt");
+    std::fs::write(&path, b"before").unwrap();
+    let mut a = app();
+    a.open_file(path.clone());
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    let id = a.id();
+    a.push(Cmd::Insert("change ".into(), EditKind::Single));
+    before_reply(|| a.save(id, None, false));
+    a.push(Cmd::Undo);
+    assert_eq!(text(&a), b"before");
+    assert!(a.tab().buf.saving && !a.tab().buf.doc.dirty() && a.tab().buf.needs_backup());
+    a.close_tab(id);
+    assert!(a.at(id).is_some() && a.closed.is_empty());
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.tab().buf.doc.dirty());
+    discard(&mut a);
+    a.reopen();
+    assert_eq!(text(&a), b"before");
+    assert!(a.tab().buf.doc.dirty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"change before");
+    crate::watch::unwatch(a.id());
+}
+
+#[test]
 fn given_up_text_comes_back_unsaved_where_it_was() {
     let mut a = app();
     for s in ["one", "two", "three"] {
@@ -193,6 +223,62 @@ fn a_clean_file_is_asked_for_again_and_an_open_one_is_only_shown() {
 }
 
 #[test]
+fn recent_files_keep_their_usual_order_when_all_fit() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let mut a = app();
+    let names = ["old", "middle", "new"].map(|name| area.0.join(name));
+    for name in &names {
+        std::fs::write(name, "text").unwrap();
+        a.recent_files.add(name);
+    }
+    a.open_all_recent();
+    assert_eq!(a.tabs.len(), 3);
+    assert_eq!(a.active, 2);
+    for (t, name) in a.tabs.iter().zip(&names) {
+        assert_eq!(t.buf.wanted.as_ref(), Some(name));
+    }
+    crate::window::run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted.is_none() && t.buf.state == State::Ready));
+    for t in &a.tabs {
+        crate::watch::unwatch(t.id);
+    }
+    assert!(a.modals.is_empty());
+}
+
+#[test]
+fn the_last_slot_goes_to_the_newest_recent_file_that_needs_it() {
+    use fastedit_core::session::{MAX_TABS, SPARE_TABS};
+    let _one = crate::window::posted_alone();
+    for already_open in [false, true] {
+        let area = crate::session::tests::Area::new();
+        let mut a = app();
+        let [old, middle, new] = ["old", "middle", "new"].map(|name| area.0.join(name));
+        for name in [&old, &middle, &new] {
+            std::fs::write(name, "text").unwrap();
+            a.recent_files.add(name);
+        }
+        if already_open {
+            a.tab_mut().buf.path = Some(new.clone());
+        } else {
+            typed(&mut a, "draft");
+        }
+        while a.tabs.len() < MAX_TABS - SPARE_TABS - 1 {
+            a.add_tab();
+        }
+        a.open_all_recent();
+        assert_eq!(a.tabs.len(), MAX_TABS - SPARE_TABS);
+        assert_eq!(a.holder_path(&new), Some(a.id()));
+        assert_eq!(a.holder_path(&middle).is_some(), already_open);
+        assert!(a.holder_path(&old).is_none());
+        assert!(matches!(&a.modals.front().unwrap().ask, Ask::Error(s) if s.contains("最多同時開啟")));
+        assert_eq!(a.modals.len(), 1);
+        crate::window::run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted.is_none() && t.buf.state == State::Ready));
+        let opened = a.holder_path(if already_open { &middle } else { &new }).unwrap();
+        crate::watch::unwatch(opened);
+    }
+}
+
+#[test]
 fn the_recent_list_opens_what_was_shown() {
     let mut a = app();
     a.open_recent(0);
@@ -243,9 +329,28 @@ fn a_tab_that_closing_many_would_push_out_is_told_beforehand() {
     a.close(Which::All);
     let may: Vec<bool> = ids.iter().map(|&t| a.unrecoverable(t).is_some()).collect();
     assert_eq!(may, (0..ids.len()).map(|i| i >= KEPT_DOCS).collect::<Vec<_>>());
+    let mut actual = super::Shelf::default();
+    super::shelve(&mut actual, &a.tabs, &ids);
+    for warned in may {
+        let (_, content) = actual.pop().unwrap();
+        assert_eq!(content, if warned { super::Content::Lost } else { super::Content::Kept(vec![b'x']) });
+    }
+    assert!(actual.is_empty());
     a.call_off();
     a.quit_asked();
     assert_eq!(a.unrecoverable(ids[KEPT_DOCS]), None);
+}
+
+#[test]
+fn an_offline_drive_or_share_can_be_retried_but_a_missing_file_cannot() {
+    for code in [21, 53, 55, 67, 1167, 2, 3] {
+        let mut a = app();
+        shelve_file(&mut a, r"X:\missing.txt");
+        let (g, _) = a.closed.pop().unwrap();
+        let back = g.back(false, a.closed.generation());
+        a.not_brought_back(0, g.path.as_ref().unwrap(), back, &std::io::Error::from_raw_os_error(code));
+        assert_eq!(a.closed.is_empty(), matches!(code, 2 | 3), "{code}");
+    }
 }
 
 #[test]
@@ -309,7 +414,7 @@ fn a_deferred_restore_bounds_offsets_against_the_file_not_the_placeholder() {
     b.start = 3;
     b.parked = Some(crate::memory::Parked::First([1; 32]));
     let back = super::Back {
-        local_only: false, top: 6, caret: 11, anchor: 8, stamp: Some(stamp), enc: fastedit_core::Enc::Utf8, lost: false, generation: 0,
+        local_only: false, top: 6, caret: 11, anchor: 8, stamp: Some(stamp), enc: fastedit_core::Enc::Utf8, unaligned: false, lost: false, generation: 0,
     };
     a.restored(0, back);
     let v = &a.tab().view;
@@ -418,17 +523,19 @@ fn failed_header_alignment_never_restores_a_byte_inside_a_character() {
     std::fs::write(&path, b"").unwrap();
     let back = super::Back {
         local_only: false, top: 1, caret: 2, anchor: 4, stamp: Some(opened.stamp),
-        enc: opened.enc, lost: false, generation: 0,
+        enc: opened.enc, unaligned: false, lost: false, generation: 0,
     };
     let mut a = app();
     let b = &mut a.tab_mut().buf;
     b.stamp = Some(opened.stamp);
+    b.message = "檔案通知".into();
     b.source = Source::from_bytes(text.as_bytes().to_vec(), Enc::Utf8);
     b.doc = Document::new(Snapshot::from_source(b.source.clone(), Enc::Utf8));
     assert_eq!(opened.enc, Enc::Utf8);
     a.restored(0, back.aligned(&opened));
     let v = &a.tab().view;
     assert_eq!((v.top, v.caret, v.anchor), (0, 0, 0));
+    assert!(a.tab().buf.message.starts_with("檔案通知") && a.tab().buf.message.contains("位置沒有還原"));
 }
 
 #[test]

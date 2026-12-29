@@ -247,22 +247,25 @@ impl Descriptor {
     /// owner stays only if `accept` says the person agreed to it.
     pub(super) fn copy_to(&self, file: &File, accept: bool) -> io::Result<Owned> {
         let mut actual = Self::of(file)?;
-        let mut owned = Owned::Original;
         if self.same_owner(&actual).is_err() {
             // Whether it worked is read back rather than assumed.
             let _ = self.give_owner(file);
             actual = Self::of(file)?;
-            if self.same_owner(&actual).is_err() {
-                if self.limits_owner()? {
-                    return Err(io::Error::other("無法保留檔案擁有者，而且這個檔案限制了擁有者的權限，換擁有者會改變實際權限。請另存新檔"));
-                }
-                if !accept {
-                    return Ok(Owned::Ask);
-                }
-                if !actual.owned_by_me()? {
-                    return Err(io::Error::other("無法確認新檔的擁有者是您。請另存新檔"));
-                }
-                owned = Owned::Mine(Self::of(file)?);
+        }
+        self.copy_list(file, actual, accept)
+    }
+
+    fn copy_list(&self, file: &File, actual: Self, accept: bool) -> io::Result<Owned> {
+        let mine = self.same_owner(&actual).is_err();
+        if mine {
+            if self.limits_owner()? {
+                return Err(io::Error::other("無法保留檔案擁有者，而且這個檔案限制了擁有者的權限，換擁有者會改變實際權限。請另存新檔"));
+            }
+            if !accept {
+                return Ok(Owned::Ask);
+            }
+            if !actual.owned_by_me()? {
+                return Err(io::Error::other("無法確認新檔的擁有者是您。請另存新檔"));
             }
         }
         let same = actual.text()? == self.text()?;
@@ -272,11 +275,15 @@ impl Descriptor {
             // Only the mark differs, which must not stop a save.
             let _ = self.write_list(file);
         }
-        match &owned {
-            Owned::Mine(owner) => self.require_as(file, owner)?,
-            _ => self.require(file)?,
+        if mine {
+            // Keep the very descriptor checked by owned_by_me. Later
+            // reads must verify that owner, never supply a new baseline.
+            self.require_as(file, &actual)?;
+            Ok(Owned::Mine(actual))
+        } else {
+            self.require(file)?;
+            Ok(Owned::Original)
         }
-        Ok(owned)
     }
 }
 
@@ -337,6 +344,34 @@ mod tests {
         assert_eq!(Descriptor::of(&file).unwrap().text().unwrap(), "D:P");
         assert!(Descriptor::parse("D:").unwrap().require(&file).is_err());
         empty.require(&file).unwrap();
+    }
+
+    #[test]
+    fn consent_retains_the_exact_owner_snapshot_checked_after_an_unsuccessful_transfer() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("new");
+        std::fs::write(&path, b"unchanged").unwrap();
+        let file = File::open(&path).unwrap();
+        let observed = || Descriptor::of(&file).unwrap();
+        // Use the real list with a synthetic owner in memory. No owner
+        // transfer or change of permissions is needed for this test.
+        let list = described(&path, DACL_SECURITY_INFORMATION).unwrap();
+        let other = Descriptor::parse(&format!("O:S-1-5-21-1-2-3-4{list}")).unwrap();
+        let restricted = Descriptor::parse("O:S-1-5-21-1-2-3-4D:P(A;;FA;;;OW)").unwrap();
+        let stranger = Descriptor::parse(&format!("O:S-1-5-21-1-2-3-5{list}")).unwrap();
+        assert!(matches!(other.copy_list(&file, observed(), false).unwrap(), Owned::Ask));
+        assert!(restricted.copy_list(&file, observed(), true).is_err_and(|e| e.to_string().contains("限制了擁有者的權限")));
+        assert!(other.copy_list(&file, stranger, true).is_err_and(|e| e.to_string().contains("無法確認新檔的擁有者")));
+
+        let checked = observed();
+        let snapshot = checked.0;
+        let Owned::Mine(owner) = other.copy_list(&file, checked, true).unwrap() else {
+            panic!("expected the accepted owner");
+        };
+        // Comparing SIDs alone would miss an unchecked second read of the file.
+        assert!(owner.0 == snapshot);
+        other.require_as(&file, &owner).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
     }
 
     #[test]

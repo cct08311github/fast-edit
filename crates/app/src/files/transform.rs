@@ -112,6 +112,8 @@ impl Write for Output {
             if *pending != 0 {
                 #[cfg(feature = "bench")]
                 let _sync = crate::process_usage::DiskSync::begin();
+                #[cfg(test)]
+                super::interruption::at(super::interruption::Point::Sync)?;
                 file.sync_data()?;
                 *pending = 0;
             }
@@ -130,7 +132,18 @@ pub fn local_copy(
     encrypted: bool,
 ) -> io::Result<Arc<Source>> {
     check(cancel)?;
-    let mut out = Output::disk(&local_app_data()?, src.len(), encrypted)?;
+    let out = Output::disk(&local_app_data()?, src.len(), encrypted)?;
+    copy_into(src, enc, cancel, progress, on_page, out)
+}
+
+fn copy_into(
+    src: &Source,
+    enc: Enc,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64),
+    on_page: Arc<dyn Fn() + Send + Sync>,
+    mut out: Output,
+) -> io::Result<Arc<Source>> {
     src.scan_blocks(cancel, |part| {
         out.write_all(part)?;
         progress(out.written);
@@ -318,6 +331,55 @@ mod tests {
         assert!(s.base().unwrap().read_failures() > 0);
         assert_eq!(b.copies(), [path]);
         drop(s);
+        assert!(b.copies().is_empty());
+    }
+
+    #[test]
+    fn a_failed_sync_accepts_no_more_bytes_and_keeps_the_pending_count() {
+        use crate::files::interruption::{fail_at, Point};
+        let b = Sandbox::new();
+        let mut out = Output::disk(&b.0, 3, false).unwrap();
+        out.write_all(b"a").unwrap();
+        let Storage::Disk { pending, .. } = &mut out.storage else { unreachable!() };
+        *pending = SYNC;
+        let failure = fail_at(Point::Sync, 112, || out.write(b"bc")).unwrap_err();
+        assert_eq!(failure.raw_os_error(), Some(112));
+        assert_eq!(out.written, 1);
+        assert!(matches!(out.storage, Storage::Disk { pending: SYNC, .. }));
+        out.write_all(b"bc").unwrap();
+        let src = out.finish(Enc::Utf8, &AtomicBool::new(false), Arc::new(|| {})).unwrap();
+        let mut bytes = [0; 3];
+        src.read_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"abc");
+        drop(src);
+        assert!(b.copies().is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_or_short_background_copy_never_becomes_a_source() {
+        let b = Sandbox::new();
+        let mut input = Output::disk(&b.0, 3, false).unwrap();
+        input.write_all(b"abc").unwrap();
+        input.flush().unwrap();
+        let Storage::Disk { file, path, .. } = input.storage else { unreachable!() };
+        let writer = file.try_clone().unwrap();
+        let src = Source::from_pinned(&path, file, 3, Arc::new(|| {}));
+        let cancel = AtomicBool::new(false);
+        let copy = || {
+            let out = Output::disk(&b.0, 3, false).unwrap();
+            copy_into(&src, Enc::Utf8, &cancel, &|n| {
+                assert_eq!(n, 3);
+                cancel.store(true, Ordering::Relaxed);
+            }, Arc::new(|| {}), out).err().unwrap()
+        };
+        assert_eq!(copy().kind(), io::ErrorKind::Interrupted);
+        assert!(cancel.swap(false, Ordering::Relaxed));
+        assert_eq!(b.copies().as_slice(), std::slice::from_ref(&path));
+        writer.set_len(2).unwrap();
+        assert_eq!(copy().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert_eq!(b.copies(), [path]);
+        drop((src, writer));
         assert!(b.copies().is_empty());
     }
 

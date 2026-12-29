@@ -51,7 +51,7 @@ fn read(
     cancel: &AtomicBool,
 ) -> io::Result<Restored> {
     if stamp.is_some_and(|was| o.stamp != was) {
-        return Err(io::Error::other("檔案與上次關閉時不同"));
+        return Err(io::Error::other("檔案與工作階段記錄的版本不同"));
     }
     if let Some(enc) = enc {
         o.enc = enc;

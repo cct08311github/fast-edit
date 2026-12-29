@@ -42,6 +42,8 @@ pub struct Back {
     anchor: u64,
     stamp: Option<Stamp>,
     enc: Enc,
+    /// The version matched, but the opening thread could not verify positions.
+    unaligned: bool,
     /// Unsaved changes were given up and could not be kept.
     lost: bool,
     generation: u64,
@@ -58,7 +60,7 @@ impl Back {
                 (self.top, self.caret, self.anchor) = place;
             } else {
                 // Keep the safe initial view if the bytes could not be read.
-                self.stamp = None;
+                self.unaligned = true;
             }
         }
         self
@@ -67,7 +69,7 @@ impl Back {
 
 impl Gone {
     fn back(&self, lost: bool, generation: u64) -> Back {
-        Back { local_only: self.local_only, top: self.top, caret: self.caret, anchor: self.anchor, stamp: self.stamp, enc: self.enc, lost, generation }
+        Back { local_only: self.local_only, top: self.top, caret: self.caret, anchor: self.anchor, stamp: self.stamp, enc: self.enc, unaligned: false, lost, generation }
     }
     /// What it was called.
     fn name(&self) -> String {
@@ -267,7 +269,7 @@ impl App {
             return;
         }
         let t = &self.tabs[i];
-        let Back { local_only, top, caret, anchor, stamp, enc, lost, generation } = back;
+        let Back { local_only, top, caret, anchor, stamp, enc, lost, generation, .. } = back;
         let gone = Gone { local_only, index: i, mark: t.mark, path: Some(path.to_path_buf()), stamp, digest: None, confirm_original: false, enc, crlf: true, start: 0, locked: false, untitled: t.buf.untitled, caret, anchor, top };
         self.closed.retry(gone, lost, generation);
     }
@@ -288,6 +290,11 @@ impl App {
         let enc = snap.enc;
         if back.lost {
             t.buf.message = "未存檔的修改超過保留上限或無法讀出，沒有保留；開啟的是磁碟上的內容".into();
+        } else if back.unaligned {
+            if !t.buf.message.is_empty() {
+                t.buf.message.push('；');
+            }
+            t.buf.message.push_str("無法確認文字位置，游標與捲動位置沒有還原");
         } else if back.stamp.is_some() && t.buf.stamp == back.stamp && enc == back.enc {
             let bound = |n: u64| n.clamp(t.buf.start.min(len), len);
             (t.view.top, t.view.caret, t.view.anchor) = (back.top.min(len), bound(back.caret), bound(back.anchor));
@@ -304,8 +311,38 @@ impl App {
     }
     /// The newest ends up on screen.
     pub fn open_all_recent(&mut self) {
-        let files: Vec<PathBuf> = self.recent_files.files.iter().rev().cloned().collect();
+        // Let the normal batch handle duplicate detection whenever even
+        // the worst case fits. Only a tight budget needs individual checks.
+        let mut recent = self.recent_files.files.clone();
+        let mut room = self.room();
+        if recent.iter().all(|p| room.take(true, p)) {
+            recent.reverse();
+            return self.open_files(recent);
+        }
+        // Reserve room newest first, then keep the usual opening order.
+        // Visiting an older open tab must not consume a reusable blank tab.
+        room = self.room();
+        let mut reuse = self.tab().is_unused() && !self.pristine();
+        let mut files = Vec::new();
+        let mut newest_held = None;
+        for path in recent {
+            if let Some(tab) = self.holder_path(&path) {
+                self.check_spelling(tab, &path, false);
+                if files.is_empty() {
+                    newest_held.get_or_insert(tab);
+                }
+            } else if room.take(!reuse, &path) {
+                reuse = false;
+                files.push(path);
+            } else {
+                self.refuse_full();
+            }
+        }
+        files.reverse();
         self.open_files(files);
+        if let Some(tab) = newest_held {
+            self.activate(tab);
+        }
     }
 }
 

@@ -79,6 +79,104 @@ fn file_roundtrip_is_separate_from_drafts_and_reopens_only_the_selected_file() {
 }
 
 #[test]
+fn a_changed_file_in_an_imported_list_waits_for_an_explicit_reload() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let list = d.0.join("saved.fes");
+    let entry = d.entry(0);
+    let path = PathBuf::from(entry.path.as_ref().unwrap());
+    write(&list, Session { tabs: vec![entry], ..Session::default() }).unwrap();
+    fs::write(&path, b"new").unwrap();
+    let mut a = app();
+    a.load_session_file(list);
+    run_posted(&mut a, |a| idle(a) && a.tab().buf.wanted.is_none());
+    let b = &a.tab().buf;
+    assert!(b.parked.is_some() && !b.can_save() && b.local_only);
+    assert!(b.message.contains("工作階段") && b.message.contains("F5"), "{}", b.message);
+    a.leave(a.id(), crate::tab::After::Open(path.clone()));
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    let t = a.tab();
+    assert!(t.buf.local_only && t.buf.parked.is_none() && !t.buf.doc.dirty());
+    assert_eq!(t.buf.doc.snapshot().read(0, 3, Access::Block).unwrap(), b"new");
+    assert!(t.view.caret <= 3 && t.view.anchor <= 3 && t.view.top <= 3);
+    assert_eq!(fs::read(path).unwrap(), b"new");
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn an_import_prompt_outlives_the_tab_that_was_in_front() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let list = d.0.join("consent.fes");
+    let e = Entry { path: Some(r"\\share.test\public\sample.txt".into()), ..Default::default() };
+    fs::write(&list, Session { tabs: vec![e], ..Session::default() }.encode().unwrap()).unwrap();
+    let mut a = app();
+    let first = a.id();
+    a.load_session_file(list.clone());
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    a.new_tab();
+    a.remove_tabs(&[first], a.id());
+    assert!(a.at(first).is_none());
+    let m = a.next_question(None).ok().unwrap();
+    assert!(a.present(m.tab, &m.ask));
+    let Ask::Import(batch, _) = m.ask else { panic!() };
+    a.answer(|a| a.answer_import(batch, false));
+    assert!(idle(&a));
+    a.load_session_file(list);
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    let Ask::Import(batch, _) = a.modals.pop_front().unwrap().ask else { panic!() };
+    a.answer_import(batch, false);
+    assert!(idle(&a) && a.tabs.len() == 1);
+}
+
+#[test]
+fn import_checks_space_before_consent_and_again_after_new_work() {
+    let _one = posted_alone();
+    let batch = || {
+        let tabs = (0..MAX_TABS - SPARE_TABS).map(|n| Entry {
+            path: Some(format!(r"\\share.test\public\item-{n}.txt")),
+            ..Default::default()
+        }).collect();
+        Import { session: Session { tabs, ..Default::default() }, questions: VecDeque::from(["May I?".into()]) }
+    };
+    for early in [false, true] {
+        let mut a = app();
+        let first = a.id();
+        assert!(a.begin_manual(Transfer::Reading));
+        let type_text = |a: &mut App| a.push(Cmd::Insert("keep".into(), EditKind::Typing));
+        if early {
+            type_text(&mut a);
+        }
+        a.begin_import(batch());
+        if !early {
+            let Ask::Import(batch, _) = a.modals.pop_front().unwrap().ask else { panic!() };
+            type_text(&mut a);
+            a.answer_import(batch, true);
+        }
+        assert!(idle(&a));
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(text) if text.contains("容量上限")));
+        assert!(a.modals.is_empty() && a.id() == first && a.tabs.len() == 1 && a.tab().buf.doc.dirty());
+    }
+}
+
+#[test]
+fn a_nearly_full_import_reserves_only_the_possible_recent_names() {
+    let mut a = app();
+    let paths = |count| Session {
+        tabs: (0..count).map(|i| Entry {
+            path: Some(format!(r"C:\{}item-{i}", "a\\".repeat(14988))),
+            ..Default::default()
+        }).collect(),
+        ..Default::default()
+    };
+    assert!(a.recent_files.on);
+    assert!(a.check_room(&paths(260)).is_ok());
+    assert!(a.check_room(&paths(276)).is_err());
+    a.recent_files.set_on(false);
+    assert!(a.check_room(&paths(276)).is_ok());
+}
+
+#[test]
 fn reading_preserves_new_input_and_all_names_claimed_in_the_meantime() {
     let _one = posted_alone();
     let d = Area::new();

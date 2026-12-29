@@ -78,7 +78,6 @@ fn a_clean_restored_piece_tree_is_not_the_older_base_file() {
 
 #[test]
 fn late_source_encryption_survives_a_later_disconnection() {
-    use windows::{core::PCWSTR, Win32::Storage::FileSystem::EncryptFileW};
     let _one = posted_alone();
     let d = Area::new();
     let path = PathBuf::from(d.entry(1).path.unwrap());
@@ -87,36 +86,44 @@ fn late_source_encryption_survives_a_later_disconnection() {
     a.tab_mut().buf.path = Some(path.clone());
     a.tab_mut().buf.stamp = Some(before);
     insert(&mut a, "edited");
-    // SAFETY: the test owns this synthetic file and its terminated path.
-    let available =
-        unsafe { EncryptFileW(PCWSTR(files::wide(&path).as_ptr())) }.is_ok() && Stamp::of_path(&path).unwrap().encrypted;
-    if !available {
-        // The recorded state still requires EFS on volumes without it.
-        a.tab_mut().buf.stamp.as_mut().unwrap().encrypted = true;
+    if !encrypt_fixture(&path) {
+        eprintln!("The test volume lacks EFS. Actual encryption is required in Windows CI.");
+        return;
     }
-    a.checkpoint(true);
-    run_posted(&mut a, |a| !a.journal.writing);
-    assert!(a.tab().buf.stamp.unwrap().encrypted);
-    if available {
-        assert!(a.tab().buf.confirm_original);
-    }
-    if a.journal.failed {
-        assert!(!a.tab().buf.protected() && a.tab().buf.backup_warning.is_some());
-        assert!(!available);
-    } else {
-        assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
-        assert!(a.journal.last.as_ref().unwrap().tabs[0].stamp.unwrap().encrypted);
-        fs::remove_file(&path).unwrap();
-        insert(&mut a, " again");
-        durable(&mut a);
-        assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
-        drop(a);
-        let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring);
-        assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
-        assert_eq!(bytes(&a), b"edited again");
-        watch::unwatch(a.id());
-    }
+    assert!(!a.tab().buf.stamp.unwrap().encrypted);
+    durable(&mut a);
+    assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
+    assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
+    assert!(a.journal.last.as_ref().unwrap().tabs[0].stamp.unwrap().encrypted);
+    fs::remove_file(&path).unwrap();
+    insert(&mut a, " again");
+    durable(&mut a);
+    assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
+    assert_eq!(bytes(&a), b"edited again");
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn unavailable_efs_cannot_publish_a_plain_draft_under_a_confirmed_requirement() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "must be encrypted");
+    a.tab().buf.protection.require();
+    fail_at(Point::Encrypt, 6004, || before_reply(|| {
+        a.checkpoint(true);
+    }));
+    write_ends(&mut a);
+    assert!(a.journal.failed);
+    assert!(!a.tab().buf.protected() && a.tab().buf.backup_warning.is_some());
+    assert!(a.tab().buf.receipt.is_none() && backups_of(&a).is_empty());
+    assert_eq!(count(&d), 0);
+    assert_eq!(bytes(&a), b"must be encrypted");
 }
 
 #[test]
@@ -149,6 +156,142 @@ fn pending_name_is_never_bound_to_bytes_typed_in_an_empty_tab() {
     assert_eq!(bytes(&a), b"draft");
     a.save(a.id(), None, false);
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveAs)));
+}
+
+#[test]
+fn an_efs_upgrade_that_fails_keeps_the_old_draft_readable_and_protects_its_next_write() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    for named in [false, true] {
+        let d = Area::new();
+        let mut a = start(&d);
+        let path = d.0.join("original.txt");
+        if named {
+            fs::write(&path, []).unwrap();
+            a.tab_mut().buf.path = Some(path.clone());
+            a.tab_mut().buf.stamp = Some(Stamp::of_path(&path).unwrap());
+        }
+        insert(&mut a, "old");
+        durable(&mut a);
+        let first = a.tab().buf.receipt.unwrap().saved;
+        assert!(!first.encrypted);
+        insert(&mut a, " newer");
+        a.tab().buf.protection.require();
+        a.new_tab();
+        insert(&mut a, "another tab");
+        fail_at(Point::Encrypt, 6004, || before_reply(|| {
+            a.checkpoint(true);
+        }));
+        // The latest record must stand on its own, before the UI even
+        // knows that the upgrade failed.
+        let loaded = a.journal.store.as_ref().unwrap().lock().unwrap().load().session;
+        let old = &loaded.tabs[0];
+        assert_eq!(old.backup, Some(first.id));
+        assert!(old.encrypt_next && !old.stamp.is_some_and(|s| s.encrypted));
+        assert_eq!(old.confirm_original, named);
+        assert!(loaded.tabs[1].backup.is_some());
+        write_ends(&mut a);
+        assert!(!a.tabs[0].buf.protected() && a.tabs[1].buf.protected());
+        drop(a);
+        if named {
+            fs::remove_file(&path).unwrap();
+        }
+        let mut a = start(&d);
+        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        assert_eq!(bytes(&a), b"another tab");
+        assert!(a.tabs[0].buf.dormant_draft());
+        insert(&mut a, " changed");
+        durable(&mut a);
+        let carried = &a.journal.last.as_ref().unwrap().tabs[0];
+        assert!(carried.encrypt_next && carried.backup == Some(first.id));
+        assert!(!carried.stamp.is_some_and(|s| s.encrypted));
+        a.activate(a.tabs[0].id);
+        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+        assert_eq!(bytes(&a), b"old");
+        assert_eq!(a.tab().buf.confirm_original, named);
+        assert!(a.tab().buf.backup_stamp().unwrap().encrypted && !a.tab().buf.protected());
+        insert(&mut a, " after restart");
+        fail_at(Point::Encrypt, 6004, || before_reply(|| {
+            a.checkpoint(true);
+        }));
+        write_ends(&mut a);
+        assert!(!a.tab().buf.protected());
+        assert_eq!(read_generation(&a, first.id, false), b"old");
+        assert!(a.journal.last.as_ref().unwrap().tabs[0].encrypt_next);
+        watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn signing_out_rechecks_a_current_draft_even_without_a_quit_round() {
+    let _one = posted_alone();
+    for remove in [true, false] {
+        let d = Area::new();
+        let mut a = start(&d);
+        insert(&mut a, "only copy");
+        durable(&mut a);
+        let original = a.tab().buf.receipt.unwrap().saved.id;
+        let file = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
+        if remove {
+            fs::remove_file(file).unwrap();
+        } else {
+            fs::write(file, b"corrupt").unwrap();
+        }
+        assert!(a.round.is_none() && a.tab().buf.protected());
+        a.session_ending();
+        assert!(a.journal.writing);
+        finish(&mut a);
+        assert!(a.tab().buf.protected() && !a.quit && !a.may_quit() && a.modals.is_empty());
+        let rebuilt = a.tab().buf.receipt.unwrap().saved;
+        assert_ne!(rebuilt.id, original);
+        assert_eq!(read_generation(&a, rebuilt.id, rebuilt.encrypted), b"only copy");
+    }
+}
+
+#[test]
+fn cleanup_failure_after_publication_retries_without_disowning_the_new_draft() {
+    use files::interruption::{before_reply, fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "old");
+    a.recent_files.add(Path::new(&d.entry(0).path.unwrap()));
+    durable(&mut a);
+    a.clear_recent();
+    insert(&mut a, " new");
+    fail_at(Point::CleanRecent, 5, || before_reply(|| {
+        a.checkpoint(true);
+    }));
+    write_ends(&mut a);
+    assert!(a.journal.failed && a.journal.purge_recent && a.tab().buf.protected());
+    assert!(a.kept.as_ref().unwrap().contains("清理"));
+    let saved = a.tab().buf.receipt.unwrap().saved;
+    assert_eq!(read_generation(&a, saved.id, saved.encrypted), b"old new");
+    durable(&mut a);
+    assert_eq!(a.tab().buf.receipt.unwrap().saved.id, saved.id);
+    assert!(!a.journal.purge_recent && a.tab().buf.protected());
+    let all = a.journal.store.as_ref().unwrap().lock().unwrap().generations().unwrap();
+    assert!(all.iter().all(|s| s.recent.is_empty()));
+}
+
+#[test]
+fn a_mark_set_while_waiting_survives_replacement_by_the_earlier_draft() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut e = d.entry(0);
+    let path = PathBuf::from(e.path.as_ref().unwrap());
+    e.backup = Some([8; 16]);
+    let mut a = app();
+    a.journal.early.push(path.clone());
+    a.tab_mut().buf.path = Some(path.clone());
+    let mark = Mark { pinned: true, color: 2 };
+    a.tab_mut().mark = mark;
+    a.merge_tabs(&Session { tabs: vec![d.entry(1), e], ..Session::default() });
+    assert_eq!(a.tabs.len(), 2);
+    assert_eq!(a.active, 0);
+    assert_eq!(a.tab().mark, mark);
+    assert!(a.tab().buf.dormant_draft());
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
 }
 
 #[test]
@@ -206,6 +349,27 @@ fn cancelled_logoff_does_not_authorize_exit_after_a_successful_backup() {
     finish(&mut a);
     assert!(!a.quit && !a.may_quit() && a.round.is_none());
     assert!(a.tab().buf.protected());
+}
+
+#[test]
+fn an_unavailable_comparison_worker_still_registers_the_restored_original() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = PathBuf::from(d.entry(0).path.unwrap());
+    let mut a = start(&d);
+    a.tab_mut().buf.path = Some(path.clone());
+    a.tab_mut().buf.stamp = Some(Stamp::of_path(&path).unwrap());
+    insert(&mut a, "restored");
+    durable(&mut a);
+    drop(a);
+    let mut a = start(&d);
+    assert!(a.tab().buf.restoring);
+    crate::resources::starved(|| run_posted(&mut a, |a| !a.tab().buf.restoring));
+    let b = &a.tab().buf;
+    assert_eq!(bytes(&a), b"restored");
+    assert!(b.confirm_original && !b.checking_original && b.message.contains("無法核對"));
+    assert!(watch::registered(a.id(), b.token, &path));
+    watch::unwatch(a.id());
 }
 
 #[test]
@@ -663,7 +827,7 @@ fn undo_while_saving_as_keeps_the_draft_separate_from_the_new_name() {
     }
 }
 
-fn encrypt_fixture(path: &Path) -> bool {
+pub(crate) fn encrypt_fixture(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows::{core::PCWSTR, Win32::Storage::FileSystem::{EncryptFileW, FILE_ATTRIBUTE_ENCRYPTED}};
     // SAFETY: the terminated path belongs to this test's synthetic area.

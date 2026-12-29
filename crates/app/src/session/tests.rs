@@ -10,6 +10,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
 mod backup;
+pub(crate) use backup::encrypt_fixture;
 
 /// Where tests put their files: in the project, never the system's temporary folder.
 pub(crate) fn test_root() -> PathBuf {

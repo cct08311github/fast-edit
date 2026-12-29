@@ -236,7 +236,15 @@ impl Batch {
                         if let Some(id) = old.backup {
                             self.unverified.insert(id);
                         }
-                        old.mark = self.record.tabs[w.index].mark;
+                        let new = &self.record.tabs[w.index];
+                        old.mark = new.mark;
+                        // Do not apply the new EFS stamp to an older plain
+                        // draft. It must remain readable even if the app
+                        // exits before it receives the failure notification.
+                        if old.backup.is_some() && new.stamp.is_some_and(|s| s.encrypted) {
+                            old.encrypt_next = !old.stamp.is_some_and(|s| s.encrypted);
+                            old.confirm_original |= old.path.is_some();
+                        }
                         self.record.tabs[w.index] = old;
                     } else {
                         omit.push(w.index);
@@ -275,7 +283,7 @@ impl App {
         self.journal.schedule.due(changed, largest, now)
     }
 
-    fn prepare(&self) -> io::Result<Batch> {
+    fn prepare(&self, check_receipts: bool) -> io::Result<Batch> {
         let mut record = Session::default();
         let mut work = vec![];
         let mut unverified = HashSet::new();
@@ -286,7 +294,6 @@ impl App {
             .map(|t| t.buf.untitled)
             .collect();
         let mut free = 1..=u32::MAX;
-        let check_receipts = self.round.as_ref().is_some_and(|r| r.plan.is_quit());
         let published: std::collections::HashMap<_, _> = self.journal.last.iter()
             .flat_map(|s| &s.tabs)
             .filter_map(|e| Some((e.backup?, e)))
@@ -334,7 +341,9 @@ impl App {
                 let e = entry.get_or_insert_with(Entry::default);
                 // A clean revision only needs a draft if another revision
                 // may already be on disk. Require confirmation after restart.
-                let stamp = b.backup_stamp();
+                // A dormant draft is still the old file. Its upgrade takes
+                // effect only after reading it under the original rules.
+                let stamp = if b.dormant_draft() { b.stamp } else { b.backup_stamp() };
                 e.confirm_original |= e.path.is_some() && (!b.doc.dirty() || stamp != b.stamp);
                 e.mark = tab.mark;
                 e.untitled = b.untitled;
@@ -353,6 +362,8 @@ impl App {
                     Some(Parked::Draft(id)) => {
                         unverified.insert(id);
                         e.backup = Some(id);
+                        e.encrypt_next = b.protection.required() && !stamp.is_some_and(|s| s.encrypted);
+                        e.confirm_original |= e.encrypt_next && e.path.is_some();
                     }
                     // Handled above.
                     Some(_) => {}
@@ -438,6 +449,10 @@ impl App {
     /// The timer waits for idle input. Exit and explicit settings changes
     /// bypass the timer, but never overtake an earlier writer.
     pub fn checkpoint(&mut self, exiting: bool) -> bool {
+        self.run_checkpoint(exiting, self.round.as_ref().is_some_and(|r| r.plan.is_quit()))
+    }
+
+    fn run_checkpoint(&mut self, exiting: bool, check_receipts: bool) -> bool {
         if self.journal.loading.is_some() || self.journal.writing {
             return false;
         }
@@ -464,7 +479,7 @@ impl App {
             }
         }
         self.journal.checked = Some(now);
-        let mut batch = match self.prepare() {
+        let mut batch = match self.prepare(check_receipts) {
             Ok(s) => s,
             Err(e) => {
                 self.session_error(e);
@@ -606,7 +621,7 @@ impl App {
                     Err(e) => {
                         a.journal.purge_recent |= recent;
                         a.journal.purge_backups |= purge;
-                        a.session_error(e);
+                        a.record_error(e, recorded);
                     }
                 }
                 if let Some(e) = config_error {
@@ -646,7 +661,8 @@ impl App {
             self.journal.ending = Some(Ending::Again);
             return;
         }
-        self.checkpoint(true);
+        // A Windows sign-out is not necessarily part of a quit round.
+        self.run_checkpoint(true, true);
         if self.journal.writing {
             self.journal.ending = Some(Ending::Ask);
         } else {

@@ -8,7 +8,7 @@ use std::fs::File;
 use windows::Win32::Foundation::HWND;
 
 thread_local! {
-    pub(super) static REPLY: Cell<bool> = const { Cell::new(false) };
+    pub(super) static REPLY: Cell<Option<Answer>> = const { Cell::new(None) };
 }
 
 const TEXT: &[u8] = b"abc\r\n\xe9xyz\r\n";
@@ -63,6 +63,8 @@ fn input_requires_a_single_verified_local_entry_without_drafts() {
 
     let mut bad = Vec::new();
     let e = origin.entry.clone();
+    let predecessor = Entry { previous_backup: Some([6; 16]), ..e.clone() };
+    assert!(Session { tabs: vec![predecessor], ..Default::default() }.encode().is_err());
     let mut journal = vec![0, 0];
     journal.extend(Session { tabs: vec![e.clone()], ..Default::default() }.encode_generation(1).unwrap());
     assert!(decode(&journal).is_none());
@@ -71,6 +73,7 @@ fn input_requires_a_single_verified_local_entry_without_drafts() {
         Entry { path: Some(r"\\host\share\sample.txt".into()), ..e.clone() },
         Entry { confirm_original: true, ..e.clone() },
         Entry { backup: Some([7; 16]), ..e.clone() },
+        Entry { backup: Some([7; 16]), previous_backup: Some([6; 16]), ..e.clone() },
         Entry { enc: None, ..e.clone() },
         Entry { stamp: Some(fastedit_core::session::FileState { identity: None, ..e.stamp.unwrap() }), ..e.clone() },
     ] {
@@ -102,10 +105,10 @@ fn both_streams_must_be_pipes_and_the_reply_is_only_a_fixed_marker() {
     assert!(receive_from(File::open(&disk).unwrap(), &output).is_none());
     let plain = File::options().append(true).open(&disk).unwrap();
     assert!(receive_from(feed(), &plain).is_none());
-    send_reply(plain);
+    send_reply(plain, Answer::Ready);
     assert_eq!(std::fs::read(&disk).unwrap(), bytes);
     assert_eq!(receive_from(feed(), &output).unwrap().entry, origin.entry);
-    send_reply(output);
+    send_reply(output, Answer::Ready);
     let mut data = Vec::new();
     read.read_to_end(&mut data).unwrap();
     assert_eq!(data, READY);
@@ -116,18 +119,47 @@ fn a_spawn_empty_pipe_wrong_reply_or_timeout_cannot_confirm_a_move() {
     let cancel = AtomicBool::new(false);
     let (read, mut write) = io::pipe().unwrap();
     assert!(pipe(&read));
-    assert!(!acknowledged(&read).unwrap());
+    assert_eq!(acknowledged(&read).unwrap(), None);
     assert_eq!(wait(&read, &cancel, Instant::now(), || Ok(true)).unwrap_err().kind(), io::ErrorKind::TimedOut);
     write.write_all(&READY).unwrap();
     assert!(wait(&read, &cancel, Instant::now() + WAIT, || Ok(false)).is_err());
-    assert!(wait(&read, &cancel, Instant::now() + WAIT, || Ok(true)).is_ok());
+    assert_eq!(wait(&read, &cancel, Instant::now() + WAIT, || Ok(true)).unwrap(), Answer::Ready);
     cancel.store(true, Ordering::Relaxed);
     assert!(wait(&read, &cancel, Instant::now() + WAIT, || Ok(true)).is_err());
-    for bad in [b"F".as_slice(), b"FE0", b"FE1X"] {
+    for bad in [b"F".as_slice(), b"FE0", b"FE1X", b"FE2X"] {
         let (read, mut write) = io::pipe().unwrap();
         write.write_all(bad).unwrap();
         assert!(acknowledged(&read).is_err());
     }
+}
+
+#[test]
+fn a_loaded_but_changed_view_ends_the_wait_without_confirming_a_move() {
+    let (read, output) = io::pipe().unwrap();
+    send_reply(output, Answer::Retained);
+    let cancel = AtomicBool::new(false);
+    let mut checks = 0;
+    let answer = wait(&read, &cancel, Instant::now() + WAIT, || {
+        checks += 1;
+        Ok(checks == 1)
+    }).unwrap();
+    assert_eq!(answer, Answer::Retained);
+    assert_eq!(checks, 1);
+    assert_eq!(acknowledged(&read).unwrap(), Some(Answer::Retained));
+}
+
+#[test]
+fn an_expired_launch_stays_reserved_until_the_window_processes_the_result() {
+    let _one = posted_alone();
+    let (_area, mut a) = fixture();
+    let id = a.id();
+    let origin = Origin::capture(a.tab()).unwrap();
+    assert!(!STARTING.swap(true, Ordering::AcqRel));
+    Starting.deliver(id, origin, true, Instant::now(), Err(true));
+    assert!(STARTING.load(Ordering::Acquire));
+    run_posted(&mut a, |_| !STARTING.load(Ordering::Acquire));
+    assert_eq!(a.id(), id);
+    assert_eq!(a.tab().buf.message, UNCERTAIN);
 }
 
 #[test]
@@ -174,20 +206,20 @@ fn the_actual_scan_restores_encoding_selection_and_read_only_before_replying() {
     origin.checked(parent.tab().buf.doc.snapshot(), &AtomicBool::new(false), None).unwrap();
     let mut child = app();
     let request = decode(&origin.encode().unwrap()).unwrap();
-    REPLY.set(false);
+    REPLY.set(None);
     child.accept_window(request);
-    assert!(!REPLY.get());
+    assert_eq!(REPLY.get(), None);
     run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
-    assert!(REPLY.get());
+    assert_eq!(REPLY.get(), Some(Answer::Ready));
     assert!(child.window_request.is_none());
     let t = child.tab();
     assert!(t.buf.local_only && t.buf.read_only);
     assert_eq!(t.buf.doc.snapshot().enc, Enc::Windows1252);
     assert_eq!((t.view.top, t.view.caret, t.view.anchor, t.view.x), (5, 8, 6, 17.0));
     assert_eq!(t.buf.doc.snapshot().read(0, TEXT.len() as u64, fastedit_core::Access::Cached).unwrap(), TEXT);
-    REPLY.set(false);
+    REPLY.set(None);
     child.window_loaded(0);
-    assert!(!REPLY.get());
+    assert_eq!(REPLY.get(), None);
     crate::watch::unwatch(child.id());
 }
 
@@ -200,10 +232,10 @@ fn a_changed_file_is_never_acknowledged() {
     let request = decode(&origin.encode().unwrap()).unwrap();
     std::fs::write(parent.tab().buf.path.as_ref().unwrap(), b"changed after the request").unwrap();
     assert!(pinned(&request.entry).is_err());
-    REPLY.set(false);
+    REPLY.set(None);
     child.accept_window(request);
     run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
-    assert!(!REPLY.get());
+    assert_eq!(REPLY.get(), None);
     assert!(child.tab().buf.parked.is_some());
 }
 
@@ -221,12 +253,15 @@ fn a_successful_scan_with_a_different_bom_or_adjusted_caret_cannot_close_the_ori
             request.entry.caret = 4;
         }
         let mut child = app();
-        REPLY.set(false);
+        REPLY.set(None);
         child.accept_window(request);
         run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
         assert!(child.tab().buf.state == State::Ready);
         assert!(child.window_request.is_none());
-        assert!(!REPLY.get());
+        assert_eq!(REPLY.get(), Some(Answer::Retained));
+        REPLY.set(None);
+        child.window_loaded(0);
+        assert_eq!(REPLY.get(), None);
         crate::watch::unwatch(child.id());
     }
 }
@@ -320,17 +355,17 @@ fn a_bom_and_a_large_read_only_file_are_acknowledged_after_indexing() {
         let origin = Origin::capture(parent.tab()).unwrap();
         assert_eq!((origin.start, origin.entry.enc), (start, Some(enc)));
         let mut child = app();
-        REPLY.set(false);
+        REPLY.set(None);
         child.accept_window(decode(&origin.encode().unwrap()).unwrap());
-        assert!(!REPLY.get());
+        assert_eq!(REPLY.get(), None);
         run_posted(&mut child, |a| a.window_request.is_none());
-        assert!(REPLY.get());
+        assert_eq!(REPLY.get(), Some(Answer::Ready));
         let t = child.tab();
         assert_eq!(t.buf.state, state);
         assert!(t.buf.doc.snapshot().newlines().is_some());
         assert_eq!((t.buf.start, t.view.caret, t.view.anchor), (start, start, start));
         assert_eq!(t.buf.source.in_memory(), state == State::Ready);
-        REPLY.set(false);
+        REPLY.set(None);
         crate::watch::unwatch(parent.id());
         crate::watch::unwatch(child.id());
     }

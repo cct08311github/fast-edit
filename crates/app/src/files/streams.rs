@@ -1,16 +1,15 @@
 //! Carry a file's named streams, including the download zone, over to the file
 //! that will replace it. A partial enumeration or a short copy is not evidence
 //! that all streams survived.
-use super::wide;
+use super::{real_path, replacement_identity, store::win32_error, Stamp};
 use crate::instance::local::nt_open;
-use fastedit_core::source::open_shared;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::mem::offset_of;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use windows::core::PCWSTR;
 use windows::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_OPEN};
 use windows::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
@@ -26,7 +25,9 @@ const LONGEST_LIST: usize = 1 << 17;
 /// For a restricted save: no file name is used, only the two open files.
 /// `before` runs ahead of each stream that is created.
 pub(super) fn copy_held(original: &File, to: &File, before: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // Each named stream has its own sharing checks. Hold off writers for
+    // the whole read, including changes that would not alter its size.
+    let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
     for (name, size) in list(original)? {
         if !is_named(&name)? {
             continue;
@@ -37,42 +38,71 @@ pub(super) fn copy_held(original: &File, to: &File, before: &dyn Fn() -> io::Res
     Ok(())
 }
 
-/// By name, for a save that may follow links. Some file servers do not open a
-/// stream relative to a file.
-pub(super) fn copy_named(original: &File, from: &Path, to: &Path, before: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-    let w = wide(from);
-    let mut d = WIN32_FIND_STREAM_DATA::default();
-    // SAFETY: both the input name and the output structure live through each call.
-    let h = match unsafe { FindFirstStreamW(PCWSTR(w.as_ptr()), FindStreamInfoStandard, &mut d as *mut _ as _, None) } {
-        Ok(h) => h,
-        Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(()),
-        Err(e) if unsupported(&e) => return without_streams(original, e),
-        Err(e) => return Err(e.into()),
-    };
-    let one = |d: &WIN32_FIND_STREAM_DATA| -> io::Result<()> {
-        let n = d.cStreamName.iter().position(|&c| c == 0).ok_or(io::ErrorKind::InvalidData)?;
-        let name = &d.cStreamName[..n];
-        if !is_named(name)? {
-            return Ok(());
+/// A normal save can still use the handles on a local disk. Some file
+/// servers require names when opening individual streams.
+pub(super) fn copy_named(
+    original: &File, from: &Path, target: &File, to: &Path, before: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    if real_path(original).is_ok_and(|path| crate::instance::local_disk_name(&path)) {
+        return copy_held(original, target, before);
+    }
+    copy_by_name(original, from, target, to, before)
+}
+
+fn copy_by_name(
+    original: &File, from: &Path, target: &File, to: &Path, before: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    // Enumerate the open file even if the name has been reused by a file
+    // with fewer streams. A stream handle must refer to that same file.
+    for (name, size) in list(original)? {
+        if !is_named(&name)? {
+            continue;
         }
         let of = |p: &Path| {
             let mut s = p.as_os_str().to_owned();
-            s.push(std::ffi::OsString::from_wide(name));
+            s.push(std::ffi::OsString::from_wide(&name));
             s
         };
-        let src = open_shared(Path::new(&of(from)))?;
-        copy(src, d.StreamSize, before, || OpenOptions::new().create_new(true).write(true).open(of(to)))
-    };
-    let result = loop {
-        if let Err(e) = one(&d) {
-            break Err(e);
-        }
-        if let Err(e) = unsafe { FindNextStreamW(h, &mut d as *mut _ as _) } {
-            break if e.code() == ERROR_HANDLE_EOF.to_hresult() { Ok(()) } else { Err(e.into()) };
-        }
-    };
-    let _ = unsafe { FindClose(h) };
-    result
+        let mut options = OpenOptions::new();
+        options.share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .security_qos_flags(SECURITY_IDENTIFICATION.0);
+        let src = options.clone().read(true).open(of(from))?;
+        require_file(original, &src)?;
+        copy(src, size, before, || {
+            // The caller only just cleared the temporary file's deletion
+            // mark. Check its name before creating anything through it.
+            let named = super::attribute_options().custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(to)?;
+            require_file(target, &named)?;
+            let dst = options.access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES).0)
+                .create_new(true).write(true).open(of(to))?;
+            require_file(target, &dst)?;
+            Ok(dst)
+        })?;
+    }
+    Ok(())
+}
+
+/// The main stream and a named stream differ in length and spelling.
+/// Compare file IDs and the actual volume or share, never just the name.
+fn require_file(base: &File, candidate: &File) -> io::Result<()> {
+    let invalid = || io::Error::other("無法確認附加資料流所屬的檔案，已停止存檔");
+    if !super::disk_handle(candidate) || !candidate.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    let expected = replacement_identity(Stamp::of(base)?)?;
+    if replacement_identity(Stamp::of(candidate)?)? != expected {
+        return Err(invalid());
+    }
+    let a = real_path(base)?;
+    let b = real_path(candidate)?;
+    let same = fastedit_core::filelist::one_file(
+        Some(true), a.to_str().ok_or_else(invalid)?, b.to_str().ok_or_else(invalid)?,
+    );
+    if same != Some(true) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn copy(mut from: File, size: i64, before: &dyn Fn() -> io::Result<()>, to: impl FnOnce() -> io::Result<File>) -> io::Result<()> {
@@ -108,11 +138,16 @@ fn unsupported(error: &windows::core::Error) -> bool {
 fn without_streams(original: &File, refused: windows::core::Error) -> io::Result<()> {
     let mut flags = 0;
     // SAFETY: the handle is live and only the flags result is requested.
-    unsafe { GetVolumeInformationByHandleW(HANDLE(original.as_raw_handle()), None, None, None, Some(&mut flags), None) }?;
+    unsafe { GetVolumeInformationByHandleW(HANDLE(original.as_raw_handle()), None, None, None, Some(&mut flags), None) }
+        .map_err(win32_error)?;
+    check_volume(flags, refused)
+}
+
+fn check_volume(flags: u32, refused: windows::core::Error) -> io::Result<()> {
     if flags & FILE_NAMED_STREAMS == 0 {
         Ok(())
     } else {
-        Err(refused.into())
+        Err(win32_error(refused))
     }
 }
 
@@ -138,7 +173,7 @@ fn list(file: &File) -> io::Result<Vec<(Vec<u16>, i64)>> {
         }
         let short = code == ERROR_MORE_DATA.to_hresult() || code == ERROR_INSUFFICIENT_BUFFER.to_hresult();
         if !short || words.len() >= LONGEST_LIST {
-            return Err(e.into());
+            return Err(win32_error(e));
         }
         words = vec![0; words.len() * 2];
     }
@@ -173,7 +208,7 @@ fn parse(mut entry: &[u8]) -> io::Result<Vec<(Vec<u16>, i64)>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn entry(next: u32, length: u32, size: i64, name: &str) -> Vec<u8> {
@@ -188,6 +223,136 @@ mod tests {
 
     fn utf16(name: &str) -> Vec<u16> {
         name.encode_utf16().collect()
+    }
+
+    fn stream(path: &Path, name: &str) -> std::path::PathBuf {
+        let mut value = path.as_os_str().to_owned();
+        value.push(":");
+        value.push(name);
+        value.into()
+    }
+
+    /// Reuse the verified loopback SMB fixture and the actual save path.
+    pub(in crate::files) fn on_share(path: &Path) {
+        use crate::files::{save, FileVersion, SaveError};
+        use fastedit_core::{Enc, Snapshot, Source};
+        use std::fs;
+        let mark = stream(path, "Zone.Identifier");
+        let empty = stream(path, "empty");
+        let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        fs::write(&mark, zone).unwrap();
+        fs::write(&empty, b"").unwrap();
+        let expected = FileVersion::capture(path, false).unwrap().unwrap();
+        let edit = Snapshot::from_source(Source::from_bytes(b"changed".to_vec(), Enc::Utf8), Enc::Utf8);
+        match save(&edit, path, Some(expected), false) {
+            Ok(written) => assert_eq!(Stamp::of_path(path).unwrap(), written.stamp),
+            Err(SaveError::Io(e) | SaveError::NoTemp(e)) => panic!("SMB stream copy: {e}"),
+            Err(_) => panic!("SMB replacement failed"),
+        }
+        assert_eq!(fs::read(path).unwrap(), b"changed");
+        assert_eq!(fs::read(mark).unwrap(), zone);
+        assert!(fs::read(empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn both_stream_routes_wait_for_persistence_and_keep_empty_streams() {
+        use crate::files::{delete, spare, PendingFile};
+        use std::fs;
+        let area = crate::session::tests::Area::new();
+        let from = area.0.join("source");
+        fs::write(&from, b"source").unwrap();
+        fs::write(stream(&from, "note"), b"data").unwrap();
+        fs::write(stream(&from, "empty"), b"").unwrap();
+        let original = File::open(&from).unwrap();
+        for by_name in [false, true] {
+            let to = area.0.join(if by_name { "named" } else { "held" });
+            let mut pending = PendingFile::new(&to, false).unwrap();
+            delete(&pending.file).unwrap();
+            let seen = std::cell::Cell::new(0);
+            let before = || {
+                if seen.get() == 0 {
+                    spare(&pending.file)?;
+                }
+                seen.set(seen.get() + 1);
+                Ok(())
+            };
+            if by_name {
+                copy_by_name(&original, &from, &pending.file, &to, &before).unwrap();
+            } else {
+                copy_held(&original, &pending.file, &before).unwrap();
+            }
+            assert_eq!(seen.get(), 2);
+            pending.cleanup = false;
+            drop(pending);
+            assert_eq!(fs::read(stream(&to, "note")).unwrap(), b"data");
+            assert!(fs::read(stream(&to, "empty")).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_active_stream_writer_a_failed_handoff_or_an_existing_stream_stops_the_copy() {
+        use std::fs;
+        let area = crate::session::tests::Area::new();
+        let from = area.0.join("source");
+        let to = area.0.join("target");
+        let input = stream(&from, "note");
+        let output = stream(&to, "note");
+        fs::write(&from, b"source").unwrap();
+        fs::write(&input, b"data").unwrap();
+        let original = File::open(&from).unwrap();
+        let target = File::create_new(&to).unwrap();
+        for by_name in [false, true] {
+            let attempt = |before: &dyn Fn() -> io::Result<()>| {
+                if by_name {
+                    copy_by_name(&original, &from, &target, &to, before)
+                } else {
+                    copy_held(&original, &target, before)
+                }
+            };
+            let writer = OpenOptions::new().write(true).open(&input).unwrap();
+            let busy = attempt(&|| panic!("writer not excluded"));
+            assert_eq!(busy.unwrap_err().raw_os_error(), Some(32));
+            drop(writer);
+            let failed = attempt(&|| Err(io::Error::from_raw_os_error(112)));
+            assert_eq!(failed.unwrap_err().raw_os_error(), Some(112));
+            assert!(File::open(&output).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+            fs::write(&output, b"other").unwrap();
+            assert!(attempt(&|| Ok(())).is_err());
+            assert_eq!(fs::read(&output).unwrap(), b"other");
+            fs::remove_file(&output).unwrap();
+        }
+        assert_eq!(fs::read(input).unwrap(), b"data");
+    }
+
+    #[test]
+    fn a_reused_source_or_destination_name_cannot_supply_or_receive_stream_bytes() {
+        use std::fs;
+        let area = crate::session::tests::Area::new();
+        let from = area.0.join("source");
+        let to = area.0.join("target");
+        let other = area.0.join("other");
+        fs::write(&from, b"source").unwrap();
+        fs::write(stream(&from, "note"), b"data").unwrap();
+        let original = File::open(&from).unwrap();
+        let target = File::create_new(&to).unwrap();
+        fs::write(&other, b"foreign").unwrap();
+        assert!(copy_by_name(&original, &from, &target, &other, &|| Ok(())).is_err());
+        assert!(File::open(stream(&other, "note")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+        fs::rename(&from, area.0.join("former")).unwrap();
+        fs::write(&from, b"source").unwrap();
+        fs::write(stream(&from, "note"), b"fake").unwrap();
+        assert!(copy_by_name(&original, &from, &target, &to, &|| panic!("wrong source")).is_err());
+        assert!(File::open(stream(&to, "note")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+        assert_eq!(fs::read(other).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn stream_errors_match_the_original_win32_categories() {
+        for number in [5, 32, 33, 112] {
+            let error = win32_error(windows::core::HRESULT::from_win32(number).into());
+            assert_eq!(error.raw_os_error(), Some(number as i32));
+            assert_eq!(error.kind(), io::Error::from_raw_os_error(number as i32).kind());
+        }
     }
 
     #[test]
@@ -215,6 +380,9 @@ mod tests {
         use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
         for code in [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER] {
             assert!(unsupported(&code.to_hresult().into()));
+            assert!(check_volume(0, code.into()).is_ok());
+            let rejected = check_volume(FILE_NAMED_STREAMS, code.into()).unwrap_err();
+            assert_eq!(rejected.raw_os_error(), Some(code.0 as i32));
         }
         for code in [ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_MORE_DATA] {
             assert!(!unsupported(&code.to_hresult().into()));

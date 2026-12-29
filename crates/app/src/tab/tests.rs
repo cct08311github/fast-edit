@@ -27,7 +27,7 @@ fn content(a: &App, tab: u64) -> Vec<u8> {
 fn untouched(a: &App, tab: u64) {
     let t = &a.tabs[a.at(tab).unwrap()];
     assert_eq!(content(a, tab), b"other");
-    assert!(t.buf.doc.dirty() && !t.buf.saving && !t.buf.abandon);
+    assert!(t.buf.doc.dirty() && !t.buf.saving);
     assert!(t.buf.after.is_none() && t.buf.path.is_none() && t.buf.message.is_empty());
 }
 fn ran(a: &mut App, tab: u64, of: Version) -> bool {
@@ -142,16 +142,75 @@ fn a_different_spelling_keeps_local_checks_but_does_not_extend_owner_consent() {
 }
 
 #[test]
+fn a_stale_or_blocked_save_answer_cannot_reload_after_a_later_save() {
+    for state in [State::Ready, State::Incomplete] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let tab = a.id();
+        a.push(Cmd::Insert("draft".into(), EditKind::Single));
+        if state == State::Ready {
+            a.save_all();
+            assert!(matches!(asked(&mut a).ask, Ask::SaveAs));
+            a.push(Cmd::Insert("!".into(), EditKind::Single));
+            assert!(!a.save_answer_is_current(tab));
+        }
+        let after = After::Open("old.txt".into());
+        a.leave(tab, after.clone());
+        assert!(matches!(asked(&mut a).ask, Ask::Dirty(After::Open(_))));
+        a.tab_mut().buf.state = state;
+        a.save_then(tab, after);
+        assert!(a.tab().buf.after.is_none() && !a.tab().buf.saving);
+        a.continue_saves();
+        a.tab_mut().buf.state = State::Ready;
+        let b = &a.tab().buf;
+        let (id, token, opening) = (b.doc.revision(), b.token, b.opening);
+        a.save_ended(0, Ok(STAMP.into()), "new.txt".into(), false, id, token);
+        assert!(a.tab().buf.wanted.is_none() && a.tab().buf.opening == opening);
+        watch::unwatch(tab);
+    }
+}
+
+#[test]
+fn waiting_for_a_comparison_preserves_save_and_save_as() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let original = area.0.join("big.txt");
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let b = &mut a.tab_mut().buf;
+    b.path = Some(original.clone());
+    b.stamp = Some(STAMP);
+    b.comparing = true;
+    b.state = State::ReadOnly;
+    assert!(b.source.index().is_some());
+    a.save(a.id(), None, false);
+    assert!(a.tab().buf.saving && a.tab().buf.saving_to.as_ref() == Some(&original));
+    // Dispatching a copy would be observable as an unnecessary failure.
+    crate::resources::starved(|| a.compared(0, true));
+    assert!(a.modals.is_empty() && !a.tab().buf.saving && a.tab().buf.saving_to.is_none());
+    assert_eq!(a.tab().buf.state, State::ReadOnly);
+    let to = area.0.join("new.txt");
+    a.tab_mut().buf.state = State::Ready;
+    a.tab_mut().buf.comparing = true;
+    a.push(Cmd::Insert("draft".into(), EditKind::Single));
+    a.save(a.id(), Some(to.clone()), false);
+    assert_eq!(a.tab().buf.saving_to.as_ref(), Some(&to));
+    a.compared(0, true);
+    crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert_eq!(std::fs::read(&to).unwrap(), b"draft");
+    assert!(!original.try_exists().unwrap());
+    watch::unwatch(a.id());
+}
+
+#[test]
 fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {
     let mut a = App::new(HWND::default(), 96.0).unwrap();
     let path: PathBuf = r"X:\pending.txt".into();
     a.tab_mut().buf.wanted = Some(path.clone());
-    crate::background::FAIL.set(true);
-    for to in [None, Some(path)] {
-        a.save(a.id(), to, false);
-        assert!(!a.tab().buf.saving && a.modals.is_empty());
-    }
-    crate::background::FAIL.set(false);
+    crate::resources::starved(|| {
+        for to in [None, Some(path)] {
+            a.save(a.id(), to, false);
+            assert!(!a.tab().buf.saving && a.modals.is_empty());
+        }
+    });
     a.tab_mut().buf.doc.edit(0, 0, b"draft", 0, EditKind::Single);
     a.save(a.id(), None, false);
     assert!(matches!(asked(&mut a).ask, Ask::SaveAs));
@@ -307,10 +366,16 @@ fn a_save_of_a_document_since_replaced_still_reports_its_failure() {
     a.save_ended(0, Err(SaveError::Io(std::io::Error::other("full"))), "a.txt".into(), false, id, token + 1);
     let m = asked(&mut a);
     assert!(m.tab == first && matches!(m.ask, Ask::Error(t) if t.contains("full")));
-    // Nor does giving up the changes hide one.
-    a.tabs[0].buf.abandon = true;
+    // A late discard answer cannot hide a failed write or reload over edits.
+    let after = After::Open("other.txt".into());
+    a.leave(first, after.clone());
+    assert!(matches!(asked(&mut a).ask, Ask::Dirty(After::Open(_))));
+    a.tabs[0].buf.saving = true;
+    a.discard_then(first, after);
     a.save_ended(0, Err(SaveError::Io(std::io::Error::other("gone"))), "a.txt".into(), false, id, token);
-    assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(t) if t.contains("gone"))));
+    assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("gone")));
+    assert!(a.tabs[0].buf.wanted.is_none() && a.tabs[0].buf.after.is_none());
+    assert_eq!(content(&a, first), b"first");
 }
 
 #[test]
@@ -415,15 +480,186 @@ fn saving_over_another_tabs_file_under_another_name_is_refused() {
     let (held, link) = (area.0.join("held.txt"), area.0.join("link.txt"));
     std::fs::write(&held, "theirs").unwrap();
     std::fs::hard_link(&held, &link).unwrap();
-    let (mut a, _, other) = two();
-    a.tabs[0].buf.path = Some(held.clone());
-    a.tabs[0].buf.stamp = Some(Stamp::of_path(&held).unwrap());
-    a.save(other, Some(link), false);
-    crate::window::run_posted(&mut a, |a| !a.tabs[1].buf.saving);
-    let m = asked(&mut a);
-    assert!(m.tab == other && matches!(m.ask, Ask::Error(t) if t.contains("另一個頁籤")));
-    assert_eq!(std::fs::read(&held).unwrap(), b"theirs");
-    assert!(a.tabs[1].buf.doc.dirty() && a.tabs[1].buf.path.is_none());
+    for stamp in [Some(Stamp::of_path(&held).unwrap()), None] {
+        let (mut a, _, other) = two();
+        a.tabs[0].buf.path = Some(held.clone());
+        a.tabs[0].buf.stamp = stamp;
+        a.save(other, Some(link.clone()), false);
+        crate::window::run_posted(&mut a, |a| !a.tabs[1].buf.saving);
+        let m = asked(&mut a);
+        assert!(m.tab == other && matches!(m.ask, Ask::Error(t) if t.contains("另一個頁籤")));
+        assert_eq!(std::fs::read(&held).unwrap(), b"theirs");
+        assert!(a.tabs[1].buf.doc.dirty() && a.tabs[1].buf.path.is_none());
+    }
+}
+
+#[test]
+fn an_unverifiable_source_allows_only_a_new_name_without_confirmation() {
+    let _one = crate::window::posted_alone();
+    for read_only in [true, false] {
+        for copy in [true, false] {
+            let area = crate::session::tests::Area::new();
+            let to = area.0.join("new.txt");
+            // A directory cannot be opened as a file. This fails the source
+            // probe without depending on a network or a particular ACL.
+            let old = &area.0;
+            let same = || Probe::new(&to, false).same_file(&Probe::new(old, false));
+            std::fs::write(&to, b"untouched").unwrap();
+            assert_eq!(same(), None);
+            let (mut a, first, _) = two();
+            let b = &mut a.tabs[0].buf;
+            b.path = Some(old.clone());
+            b.read_only = read_only;
+            b.confirm_original = !read_only;
+            a.save(first, Some(to.clone()), copy);
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("無法確認") && !t.contains("唯讀文件的另一個名稱")));
+            assert_eq!(std::fs::read(&to).unwrap(), b"untouched");
+            std::fs::remove_file(&to).unwrap();
+            assert_eq!(same(), Some(false));
+            a.save(first, Some(to.clone()), copy);
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            assert!(a.modals.is_empty());
+            assert_eq!(std::fs::read(&to).unwrap(), b"first");
+            assert_eq!(a.tabs[0].buf.doc.dirty(), copy);
+            watch::unwatch(first);
+        }
+    }
+}
+
+#[test]
+fn a_read_only_documents_own_alias_cannot_be_overwritten() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let (old, alias) = (area.0.join("old.txt"), area.0.join("alias.txt"));
+    std::fs::write(&old, b"untouched").unwrap();
+    std::fs::hard_link(&old, &alias).unwrap();
+    for copy in [false, true] {
+        let (mut a, first, _) = two();
+        a.tabs[0].buf.path = Some(old.clone());
+        a.tabs[0].buf.read_only = true;
+        a.save(first, Some(alias.clone()), copy);
+        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+        assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("唯讀文件的另一個名稱")));
+        assert_eq!(std::fs::read(&old).unwrap(), b"untouched");
+    }
+}
+
+#[test]
+fn an_independent_copy_inherits_but_cannot_retire_the_documents_efs_requirement() {
+    use crate::files::interruption::{before_reply, fail_at, Point};
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let to = area.0.join("copy.txt");
+    let (mut a, first, _) = two();
+    let b = &mut a.tabs[0].buf;
+    b.path = Some(area.0.clone());
+    b.stamp = Some(STAMP);
+    b.protection.require();
+    let original = b.protection.clone();
+    fail_at(Point::Encrypt, 6004, || before_reply(|| a.save(first, Some(to.clone()), true)));
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    assert!(matches!(asked(&mut a).ask, Ask::Error(_)));
+    assert!(!to.try_exists().unwrap());
+    let b = &a.tabs[0].buf;
+    assert!(b.doc.dirty() && b.protection.required() && Arc::ptr_eq(&original, &b.protection));
+    let (id, token) = (b.doc.revision(), b.token);
+    a.save_ended(0, Ok(Stamp { encrypted: true, ..STAMP }.into()), to, true, id, token);
+    assert!(Arc::ptr_eq(&original, &a.tabs[0].buf.protection));
+    assert_eq!(content(&a, first), b"first");
+}
+
+#[test]
+fn a_failed_write_retains_new_source_encryption_for_an_offline_retry() {
+    use crate::files::interruption::{before_reply, fail_at, Point};
+    use crate::session::tests::{Area, encrypt_fixture};
+    let _one = crate::window::posted_alone();
+    for copy in [false, true] {
+        let area = Area::new();
+        let old = area.0.join("original.txt");
+        let to = area.0.join("copy.txt");
+        std::fs::write(&old, b"original").unwrap();
+        let opened = Stamp::of_path(&old).unwrap();
+        assert!(!opened.encrypted);
+        let (mut a, first, _) = two();
+        a.tabs[0].buf.path = Some(old.clone());
+        a.tabs[0].buf.stamp = Some(opened);
+        if !encrypt_fixture(&old) {
+            eprintln!("EFS unavailable on this volume. The Windows CI fixture requires EFS.");
+            return;
+        }
+        for retry in [false, true] {
+            if retry {
+                std::fs::remove_file(&old).unwrap();
+            }
+            fail_at(Point::Encrypt, 6004, || before_reply(|| a.save(first, Some(to.clone()), copy || retry)));
+            assert!(a.tabs[0].buf.backup_stamp().is_some_and(|s| s.encrypted));
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            assert!(matches!(asked(&mut a).ask, Ask::Error(_)));
+            assert!(!to.try_exists().unwrap());
+            let b = &a.tabs[0].buf;
+            assert_eq!(b.path.as_ref(), Some(&old));
+            assert_eq!(b.stamp, Some(Stamp { encrypted: true, ..opened }));
+            assert!(b.confirm_original && b.doc.dirty());
+            assert_eq!(content(&a, first), b"first");
+        }
+    }
+}
+
+#[test]
+fn a_source_encryption_observation_applies_only_to_the_original_document_and_version() {
+    let mut b = Tab::new().buf;
+    b.path = Some("original.txt".into());
+    b.stamp = Some(STAMP);
+    let original = Some(Path::new("original.txt"));
+    b.observed_encryption(b.token + 1, original, b.stamp);
+    b.observed_encryption(b.token, Some(Path::new("other.txt")), b.stamp);
+    b.observed_encryption(b.token, original, None);
+    assert_eq!(b.stamp, Some(STAMP));
+    assert!(!b.confirm_original);
+    b.observed_encryption(b.token, original, b.stamp);
+    assert_eq!(b.stamp, Some(Stamp { encrypted: true, ..STAMP }));
+    assert!(b.confirm_original);
+}
+
+#[test]
+fn a_new_save_cannot_retire_an_inherited_requirement_after_a_failed_dispatch() {
+    let (mut a, first, _) = two();
+    a.tabs[0].buf.protection.require();
+    crate::resources::starved(|| a.save(first, Some("another.txt".into()), false));
+    assert!(!a.tabs[0].buf.saving && matches!(asked(&mut a).ask, Ask::Error(_)));
+    assert!(a.tabs[0].buf.protection.required());
+}
+
+#[test]
+fn save_as_releases_the_old_file_lock_but_preserves_the_editors_read_only_choice() {
+    let _one = crate::window::posted_alone();
+    for selected in [true, false] {
+        let area = crate::session::tests::Area::new();
+        let (old, new) = (area.0.join("old.txt"), area.0.join("new.txt"));
+        std::fs::write(&old, b"original").unwrap();
+        let (mut a, first, _) = two();
+        a.activate(first);
+        a.tab_mut().buf.path = Some(old.clone());
+        a.tab_mut().buf.locked = true;
+        a.set_read_only(false, selected);
+        a.save(first, Some(new.clone()), false);
+        crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert!(!a.tab().buf.locked && a.tab().buf.read_only == selected);
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&new));
+        if selected {
+            a.save(first, None, false);
+            assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("唯讀")));
+            a.set_read_only(false, false);
+        }
+        a.push(Cmd::Insert("edited ".into(), EditKind::Single));
+        a.save(first, None, false);
+        crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
+        assert_eq!(std::fs::read(&old).unwrap(), b"original");
+        assert_eq!(std::fs::read(&new).unwrap(), b"edited first");
+        watch::unwatch(first);
+    }
 }
 
 #[test]
@@ -446,11 +682,11 @@ fn a_second_save_waits_for_the_one_under_way() {
     b.saving = true;
     b.saving_to = b.path.clone();
     // A writer that started anyway would fail and say so.
-    crate::background::FAIL.set(true);
-    a.save(first, None, false);
-    a.save(first, Some("other.txt".into()), false);
-    a.save_all();
-    crate::background::FAIL.set(false);
+    crate::resources::starved(|| {
+        a.save(first, None, false);
+        a.save(first, Some("other.txt".into()), false);
+        a.save_all();
+    });
     let b = &a.tabs[0].buf;
     assert!(b.saving && b.saving_to == Some("a.txt".into()) && b.doc.dirty());
     assert!(a.modals.iter().all(|m| matches!(&m.ask, Ask::Error(t) if t.contains("已儲存 0 份"))));
@@ -595,18 +831,16 @@ fn what_a_dropped_result_carries_is_let_go_away_from_the_screen() {
 
 /// A big file on screen after an edit where no page was cached, so that its line
 /// numbers are unknown.
-fn uncounted(a: &mut App, name: &str) -> std::path::PathBuf {
+fn uncounted(a: &mut App, path: &std::path::Path) {
     use fastedit_core::source::{open_shared, PAGE};
-    let path = std::env::temp_dir().join(format!("fastedit-lines-{}-{name}", std::process::id()));
     let bytes = b"0123456789 line\n".repeat(40 * PAGE / 16);
-    std::fs::write(&path, &bytes).unwrap();
-    let source = Source::from_file(&path, open_shared(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+    std::fs::write(path, &bytes).unwrap();
+    let source = Source::from_file(path, open_shared(path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
     assert!(source.build_index(Enc::Utf8, 2, &Default::default(), &|_| {}));
     a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
     let at = 20 * PAGE as u64 + 7;
     a.tab_mut().buf.doc.edit(at, at, b"\n", 0, EditKind::Single);
     assert_eq!(a.tab().buf.doc.snapshot().newlines(), None);
-    path
 }
 fn total() -> Option<u64> {
     Some(40 * fastedit_core::source::PAGE as u64 / 16 + 1)
@@ -618,8 +852,10 @@ fn lines(a: &App) -> Option<u64> {
 #[test]
 fn unknown_line_numbers_are_counted_in_the_background_and_a_jump_waits_for_them() {
     let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
     let mut a = App::new(HWND::default(), 96.0).unwrap();
-    let path = uncounted(&mut a, "jump");
+    let path = area.0.join("jump");
+    uncounted(&mut a, &path);
     let revision = a.tab().buf.doc.revision();
     a.push(Cmd::GotoLine(3));
     assert!(!a.tab().view.queue.is_empty());
@@ -630,15 +866,18 @@ fn unknown_line_numbers_are_counted_in_the_background_and_a_jump_waits_for_them(
     crate::window::pump_queued(&mut a);
     assert_eq!((a.tab().view.caret, a.tab().view.queue.len()), (32, 0));
     drop(a);
-    let _ = std::fs::remove_file(path);
+    drop(area);
+    assert!(!path.try_exists().unwrap());
 }
 
 #[test]
 fn counting_waits_for_a_conversion_and_is_redone_after_an_edit_or_a_failed_read() {
     use crate::tab::Counting;
     let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
     let mut a = App::new(HWND::default(), 96.0).unwrap();
-    let path = uncounted(&mut a, "again");
+    let path = area.0.join("again");
+    uncounted(&mut a, &path);
     let original = std::fs::read(&path).unwrap();
 
     // While something else holds this snapshot, nothing starts.
@@ -670,5 +909,6 @@ fn counting_waits_for_a_conversion_and_is_redone_after_an_edit_or_a_failed_read(
     crate::window::run_posted(&mut a, |a| lines(a).is_some());
     assert_eq!(lines(&a), total());
     drop(a);
-    let _ = std::fs::remove_file(path);
+    drop(area);
+    assert!(!path.try_exists().unwrap());
 }

@@ -129,10 +129,14 @@ impl App {
             }
         };
         let Recovered { saved, snap, source } = data;
+        // replace_bytes retires the previous protection object. The draft
+        // has now been read, so carry any deferred EFS upgrade with it.
+        let stamp = t.buf.backup_stamp();
         let mut doc = Document::new(snap);
         doc.unsaved();
         t.replace_bytes(doc, source);
         let b = &mut t.buf;
+        b.stamp = stamp;
         b.parked = None;
         b.state = State::Ready;
         b.start = start;
@@ -147,6 +151,7 @@ impl App {
             b.checking_original = true;
             b.message = "已還原未儲存的修改，正在核對原檔…".into();
             let (tab, token, stamp, digest, cancel) = (t.id, b.token, b.stamp, b.digest, b.cancel.clone());
+            let original_path = path.clone();
             let started = background::scan_job(&path.clone(), tab, false, move || {
                 let changed = original(&path, stamp, digest, &cancel, local_only);
                 deliver(tab, Version::Content(token), move |a, i| {
@@ -169,6 +174,11 @@ impl App {
             if started.is_err() {
                 self.tabs[i].buf.checking_original = false;
                 self.tabs[i].buf.message = "已還原未儲存的修改。無法核對原檔，存檔前會再詢問".into();
+                if let Some(was) = stamp {
+                    // Keep the confirmation requirement even if the
+                    // watcher in this group is already running.
+                    watch::watch(tab, token, original_path, was, local_only);
+                }
             }
         }
         self.position_if_ready(i);

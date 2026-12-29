@@ -94,7 +94,8 @@ pub struct Buffer {
     /// A move across volumes waits for a byte comparison before Save.
     pub comparing: bool,
     pub changing: Option<crate::conversion::Pending>,
-    waiting_revision: Option<u64>,
+    /// Revision and the requested Save As name, if any, before the comparison.
+    waiting_revision: Option<(u64, Option<PathBuf>)>,
     save_after_copy: Option<(PathBuf, bool)>,
     pub omit_open: Option<u64>,
     pub omit_save: bool,
@@ -135,6 +136,7 @@ pub struct Buffer {
     pub stale: bool,
     /// The file was marked read-only when opened.
     pub locked: bool,
+    /// The user's editing restriction follows the document across Save As.
     pub read_only: bool,
     pub(crate) file_action: Option<crate::file_actions::Change>,
     pub message: String,
@@ -143,12 +145,11 @@ pub struct Buffer {
     owner_consent: Option<PathBuf>,
     /// Where that save is writing to.
     pub saving_to: Option<PathBuf>,
-    /// The revision a dispatched save can publish before the reply arrives.
+    /// The revision a save can publish before the reply arrives, and
+    /// whether protection was already required before this attempt.
     /// A copy, attribute change or rename cannot replace this document's bytes.
-    publishing: Option<u64>,
+    publishing: Option<(u64, bool)>,
     pub(crate) protection: Arc<crate::protection::Protection>,
-    /// The person chose to drop unsaved changes.
-    abandon: bool,
     /// What to do once it is safe to leave this document.
     pub after: Option<After>,
 }
@@ -182,7 +183,7 @@ impl Buffer {
     /// Undo can reach the last acknowledged revision after a different
     /// one has replaced it on disk. Keep the visible bytes recoverable.
     pub(crate) fn needs_backup(&self) -> bool {
-        self.doc.dirty() || self.publishing.is_some_and(|revision| revision != self.doc.revision())
+        self.doc.dirty() || self.publishing.is_some_and(|(revision, _)| revision != self.doc.revision())
     }
 
     /// A file saved with EFS can already be on disk. Inherit its
@@ -197,11 +198,21 @@ impl Buffer {
         }
     }
 
+    /// A newly observed EFS requirement belongs to the source, even if
+    /// the write fails. Never import a different file's identity.
+    fn observed_encryption(&mut self, token: u64, path: Option<&Path>, stamp: Option<Stamp>) {
+        let same = self.path.as_deref().zip(path).is_some_and(|(a, b)| a.as_os_str() == b.as_os_str());
+        if self.token == token && same && self.stamp == stamp {
+            self.stamp.get_or_insert_with(|| fastedit_core::session::FileState::default().into()).encrypted = true;
+            self.confirm_original = true;
+        }
+    }
+
     fn end_publication(&mut self) {
-        self.publishing = None;
-        // Queued work retains the raised requirement even if the save
-        // failed. The live tab will use the confirmed or uncertain stamp.
-        if self.protection.required() {
+        let Some((_, inherited)) = self.publishing.take() else { return };
+        // Retire a destination's requirement only for this attempt. Queued
+        // work keeps it. A confirmed source upgrade lives on in the stamp.
+        if !inherited && self.protection.required() {
             self.protection = Arc::new(self.protection.next_attempt());
         }
     }
@@ -356,7 +367,6 @@ impl Tab {
             saving_to: None,
             publishing: None,
             protection: Arc::default(),
-            abandon: false,
             after: None,
         };
         Tab { id: NEXT.fetch_add(1, Ordering::Relaxed), buf, view: View::default(), mark: Mark::default() }
@@ -504,16 +514,30 @@ impl App {
         buf.copy_asked = false;
         buf.state = State::Copying;
         buf.progress = Default::default();
-        let of = Version::Content(buf.token);
+        let token = buf.token;
+        let of = Version::Content(token);
         let (cancel, progress) = (buf.cancel.clone(), buf.progress.clone());
         let (src, path, stamp, enc) = (buf.source.clone(), buf.path.clone(), buf.stamp, buf.doc.snapshot().enc);
+        // An elevated encryption requirement changes no file identity.
+        let protected = buf.backup_stamp();
+        let protection = buf.protection.clone();
         let local_only = buf.local_only;
         let started = background::spawn(move || {
-            let r = files::must_encrypt(stamp, path.as_deref(), local_only).and_then(|encrypted| {
-                files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later(), encrypted)
+            let encryption = files::must_encrypt(protected, path.as_deref(), local_only);
+            let observed = !protected.is_some_and(|s| s.encrypted) && matches!(encryption, Ok(true));
+            if observed {
+                protection.require();
+            }
+            let r = encryption.and_then(|encrypted| {
+                files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later(), encrypted || protection.required())
             });
-            let same = path.and_then(|p| Stamp::probe(&p, local_only).ok()) == stamp;
-            deliver(tab, of, move |a, i| a.copy_ended(i, r, same));
+            let same = path.as_deref().and_then(|p| Stamp::probe(p, local_only).ok()) == stamp;
+            deliver(tab, of, move |a, i| {
+                if observed {
+                    a.tabs[i].buf.observed_encryption(token, path.as_deref(), stamp);
+                }
+                a.copy_ended(i, r, same);
+            });
         });
         if let Err(e) = started {
             self.copy_ended(i, Err(e), true);
@@ -647,17 +671,14 @@ impl App {
         } else {
             "無法確認移動前後內容相同，存檔前需確認".into()
         };
-        let Some(revision) = b.waiting_revision.take() else { return };
+        let Some((revision, to)) = b.waiting_revision.take() else { return };
         b.saving = false;
-        let path = b.saving_to.take();
-        if b.abandon {
-            return self.finish(tab);
-        }
+        b.saving_to = None;
         if revision != b.doc.revision() || self.tabs[i].view.comp.is_some() {
             self.tabs[i].buf.message = "等候比對時內容已變更，請重新儲存".into();
             return self.stay(tab);
         }
-        self.save(tab, path, false);
+        self.save(tab, to, false);
     }
 
     // ---- Saving --------------------------------------------------------------------
@@ -729,7 +750,7 @@ impl App {
         t.buf.end_publication();
         (t.buf.saving, t.buf.saving_to) = (false, None);
         t.buf.message.clear();
-        if !t.is(request.version) || t.buf.path != request.original || t.buf.abandon {
+        if !t.is(request.version) || t.buf.path != request.original {
             return self.give_up_saving(tab, "核對時文件或位置已變更，未取代檔案。".into());
         }
         let request = Box::new(request);
@@ -740,8 +761,12 @@ impl App {
         let copy = matches!(mode, SaveMode::Copy);
         let approved = matches!(mode, SaveMode::Approved(_));
         let Some(i) = self.at(tab) else { return };
+        if self.tabs[i].buf.saving {
+            return;
+        }
         if !self.save_answer_is_current(tab) {
             self.tabs[i].buf.message = "文件已改變，未套用先前的存檔選擇".into();
+            self.cancel_pending_save(tab);
             return;
         }
         if self.tabs[i].view.pending_edits() {
@@ -750,17 +775,16 @@ impl App {
             return;
         }
         let buf = &mut self.tabs[i].buf;
-        if buf.saving {
-            return;
-        }
         if let Some(name) = buf.fixed {
             buf.message = format!("「{name}」是唯讀內容，不能存檔");
+            self.cancel_pending_save(tab);
             return;
         }
         // Saving explicitly selects the current revision, not a delayed conversion.
         buf.cancel_change();
         // Nothing to write while the file is still on its way.
         if !buf.can_save() {
+            self.cancel_pending_save(tab);
             return;
         }
         let Some(path) = to.clone().or(buf.path.clone()) else {
@@ -777,7 +801,7 @@ impl App {
             return self.give_up_saving(tab, "請先完成讀取、比對或建立本機副本，再另存複本。".into());
         }
         if buf.comparing {
-            buf.waiting_revision = Some(buf.doc.revision());
+            buf.waiting_revision = Some((buf.doc.revision(), to));
             buf.saving = true;
             buf.saving_to = Some(path);
             buf.message = "正在比對移動後的檔案，核對完再儲存…".into();
@@ -817,8 +841,11 @@ impl App {
             }
             for t in self.tabs.iter().filter(|t| t.id != tab) {
                 let b = &t.buf;
-                if let (Some(stamp), Some(p)) = (b.stamp, &b.path) {
-                    held.push((stamp, b.probe(p)));
+                if let Some(p) = &b.path {
+                    match b.stamp {
+                        Some(stamp) => held.push((stamp, b.probe(p))),
+                        None => loading.push(b.probe(p)),
+                    }
                 }
                 loading.extend(b.pending_paths().map(|p| b.probe(p)));
             }
@@ -837,7 +864,16 @@ impl App {
         let protected_name = buf.read_only || buf.locked;
         let confirm_alias = !same && (!approved && buf.confirm_original || protected_name);
         let local_only = buf.local_only;
-        let protection = if copy { Arc::default() } else { buf.protection.clone() };
+        let source_protection = buf.protection.clone();
+        if !copy {
+            buf.publishing = Some((buf.doc.revision(), source_protection.required()));
+        }
+        // A copy inherits the source requirement but cannot change it.
+        let protection = if copy {
+            Arc::new(crate::protection::Protection::new(buf.protection.required()))
+        } else {
+            buf.protection.clone()
+        };
         let accept_owner = buf.owns_approval(&path);
         if buf.stamp.is_some_and(|s| s.encrypted) || expect.is_some_and(|v| v.stamp.encrypted) {
             protection.require();
@@ -846,11 +882,17 @@ impl App {
         let name = plain(&path.to_string_lossy());
         let started = files::write_job(move || {
             // Save As through a second name cannot bypass the check.
-            if confirm_alias && own.as_ref().is_some_and(|old| Probe::new(&path, false).same_file(&Probe::new(old, local_only)) != Some(false)) {
-                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(if protected_name {
-                    SaveError::Io(std::io::Error::other("這是唯讀文件的另一個名稱，沒有寫入"))
-                } else { SaveError::Changed }), path, copy, id, token));
-                return;
+            if let Some(old) = own.as_ref().filter(|_| confirm_alias) {
+                let refused = match Probe::new(&path, false).same_file(&Probe::new(old, local_only)) {
+                    Some(false) => None, // Includes a known missing destination.
+                    Some(true) if protected_name => Some(SaveError::Io(io::Error::other("這是唯讀文件的另一個名稱，沒有寫入"))),
+                    Some(true) => Some(SaveError::Changed),
+                    None => Some(SaveError::Io(io::Error::other("無法確認目標與原檔是否為同一檔案，沒有寫入。請換一個新名稱。"))),
+                };
+                if let Some(why) = refused {
+                    deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(why), path, copy, id, token));
+                    return;
+                }
             }
             let elsewhere = if same { Elsewhere::No } else { files::open_elsewhere(&path, &held, loading) };
             let refused = match elsewhere {
@@ -882,7 +924,11 @@ impl App {
             // Encryption follows the content, under whatever name it is saved. If the original
             // cannot be reached (a dropped share), saving elsewhere must still work, so what
             // was seen when it was opened has to do.
-            if !protection.required() && files::must_encrypt(opened, own.as_deref(), local_only).unwrap_or(false) {
+            let observed = !protection.required() && files::must_encrypt(opened, own.as_deref(), local_only).unwrap_or(false);
+            if observed {
+                // A copy's destination cannot raise the original's policy,
+                // but a real source observation also protects queued drafts.
+                source_protection.require();
                 protection.require();
             }
             let r = if let Some(expected) = expect {
@@ -903,6 +949,9 @@ impl App {
             };
             // Whatever the tab holds by now, its save is over.
             deliver(tab, Version::Any, move |a, i| {
+                if observed {
+                    a.tabs[i].buf.observed_encryption(token, own.as_deref(), opened);
+                }
                 if replaced {
                     a.tabs[i].buf.owner_consent = None;
                 }
@@ -913,14 +962,14 @@ impl App {
             let buf = &mut self.tabs[i].buf;
             (buf.saving, buf.saving_to) = (false, None);
             buf.message.clear();
-            buf.end_publication();
+            if !copy {
+                buf.end_publication();
+            }
             self.stop_save(tab, e.raw_os_error(), format!("無法開始存檔：{name}\n您的內容仍在編輯器中。\n\n{e}"));
         } else if !copy {
             // The selected revision must survive the next keystroke
             // even if the background result has not reached us yet.
-            let buf = &mut self.tabs[i].buf;
-            buf.publishing = Some(id);
-            buf.doc.break_group();
+            self.tabs[i].buf.doc.break_group();
         }
     }
 
@@ -960,22 +1009,15 @@ impl App {
     pub(crate) fn save_ended(&mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
         let backup_stamp = buf.backup_stamp();
-        buf.end_publication();
+        if !copy {
+            buf.end_publication();
+        }
         let code = match &r {
             Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::Unconfirmed(e, _)) => e.raw_os_error(),
             _ => None,
         };
         (buf.saving, buf.saving_to) = (false, None);
         buf.message.clear();
-        if buf.abandon {
-            // The changes are given up, but not the news that a save went wrong.
-            if let Err(e) = r {
-                let why = save_failed(&path, e);
-                self.ask(tab, Ask::error(crate::diagnostics::Stage::Save, code, why));
-            }
-            self.finish(tab);
-            return self.advance();
-        }
         if buf.token != token {
             // Another document has taken this one's place; there is nothing to mark.
             if let Err(e) = r {
@@ -1136,7 +1178,6 @@ impl App {
         }
         let buf = &mut self.tabs[i].buf;
         buf.after = Some(after);
-        buf.abandon = true;
         self.finish(tab);
     }
     /// A question was answered with no: stay.
@@ -1152,7 +1193,6 @@ impl App {
             // Never stop in the middle of writing a file; the save calls this again.
             return;
         }
-        buf.abandon = false;
         match buf.after.take() {
             Some(After::Close) => self.advance(),
             Some(After::Open(p)) => {

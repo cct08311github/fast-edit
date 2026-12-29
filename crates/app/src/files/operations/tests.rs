@@ -107,6 +107,52 @@ fn readonly_changes_preserve_other_flags_times_identity_and_contents() {
 }
 
 #[test]
+fn readonly_requests_include_only_settable_attributes() {
+    let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE
+        | FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    for managed in [
+        FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_INTEGRITY_STREAM, FILE_ATTRIBUTE_NO_SCRUB_DATA,
+    ] {
+        assert_eq!(readonly_flags((managed | FILE_ATTRIBUTE_READONLY).0, false), FILE_ATTRIBUTE_NORMAL.0);
+        assert_eq!(readonly_flags((managed | FILE_ATTRIBUTE_NORMAL).0, true), FILE_ATTRIBUTE_READONLY.0);
+        assert_eq!(readonly_flags((managed | keep | FILE_ATTRIBUTE_READONLY).0, false), keep.0);
+        assert_eq!(readonly_flags((managed | keep).0, true), (keep | FILE_ATTRIBUTE_READONLY).0);
+    }
+}
+
+#[test]
+fn clearing_readonly_preserves_a_sparse_file_without_the_archive_bit() {
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+    let area = Area::new();
+    let path = area.0.join("sparse");
+    sample(&path);
+    let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut returned = 0;
+    // SAFETY: the handle is synchronous and live. No input buffer requests
+    // sparse storage. The call writes only the returned byte count here.
+    unsafe {
+        DeviceIoControl(HANDLE(file.as_raw_handle()), FSCTL_SET_SPARSE, None, 0, None, 0, Some(&mut returned), None)
+    }.unwrap();
+    drop(file);
+    // SAFETY: the test owns the file and the terminated name outlives the call.
+    unsafe { SetFileAttributesW(PCWSTR(wide(&path).as_ptr()), FILE_ATTRIBUTE_READONLY) }.unwrap();
+    let before = fs::metadata(&path).unwrap().file_attributes();
+    assert_ne!(before & FILE_ATTRIBUTE_SPARSE_FILE.0, 0);
+    assert_ne!(before & FILE_ATTRIBUTE_READONLY.0, 0);
+    assert_eq!(before & FILE_ATTRIBUTE_ARCHIVE.0, 0);
+    let stamp = Stamp::of_path(&path).unwrap();
+    assert_eq!(attribute(&path, stamp, false).unwrap(), stamp);
+    let after = fs::metadata(&path).unwrap().file_attributes();
+    let check = FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY;
+    assert_eq!(after & check.0, FILE_ATTRIBUTE_SPARSE_FILE.0);
+    assert_eq!(Stamp::of_path(&path).unwrap(), stamp);
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+}
+
+#[test]
 fn stale_unknown_and_replaced_sources_are_rejected_even_at_the_same_size() {
     let area = Area::new();
     let path = area.0.join("source");

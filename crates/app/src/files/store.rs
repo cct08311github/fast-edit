@@ -4,6 +4,7 @@ pub mod backup;
 
 use super::{delete, spare, disk_path, local_app_data, private_path, real_path, regular, same_path, unique, wide, PendingFile};
 use fastedit_core::{
+    filelist::path_key,
     session::{self, Session},
     settings::{self, Settings},
 };
@@ -152,8 +153,8 @@ impl Store {
         self.write_if(s, unverified, || Ok(()))
     }
 
-    /// Claim an update only after staging and validating its inputs. A
-    /// refusal leaves both generations and any fallback records in place.
+    /// Claim a change after staging, or an unchanged session after checking
+    /// both slots. A refusal always leaves both generations in place.
     pub(crate) fn write_if(
         &mut self,
         s: &Session,
@@ -192,7 +193,7 @@ impl Store {
         // A retry after a separate preferences failure must not rotate out
         // the preceding generation in favour of a duplicate.
         if latest.is_some_and(|(_, _, saved)| saved == s) && slots.iter().flatten().all(|slot| slot.decoded.is_ok()) {
-            return Ok(());
+            return claim();
         }
         let (n, target) = latest.map_or((0, 0), |(n, i, _)| (n, 1 - i));
         let next = n.checked_add(1).ok_or_else(|| io::Error::other("工作階段版本號已達上限"))?;
@@ -242,6 +243,8 @@ impl Store {
     /// Once the new generation is safe, honour a clear request in the
     /// fallback too. Do not change its tabs, drafts or generation number.
     pub fn forget_old_recent(&self) -> io::Result<()> {
+        #[cfg(test)]
+        crate::files::interruption::at(crate::files::interruption::Point::CleanRecent)?;
         self.edit_fallback(|s, _| {
             let changed = !s.recent.is_empty();
             s.recent.clear();
@@ -263,7 +266,7 @@ impl Store {
                 .tabs
                 .iter()
                 .filter(|t| t.backup.is_none() && t.stamp.is_some() && t.digest.is_some())
-                .filter_map(|t| Some((t.path.as_deref()?, t)))
+                .filter_map(|t| Some((path_key(t.path.as_deref()?), t)))
                 .collect();
             let active = s.tabs[s.active].path.clone();
             s.tabs.retain(|t| t.path.is_some());
@@ -271,10 +274,11 @@ impl Store {
             for t in &mut s.tabs {
                 if t.backup.take().is_some() {
                     t.previous_backup = None;
+                    t.encrypt_next = false;
                     t.enc = t
                         .path
                         .as_deref()
-                        .and_then(|name| saved.get(name))
+                        .and_then(|name| saved.get(&path_key(name)))
                         .filter(|file| file.stamp == t.stamp && file.digest == t.digest)
                         .and_then(|file| file.enc);
                     let len = t.stamp.map_or(0, |f| f.len);
@@ -505,48 +509,71 @@ fn diagnostic_at(base: &Path, record: &crate::diagnostics::Record) -> io::Result
     let folder = PrivateFolder::open(&local_base(base)?, "Logs", true)?;
     let name = record.name();
     let line = record.line();
-    let segment = |name: &str| -> io::Result<File> {
-        let path = folder.path.join(name);
-        // FILE_APPEND_DATA only. No truncation, even if another window races
-        // us or a name has been replaced since the previous report.
-        let mut o = options();
-        o.read(true).append(true).share_mode(FILE_SHARE_NONE.0);
-        let (mut f, fresh) = match o.create_new(true).open(&path) {
-            Ok(f) => (f, true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (o.create_new(false).open(&path)?, false),
-            Err(e) => return Err(e),
-        };
-        check_file(&f, &folder.expected.join(name))?;
-        let meta = f.metadata()?;
-        let tag = format!("FastEdit log v1 {name} {:016X}\n", meta.creation_time());
-        let header = if fresh { tag.len() as u64 } else { 0 };
-        if !fits_log(meta.len(), header, line.len() as u64) {
-            return Err(io::ErrorKind::FileTooLarge.into());
+    // Try the second segment only before writing the event. Never retry
+    // an append whose result is unknown.
+    let size = line.len() as u64;
+    let mut log = log_segment(&folder, &name, size)
+        .or_else(|_| log_segment(&folder, &format!("more-{name}"), size))?;
+    log.file.write_all(line.as_bytes())?;
+    log.file.sync_data()?;
+    if log.cleanup {
+        spare(&log.file)?;
+        log.cleanup = false;
+    }
+    Ok(())
+}
+
+fn log_segment(folder: &PrivateFolder, name: &str, event: u64) -> io::Result<PendingFile> {
+    let tag = |created: u64| format!("FastEdit log v1 {name} {created:016X}\n");
+    // The timestamp is fixed width. Reject oversized events before either
+    // segment can be created, even when this is the first event of the day.
+    if !fits_log(0, tag(0).len() as u64, event) {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let path = folder.path.join(name);
+    // Only a newly created segment may be deleted on failure. Both handles
+    // allow append but not overwriting existing bytes.
+    let access = (FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE) & !FILE_WRITE_DATA;
+    let fresh = options().access_mode(access.0).append(true).create_new(true).share_mode(FILE_SHARE_NONE.0).open(&path);
+    let mut log = match fresh {
+        Ok(file) => PendingFile::created(file),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let file = options().read(true).append(true).share_mode(FILE_SHARE_NONE.0).open(&path)?;
+            PendingFile { file, cleanup: false }
         }
-        if fresh {
-            f.write_all(tag.as_bytes())?;
-        } else {
-            let mut head = vec![0; tag.len()];
-            f.read_exact(&mut head)?;
-            if head != tag.as_bytes() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            // Do not splice an event onto an interrupted last line.
-            use std::io::{Seek, SeekFrom};
-            f.seek(SeekFrom::End(-1))?;
-            let mut tail = [0];
-            f.read_exact(&mut tail)?;
-            if tail[0] != b'\n' {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-        }
-        Ok(f)
+        Err(e) => return Err(e),
     };
-    // Try a second segment only before writing the actual event. A sync
-    // failure leaves the fate of the first write unknown.
-    let mut f = segment(&name).or_else(|_| segment(&format!("more-{name}")))?;
-    f.write_all(line.as_bytes())?;
-    f.sync_data()
+    let f = &mut log.file;
+    check_file(f, &folder.expected.join(name))?;
+    let meta = f.metadata()?;
+    let tag = tag(meta.creation_time());
+    let header = if log.cleanup { tag.len() as u64 } else { 0 };
+    if !fits_log(meta.len(), header, event) {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    if log.cleanup {
+        // The first complete event and header must both reach disk before
+        // the newly created segment can survive a failed writer.
+        delete(f)?;
+        #[cfg(test)]
+        crate::files::interruption::at(crate::files::interruption::Point::LogHeader)?;
+        f.write_all(tag.as_bytes())?;
+    } else {
+        let mut head = vec![0; tag.len()];
+        f.read_exact(&mut head)?;
+        if head != tag.as_bytes() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Do not splice an event onto an interrupted last line.
+        use std::io::{Seek, SeekFrom};
+        f.seek(SeekFrom::End(-1))?;
+        let mut tail = [0];
+        f.read_exact(&mut tail)?;
+        if tail[0] != b'\n' {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(log)
 }
 
 /// Only record the program's location, never the document or panic payload.
@@ -671,7 +698,7 @@ pub(super) fn rename(file: &File, to: &Path, replace: bool) -> io::Result<()> {
         (*info).FileNameLength = (bytes - 2) as u32;
         let dest = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
         std::ptr::copy_nonoverlapping(name.as_ptr(), dest, name.len());
-        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size32).map_err(rename_error)?;
+        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size32).map_err(win32_error)?;
     }
     Ok(())
 }
@@ -679,7 +706,7 @@ pub(super) fn rename(file: &File, to: &Path, replace: bool) -> io::Result<()> {
 // The binding wraps GetLastError in an HRESULT. io::Error expects the
 // original Win32 code for both ErrorKind and raw_os_error. Only unwrap
 // exact Win32 results, never infer a retry from the low bits alone.
-fn rename_error(error: windows::core::Error) -> io::Error {
+pub(super) fn win32_error(error: windows::core::Error) -> io::Error {
     match WIN32_ERROR::from_error(&error).filter(|code| code.to_hresult() == error.code()) {
         Some(code) => io::Error::from_raw_os_error(code.0 as i32),
         None => error.into(),

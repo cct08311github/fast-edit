@@ -49,12 +49,35 @@ pub(super) fn simulate_change(mut users: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     users
 }
 
-pub(in crate::files) fn change_at(n: u8) {
-    assert_eq!(CHANGE.replace(n), 0);
+#[must_use = "keep the guard alive until the change has been observed"]
+pub(in crate::files) fn change_at(n: u8) -> impl Drop {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            CHANGE.set(0);
+        }
+    }
+    assert_eq!(CHANGE.get(), 0);
+    CHANGE.set(n);
+    Clear
 }
 
 pub(in crate::files) fn was_observed() -> bool {
     CHANGE.get() == 0
+}
+
+#[test]
+fn an_interrupted_change_does_not_affect_later_queries() {
+    let failed = std::panic::catch_unwind(|| {
+        let _change = change_at(2);
+        assert!(simulate_change(Vec::new()).is_empty());
+        panic!("before the second query");
+    });
+    assert!(failed.is_err());
+    assert!(simulate_change(Vec::new()).is_empty());
+    let _change = change_at(1);
+    assert_eq!(simulate_change(Vec::new()), [vec![0x7f; 20]]);
+    assert!(was_observed());
 }
 
 fn grants(users: &[u8], recovery: &[u8]) -> Grants {

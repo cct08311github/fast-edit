@@ -178,6 +178,7 @@ impl Tab {
             untitled: b.untitled,
             backup: None,
             previous_backup: None,
+            encrypt_next: false,
             digest: b.path.as_ref().and(b.digest),
             confirm_original: b.path.is_some() && b.confirm_original,
             local_only: b.local_only_for(path),
@@ -196,6 +197,9 @@ impl Tab {
         t.mark = e.mark;
         t.buf.path = e.path.as_ref().map(PathBuf::from);
         t.buf.stamp = e.stamp.map(Into::into);
+        if e.encrypt_next {
+            t.buf.protection.require();
+        }
         t.buf.digest = e.digest;
         t.buf.confirm_original = e.confirm_original;
         t.buf.local_only = e.local_only;
@@ -518,12 +522,16 @@ impl App {
             let mut duplicate = e.path.as_ref().is_some_and(|p| !known.insert(path_key(p)));
             let untouched = e.path.as_ref().filter(|_| duplicate).map(|p| path_key(p)).filter(|key| early.contains(key));
             let mut in_front = false;
+            let mut early_mark = None;
             if let Some(n) = untouched.and_then(|key| self.untouched(&key)) {
                 let id = self.tabs[n].id;
                 if (e.backup.is_some() || as_opened(&self.tabs[n], e)) && !replaced.contains(&id) {
                     // The session's entry takes this place, as it would have at startup.
                     replaced.push(id);
                     in_front = id == current;
+                    if self.tabs[n].mark != Default::default() {
+                        early_mark = Some(self.tabs[n].mark);
+                    }
                     duplicate = false;
                 } else if self.tabs[n].mark == Default::default() {
                     self.tabs[n].mark = e.mark;
@@ -534,6 +542,9 @@ impl App {
                 continue;
             }
             let mut tab = Tab::dormant(e);
+            if let Some(mark) = early_mark {
+                tab.mark = mark;
+            }
             if duplicate || tab.buf.path.is_none() {
                 // Preserve the older draft separately. A newly opened
                 // document has first claim on the name, never its edits.
@@ -610,8 +621,16 @@ impl App {
     }
 
     fn session_error(&mut self, e: io::Error) {
+        self.record_error(e, false);
+    }
+
+    fn record_error(&mut self, e: io::Error, recorded: bool) {
         crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
-        let why = format!("無法更新工作階段或設定。請檢查可用空間與寫入權限（{e}）");
+        let why = if recorded {
+            format!("已寫入工作階段，清理舊紀錄未完成，將重試（{e}）")
+        } else {
+            format!("無法更新工作階段或設定。請檢查可用空間與寫入權限（{e}）")
+        };
         if self.quit {
             self.ask(self.id(), Ask::SessionError(why.clone()));
         }
@@ -619,7 +638,7 @@ impl App {
         self.journal.failed = true;
         self.journal.retry.failed(Instant::now());
         for t in &mut self.tabs {
-            if t.buf.needs_backup() && !t.buf.dormant_draft() {
+            if !recorded && t.buf.needs_backup() && !t.buf.dormant_draft() {
                 t.buf.backup_warning = Some(why.clone());
             }
         }

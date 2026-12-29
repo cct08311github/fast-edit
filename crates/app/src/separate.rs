@@ -29,6 +29,16 @@ const FAILED: &str = "無法在新視窗開啟，已保留原頁籤。";
 const CLOSING: Duration = Duration::from_secs(2);
 const WAIT: Duration = Duration::from_secs(30);
 const READY: [u8; 3] = *b"FE1";
+const RETAINED: [u8; 3] = *b"FE2";
+
+/// Both answers leave the child open. Only Ready permits closing the
+/// original after the parent has rechecked its own tab and the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Ready,
+    Retained,
+}
+
 // One maximum-length Windows path encoded as UTF-8 plus the entry's fixed fields.
 const MAX_INPUT: usize = 128 << 10;
 
@@ -40,6 +50,24 @@ struct Starting;
 impl Drop for Starting {
     fn drop(&mut self) {
         STARTING.store(false, Ordering::Release);
+    }
+}
+
+impl Starting {
+    fn deliver(self, id: u64, origin: Origin, moving: bool, until: Instant, mut child: Result<Child, bool>) {
+        deliver(id, Version::Any, move |a, i| {
+            // Even an expired result owns the launch until the UI handles
+            // it, or the queue discards the callback for a vanished tab.
+            let _guard = self;
+            match &mut child {
+                Ok(child) => {
+                    let confirmed = Instant::now() < until && matches!(child.try_wait(), Ok(None));
+                    a.finish_window(i, origin, moving, confirmed);
+                }
+                Err(true) => a.finish_window(i, origin, moving, false),
+                Err(false) => a.tabs[i].buf.message = FAILED.into(),
+            }
+        });
     }
 }
 
@@ -70,7 +98,9 @@ fn decode(bytes: &[u8]) -> Option<Request> {
         return None;
     }
     let entry = record.tabs.pop()?;
-    if entry.backup.is_some() || entry.enc.is_none() || entry.confirm_original || entry.stamp?.identity.is_none() {
+    if entry.backup.is_some() || entry.previous_backup.is_some() || entry.encrypt_next
+        || entry.enc.is_none() || entry.confirm_original || entry.stamp?.identity.is_none()
+    {
         return None;
     }
     local_name(&entry)?;
@@ -154,33 +184,37 @@ impl App {
             || e.digest.is_some_and(|d| b.digest != Some(d))
             || (t.view.top, t.view.caret, t.view.anchor, t.view.x) != (e.top, e.caret, e.anchor, e.x)
         {
-            return;
+            return reply(Answer::Retained);
         }
         self.tabs[i].buf.crlf = e.crlf;
         // No file name, metadata, fingerprint, or text is ever returned.
-        reply();
+        reply(Answer::Ready);
     }
 }
 
 #[cfg(not(test))]
-fn reply() {
-    let _ = background::spawn(|| send_reply(io::stdout()));
+fn reply(answer: Answer) {
+    let _ = background::spawn(move || send_reply(io::stdout(), answer));
 }
 
 #[cfg(test)]
-fn reply() {
-    tests::REPLY.set(true);
+fn reply(answer: Answer) {
+    tests::REPLY.set(Some(answer));
 }
 
-fn send_reply(mut out: impl AsRawHandle + Write) {
-    if pipe(&out) && out.write_all(&READY).is_ok() {
+fn send_reply(mut out: impl AsRawHandle + Write, answer: Answer) {
+    let marker = match answer {
+        Answer::Ready => READY,
+        Answer::Retained => RETAINED,
+    };
+    if pipe(&out) && out.write_all(&marker).is_ok() {
         let _ = out.flush();
     }
 }
 
 /// Inspect just this child pipe without a blocking read or an orphaned
 /// reader thread when a child hangs. No named endpoint is created.
-fn acknowledged(out: &impl AsRawHandle) -> io::Result<bool> {
+fn acknowledged(out: &impl AsRawHandle) -> io::Result<Option<Answer>> {
     let mut bytes = [0u8; READY.len()];
     let (mut n, mut available) = (0, 0);
     // SAFETY: the output slice and both counts stay live, and its exact
@@ -196,21 +230,25 @@ fn acknowledged(out: &impl AsRawHandle) -> io::Result<bool> {
         )?;
     }
     if available == 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    if n as usize != READY.len() || available != n || bytes != READY {
+    if n as usize != READY.len() || available != n {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(true)
+    match bytes {
+        READY => Ok(Some(Answer::Ready)),
+        RETAINED => Ok(Some(Answer::Retained)),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
-fn wait(out: &impl AsRawHandle, cancel: &AtomicBool, until: Instant, mut running: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+fn wait(out: &impl AsRawHandle, cancel: &AtomicBool, until: Instant, mut running: impl FnMut() -> io::Result<bool>) -> io::Result<Answer> {
     while Instant::now() < until && !cancel.load(Ordering::Relaxed) {
         if !running()? {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if acknowledged(out)? {
-            return Ok(());
+        if let Some(answer) = acknowledged(out)? {
+            return Ok(answer);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -340,9 +378,11 @@ impl Origin {
         })
         .map_err(|_| false)?;
         let out = child.stdout.take().ok_or(false)?;
-        if wait(&out, cancel, until, || Ok(child.try_wait()?.is_none())).is_err() {
-            // The answer may have crossed the deadline.
-            return Err(acknowledged(&out).unwrap_or(false));
+        match wait(&out, cancel, until, || Ok(child.try_wait()?.is_none())) {
+            Ok(Answer::Ready) => {}
+            Ok(Answer::Retained) => return Err(true),
+            // Either answer may have crossed the deadline.
+            Err(_) => return Err(matches!(acknowledged(&out), Ok(Some(_)))),
         }
         // The last check, short enough to hold writers off.
         match pinned(&self.entry).and_then(|pin| Ok(pin.file().metadata()?.permissions().readonly())) {
@@ -433,23 +473,9 @@ impl App {
         self.tab_mut().buf.message = "正在核對新視窗的檔案…".into();
         let until = Instant::now() + WAIT;
         let started = background::spawn(move || {
-            let _guard = guard;
             // No file is held while waiting for the child or the window.
-            let mut child = origin.launch(snap, &cancel, until);
-            let (tx, rx) = mpsc::sync_channel(1);
-            deliver(id, Version::Any, move |a, i| {
-                match &mut child {
-                    Ok(child) => {
-                        let confirmed = Instant::now() < until && matches!(child.try_wait(), Ok(None));
-                        a.finish_window(i, origin, moving, confirmed);
-                    }
-                    Err(true) => a.finish_window(i, origin, moving, false),
-                    Err(false) => a.tabs[i].buf.message = FAILED.into(),
-                }
-                let _ = tx.send(());
-            });
-            // No second window is started before this one is dealt with.
-            let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+            let child = origin.launch(snap, &cancel, until);
+            guard.deliver(id, origin, moving, until, child);
         });
         if started.is_err() {
             self.tab_mut().buf.message = FAILED.into();

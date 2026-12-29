@@ -85,6 +85,7 @@ const IDENTITY: u8 = 1;
 const CONFIRM: u8 = 2;
 const LOCAL_ONLY: u8 = 4;
 const PREVIOUS_BACKUP: u8 = 8;
+const ENCRYPT_NEXT: u8 = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileState {
@@ -115,6 +116,9 @@ pub struct Entry {
     /// Only a hint for checking the next draft before retiring an older
     /// session. Never resolve it to a file or treat it as a live reference.
     pub previous_backup: Option<[u8; 16]>,
+    /// The referenced draft predates an EFS requirement. Read it under
+    /// its original rules, but protect its contents from now on.
+    pub encrypt_next: bool,
     pub digest: Option<[u8; 32]>,
     /// For example a move where the original bytes could no longer be checked.
     pub confirm_original: bool,
@@ -133,6 +137,9 @@ impl Entry {
         }
         if self.previous_backup.is_some() {
             bits |= PREVIOUS_BACKUP;
+        }
+        if self.encrypt_next {
+            bits |= ENCRYPT_NEXT;
         }
         if self.local_only {
             bits |= LOCAL_ONLY;
@@ -229,6 +236,13 @@ impl Session {
                 return Err(invalid());
             }
             unpinned |= !entry.mark.pinned;
+            if entry.encrypt_next
+                && (entry.backup.is_none()
+                    || entry.stamp.is_some_and(|s| s.encrypted)
+                    || (entry.path.is_some() && !entry.confirm_original))
+            {
+                return Err(invalid());
+            }
             // A backup can contain more bytes than the original file.
             let len = entry.stamp.map_or(0, |s| s.len);
             let limit = if entry.backup.is_some() { MAX_OFFSET } else { len };
@@ -430,7 +444,7 @@ impl Reader<'_> {
         let extensions = if has(EXTENDED) {
             let [bits] = self.take()?;
             if bits == 0
-                || bits & !(IDENTITY | CONFIRM | LOCAL_ONLY | PREVIOUS_BACKUP) != 0
+                || bits & !(IDENTITY | CONFIRM | LOCAL_ONLY | PREVIOUS_BACKUP | ENCRYPT_NEXT) != 0
                 || (bits & IDENTITY != 0 && !has(STAMP))
                 || (bits & PREVIOUS_BACKUP != 0 && !has(BACKUP))
             {
@@ -469,6 +483,7 @@ impl Reader<'_> {
             untitled,
             backup: has(BACKUP).then(|| self.take()).transpose()?,
             previous_backup: (extensions & PREVIOUS_BACKUP != 0).then(|| self.take()).transpose()?,
+            encrypt_next: extensions & ENCRYPT_NEXT != 0,
             digest: has(DIGEST).then(|| self.take()).transpose()?,
             confirm_original: extensions & CONFIRM != 0,
             local_only: extensions & LOCAL_ONLY != 0,
@@ -514,6 +529,40 @@ mod tests {
         let mut extra = body.to_vec();
         extra.push(0);
         assert!(Session::decode(&reseal(extra)).is_err());
+    }
+
+    #[test]
+    fn a_deferred_encryption_upgrade_requires_a_draft_and_stays_separate_from_its_stamp() {
+        let mut tab = Entry {
+            path: Some(r"D:\file.txt".into()),
+            stamp: Some(FileState::default()),
+            backup: Some([7; 16]),
+            confirm_original: true,
+            ..Entry::default()
+        };
+        let encode = |tab: &Entry| Session { tabs: vec![tab.clone()], ..Session::default() }.encode().unwrap();
+        let original = encode(&tab);
+        let mut body = original[..original.len() - CRC].to_vec();
+        // A new extension does not reinterpret the old ENCRYPTED bit.
+        body[HEADER + 3] |= 16;
+        let upgraded = reseal(body.clone());
+        let mut decoded = Session::decode(&upgraded).unwrap();
+        assert_ne!(decoded.tabs[0], tab);
+        assert_eq!(decoded.tabs[0].stamp, tab.stamp);
+        assert_eq!(decoded.encode().unwrap(), upgraded);
+        assert_eq!(encode(&Session::decode(&original).unwrap().tabs[0]), original);
+        decoded.tabs[0].confirm_original = false;
+        assert!(decoded.encode().is_err());
+        decoded.tabs[0].path = None;
+        let detached = decoded.encode().unwrap();
+        assert_eq!(Session::decode(&detached).unwrap(), decoded);
+        body[HEADER] |= ENCRYPTED;
+        assert!(Session::decode(&reseal(body)).is_err());
+        tab.backup = None;
+        let file = encode(&tab);
+        let mut body = file[..file.len() - CRC].to_vec();
+        body[HEADER + 3] |= 16;
+        assert!(Session::decode(&reseal(body)).is_err());
     }
 
     #[test]

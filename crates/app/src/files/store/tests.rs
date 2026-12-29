@@ -212,6 +212,26 @@ fn diagnostics_append_by_day_without_replacing_collisions_links_or_partial_recor
 }
 
 #[test]
+fn a_rejected_new_log_segment_leaves_the_name_available() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let logs = PrivateFolder::open(&local_base(&b.0).unwrap(), "Logs", true).unwrap();
+    let record = crate::diagnostics::example(false);
+    let name = record.name();
+    for segment in [&name, &format!("more-{name}")] {
+        let result = log_segment(&logs, segment, LOG_LIMIT);
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge));
+        assert!(!logs.path.join(segment).try_exists().unwrap());
+        let header = fail_at(Point::LogHeader, 112, || log_segment(&logs, segment, 1));
+        assert!(header.is_err_and(|e| e.raw_os_error() == Some(112)));
+        assert!(!logs.path.join(segment).try_exists().unwrap());
+    }
+    diagnostic_at(&b.0, &record).unwrap();
+    assert!(fs::read_to_string(logs.path.join(&name)).unwrap().ends_with(&record.line()));
+    assert!(!logs.path.join(format!("more-{name}")).try_exists().unwrap());
+}
+
+#[test]
 fn diagnostics_preserve_incomplete_headers_and_use_the_other_segment() {
     for partial in ["", "FastEdit log v1 "] {
         let b = Sandbox::new();
@@ -426,6 +446,34 @@ fn disabling_backup_never_restores_the_disk_file_as_its_unsaved_conversion() {
     assert_eq!(snap.read(0, snap.len(), Access::Cached).unwrap(), bytes);
     assert_eq!(fs::read(path).unwrap(), bytes);
     crate::watch::unwatch(a.id());
+}
+
+#[test]
+fn retiring_a_draft_matches_the_same_saved_version_across_path_spellings() {
+    use fastedit_core::{session::FileState, Enc};
+    let b = Sandbox::new();
+    let mut store = b.store();
+    let mut old = session(1);
+    old.tabs[0].stamp = Some(FileState { len: 5, modified: 3, ..Default::default() });
+    old.tabs[0].digest = Some([7; 32]);
+    old.tabs[0].enc = Some(Enc::Utf16Be);
+    old.tabs[0].backup = Some([1; 16]);
+    old.tabs[0].previous_backup = Some([2; 16]);
+    old.tabs[0].confirm_original = true;
+    old.tabs[0].encrypt_next = true;
+    store.write_session(&old).unwrap();
+    let mut current = session(1);
+    current.tabs[0].path = Some("c:/TESTS/File-1.txt".into());
+    current.tabs[0].stamp = old.tabs[0].stamp;
+    current.tabs[0].digest = old.tabs[0].digest;
+    current.tabs[0].enc = Some(Enc::Windows1252);
+    store.write_session(&current).unwrap();
+    store.forget_old_drafts().unwrap();
+    old.tabs[0].backup = None;
+    old.tabs[0].previous_backup = None;
+    old.tabs[0].encrypt_next = false;
+    old.tabs[0].enc = current.tabs[0].enc;
+    assert_eq!(store.generations().unwrap(), [old, current]);
 }
 
 #[test]
@@ -708,7 +756,7 @@ fn a_collision_cleans_only_the_observed_temporary_name() {
 fn rename_errors_distinguish_locks_collisions_and_other_hresult_values() {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_LOCK_VIOLATION};
     for code in [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS] {
-        let error = rename_error(code.into());
+        let error = win32_error(code.into());
         assert_eq!(error.raw_os_error(), Some(code.0 as i32));
         assert_eq!(error.kind() == io::ErrorKind::AlreadyExists, matches!(code, ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS));
     }
@@ -716,7 +764,7 @@ fn rename_errors_distinguish_locks_collisions_and_other_hresult_values() {
     // not be interpreted as a failed Win32 operation.
     for value in [0x8004_0020u32, 0xd007_0020, 0x8007_0000, 0x0007_0020] {
         let hr = windows::core::HRESULT(value as i32);
-        assert_eq!(rename_error(hr.into()).raw_os_error(), Some(hr.0));
+        assert_eq!(win32_error(hr.into()).raw_os_error(), Some(hr.0));
     }
 }
 
@@ -738,6 +786,27 @@ fn rename_preserves_both_files_on_a_collision_or_lock() {
     drop(file);
     assert_eq!(fs::read(&from).unwrap(), b"complete");
     assert_eq!(fs::read(&to).unwrap(), b"original");
+}
+
+#[test]
+fn an_unchanged_session_still_respects_the_claim_without_rotating() {
+    let b = Sandbox::new();
+    let mut store = b.store();
+    store.write_session(&session(1)).unwrap();
+    store.write_session(&session(2)).unwrap();
+    let snapshot = || SLOTS.map(|name| fs::read(b.dir().join(name)).unwrap());
+    let before = snapshot();
+    for reject in [true, false] {
+        let mut called = false;
+        let result = store.write_if(&session(2), &Default::default(), || {
+            called = true;
+            if reject { Err(io::ErrorKind::TimedOut.into()) } else { Ok(()) }
+        });
+        assert!(called && !store.unsure());
+        assert_eq!(result.err().map(|e| e.kind()), reject.then_some(io::ErrorKind::TimedOut));
+        assert_eq!(snapshot(), before);
+        assert!(b.archived().is_empty());
+    }
 }
 
 #[test]

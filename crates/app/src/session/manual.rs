@@ -65,7 +65,7 @@ fn write(path: &Path, mut session: Session) -> io::Result<()> {
     // Refuse to produce a list that cannot be safely reopened. This only
     // checks names and drive mappings, never the files they point to.
     portable_list(0, &session)?;
-    check_total(&session, SPARE_TABS, 0)?;
+    check_total(&session, SPARE_TABS, 0, true)?;
     instance::session_questions(&mut session)?;
     let encrypted = session.tabs.iter().any(|t| t.stamp.is_some_and(|s| s.encrypted));
     let snap = Snapshot::from_source(Source::from_bytes(session.encode()?, Enc::Utf8), Enc::Utf8);
@@ -173,13 +173,30 @@ impl App {
             let result = read(&path);
             post(move |a| {
                 a.in_background(|a| match result {
-                    Ok(batch) => a.next_import(Box::new(batch)),
+                    Ok(batch) => a.begin_import(batch),
                     Err(e) => a.manual_failed(e),
                 });
             });
         }) {
             self.manual_failed(e);
         }
+    }
+
+    fn begin_import(&mut self, mut batch: Import) {
+        if self.quit || self.round.is_some() {
+            self.journal.manual = Transfer::Idle;
+            return;
+        }
+        if !batch.questions.is_empty() {
+            // No reason to ask about a batch we already know cannot fit.
+            self.retain_new_tabs(&mut batch.session);
+            if batch.session.tabs.is_empty() {
+                batch.questions.clear();
+            } else if let Err(e) = self.check_room(&batch.session) {
+                return self.manual_failed(e);
+            }
+        }
+        self.next_import(Box::new(batch));
     }
 
     pub fn answer_import(&mut self, batch: Box<Import>, yes: bool) {
@@ -208,8 +225,9 @@ impl App {
         }
     }
 
-    fn import_tabs(&mut self, mut session: Session) -> io::Result<()> {
-        // Include names claimed while the file or a prompt was open.
+    fn retain_new_tabs(&self, session: &mut Session) {
+        // Session::decode_generation already rejects duplicate path keys
+        // within a file. These are the ones claimed by this window.
         let known = self.claimed_paths();
         if !known.is_empty() {
             session.tabs.retain(|t| t.path.as_ref().is_some_and(|p| !known.contains(&path_key(p))));
@@ -217,6 +235,11 @@ impl App {
             // entry has just been removed as a duplicate.
             session.active = 0;
         }
+    }
+
+    fn import_tabs(&mut self, mut session: Session) -> io::Result<()> {
+        // Recheck both names and room after the last consent prompt.
+        self.retain_new_tabs(&mut session);
         if session.tabs.is_empty() {
             self.tab_mut().buf.message = "工作階段中的檔案都已開啟".into();
             return Ok(());
@@ -235,7 +258,7 @@ impl App {
     /// thread. The format bounds are checked against the encoder in core.
     fn check_room(&self, session: &Session) -> io::Result<()> {
         let room = self.room();
-        check_total(session, room.tabs, room.bytes)
+        check_total(session, room.tabs, room.bytes, room.recent)
     }
 
     /// What the open tabs and the recent list already take of a record.
@@ -292,10 +315,17 @@ impl Room {
 }
 
 // An exported list must also fit when imported into an empty window.
-fn check_total(session: &Session, existing: usize, previous_bytes: usize) -> io::Result<()> {
+fn check_total(session: &Session, existing: usize, previous_bytes: usize, recent: bool) -> io::Result<()> {
     let count = session.tabs.len() + existing;
-    let paths = session.tabs.iter().filter_map(|e| e.path.as_ref()).map(String::len).sum::<usize>();
-    if !fits(count, paths + previous_bytes) {
+    let mut sizes: Vec<_> = session.tabs.iter().filter_map(|e| e.path.as_ref()).map(String::len).collect();
+    let mut bytes = previous_bytes + sizes.iter().sum::<usize>();
+    if recent {
+        // At most RECENT of these names can be added at once. Allow any
+        // order of activation, saving or closing, including longest last.
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        bytes += sizes.into_iter().take(fastedit_core::shelf::RECENT).map(|n| n + 4).sum::<usize>();
+    }
+    if !fits(count, bytes) {
         return Err(io::Error::other("超過工作階段容量上限，請先關閉部分頁籤"));
     }
     Ok(())

@@ -52,6 +52,16 @@ fn read(s: &Store, id: Id, encrypted: bool) -> io::Result<Recovered> {
 }
 
 #[test]
+fn draft_sizes_must_include_the_checksum_and_fit_the_codec_limit() {
+    for bytes in [0, 1, 2, 3, backup::MAX_BYTES + 1, u64::MAX] {
+        assert!(!draft_size_is_valid(bytes));
+    }
+    for bytes in [4, 5, backup::MAX_BYTES - 1, backup::MAX_BYTES] {
+        assert!(draft_size_is_valid(bytes));
+    }
+}
+
+#[test]
 fn a_full_draft_survives_reopening_and_detects_damage() {
     let b = Sandbox::new();
     let mut s = b.store();
@@ -361,6 +371,16 @@ fn efs_protects_both_objects_or_refuses_both_writes() {
                 assert_ne!(base.id, plain.id);
             }
             assert!(saved.encrypted && is_encrypted(&fs::metadata(path(&s, Key::Draft(saved.id))).unwrap()));
+            // A previously plain draft can refer to a copy encrypted later.
+            // Opening that copy must raise the protection of the recovery.
+            let mut prior = Saved {
+                base: Some(Base { stamp: None, ..base }),
+                encrypted: false,
+                ..saved
+            };
+            let recovered = dir.checked_base(&mut prior, &AtomicBool::new(false), Arc::new(|| {})).unwrap().unwrap();
+            assert_eq!(recovered.len(), src.len());
+            assert!(prior.encrypted && prior.base.unwrap().stamp.unwrap().encrypted);
             for requested in [false, true] {
                 let got = read(&s, saved.id, requested).unwrap();
                 assert!(got.saved.encrypted);
@@ -471,6 +491,46 @@ fn an_unfinished_part_does_not_pin_unrelated_copies() {
     s.clean_backups().unwrap();
     assert!(!copy.try_exists().unwrap());
     assert_eq!(fs::read(&part).unwrap(), [0; HEADER]);
+}
+
+#[test]
+fn an_uncertain_draft_keeps_its_batch_copy_even_if_no_draft_was_observed() {
+    let b = Sandbox::new();
+    let s = b.store();
+    let dir = Backups::at(&s, true).unwrap();
+    let src = Source::from_bytes(b"source".to_vec(), Enc::Utf8);
+    let mut batch = BatchFiles::default();
+    let (base, held) = dir.save_base(&src, false, None, &mut batch).unwrap();
+    drop(held);
+    let copy = path(&s, Key::Copy(base.id));
+    let before = fs::read(&copy).unwrap();
+    assert!(batch.created.contains(&Key::Copy(base.id)));
+    batch.uncertain_draft = true;
+    s.discard(batch);
+    assert_eq!(fs::read(&copy).unwrap(), before);
+}
+
+#[test]
+fn removing_a_part_does_not_forget_a_busy_final_draft_with_the_same_key() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    set_aside(&s, "session.0.first.bad", b"broken");
+    s.load();
+    s.write_session(&Session::default()).unwrap();
+    let draft = save(&s, b"still in use", false).unwrap();
+    let key = Key::Draft(draft.id);
+    let final_name = path(&s, key);
+    let part = final_name.with_extension("draft.part");
+    fs::copy(&final_name, &part).unwrap();
+    let busy = OpenOptions::new().read(true).share_mode(0).open(&final_name).unwrap();
+    s.clean_backups().unwrap();
+    assert!(!part.try_exists().unwrap());
+    assert!(s.since.borrow().fresh.contains(&key));
+    drop(busy);
+    assert_eq!(read(&s, draft.id, false).unwrap().saved, draft);
+    s.clean_backups().unwrap();
+    assert!(!final_name.try_exists().unwrap());
+    assert!(!s.since.borrow().fresh.contains(&key));
 }
 
 #[test]
@@ -840,6 +900,30 @@ fn a_readable_set_aside_record_protects_only_what_it_names() {
 }
 
 #[test]
+fn a_damaged_archived_draft_defers_copy_collection_but_not_other_drafts() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let dir = Backups::at(&s, true).unwrap();
+    let src = Source::from_bytes(b"preserve".to_vec(), Enc::Utf8);
+    let (base, held) = dir.save_base(&src, false, None, &mut BatchFiles::default()).unwrap();
+    drop(held);
+    let copy = path(&s, Key::Copy(base.id));
+    let before = fs::read(&copy).unwrap();
+    let damaged = save(&s, b"lost", false).unwrap();
+    let other = save(&s, b"orphan", false).unwrap();
+    set_aside(&s, "session.0.old.bad", &session(damaged).encode_generation(7).unwrap());
+    let broken = path(&s, Key::Draft(damaged.id));
+    fs::write(&broken, b"damaged").unwrap();
+    s.write_session(&Session::default()).unwrap();
+    s.clean_backups().unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), before);
+    assert_eq!(fs::read(&broken).unwrap(), b"damaged");
+    assert!(!path(&s, Key::Draft(other.id)).try_exists().unwrap());
+    assert!(!s.since.borrow().fresh.contains(&Key::Draft(other.id)));
+    assert!(s.since.borrow().fresh.contains(&Key::Draft(damaged.id)));
+}
+
+#[test]
 fn an_unreadable_set_aside_record_leaves_only_later_files_of_this_run_collectable() {
     let b = Sandbox::new();
     let mut s = b.store();
@@ -852,6 +936,7 @@ fn an_unreadable_set_aside_record_leaves_only_later_files_of_this_run_collectabl
     s.clean_backups().unwrap();
     let exists = |s: &Store, saved: Saved| path(s, Key::Draft(saved.id)).exists();
     assert!(exists(&s, before) && exists(&s, current) && !exists(&s, later));
+    assert!(s.since.borrow().fresh == HashSet::from([Key::Draft(current.id)]));
     // Another one appears: what came before it is unknown again.
     let between = save(&s, b"between", false).unwrap();
     set_aside(&s, "session.1.second.bad", b"broken");
@@ -859,6 +944,7 @@ fn an_unreadable_set_aside_record_leaves_only_later_files_of_this_run_collectabl
     let after = save(&s, b"after", false).unwrap();
     s.clean_backups().unwrap();
     assert!(exists(&s, between) && !exists(&s, after));
+    assert!(s.since.borrow().fresh.is_empty());
     // A later run has created none of what it finds.
     drop(s);
     let mut s = b.store();

@@ -18,6 +18,12 @@ pub(crate) enum Point {
     Published,
     /// Creating a file that has to be encrypted.
     Encrypt,
+    /// Looking up a version or checking whether a private copy needs encryption.
+    Inspect,
+    /// Clearing recent paths from the previous generation.
+    CleanRecent,
+    /// Starting a newly created diagnostic segment.
+    LogHeader,
     /// Asking a share what a name leads to.
     Verify,
 }
@@ -66,7 +72,14 @@ pub(crate) fn fail_at<T>(point: Point, code: i32, write: impl FnOnce() -> T) -> 
 /// Wait for the next real writer to finish without pumping the window's
 /// queue. This lets a second operation take its snapshot before the reply.
 pub(crate) fn before_reply(start: impl FnOnce()) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            FINISHED.set(None);
+        }
+    }
     let (done, wait) = mpsc::channel();
+    let _clear = Clear;
     assert!(FINISHED.replace(Some(done)).is_none());
     start();
     assert!(FINISHED.take().is_none(), "no writer started");
@@ -84,6 +97,13 @@ pub(super) fn on_writer(job: impl FnOnce()) -> impl FnOnce() {
             let _ = done.send(());
         }
     }
+}
+
+#[test]
+fn a_failed_start_does_not_claim_the_next_writer() {
+    let failed = std::panic::catch_unwind(|| before_reply(|| panic!("before dispatch")));
+    assert!(failed.is_err());
+    before_reply(|| on_writer(|| {})());
 }
 
 #[test]
@@ -591,6 +611,7 @@ pub(super) fn locked_share(target: &Path) {
     drop(pending);
     drop(lock);
     assert_eq!(fs::read(target).unwrap(), b"x");
+    super::streams::tests::on_share(target);
 }
 
 /// Without a share: the recorded name says the file is not on a local disk.

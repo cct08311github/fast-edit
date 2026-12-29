@@ -128,25 +128,45 @@ mod tests {
     }
 
     #[test]
+    fn the_next_slot_cannot_be_read_before_its_count_is_published() {
+        let w = Wakes::<1>::new();
+        w.record(10);
+        // Pause the writer between the two stores of record(20).
+        w.times[0].store(20, Ordering::Release);
+        assert_eq!(w.written.load(Ordering::Acquire), 1);
+        assert_eq!(w.longest_gap(20, 30), None);
+    }
+
+    #[test]
     fn readers_never_treat_overwritten_slots_as_missed_wakes() {
         let w = Wakes::<16>::new();
+        for n in 1..=10 {
+            w.record(n);
+        }
         let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             for _ in 0..3 {
                 scope.spawn(|| {
                     start.wait();
-                    for _ in 0..10_000 {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let mut checked = 0;
+                    loop {
                         let end = w.written.load(Ordering::Acquire);
-                        if end >= 10 {
-                            if let Some(gap) = w.longest_gap(end - 8, end) {
-                                assert_eq!(gap, 1);
-                            }
+                        if let Some(gap) = w.longest_gap(end - 8, end) {
+                            assert_eq!(gap, 1);
+                            checked += 1;
                         }
+                        if end == 10_000 {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < deadline, "writer did not finish");
+                        std::thread::yield_now();
                     }
+                    assert!(checked > 0);
                 });
             }
             start.wait();
-            for n in 1..=10_000 {
+            for n in 11..=10_000 {
                 w.record(n);
             }
         });

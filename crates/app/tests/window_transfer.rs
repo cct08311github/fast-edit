@@ -80,6 +80,9 @@ fn an_independent_window_acknowledges_only_a_current_saved_file() {
         ..Default::default()
     };
     assert_eq!(transfer(entry.clone()), (Some(*b"FE1"), true));
+    // A caret between CR and LF is adjusted while restoring the view.
+    // The child is alive and answered, but a move must retain both tabs.
+    assert_eq!(transfer(Entry { caret: 6, ..entry.clone() }), (Some(*b"FE2"), true));
     entry.stamp.as_mut().unwrap().len += 1;
     assert!(transfer(entry).0.is_none());
     assert_eq!(std::fs::read(&path).unwrap(), data.as_bytes());

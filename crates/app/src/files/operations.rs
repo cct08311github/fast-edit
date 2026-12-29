@@ -63,18 +63,28 @@ pub fn rename(from: &Path, to: &Path, expected: Stamp) -> io::Result<Stamp> {
     Ok(expected)
 }
 
+fn readonly_flags(attributes: u32, readonly: bool) -> u32 {
+    // FileBasicInfo cannot set storage properties such as encryption,
+    // compression or sparse storage. Do not count them as settable bits.
+    let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE
+        | FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    let flags = attributes & keep.0;
+    // NORMAL is valid only on its own. Zero means leave attributes unchanged.
+    if readonly {
+        flags | FILE_ATTRIBUTE_READONLY.0
+    } else if flags == 0 {
+        FILE_ATTRIBUTE_NORMAL.0
+    } else {
+        flags
+    }
+}
+
 pub fn attribute(path: &Path, expected: Stamp, readonly: bool) -> io::Result<Stamp> {
     let (pin, attributes) = checked(path, expected, FILE_WRITE_ATTRIBUTES)?;
     if (attributes & FILE_ATTRIBUTE_READONLY.0 != 0) == readonly {
         return Ok(expected);
     }
-    // NORMAL is valid only on its own. Zero means leave attributes unchanged.
-    let mut flags = attributes & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_READONLY).0;
-    if readonly {
-        flags |= FILE_ATTRIBUTE_READONLY.0;
-    } else if flags == 0 {
-        flags = FILE_ATTRIBUTE_NORMAL.0;
-    }
+    let flags = readonly_flags(attributes, readonly);
     // Zero time fields preserve the existing times. Change this handle only,
     // never a path that could identify a different file by now.
     let info = FILE_BASIC_INFO { FileAttributes: flags, ..Default::default() };

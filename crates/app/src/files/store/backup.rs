@@ -171,6 +171,10 @@ fn record(key: Key, base: Option<Base>, encrypted: bool, bytes: u64) -> [u8; HEA
     h
 }
 
+fn draft_size_is_valid(bytes: u64) -> bool {
+    (4..=backup::MAX_BYTES).contains(&bytes)
+}
+
 fn payload_crc(file: &mut File) -> io::Result<[u8; 4]> {
     let mut crc = [0; 4];
     file.seek(SeekFrom::End(-4))?;
@@ -196,7 +200,7 @@ fn inspect(file: &mut File, key: Key, encrypted: bool) -> io::Result<(Saved, u64
     // Re-encoding checks the version, both identities, lengths, reserved
     // fields, flag values and CRC without accepting noncanonical records.
     let shape = match key {
-        Key::Draft(_) => (4..=backup::MAX_BYTES).contains(&bytes) && !base.is_some_and(|b| b.id == id),
+        Key::Draft(_) => draft_size_is_valid(bytes) && !base.is_some_and(|b| b.id == id),
         Key::Copy(_) => base.is_some_and(|b| b.id == id && b.len == bytes),
     };
     if !shape || base.is_some_and(|b| b.len > MAX_BASE) || h != record(key, base, h[52] == 1, bytes) {
@@ -424,13 +428,13 @@ impl Backups {
 
     // First retire idle drafts. An open draft may still need its base even
     // if the session has already rotated past it. In that case defer copies.
-    fn collect(&self, keep: &HashSet<Key>, only: Option<&HashSet<Key>>, mut copies_safe: bool) -> io::Result<()> {
+    fn collect(&self, keep: &HashSet<Key>, known: bool, fresh: &mut HashSet<Key>, mut copies_safe: bool) -> io::Result<()> {
         let mut candidates = Vec::new();
         for (i, entry) in fs::read_dir(&self.path)?.enumerate() {
             check_count(i)?;
             let Some(name) = entry?.file_name().into_string().ok() else { continue };
             let Some(key) = Key::parse(name.strip_suffix(".part").unwrap_or(&name)) else { continue };
-            if !keep.contains(&key) && only.is_none_or(|own| own.contains(&key)) {
+            if !keep.contains(&key) && (known || fresh.contains(&key)) {
                 candidates.push((key, name));
             }
         }
@@ -451,6 +455,11 @@ impl Backups {
             // remove through the same exclusive, non-reparse handle.
             if inspect(&mut file, key, false).is_ok() {
                 delete(&file)?;
+                // Only final names were recorded. Removing a sibling
+                // .part does not establish that the final file is gone.
+                if !name.ends_with(".part") {
+                    fresh.remove(&key);
+                }
             } else if !name.ends_with(".part") {
                 // An incomplete, exclusively held part was never readable
                 // as a draft. Preserve it, but it cannot refer to a copy.
@@ -504,6 +513,9 @@ impl Store {
                 out.flush()?;
             }
             let bytes = file.stream_position()?.checked_sub(HEADER as u64).ok_or_else(invalid)?;
+            if !draft_size_is_valid(bytes) {
+                return Err(invalid());
+            }
             file.rewind()?;
             file.write_all(&record(key, base, actual, bytes))?;
             Ok(Saved { id, base, encrypted: actual, payload_crc: payload_crc(file)? })
@@ -657,8 +669,7 @@ impl Store {
                 }
             }
         }
-        let since = self.since.borrow();
-        dir.collect(&keep, (!known).then_some(&since.fresh), copies_safe)
+        dir.collect(&keep, known, &mut self.since.borrow_mut().fresh, copies_safe)
     }
 
     /// Remove what a checkpoint created for a record that was definitely

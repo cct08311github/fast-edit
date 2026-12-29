@@ -613,12 +613,24 @@ fn an_empty_file_rejects_old_counts_and_batches_in_a_different_encoding() {
 
 #[test]
 fn counting_zero_bytes_of_a_file_piece_needs_no_page() {
-    let (_file, src, _) = indexed("piece-start", 2);
+    let m = b"0123456789 line\n".repeat(2 * PAGE / 16);
+    let file = TempFile::new("piece-start", &m);
+    let on_page = Arc::new(|| {});
+    let src = Source::from_file(&file, open_shared(&file).unwrap(), m.len() as u64, on_page.clone());
+    let idle = Arc::strong_count(&on_page);
     let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
+    // Split before indexing so the edit cannot queue a read that outlives drop_pages.
     doc.edit(0, 37, b"", 0, EditKind::Single);
+    assert!(src.build_index(Enc::Utf8, 2, &no(), &|_| {}));
+    assert_eq!(doc.snapshot().newlines(), None);
     resolve(&mut doc);
+    assert_eq!(doc.snapshot().newlines(), Some(Enc::Utf8.count_newlines(&m[37..])));
     src.drop_pages();
+    assert_eq!(src.cached_bytes(), 0);
     assert_eq!(doc.snapshot().line_of(0, Access::Cached), Some(0));
+    // An unfinished request still holds the callback, even before it fills the cache.
+    assert_eq!(Arc::strong_count(&on_page), idle);
+    assert_eq!(src.read_failures(), 0);
     assert_eq!(src.cached_bytes(), 0);
 }
 

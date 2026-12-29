@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
@@ -35,9 +35,10 @@ fn state(file: &File) -> FileState {
 }
 
 fn transfer(entry: Entry) -> (Option<[u8; 3]>, bool) {
+    let private = support::Workspace::new("window-state");
     let mut input = vec![1, 0]; // editor read-only, no BOM
     input.extend(Session { tabs: vec![entry], ..Default::default() }.encode().unwrap());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fastedit"))
+    let mut child = private.command()
         .args(["--new-window", "--from-tab"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -59,11 +60,13 @@ fn transfer(entry: Entry) -> (Option<[u8; 3]>, bool) {
     drop(guard);
     child.wait().unwrap();
     worker.join().unwrap();
+    assert!(!private.0.join(r"FastEdit\state").try_exists().unwrap());
     (result.expect("child did not respond or exit"), running)
 }
 
 #[test]
 fn an_independent_window_acknowledges_only_a_current_saved_file() {
+    let _cold = support::cold();
     let dir = support::Workspace::new("transfer");
     let path = dir.0.join("新視窗 & sample.txt");
     let data = "first\r\nsecond\r\n";

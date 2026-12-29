@@ -1,23 +1,48 @@
 //! Only remove a directory this test created, including during unwinding.
 use std::fs;
 use std::path::PathBuf;
-use std::process::Child;
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard};
+use fast_protocol::{Answer, Code, Program, Receiver, Request, Server};
 
-/// Reap a process started by this test even if an assertion or pipe setup fails.
-pub struct ChildGuard<'a>(pub &'a mut Child);
+mod process;
+pub use process::ChildGuard;
 
-impl Drop for ChildGuard<'_> {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+struct Nobody;
+impl Receiver for Nobody {
+    fn offers(&self, _: &str) -> bool {
+        false
     }
+    fn take(&self, _: Request) -> Answer {
+        Code::ACTION.into()
+    }
+}
+
+pub fn reserve_endpoint() -> std::io::Result<Server> {
+    Server::start(Program::FastEdit, Arc::new(Nobody))
+}
+
+pub static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The protocol uses a fixed name, even when state storage is private.
+/// Serialize these tests and decline to run against an existing listener.
+pub fn cold() -> MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().unwrap();
+    drop(reserve_endpoint().expect("close FastEdit before running this test"));
+    guard
 }
 
 pub struct Workspace(pub PathBuf);
 
 impl Workspace {
+    /// Only the separate test-hooks build accepts this override. Keep the
+    /// normal executable tests for paths that never own a session.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
+        command.env("FASTEDIT_TEST_APPDATA", &self.0);
+        command
+    }
+
     pub fn new(label: &str) -> Self {
         assert!(label
             .bytes()

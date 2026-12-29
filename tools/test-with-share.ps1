@@ -2,6 +2,7 @@
 # so that one file reached both ways can be tried for real. Only the current account may
 # use the share. Never disconnect a drive or remove a share belonging to another run.
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/bench-result.ps1"
 & "$PSScriptRoot/test-bench-result.ps1"
 $letter = 'Z', 'Y', 'X', 'W', 'V' | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
 if (-not $letter) { throw 'no free drive letter' }
@@ -31,14 +32,19 @@ try {
             'bench::', 'boot::', 'modules::', 'gfx::tests::failing_to_create_the_card_target_records_the_error_before_fallback',
             'window::tests::a_benchmark_picker_does_not_nest_inside_a_dialog', 'window::tests::missing_window_message_arguments_are_ignored'
         )
-        cargo test --locked --release -p fastedit --features bench --bin fastedit -- @filters --test-threads=1
+        $benchTest = @('test', '--locked', '--release', '-p', 'fastedit', '--features', 'bench', '--bin', 'fastedit', '--')
+        $listed = @(cargo @benchTest --list --color never)
+        if ($LASTEXITCODE -ne 0) { throw 'cannot list the benchmark tests' }
+        $required = @(Get-BenchTests $filters $listed)
+        cargo @benchTest @filters --test-threads=1 --format pretty --color never | Tee-Object -Variable completed
         $code = $LASTEXITCODE
+        if ($code -eq 0) { Assert-BenchRun $required $completed }
     }
     if ($code -eq 0) {
         # Real windows racing for the session, and requests answered over a state
         # folder of their own. A build of its own: the hook they need is never in
         # the program that is released.
-        cargo test --locked --release -p fastedit --features test-hooks --target-dir target/hook-tests --test session_race --test requests -- --test-threads=1
+        cargo test --locked --release -p fastedit --features test-hooks --target-dir target/hook-tests --test session_race --test requests --test window_transfer -- --test-threads=1
         $code = $LASTEXITCODE
     }
     if ($code -eq 0) {

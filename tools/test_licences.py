@@ -112,6 +112,22 @@ class Licences(unittest.TestCase):
         files = {"LICENSE": "text", "NOTICE": "  \r\n", "Copyright.txt": "\ufeff\t\n"}
         self.assertEqual(notices("a 1.0.0", "MIT", files, ALLOWED), (["MIT"], ["text"]))
 
+    def test_prefixed_notices_are_kept_even_if_case_is_the_only_difference(self):
+        files = {"LICENSE": "text", "COPYRIGHT-MIT": "owner", "NOTICES": "several", "NOTICE-APACHE": "extra",
+                 "notice-apache": "another", "Notice.md": "plain", "NOTICE-unfilled": " \n"}
+        self.assertEqual(notices("a 1.0.0", "MIT", files, ALLOWED),
+                         (["MIT"], ["text", "owner", "extra", "another", "plain", "several"]))
+
+    def test_crate_collection_and_rendering_keep_suffixed_attributions(self):
+        with scratch() as d:
+            package = dict(name="sample", version="1", license="MIT", targets=[], manifest_path=str(Path(d) / "Cargo.toml"))
+            for filename, text in [("LICENSE", "Terms"), ("NOTICE-APACHE", "Notice A"), ("Copyright-MIT", "Owner B")]:
+                (Path(d) / filename).write_text(text, encoding="utf-8")
+            with patch.object(licences, "run", return_value="{}"), patch.object(licences, "linked_packages", return_value=[package]):
+                output = render([("packages", licences.crates(ALLOWED))])
+            for line in ("Terms", "Notice A", "Owner B"):
+                self.assertIn(line, output)
+
     def test_check_is_read_only_for_current_missing_and_stale_files(self):
         with scratch() as d, patch.object(licences, "generate", return_value=b"current"):
             out = Path(d) / "licences.txt"
@@ -164,6 +180,17 @@ class Licences(unittest.TestCase):
             with self.assertRaisesRegex(Problem, "e.txt"):
                 data(Path(d))
         self.assertEqual(data(Path(d) / "gone"), [])
+
+    def test_nested_or_hidden_licences_cannot_silently_disappear(self):
+        for name, nested in [("tables", True), (".terms", False), ("README.md", True)]:
+            with self.subTest(name=name), scratch() as d:
+                path = Path(d) / name
+                if nested:
+                    path.mkdir()
+                    path /= "terms.txt"
+                path.write_text("requires attribution", encoding="utf-8")
+                with self.assertRaisesRegex(Problem, "licenses/" + name):
+                    data(Path(d))
 
 
 if __name__ == "__main__":

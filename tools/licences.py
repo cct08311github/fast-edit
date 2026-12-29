@@ -5,7 +5,7 @@ Needs the crates fetched (`cargo fetch --locked`). Covers what ends up in fasted
   * procedural macros: the code a macro writes is compiled into the program, so the macro crate
     itself is listed; what the macro only runs with while compiling (syn, quote, ...) is not.
   * the Rust standard library, from the notices that come with the toolchain.
-  * every file in licenses/ (except README.md): licences of data built into the program.
+  * top-level data licences in licenses/ (except README.md); reject hidden or nested entries.
 """
 import html, json, re, subprocess, sys, tomllib
 from pathlib import Path
@@ -35,6 +35,7 @@ FILES = {
 OWN_FILES = {("encoding_rs", "BSD-3-Clause"): "license-whatwg"}
 # Accepted when a crate has one licence only.
 SINGLE = ["license", "license.txt", "license.md"]
+NOTICE_PREFIXES = ("copyright", "notice")
 
 
 class Problem(Exception):
@@ -111,8 +112,9 @@ def notices(name, expression, files, allowed):
         if not found or not clean(found):
             raise Problem(f"{name}: no licence file for {licence}")
         texts.append(clean(found))
-    for n in sorted(low):
-        if n.split(".")[0] in ("copyright", "notice") and (text := clean(low[n])):
+    # Distinct files in a case-sensitive package can share a lowercase name.
+    for n in sorted(files, key=lambda n: (n.lower(), n)):
+        if n.lower().startswith(NOTICE_PREFIXES) and (text := clean(files[n])):
             texts.append(text)
     return adopted, texts
 
@@ -199,7 +201,7 @@ def crates(allowed):
         files = {
             f.name: f.read_text(encoding="utf-8")
             for f in licence_dir(p, folder).iterdir()
-            if f.is_file() and f.name.lower().startswith(("licen", "copyright", "notice", "unlicen", "unicode"))
+            if f.is_file() and f.name.lower().startswith(("licen", "unlicen", "unicode") + NOTICE_PREFIXES)
         }
         name = f"{p['name']} {p['version']}"
         adopted, texts = notices(name, p["license"], files, allowed)
@@ -278,11 +280,14 @@ def standard_library(allowed):
 def data(folder):
     entries = []
     for f in sorted(folder.glob("*"), key=lambda f: f.name):
-        if f.is_file() and f.name != "README.md" and not f.name.startswith("."):
-            text = clean(f.read_text(encoding="utf-8"))
-            if not text:
-                raise Problem(f"licenses/{f.name}: empty")
-            entries.append((f.stem, f"licenses/{f.name}", [text]))
+        if f.name.startswith(".") or f.is_symlink() or not f.is_file():
+            raise Problem(f"licenses/{f.name}: expected a non-hidden regular file at the top level")
+        if f.name == "README.md":
+            continue
+        text = clean(f.read_text(encoding="utf-8"))
+        if not text:
+            raise Problem(f"licenses/{f.name}: empty")
+        entries.append((f.stem, f"licenses/{f.name}", [text]))
     return entries
 
 

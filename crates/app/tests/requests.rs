@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 fn unwinding_releases_only_the_owned_process_and_directory() {
     let kept = support::Workspace::new("cleanup");
     let mut path = None;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fastedit"))
+    let mut child = kept.command()
         .arg("--request")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -32,7 +32,8 @@ fn unwinding_releases_only_the_owned_process_and_directory() {
 }
 
 fn invoke(arg: &str, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
+    let workspace = support::Workspace::new("invoke");
+    let mut command = workspace.command();
     command.arg(arg);
     run(command, input)
 }
@@ -97,7 +98,8 @@ fn exit_code(status: Option<ExitStatus>) -> i32 {
 
 #[test]
 fn a_caller_that_keeps_stdin_open_cannot_block_startup_indefinitely() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fastedit"))
+    let workspace = support::Workspace::new("partial");
+    let mut child = workspace.command()
         .arg("--request")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -137,7 +139,8 @@ fn reply(input: &[u8], id: &str) -> Answer {
 #[test]
 fn headless_switches_reject_extra_arguments_without_a_reply() {
     for flag in ["--capabilities", "--request"] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
+        let workspace = support::Workspace::new("extra");
+        let mut command = workspace.command();
         command.args([flag, "extra"]);
         // A closed, empty pipe would otherwise get a malformed request reply.
         let (exit, output) = run(command, Some(Vec::new()));
@@ -147,7 +150,15 @@ fn headless_switches_reject_extra_arguments_without_a_reply() {
 }
 
 #[test]
+fn an_existing_listener_prevents_a_cold_request_test() {
+    let _serial = support::SERIAL.lock().unwrap();
+    let _running = support::reserve_endpoint().unwrap();
+    assert!(support::reserve_endpoint().is_err());
+}
+
+#[test]
 fn reports_only_implemented_actions_and_no_window_is_needed() {
+    let _cold = support::cold();
     let (exit, output) = invoke("--capabilities", None);
     assert_eq!(exit, 0);
     let fields = serde_json::from_slice::<serde_json::Value>(&output).unwrap();
@@ -170,12 +181,13 @@ fn reports_only_implemented_actions_and_no_window_is_needed() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn cold_status_is_independent_of_any_saved_session() {
+    let _cold = support::cold();
     let workspace = support::Workspace::new("status");
     let base = &workspace.0;
     let state = base.join(r"FastEdit\state");
     let states = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
-        command.arg("--request").env("FASTEDIT_TEST_APPDATA", base);
+        let mut command = workspace.command();
+        command.arg("--request");
         let ask = br#"{"version":1,"request_id":"q1","action":"status","files":[{"path":"C:\\synthetic\\a"}]}"#;
         let (exit, output) = run(command, Some(ask.to_vec()));
         assert_eq!(exit, 0);
@@ -193,11 +205,10 @@ fn cold_status_is_independent_of_any_saved_session() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_cold_move_without_a_session_answers_without_creating_one() {
+    let _cold = support::cold();
     let workspace = support::Workspace::new("move");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
-    command
-        .arg("--request")
-        .env("FASTEDIT_TEST_APPDATA", &workspace.0);
+    let mut command = workspace.command();
+    command.arg("--request");
     let data = serde_json::json!({
         "version": 1, "request_id": "cold-move", "action": "moved",
         "from": {"path": r"C:\synthetic\before"},

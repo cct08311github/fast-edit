@@ -3,26 +3,15 @@
 //! changed, so this refuses to run while a FastEdit is open.
 #![cfg(all(windows, feature = "test-hooks", not(feature = "bench")))]
 mod support;
-use fast_protocol::{ask, Action, Answer, Code, FileRef, Files, Program, Receiver, Request, Server};
+use fast_protocol::{ask, Action, Answer, Code, FileRef, Files, Program, Request};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
-
-struct Nobody;
-impl Receiver for Nobody {
-    fn offers(&self, _: &str) -> bool {
-        false
-    }
-    fn take(&self, _: Request) -> Answer {
-        Code::ACTION.into()
-    }
-}
 
 fn status(path: &Path) -> Result<Answer, String> {
     static ASKED: AtomicU32 = AtomicU32::new(0);
@@ -30,6 +19,12 @@ fn status(path: &Path) -> Result<Answer, String> {
     let action = Action::Status(Files { files: vec![FileRef::new(path.to_str().unwrap())] });
     let program = Path::new(env!("CARGO_BIN_EXE_fastedit"));
     ask(Program::FastEdit, program, &Request { id, action }).map_err(|e| format!("not sent: {e:?}"))
+}
+
+// Avoid probing the lock while a window is trying to acquire it. Even
+// a very short exclusive open can make the real attempt fail.
+fn ready(path: &Path) -> bool {
+    status(path).is_ok_and(|a| a.code == Code::TAKEN)
 }
 
 /// Whether the running window has the file among its tabs, or what it answered instead.
@@ -70,8 +65,8 @@ impl Drop for Started {
 }
 
 impl Started {
-    fn add(&mut self, base: &Path, args: &[&Path]) {
-        let child = Command::new(env!("CARGO_BIN_EXE_fastedit")).args(args).env("FASTEDIT_TEST_APPDATA", base).spawn().unwrap();
+    fn add(&mut self, workspace: &support::Workspace, args: &[&Path]) {
+        let child = workspace.command().args(args).spawn().unwrap();
         self.0.push(child);
     }
 
@@ -98,7 +93,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 #[test]
 fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
-    drop(Server::start(Program::FastEdit, Arc::new(Nobody)).expect("close FastEdit before running this test"));
+    let _cold = support::cold();
     // A relative target dir leaves `/` in this path, which the protocol refuses.
     let workspace = support::Workspace::new("race");
     let base = workspace.0.clone();
@@ -108,8 +103,9 @@ fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
 
     // The first run makes the private state folder.
     let mut first = Started(Vec::new());
-    first.add(&base, &[]);
-    until("no session was taken", || held(&lock));
+    first.add(&workspace, &[]);
+    until("no session was taken", || ready(&file));
+    assert!(held(&lock));
     drop(first);
 
     let mut kept = None;
@@ -118,12 +114,11 @@ fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
         kept.is_some()
     });
     let mut waiting = Started(Vec::new());
-    waiting.add(&base, &[&file]);
+    waiting.add(&workspace, &[&file]);
     until("the requested file did not open while the lock was held", || opened_early(waiting.0[0].id()));
     assert_eq!(status(&file).unwrap().code, Code::BUSY);
     assert_eq!(waiting.running(), 1);
     drop(kept);
-    until("a briefly held session was given up", || held(&lock));
     let mut last;
     let end = Instant::now() + Duration::from_secs(12);
     while {
@@ -133,15 +128,17 @@ fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
         assert!(Instant::now() < end, "the file asked for was not opened: {last:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(held(&lock), "a briefly held session was given up");
     drop(waiting);
 
     until("the lock was not released", || exclusive(&lock).is_ok());
     let mut race = Started(Vec::new());
     for _ in 0..5 {
-        race.add(&base, &[]);
+        race.add(&workspace, &[]);
     }
     until("more than one window stayed", || race.running() == 1);
-    until("the remaining window has no session", || held(&lock));
+    until("the remaining window is not ready", || ready(&file));
+    assert!(held(&lock), "the remaining window has no session");
     drop(race);
     until("the last window did not release its lock", || exclusive(&lock).is_ok());
 }

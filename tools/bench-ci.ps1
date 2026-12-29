@@ -12,23 +12,36 @@ if ($LASTEXITCODE -notin 0, 3010) { throw "Notepad++ install failed: $LASTEXITCO
 $global:LASTEXITCODE = 0
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 # Keep the desktop, other programs and the taskbar out of public artifacts.
-function Shot($name, [IntPtr]$handle) {
+function Shot($name, [IntPtr]$handle, $process) {
+    if ($process.HasExited -or -not [Win]::OwnedWindow($handle, $process.Id)) {
+        throw "$name : capture target unavailable"
+    }
+    if ([Win]::GetForegroundWindow() -ne $handle) {
+        [Win]::SetForegroundWindow($handle) | Out-Null
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-BenchWindow $name $handle ([Win]::GetForegroundWindow()) ([Win]::OwnedWindow($handle, $process.Id))
     $r = New-Object Win+Rect
-    $p0 = New-Object Win+Point
-    if (-not [Win]::GetClientRect($handle, [ref]$r) -or -not [Win]::ClientToScreen($handle, [ref]$p0)) {
+    if (-not [Win]::GetClientRect($handle, [ref]$r) -or $r.Right -lt 2 -or $r.Bottom -lt 2) {
         throw "$name : no visible window to capture"
     }
-    $client = New-Object Drawing.Rectangle $p0.X, $p0.Y, $r.Right, $r.Bottom
-    $s = [Drawing.Rectangle]::Intersect($client, [System.Windows.Forms.Screen]::PrimaryScreen.Bounds)
-    if ($s.Width -lt 1 -or $s.Height -lt 1) { throw "$name : window outside the desktop" }
-    $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height
+    $b = [Drawing.Bitmap]::new($r.Right, $r.Bottom, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
     $small = $m = $null
     try {
         $g = [System.Drawing.Graphics]::FromImage($b)
-        try { $g.CopyFromScreen($s.X, $s.Y, 0, 0, $b.Size) } finally { $g.Dispose() }
+        try {
+            $dc = $g.GetHdc()
+            try {
+                # PW_CLIENTONLY | PW_RENDERFULLCONTENT. Never sample the desktop,
+                # even when another topmost window overlaps our foreground window.
+                if (-not [Win]::PrintWindow($handle, $dc, 3)) { throw "$name : window capture failed" }
+            } finally { $g.ReleaseHdc($dc) }
+        } finally { $g.Dispose() }
+        Assert-BenchWindow $name $handle ([Win]::GetForegroundWindow()) (-not $process.HasExited -and [Win]::OwnedWindow($handle, $process.Id))
+        Assert-BenchImage $name $b
         $b.Save("$dir/$name.png")
         # A small copy in the log, so the picture can be checked without a download.
-        $small = New-Object System.Drawing.Bitmap $b, ([int]($s.Width * 0.8)), ([int]($s.Height * 0.8))
+        $small = New-Object System.Drawing.Bitmap $b, ([int]($b.Width * 0.8)), ([int]($b.Height * 0.8))
         $m = New-Object System.IO.MemoryStream
         $small.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
         "picture $name " + [Convert]::ToBase64String($m.ToArray())
@@ -45,7 +58,7 @@ function Opens($path, $what, $document = "$PWD/README.md") {
         $p.Refresh()
         $ok = -not $p.HasExited -and $p.MainWindowTitle.StartsWith([IO.Path]::GetFileName($document))
         "$what : window title '$($p.MainWindowTitle)'"
-        if ($ok) { Shot $what $p.MainWindowHandle }
+        if ($ok) { Shot $what $p.MainWindowHandle $p }
         if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
     } finally {
         Finish-Process $p
@@ -62,6 +75,8 @@ public static class Win {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint what);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
@@ -74,6 +89,11 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, IntPtr extra);
+    public static bool OwnedWindow(IntPtr h, int process) {
+        uint pid;
+        return h != IntPtr.Zero && GetWindowThreadProcessId(h, out pid) != 0 &&
+            pid == process && IsWindowVisible(h) && !IsIconic(h);
+    }
     // The first visible window of this class that the process has, with this owner.
     public static IntPtr Find(int process, string name, IntPtr owner) {
         IntPtr found = IntPtr.Zero;
@@ -96,11 +116,7 @@ Opens $exe 'window'
 New-Item -ItemType Directory -Force .work | Out-Null
 $fixtures = (New-Item -ItemType Directory -Path ".work/bench-$([guid]::NewGuid().ToString('N'))").FullName
 $demo = New-Item -ItemType Directory -Path "$fixtures/tabs-demo"
-$made = @()
-foreach ($i in 1..10) {
-    $made += "$demo\$('{0:D2}' -f $i)-自造的很長繁體中文檔名用來看頁籤列如何省略中間部分-第$i版.txt"
-    $made += "$demo\$('{0:D2}' -f $i)-自造的很长简体中文文件名用来看页签栏如何省略中间部分-第$i版.log"
-}
+$made = @(Get-DemoTabNames $demo.FullName)
 foreach ($folder in 'alpha', 'beta', 'gamma') {
     New-Item -ItemType Directory -Force "$demo\$folder" | Out-Null
     foreach ($n in 'app.log', 'notes.txt', 'ＦＵＬＬ全形名稱.csv') { $made += "$demo\$folder\$n" }
@@ -168,7 +184,7 @@ try {
     }
     finally {
         try {
-            Shot 'tabs' $main
+            Shot 'tabs' $main $p
         } finally {
             try {
                 if ($held) { Stop-TabDrag }
@@ -250,7 +266,7 @@ function Dialog($folder, $picture) {
         [Win]::PostMessage($main, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
         $dialog = Appears $p '#32770' $main
         Start-Sleep 3
-        if ($picture) { Shot $picture $dialog | Out-Host }
+        if ($picture) { Shot $picture $dialog $p | Out-Host }
         $modules = @(Settled $p)
         $own = $p.MainModule.FileName
         # WM_CLOSE, to the dialog and then to the program.

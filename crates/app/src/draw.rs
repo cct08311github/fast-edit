@@ -216,7 +216,7 @@ impl App {
         let (mut at, mut y) = (loaded.then_some(p.view.top), y0);
         // A parked tab has no pages. App::resumed clears wanted and
         // surfaces the error in the status bar if verification fails.
-        let mut waiting = (!loaded && p.buf.wanted.is_some()).then_some(y0);
+        let mut waiting = (!loaded && p.buf.wanted().is_some()).then_some(y0);
         let mut unreadable = false;
         let mut number_pending = false;
         while y < y0 + body {

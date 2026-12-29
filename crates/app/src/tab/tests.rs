@@ -109,7 +109,7 @@ fn a_blocked_answer_cannot_reload_after_the_save_or_cancel_another_operation() {
                 let (id, token, opening) = (b.doc.revision(), b.token, b.opening);
                 a.save_ended(0, Ok(STAMP.into()), path, false, id, token);
                 assert_eq!(a.tabs[0].buf.opening, opening);
-                assert!(a.tabs[0].buf.wanted.is_none());
+                assert!(a.tabs[0].buf.wanted().is_none());
             }
             assert_eq!(content(&a, first), b"first");
             untouched(&a, other);
@@ -125,13 +125,13 @@ fn a_different_spelling_keeps_local_checks_but_does_not_extend_owner_consent() {
     let b = &mut a.tabs[0].buf;
     b.path = Some(old.clone());
     b.local_only = true;
-    b.wanted = Some(new.clone());
+    b.pretend_opening(new.clone(), false);
     b.owner_consent = Some((old, files::OwnerSid::example()));
     assert!(b.local_only_for(&new));
     assert!(b.owner_approval(b.path.as_deref().unwrap()).is_some());
     assert!(b.owner_approval(&new).is_none());
     assert!(b.owner_approval(Path::new("C:/Dir/Name")).is_none());
-    b.wanted = None;
+    b.pretend_arrived();
     let (id, token) = (b.doc.revision(), b.token);
     a.save_ended(0, Ok(STAMP.into()), new.clone(), false, id, token);
     let b = &a.tabs[0].buf;
@@ -164,7 +164,7 @@ fn a_stale_or_blocked_save_answer_cannot_reload_after_a_later_save() {
         let b = &a.tab().buf;
         let (id, token, opening) = (b.doc.revision(), b.token, b.opening);
         a.save_ended(0, Ok(STAMP.into()), "new.txt".into(), false, id, token);
-        assert!(a.tab().buf.wanted.is_none() && a.tab().buf.opening == opening);
+        assert!(a.tab().buf.wanted().is_none() && a.tab().buf.opening == opening);
         watch::unwatch(tab);
     }
 }
@@ -359,7 +359,7 @@ fn an_unusable_large_file_destination_never_starts_a_local_copy() {
             to = to.with_file_name("taken.txt");
             let other = a.add_tab();
             let i = a.at(other).unwrap();
-            a.tabs[i].buf.wanted = Some(to.clone());
+            a.tabs[i].buf.pretend_opening(to.clone(), false);
         }
         crate::resources::starved(|| a.save(first, Some(to), copy));
         let b = &a.tabs[a.at(first).unwrap()].buf;
@@ -417,7 +417,7 @@ fn waiting_for_a_comparison_preserves_save_and_save_as() {
 fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {
     let mut a = App::new(HWND::default(), 96.0).unwrap();
     let path: PathBuf = r"X:\pending.txt".into();
-    a.tab_mut().buf.wanted = Some(path.clone());
+    a.tab_mut().buf.pretend_opening(path.clone(), false);
     crate::resources::starved(|| {
         for to in [None, Some(path)] {
             a.save(a.id(), to, false);
@@ -564,9 +564,9 @@ fn a_reload_older_than_a_save_is_not_put_back_over_it() {
     a.tabs[0].buf.pretend_writing(None);
     a.open_ended(0, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here);
     assert_eq!(content(&a, first), b"first");
-    a.tabs[0].buf.wanted = Some("late.txt".into());
+    a.tabs[0].buf.pretend_opening("late.txt".into(), true);
     a.save_ended(0, Ok(STAMP.into()), "late.txt".into(), false, id, token);
-    assert!(a.tabs[0].buf.wanted.is_none());
+    assert!(a.tabs[0].buf.wanted().is_none());
     a.receive(first, of, move |a, i| a.open_ended(i, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here));
     assert_eq!(content(&a, first), b"first");
     assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.token == token);
@@ -587,7 +587,7 @@ fn a_save_of_a_document_since_replaced_still_reports_its_failure() {
     a.discard_then(first, after);
     a.save_ended(0, Err(SaveError::Io(std::io::Error::other("gone"))), "a.txt".into(), false, id, token);
     assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("gone")));
-    assert!(a.tabs[0].buf.wanted.is_none() && a.tabs[0].buf.after.is_none());
+    assert!(a.tabs[0].buf.wanted().is_none() && a.tabs[0].buf.after.is_none());
     assert_eq!(content(&a, first), b"first");
 }
 
@@ -676,7 +676,7 @@ fn alias_probes_keep_dormant_files_local_even_with_a_pending_open() {
     let (mut a, _, _) = two();
     let b = &mut a.tabs[0].buf;
     b.path = Some("open.txt".into());
-    b.wanted = Some("pending.txt".into());
+    b.pretend_opening("pending.txt".into(), false);
     b.pretend_writing(Some("writing.txt".into()));
     b.local_only = false;
     b.destination.local_only = false;

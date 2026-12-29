@@ -112,7 +112,7 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
         // Preserve the original entry until the read succeeds. A draft
         // typed into this tab in the meantime takes precedence.
         if let Some(back) = t.buf.pending_back.filter(|_| !gives_up(t) && t.buf.path.is_none()) {
-            if let Some(path) = t.buf.wanted.clone().filter(|_| back.generation == closed.generation()) {
+            if let Some(path) = t.buf.wanted().cloned().filter(|_| back.generation == closed.generation()) {
                 let gone = back.entry(t, index, path);
                 closed.push(gone, if back.lost { Content::Lost } else { Content::Disk });
             }

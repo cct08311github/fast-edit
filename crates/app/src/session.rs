@@ -308,7 +308,7 @@ impl App {
         self.journal.unprotected = !cfg!(feature = "bench") && self.journal.store.is_none();
         let files = std::mem::take(&mut self.journal.initial);
         self.open_launch_files(files, pristine);
-        if self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() {
+        if self.tab().buf.parked.is_some() && self.tab().buf.wanted().is_none() {
             self.shown();
         }
         self.advance();
@@ -405,7 +405,7 @@ impl App {
         self.recent_files.files.clear();
         // Results delivered after a clear belong to the older list.
         for t in &mut self.tabs {
-            if t.buf.wanted.is_some() {
+            if t.buf.wanted().is_some() {
                 t.buf.omit_open = Some(t.buf.opening);
             }
             t.buf.omit_recent();

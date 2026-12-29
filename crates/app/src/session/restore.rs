@@ -85,13 +85,12 @@ impl App {
     pub(crate) fn resume_session_entry(&mut self, enc: Option<Enc>) {
         let t = self.tab_mut();
         let b = &mut t.buf;
-        let (Some(path), None) = (b.path.clone(), &b.wanted) else { return };
+        let (Some(path), None) = (b.path.clone(), b.wanted()) else { return };
         let tab = t.id;
         let place = (t.view.top, t.view.caret, t.view.anchor);
         let (stamp, digest, cancel) = (b.stamp, b.digest, b.cancel.clone());
         b.opening += 1;
-        b.wanted = Some(path.clone());
-        b.reloading = false;
+        b.set_opening(path.clone(), false);
         b.message = "正在還原頁籤…".into();
         let of = Version::Opening(b.opening);
         let large = stamp.is_some_and(|s| s.len > SMALL_FILE);
@@ -128,7 +127,7 @@ impl App {
             return self.resumed(i, Ok((file, scan, digest)));
         }
         t.replace_bytes(Document::new(Snapshot::from_source(file.source.clone(), file.enc)), file.source.clone());
-        t.buf.wanted = None;
+        t.buf.end_opening();
         t.buf.parked = None;
         t.buf.external = None;
         t.buf.stale = false;

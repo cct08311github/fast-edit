@@ -278,7 +278,7 @@ fn a_dirty_answer_cannot_discard_or_save_input_arriving_in_the_dialog() {
                 }));
                 assert_eq!(open_ids(&a), ids);
                 assert!(a.round.is_none() && !a.quit && a.modals.is_empty());
-                assert!(a.tab().buf.wanted.is_none() && a.tab().buf.after.is_none() && !a.tab().buf.writing());
+                assert!(a.tab().buf.wanted().is_none() && a.tab().buf.after.is_none() && !a.tab().buf.writing());
                 assert_eq!(a.tab().view.pending_edits(), queued);
                 a.pump();
                 assert_eq!(text(&a, tab), b"late text 1");
@@ -597,7 +597,7 @@ fn a_failed_restore_stops_closing_and_leaves_one_retry_for_the_draft() {
         let start = || {
             let mut a = App::new(HWND::default(), 96.0).unwrap();
             a.begin_session(Some(d.0.clone()));
-            run_posted(&mut a, |a| !a.journal.starting() && !a.tab().buf.restoring);
+            run_posted(&mut a, |a| !a.journal.starting() && !a.tab().buf.restoring());
             assert!(a.backup_enabled());
             a
         };
@@ -620,7 +620,7 @@ fn a_failed_restore_stops_closing_and_leaves_one_retry_for_the_draft() {
             assert_eq!(a.id(), ids[0]);
             let b = &a.tab().buf;
             assert_eq!(b.opening, expected);
-            assert!(b.dormant_draft() && !b.restoring && b.unrestorable.is_some());
+            assert!(b.dormant_draft() && !b.restoring() && b.unrestorable.is_some());
             assert!(a.round.is_none() && !a.quit);
             assert_eq!(open_ids(&a), ids);
             assert_eq!(a.modals.len(), 1);
@@ -633,11 +633,11 @@ fn a_failed_restore_stops_closing_and_leaves_one_retry_for_the_draft() {
             a.activate(ids[1]);
         }
         a.close_tab(ids[0]);
-        assert!(a.round.is_some() && a.tab().buf.restoring && a.modals.is_empty());
+        assert!(a.round.is_some() && a.tab().buf.restoring() && a.modals.is_empty());
         assert_eq!(a.tab().buf.opening, 3);
         a.advance();
         assert_eq!(a.tab().buf.opening, 3);
-        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
         assert_eq!(put(&mut a), ids[0]);
         assert_eq!(text(&a, ids[0]), b"first draft");
         assert_eq!(text(&a, ids[1]), b"next draft");

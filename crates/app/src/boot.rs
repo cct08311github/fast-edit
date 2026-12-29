@@ -168,7 +168,7 @@ pub(crate) fn check_open(a: &mut crate::app::App) {
 
 fn check_open_with(a: &mut crate::app::App, pending: &Mutex<Option<Opening>>, report: impl FnOnce(bool) -> bool) {
     let timed = take_finished(pending, |opening| {
-        if !opening.timed && a.tabs.iter().any(|t| t.buf.wanted.is_some()) {
+        if !opening.timed && a.tabs.iter().any(|t| t.buf.wanted().is_some()) {
             return None;
         }
         opening.expired(opening.started.elapsed()).then_some(opening.timed)
@@ -295,7 +295,7 @@ mod tests {
             if dirty {
                 a.tab_mut().buf.doc.edit(0, 0, b"keep", 0, fastedit_core::EditKind::Single);
             }
-            a.tab_mut().buf.wanted = Some(file.into());
+            a.tab_mut().buf.pretend_opening(file.into(), false);
             let mut reports = Vec::new();
             let mut report = |is_timed| {
                 assert!(pending.try_lock().unwrap().is_none());
@@ -305,7 +305,7 @@ mod tests {
             check_open_with(&mut a, &pending, &mut report);
             assert_eq!(pending.lock().unwrap().is_none(), timed);
             assert_eq!(a.quit, timed && !dirty);
-            a.tab_mut().buf.wanted = None;
+            a.tab_mut().buf.pretend_arrived();
             check_open_with(&mut a, &pending, &mut report);
             check_open_with(&mut a, &pending, &mut report);
             assert_eq!(reports, [timed]);

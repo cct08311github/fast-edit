@@ -155,7 +155,7 @@ fn ready(a: &App) -> bool {
         && a.active == ACTIVE
         && t.buf.state == State::Ready
         && t.buf.parked.is_none()
-        && t.buf.wanted.is_none()
+        && t.buf.wanted().is_none()
         && t.buf.path.is_some()
         && !t.buf.source.is_empty()
         && t.view.pending() == 0
@@ -187,7 +187,7 @@ fn measure_with(
             || a.unsaved()
             || t.view.comp.is_some()
             || t.view.pending() != 0
-            || t.buf.wanted.is_some()
+            || t.buf.wanted().is_some()
             || t.mark != Default::default()
             || (!t.buf.is_blank() && t.buf.path.as_ref() != Some(&previous))
         {
@@ -215,7 +215,7 @@ fn measure_with(
                 let b = &t.buf;
                 *i != ACTIVE
                     && matches!(b.parked, Some(Parked::Session(_)))
-                    && b.wanted.is_none()
+                    && b.wanted().is_none()
                     && b.opening == 0
                     && b.source.is_empty()
                     && b.doc.snapshot().is_empty()

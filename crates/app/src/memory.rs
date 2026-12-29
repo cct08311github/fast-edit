@@ -79,7 +79,7 @@ impl Tab {
         let b = &self.buf;
         if b.parked.is_some() {
             // Reserve for a re-read already on the way.
-            return if b.wanted.is_some() { b.stamp.filter(|s| s.len <= SMALL_FILE).map_or(0, |s| s.len) } else { 0 };
+            return if b.wanted().is_some() { b.stamp.filter(|s| s.len <= SMALL_FILE).map_or(0, |s| s.len) } else { 0 };
         }
         if b.path.is_none() {
             return 0;
@@ -100,7 +100,7 @@ impl Tab {
             && !b.temporary_file()
             && b.stamp.is_some()
             && b.fixed.is_none()
-            && b.wanted.is_none()
+            && b.wanted().is_none()
             && b.after.is_none()
             && !b.writing()
             && !b.comparing()
@@ -197,13 +197,12 @@ impl App {
         }
         let t = self.tab_mut();
         let b = &mut t.buf;
-        let (Some(why), Some(path), Some(stamp), None) = (b.parked, b.path.clone(), b.stamp, &b.wanted) else { return };
+        let (Some(why), Some(path), Some(stamp), None) = (b.parked, b.path.clone(), b.stamp, b.wanted()) else { return };
         let (tab, enc, cancel) = (t.id, b.doc.snapshot().enc, b.cancel.clone());
         let local_only = b.local_only;
         b.opening += 1;
         let of = Version::Opening(b.opening);
-        b.wanted = Some(path.clone());
-        b.reloading = false;
+        b.set_opening(path.clone(), false);
         b.message = "正在重讀並核對檔案…".into();
         crate::opening::append_notice(&mut b.message, &b.resume_notice);
         let queued = background::scan_job(&path.clone(), tab, false, move || {
@@ -220,7 +219,7 @@ impl App {
 
     pub(crate) fn resumed(&mut self, i: usize, result: io::Result<(Opened, Scan, Option<[u8; 32]>)>) {
         let t = &mut self.tabs[i];
-        t.buf.wanted = None;
+        t.buf.end_opening();
         match result {
             Err(e) => {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Read, e.raw_os_error());

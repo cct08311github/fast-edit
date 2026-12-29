@@ -133,7 +133,7 @@ impl App {
             if let Some(id) = item.draft {
                 // Never save the empty placeholder. Wait for this exact receipt.
                 if matches!(b.parked, Some(Parked::Draft(was)) if was == id) {
-                    if !b.restoring && !item.requested {
+                    if !b.restoring() && !item.requested {
                         // Start at most one new read per pass. An existing
                         // restore does not hold up a different draft.
                         if requested_draft {
@@ -143,9 +143,9 @@ impl App {
                         item.requested = true;
                         // Loading a draft for Save All must never move the focus.
                         self.resume_draft_at(i, id);
-                        requested_draft = self.tabs[i].buf.restoring;
+                        requested_draft = self.tabs[i].buf.restoring();
                     }
-                    if self.tabs[i].buf.restoring {
+                    if self.tabs[i].buf.restoring() {
                         batch.todo.push_back(item);
                         continue;
                     }
@@ -172,7 +172,7 @@ impl App {
                 || b.read_only
                 || b.locked
                 || b.converting()
-                || b.wanted.is_some()
+                || b.wanted().is_some()
                 || b.state != State::Ready
                 || b.after.is_some()
                 || t.view.pending_edits()
@@ -213,7 +213,7 @@ impl App {
             if (!all && t.id != current) || t.buf.fixed.is_some() || t.buf.read_only == value {
                 continue;
             }
-            if t.view.pending_edits() || t.buf.writing() || t.buf.converting() || t.buf.wanted.is_some()
+            if t.view.pending_edits() || t.buf.writing() || t.buf.converting() || t.buf.wanted().is_some()
             {
                 blocked += 1;
                 continue;
@@ -233,7 +233,7 @@ impl App {
         b.fixed.is_none()
             && b.path.is_some()
             && b.stamp.is_some()
-            && b.wanted.is_none()
+            && b.wanted().is_none()
             && b.parked.is_none()
             && !b.converting()
             && b.after.is_none()
@@ -244,7 +244,7 @@ impl App {
             && !b.comparing()
             && !b.writing()
             && !b.temporary
-            && !b.restoring
+            && !b.restoring()
             && !b.copy_asked
             && b.source.index().is_some()
             && matches!(b.state, State::Ready | State::ReadOnly)

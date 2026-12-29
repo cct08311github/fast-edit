@@ -62,10 +62,10 @@ fn file_roundtrip_is_separate_from_drafts_and_reopens_only_the_selected_file() {
     let mut b = app();
     b.toggle_recent();
     b.load_session_file(path.clone());
-    run_posted(&mut b, |b| idle(b) && b.tab().buf.wanted.is_none());
+    run_posted(&mut b, |b| idle(b) && b.tab().buf.wanted().is_none());
     assert!(b.modals.is_empty() && !b.recent_files.on && b.journal.store.is_none());
     assert_eq!((b.tabs.len(), b.active), (2, 1));
-    assert!(b.tabs[0].buf.parked.is_some() && b.tabs[0].buf.wanted.is_none());
+    assert!(b.tabs[0].buf.parked.is_some() && b.tabs[0].buf.wanted().is_none());
     assert_eq!(b.tabs[0].buf.opening, 0);
     assert_eq!(b.tab().buf.state, State::Ready);
     assert_eq!((b.tab().view.caret, b.tab().view.anchor), (9, 6));
@@ -89,12 +89,12 @@ fn a_changed_file_in_an_imported_list_waits_for_an_explicit_reload() {
     fs::write(&path, b"new").unwrap();
     let mut a = app();
     a.load_session_file(list);
-    run_posted(&mut a, |a| idle(a) && a.tab().buf.wanted.is_none());
+    run_posted(&mut a, |a| idle(a) && a.tab().buf.wanted().is_none());
     let b = &a.tab().buf;
     assert!(b.parked.is_some() && !b.can_save() && b.local_only);
     assert!(b.message.contains("工作階段") && b.message.contains("F5"), "{}", b.message);
     a.leave(a.id(), crate::tab::After::Open(path.clone()));
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     let t = a.tab();
     assert!(t.buf.local_only && t.buf.parked.is_none() && !t.buf.doc.dirty());
     assert_eq!(t.buf.doc.snapshot().read(0, 3, Access::Block).unwrap(), b"new");
@@ -194,7 +194,7 @@ fn reading_preserves_new_input_and_all_names_claimed_in_the_meantime() {
         }
         a.add_tab();
         a.tabs[1].buf.path = s.tabs[1].path.as_ref().map(PathBuf::from);
-        a.tabs[1].buf.wanted = s.tabs[2].path.as_ref().map(PathBuf::from);
+        a.tabs[1].buf.pretend_opening(PathBuf::from(s.tabs[2].path.as_ref().unwrap()), false);
         a.tabs[1].buf.pretend_writing(s.tabs[3].path.as_ref().map(PathBuf::from));
         run_posted(&mut a, idle);
         assert_eq!((a.id(), a.tabs.len()), (first, 3));
@@ -430,7 +430,7 @@ fn a_pending_file_is_busy_even_when_another_tab_can_be_exported() {
     a.tab_mut().buf.path = Some(r"C:\saved.txt".into());
     assert_eq!(a.manual_session().unwrap().tabs.len(), 1);
     a.add_tab();
-    a.tabs[1].buf.wanted = Some(r"C:\pending.txt".into());
+    a.tabs[1].buf.pretend_opening(r"C:\pending.txt".into(), false);
     assert!(a.manual_session().is_err_and(|e| e.to_string().contains("正在處理")));
 }
 
@@ -478,7 +478,7 @@ fn an_import_finishing_during_quit_neither_opens_tabs_nor_inserts_an_error() {
                 assert!(a.tab().buf.doc.dirty());
             }
             a.load_session_file(good.clone());
-            run_posted(&mut a, |a| idle(a) && a.tabs.iter().all(|t| t.buf.wanted.is_none()));
+            run_posted(&mut a, |a| idle(a) && a.tabs.iter().all(|t| t.buf.wanted().is_none()));
             assert_eq!(a.tabs.len(), 1 + usize::from(dirty));
             assert!(a.modals.is_empty());
             assert!(a.tabs.iter().any(|t| t.buf.path.as_deref() == entry.path.as_deref().map(Path::new)));

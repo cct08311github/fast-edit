@@ -41,7 +41,7 @@ fn closing_after_undo_waits_for_the_save_reply_and_keeps_the_visible_bytes() {
     std::fs::write(&path, b"before").unwrap();
     let mut a = app();
     a.open_file(path.clone());
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     let id = a.id();
     a.push(Cmd::Insert("change ".into(), EditKind::Single));
     before_reply(|| a.save(id, None, false));
@@ -236,9 +236,9 @@ fn recent_files_keep_their_usual_order_when_all_fit() {
     assert_eq!(a.tabs.len(), 3);
     assert_eq!(a.active, 2);
     for (t, name) in a.tabs.iter().zip(&names) {
-        assert_eq!(t.buf.wanted.as_ref(), Some(name));
+        assert_eq!(t.buf.wanted(), Some(name));
     }
-    crate::window::run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted.is_none() && t.buf.state == State::Ready));
+    crate::window::run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted().is_none() && t.buf.state == State::Ready));
     for t in &a.tabs {
         crate::watch::unwatch(t.id);
     }
@@ -272,7 +272,7 @@ fn the_last_slot_goes_to_the_newest_recent_file_that_needs_it() {
         assert!(a.holder_path(&old).is_none());
         assert!(matches!(&a.modals.front().unwrap().ask, Ask::Error(s) if s.contains("最多同時開啟")));
         assert_eq!(a.modals.len(), 1);
-        crate::window::run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted.is_none() && t.buf.state == State::Ready));
+        crate::window::run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted().is_none() && t.buf.state == State::Ready));
         let opened = a.holder_path(if already_open { &middle } else { &new }).unwrap();
         crate::watch::unwatch(opened);
     }
@@ -377,7 +377,7 @@ fn deleting_the_last_typed_byte_while_reopening_preserves_the_pending_entry() {
     let (g, _) = a.closed.pop().unwrap();
     let back = g.back(true, a.closed.generation());
     a.tab_mut().buf.pending_back = Some(back);
-    a.tab_mut().buf.wanted = g.path.clone();
+    a.tab_mut().buf.pretend_opening(g.path.clone().unwrap(), false);
     typed(&mut a, "a");
     a.tab_mut().buf.doc.try_edit(0, 1, b"", 1, EditKind::Single).unwrap();
     assert!(a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().is_empty());
@@ -435,7 +435,7 @@ fn a_retry_reads_the_current_file_attribute_instead_of_the_closed_tabs_lock() {
         let back = g.back(false, a.closed.generation());
         let mut o = crate::files::open(&path, std::sync::Arc::new(|| {})).unwrap();
         o.readonly = !old;
-        a.tab_mut().buf.wanted = Some(path.clone());
+        a.tab_mut().buf.pretend_opening(path.clone(), false);
         a.open_ended(a.active, Ok(o), path, 0, (0, 0), Load::Back(back));
         assert_eq!(a.tab().buf.locked, !old);
         assert!(a.closed.is_empty());
@@ -456,7 +456,7 @@ fn a_late_reopen_that_no_longer_fits_is_retryable_without_losing_input() {
     let back = g.back(false, a.closed.generation());
     let o = crate::files::open(&path, std::sync::Arc::new(|| {})).unwrap();
     a.tabs.resize_with(MAX_TABS - SPARE_TABS, crate::tab::Tab::new);
-    a.tab_mut().buf.wanted = Some(path.clone());
+    a.tab_mut().buf.pretend_opening(path.clone(), false);
     a.tab_mut().buf.pending_back = Some(back);
     typed(&mut a, "mine");
     a.open_ended(a.active, Ok(o), path.clone(), 0, (0, 0), Load::Back(back));
@@ -485,7 +485,7 @@ fn a_file_brought_back_gets_its_caret_and_scroll_again() {
     a.closed.push(g, content);
     a.reopen();
     let id = a.id();
-    assert_eq!(a.tab().buf.wanted.as_ref(), Some(&file));
+    assert_eq!(a.tab().buf.wanted(), Some(&file));
     let i = a.at(id).unwrap();
     a.open_ended(i, read(), file.clone(), 0, (0, 0), Load::Back(back));
     let v = &a.tab().view;
@@ -510,7 +510,7 @@ fn reopening_and_closing_while_waiting_preserves_the_position_and_lost_notice() 
     let (g, _) = a.closed.pop().unwrap();
     a.closed.push(g, fastedit_core::shelf::Content::Lost);
     a.reopen();
-    assert_eq!(a.tab().buf.wanted.as_ref(), Some(&path));
+    assert_eq!(a.tab().buf.wanted(), Some(&path));
     a.close_tab(a.id());
     let (g, content) = a.closed.peek().unwrap();
     assert_eq!((g.stamp, g.top, g.caret, g.anchor), (stamp, 0, 6, 2));
@@ -595,14 +595,14 @@ fn reopening_aligns_positions_when_the_bytes_changed_behind_the_same_stamp() {
     std::fs::write(&path, "abcdef\n").unwrap();
     let mut a = App::new(HWND::default(), 96.0).unwrap();
     a.open_file(path.clone());
-    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     (a.tab_mut().view.caret, a.tab_mut().view.anchor) = (1, 1);
     a.close_tab(a.id());
     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
     std::fs::write(&path, "中文\n").unwrap();
     std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
     a.reopen();
-    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     assert_eq!((a.tab().view.caret, a.tab().view.anchor), (0, 0));
     crate::watch::unwatch(a.id());
     let _ = std::fs::remove_file(path);

@@ -10,7 +10,7 @@ fn open_batch(a: &mut App, paths: Vec<PathBuf>) -> Activity {
     a.open_now(paths);
     // Never count the last frame from the preceding test as this one.
     a.stats.shown = None;
-    a.stats.want = Some(|a, visible| located(a, visible) && a.tab().buf.path.is_some() && a.tab().buf.wanted.is_none());
+    a.stats.want = Some(|a, visible| located(a, visible) && a.tab().buf.path.is_some() && a.tab().buf.wanted().is_none());
     before
 }
 

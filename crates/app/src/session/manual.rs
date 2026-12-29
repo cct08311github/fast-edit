@@ -119,8 +119,8 @@ impl App {
                 continue;
             }
             if b.writing()
-                || b.wanted.is_some()
-                || b.restoring
+                || b.wanted().is_some()
+                || b.restoring()
                 || b.converting()
                 || b.comparing()
                 || (b.state == State::Loading && b.parked.is_none())
@@ -302,7 +302,7 @@ impl App {
         let mut bytes = 0;
         for t in &self.tabs {
             let b = &t.buf;
-            if b.path.is_none() && b.wanted.is_some() && (b.doc.dirty() || t.view.pending_edits()) {
+            if b.path.is_none() && b.wanted().is_some() && (b.doc.dirty() || t.view.pending_edits()) {
                 tabs += 1;
             }
             bytes += t.path_bytes();

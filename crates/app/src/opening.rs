@@ -174,7 +174,7 @@ impl App {
         self.load(tab, path, false, Load::Asked { made });
         // Resource exhaustion can synchronously remove the new tab. Never
         // let such a request hide a later retry in the same batch.
-        if let Some(held) = batch.filter(|_| self.id() == tab && self.tab().buf.wanted.is_some()) {
+        if let Some(held) = batch.filter(|_| self.id() == tab && self.tab().buf.wanted().is_some()) {
             held.insert(key, tab);
         }
     }
@@ -210,7 +210,7 @@ impl App {
 
     fn needs_local_check(&self, i: usize) -> bool {
         let b = &self.tabs[i].buf;
-        b.parked.is_some() && !b.local_only && b.wanted.is_none() && !b.restoring
+        b.parked.is_some() && !b.local_only && b.wanted().is_none() && !b.restoring()
     }
 
     /// Check the original spelling before switching to a dormant document.
@@ -273,8 +273,7 @@ impl App {
         buf.pending_back = if let Load::Back(back) = how { Some(back) } else { None };
         buf.opening += 1;
         let of = Version::Opening(buf.opening);
-        buf.wanted = Some(path.clone());
-        buf.reloading = how == Load::Here;
+        buf.set_opening(path.clone(), how == Load::Here);
         buf.message = OPENING.into();
         let (cancel, asked) = (buf.cancel.clone(), path.clone());
         let local_only = match how {
@@ -314,7 +313,7 @@ impl App {
     }
 
     pub(crate) fn open_ended(&mut self, i: usize, r: io::Result<Opened>, path: PathBuf, seen: u64, at: (u64, u64), how: Load) {
-        self.tabs[i].buf.wanted = None;
+        self.tabs[i].buf.end_opening();
         let tab = self.tabs[i].id;
         let o = match r {
             Ok(o) => o,
@@ -471,7 +470,7 @@ impl App {
         let tab = self.tabs[i].id;
         let of = Version::Opening(self.tabs[i].buf.opening);
         // Still on its way, as far as anyone else is concerned.
-        self.tabs[i].buf.wanted = Some(a.path.clone());
+        self.tabs[i].buf.set_opening(a.path.clone(), false);
         let paths: Vec<Probe> = suspects.iter().map(|s| s.1.clone()).collect();
         a.asked = suspects;
         // Only synthetic in-memory fixtures have no files to compare.
@@ -503,7 +502,7 @@ impl App {
     }
 
     fn identified(&mut self, i: usize, mut a: Arrival, found: Vec<Option<bool>>) {
-        self.tabs[i].buf.wanted = None;
+        self.tabs[i].buf.end_opening();
         let asked = std::mem::take(&mut a.asked);
         a.checked.extend(asked.into_iter().zip(found).map(|((t, p), same)| (t, p, same)));
         self.place(i, a);

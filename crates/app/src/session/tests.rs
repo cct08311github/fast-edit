@@ -110,7 +110,7 @@ fn restore_reads_only_the_selected_file_and_rechecks_before_exit() {
     assert!(a.tab().buf.can_save());
     let active = a.id();
     a.activate_at(0);
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none());
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none());
     assert!(a.tab().buf.parked.is_some() && a.tab().buf.message.contains("F5"));
     assert!(!a.tab().buf.can_save());
     a.activate(active);
@@ -148,7 +148,7 @@ fn pending_local_open_and_reopen_preserve_scope_through_a_checkpoint() {
     assert_eq!(entry.path.as_deref(), path.to_str());
     a.close_tab(a.id());
     a.reopen();
-    assert_eq!(a.tab().buf.wanted.as_ref(), Some(&path));
+    assert_eq!(a.tab().buf.wanted(), Some(&path));
     let reopened = a.tab().session_entry().unwrap().unwrap();
     assert!(reopened.local_only);
     d.seed(&Session { tabs: vec![reopened], ..Default::default() });
@@ -204,7 +204,7 @@ fn a_local_request_does_not_follow_a_redirect_through_an_older_session_tab() {
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Error(s)) if s.contains("無法確認本機位置")));
     assert_eq!(a.id(), first);
     assert_eq!(a.tabs.len(), 2);
-    assert!(a.tabs[1].buf.parked.is_some() && a.tabs[1].buf.wanted.is_none());
+    assert!(a.tabs[1].buf.parked.is_some() && a.tabs[1].buf.wanted().is_none());
     assert!(!a.tabs[1].buf.local_only);
     fs::remove_dir(link).unwrap();
 }
@@ -223,7 +223,7 @@ fn input_and_composition_win_over_a_late_session() {
         a.apply_session(&Session { tabs: vec![entry], ..Default::default() }, Settings::default());
         assert_eq!(a.tabs.len(), 2);
         assert_eq!(a.id(), first);
-        assert!(a.tabs[1].buf.parked.is_some() && a.tabs[1].buf.wanted.is_none());
+        assert!(a.tabs[1].buf.parked.is_some() && a.tabs[1].buf.wanted().is_none());
         if ime {
             assert!(a.tab().view.comp.is_some());
         } else {
@@ -244,7 +244,7 @@ fn a_modified_file_never_receives_pending_input_at_an_old_offset() {
     a.begin_session(Some(d.0.clone()));
     run_posted(&mut a, |a| a.journal.loading.is_none());
     a.push(Cmd::Insert("draft".into(), EditKind::Typing));
-    run_posted(&mut a, |a| a.tabs[0].buf.wanted.is_none());
+    run_posted(&mut a, |a| a.tabs[0].buf.wanted().is_none());
     assert!(a.tabs[0].buf.parked.is_some() && !a.tabs[0].buf.can_save());
     assert_eq!(a.tabs.len(), 2);
     assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
@@ -302,7 +302,7 @@ fn command_line_uses_the_dormant_entry_even_if_missing() {
         let mut a = app();
         a.journal.initial.push(path.clone());
         a.begin_session(Some(d.0.clone()));
-        run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.wanted.is_none());
+        run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.wanted().is_none());
         assert_eq!(a.tabs.len(), 2);
         assert_eq!(a.tab().file(), Some(&path));
         assert_eq!(a.tab().mark, e.mark);
@@ -323,7 +323,7 @@ fn the_launch_file_is_delivered_even_if_the_session_lock_is_busy() {
     a.journal.initial.push(path.clone());
     let _wait = ShortLockWait::new();
     a.begin_session(Some(d.0.clone()));
-    run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     assert_eq!(a.tab().file(), Some(&path));
     assert!(a.journal.store.is_none());
     watch::unwatch(a.id());
@@ -418,7 +418,7 @@ fn launch_files_do_not_wait_for_a_held_session_and_are_not_opened_twice() {
     let mut a = app();
     a.journal.initial.push(path.clone());
     a.begin_session(Some(d.0.clone()));
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
     assert!(a.journal.loading.is_some() && a.journal.store.is_none());
     let opened = a.id();
     let token = a.tab().buf.token;
@@ -460,7 +460,7 @@ fn a_launch_file_used_during_the_wait_is_not_replaced() {
         let mut a = app();
         a.journal.initial.push(path);
         a.begin_session(Some(d.0.clone()));
-        run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
+        run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
         let opened = a.id();
         change(&mut a);
         drop(held);
@@ -686,7 +686,7 @@ fn making_room_counts_the_longest_lossy_path_but_keeps_the_last_tab() {
     let other = a.add_tab();
     let pending = std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x62]);
     a.tabs[1].buf.path = Some("z".into());
-    a.tabs[1].buf.wanted = Some(pending.clone().into());
+    a.tabs[1].buf.pretend_opening(pending.clone().into(), false);
     assert_eq!(a.room().used().1 - before, pending.to_string_lossy().len());
     a.make_room(&[first, other]);
     assert_eq!((a.tabs.len(), a.id(), a.room().used().1), (1, first, before));
@@ -715,12 +715,12 @@ fn a_large_session_tab_restores_position_then_asks_before_applying_queued_text()
     let mut a = app();
     a.merge_tabs(&Session { tabs: vec![entry], ..Default::default() });
     a.resume_file();
-    assert!(a.tab().buf.wanted.is_some());
+    assert!(a.tab().buf.wanted().is_some());
     a.push(Cmd::Insert("queued".into(), EditKind::Typing));
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state != State::Loading);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state != State::Loading);
     a.pump();
     let t = a.tab();
-    assert!(t.buf.parked.is_none() && t.buf.wanted.is_none() && !t.buf.doc.dirty());
+    assert!(t.buf.parked.is_none() && t.buf.wanted().is_none() && !t.buf.doc.dirty());
     assert_eq!((t.buf.state, t.buf.doc.snapshot().enc), (State::ReadOnly, Enc::Utf8));
     assert_eq!((t.view.top, t.view.caret, t.view.anchor), (5, 8, 6));
     assert!(matches!(t.view.queue.front(), Some(Cmd::Insert(s, _)) if s == "queued"));
@@ -744,14 +744,14 @@ fn cancelling_a_queued_restore_leaves_the_next_request_to_complete() {
     a.resume_file();
     let id = a.id();
     let old = a.tab().buf.cancel.clone();
-    assert!(a.tab().buf.wanted.is_some());
+    assert!(a.tab().buf.wanted().is_some());
     a.remove_tabs(&[id], id);
     assert!(old.load(Ordering::Relaxed) && a.at(id).is_none());
     a.merge_tabs(&Session { tabs: vec![next.clone()], ..Default::default() });
     a.resume_file();
-    assert_eq!(a.tab().buf.wanted.as_deref(), next.path.as_deref().map(Path::new));
+    assert_eq!(a.tab().buf.wanted().map(|p| p.as_path()), next.path.as_deref().map(Path::new));
     drop(block);
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && Arc::strong_count(&old) == 1);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && Arc::strong_count(&old) == 1);
     let t = a.tab();
     assert_ne!(t.id, id);
     assert_eq!(t.buf.state, State::Ready);

@@ -74,7 +74,7 @@ impl App {
     pub fn drop_unrestorable(&mut self, tab: u64, disabling: bool) {
         let Some(i) = self.at(tab).filter(|&i| self.tabs[i].buf.dormant_draft()) else { return };
         let b = &mut self.tabs[i].buf;
-        if b.restoring || b.unrestorable.is_none() {
+        if b.restoring() || b.unrestorable.is_none() {
             b.message = "正在重試還原，頁籤與備份都保留".into();
             return;
         }
@@ -92,10 +92,10 @@ impl App {
         let Some(store) = self.journal.store.as_ref().or(self.journal.recovery.as_ref()).cloned() else { return };
         let t = &mut self.tabs[i];
         let b = &mut t.buf;
-        if b.restoring || !matches!(b.parked, Some(Parked::Draft(was)) if was == id) {
+        if b.restoring() || !matches!(b.parked, Some(Parked::Draft(was)) if was == id) {
             return;
         }
-        b.restoring = true;
+        b.begin_restoring();
         b.unrestorable = None;
         b.opening += 1;
         b.message = "正在還原未儲存的修改…".into();
@@ -124,7 +124,7 @@ impl App {
         if !matches!(t.buf.parked, Some(Parked::Draft(old)) if old == id) {
             return;
         }
-        t.buf.restoring = false;
+        t.buf.end_restoring();
         let Ready { data, start, place } = match result {
             Ok(ready) => ready,
             Err(e) => {

@@ -430,7 +430,7 @@ impl App {
         let mut result = Insertion::Rejected;
         let input = self.here().submit_tracking(c, &mut result);
         if matches!(input, Input::Rescue)
-            || (self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() && !self.tab().buf.restoring) {
+            || (self.tab().buf.parked.is_some() && self.tab().buf.wanted().is_none() && !self.tab().buf.restoring()) {
             self.rescue_typing(self.active);
         }
         self.trim_undo();
@@ -487,7 +487,7 @@ impl App {
         // A prompt can move to another tab or take the IME's focus.
         // Leave it queued until the result or cancellation arrives.
         let composing = self.tab().view.comp.is_some();
-        let opening = self.tabs.iter().any(|t| t.buf.wanted.is_some());
+        let opening = self.tabs.iter().any(|t| t.buf.wanted().is_some());
         let mut soonest: Option<Duration> = None;
         for i in 0..self.modals.len() {
             let m = &self.modals[i];

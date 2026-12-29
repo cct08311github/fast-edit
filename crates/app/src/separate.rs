@@ -279,8 +279,8 @@ fn settled(t: &Tab) -> bool {
     let b = &t.buf;
     (b.state == State::Ready || (b.state == State::ReadOnly && b.doc.snapshot().len() > SMALL_FILE))
         && b.parked.is_none()
-        && b.wanted.is_none()
-        && !b.restoring
+        && b.wanted().is_none()
+        && !b.restoring()
         && !b.guessing
         && !b.writing()
         && b.saving_to().is_none()

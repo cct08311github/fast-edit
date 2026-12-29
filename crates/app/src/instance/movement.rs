@@ -172,7 +172,7 @@ fn movable(t: &Tab) -> Option<Stamp> {
     if b.writing()
         || b.pending_paths().next().is_some()
         || b.converting()
-        || b.restoring
+        || b.restoring()
         || b.comparing()
         || b.after.is_some()
         || matches!(b.state, State::Copying | State::Incomplete)

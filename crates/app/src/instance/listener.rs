@@ -287,7 +287,7 @@ impl App {
             // Keep pending IDs unknown even when the name is unchanged.
             // While opening into a blank tab the user's input is a separate
             // draft. A reload already has its dirty entry above.
-            if let Some(path) = &b.wanted {
+            if let Some(path) = b.wanted() {
                 inv.add(known_name(path), None, false);
             }
             if let Some(path) = &b.saving_to() {
@@ -366,13 +366,13 @@ mod tests {
         app.tab_mut().buf.path = Some(PathBuf::from(names[0]));
         app.push(Cmd::Insert("test".into(), EditKind::Typing));
         app.new_tab();
-        app.tab_mut().buf.wanted = Some(names[2].into());
+        app.tab_mut().buf.pretend_opening(names[2].into(), false);
         let query = Files { files: names.into_iter().map(FileRef::new).collect() };
         let answer = query_window(&mut app, query);
         assert_eq!(answer.code, Code::TAKEN);
         assert_eq!(answer.result["states"], serde_json::json!(["dirty", "dirty", "open", "unknown"]));
         assert!(app.modals.is_empty() && app.requests.is_empty());
-        assert!(app.tabs[0].buf.doc.dirty() && app.tabs[1].buf.wanted.is_some());
+        assert!(app.tabs[0].buf.doc.dirty() && app.tabs[1].buf.wanted().is_some());
         assert!(app.recent_files.files.is_empty());
     }
 
@@ -400,7 +400,7 @@ mod tests {
         let mut a = App::new(Default::default(), 96.0).unwrap();
         let name = r"C:\incoming\new.txt";
         let query = [name, r"C:\incoming", r"D:\drafts\mine.txt", r"D:\drafts"].map(FileRef::new);
-        a.tab_mut().buf.wanted = Some(name.into());
+        a.tab_mut().buf.pretend_opening(name.into(), false);
         a.push(Cmd::Insert("separate".into(), EditKind::Typing));
         assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
         assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["open", "open", "unknown", "unknown"]));
@@ -436,10 +436,12 @@ mod tests {
         assert_eq!(a.inventory().answer(&aliases).result["states"], serde_json::json!(["dirty", "closed", "closed"]));
         let b = &mut a.tab_mut().buf;
         b.stamp = None;
-        b.wanted = b.path.take();
+        let path = b.path.take().unwrap();
+        b.pretend_opening(path.clone(), false);
         assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["open", "open", "unknown", "unknown"]));
         let b = &mut a.tab_mut().buf;
-        let to = b.wanted.take();
+        let to = b.wanted().cloned();
+        b.pretend_arrived();
         b.pretend_writing(to);
         assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["dirty", "dirty", "unknown", "unknown"]));
         assert_eq!(a.tab().buf.saving_to(), Some(&path));
@@ -457,12 +459,12 @@ mod tests {
         b.path = Some(name.into());
         b.stamp = Some(stamp(1));
         assert_eq!(states(&a), serde_json::json!(["open", "open", "closed"]));
-        a.tab_mut().buf.wanted = Some(name.into());
+        a.tab_mut().buf.pretend_opening(name.into(), false);
         assert_eq!(states(&a), serde_json::json!(["open", "open", "unknown"]));
         a.tab_mut().view.comp = Some((vec![0x4e2d], 0));
         assert_eq!(states(&a), serde_json::json!(["dirty", "dirty", "unknown"]));
         a.tab_mut().view.comp = None;
-        a.tab_mut().buf.wanted = None;
+        a.tab_mut().buf.pretend_arrived();
         a.push(Cmd::Insert("a".into(), EditKind::Typing));
         a.tab_mut().buf.pretend_writing(Some(name.into()));
         assert_eq!(states(&a), serde_json::json!(["dirty", "dirty", "unknown"]));
@@ -489,7 +491,7 @@ mod tests {
             std::fs::write(&path, b"text").unwrap();
             let mut a = App::new(Default::default(), 96.0).unwrap();
             a.open_file(path.clone());
-            run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == crate::tab::State::Ready);
+            run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == crate::tab::State::Ready);
             let before = a.tab().buf.stamp.unwrap().identity.unwrap();
             a.push(Cmd::Insert("new ".into(), EditKind::Typing));
             let mut write = || before_reply(|| a.save(a.id(), None, false));
@@ -754,7 +756,7 @@ mod tests {
         let crate::app::Ask::Error(text) = a.modals.pop_front().unwrap().ask else { panic!() };
         assert!(text.contains(&path) && text.contains("無法確認"));
         assert!(a.requests.is_empty() && a.tabs.len() == 1 && a.tab().buf.is_blank());
-        assert!(a.tab().buf.wanted.is_none() && a.recent_files.files.is_empty());
+        assert!(a.tab().buf.wanted().is_none() && a.recent_files.files.is_empty());
         Permit::assert_empty();
     }
 

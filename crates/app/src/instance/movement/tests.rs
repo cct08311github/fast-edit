@@ -28,7 +28,7 @@ fn counts(answer: Answer, followed: usize, kept: usize) {
 
 fn opened(a: &mut App, path: &Path) {
     a.open_file(path.to_owned());
-    run_posted(a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted.is_none());
+    run_posted(a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted().is_none());
     assert_eq!(a.tab().buf.path.as_deref(), Some(path));
 }
 
@@ -279,7 +279,7 @@ fn every_held_name_counts_but_each_busy_tab_is_kept_only_once() {
     let b = &mut a.tab_mut().buf;
     b.stamp = Some(Stamp::of_path(&target).unwrap());
     b.path = Some(owned.clone());
-    b.wanted = Some(incoming.clone());
+    b.pretend_opening(incoming.clone(), false);
     b.pretend_writing(Some(writing.clone()));
     for path in [owned.as_path(), &incoming, &writing, &from, incoming.parent().unwrap(), writing.parent().unwrap()] {
         let mut pins = Vec::new();
@@ -299,7 +299,7 @@ fn every_held_name_counts_but_each_busy_tab_is_kept_only_once() {
     let saved = plan(&a, &request(&writing, &target));
     let b = &mut a.tab_mut().buf;
     b.pretend_idle();
-    b.wanted = None;
+    b.pretend_arrived();
     b.message = "ready".into();
     counts(apply(&mut a, late), 0, 1);
     assert_eq!(a.tab().buf.message, "ready");
@@ -381,7 +381,7 @@ fn a_move_with_changed_content_keeps_saying_so() {
     assert_eq!(a.tab().buf.external, Some("檔案已被其他程式修改"));
     // Reading it again does, and such a move then has nothing to report.
     a.open(a.id(), again.clone(), true);
-    window::run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    window::run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     assert_eq!((a.tab().buf.external, a.tab().buf.stale), (None, false));
     a.tab_mut().buf.external = Some("檔案已被移除或改名");
     let last = dir.0.join("last");

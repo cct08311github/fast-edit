@@ -398,7 +398,7 @@ impl App {
             let draft = b.needs_backup() && !given_up && (!self.journal.backup_off || b.dormant_draft());
             // The bytes typed in an empty tab while open is pending do
             // not belong to the file we have not yet seen.
-            let separate = draft && b.path.is_none() && b.wanted.is_some();
+            let separate = draft && b.path.is_none() && b.wanted().is_some();
             // A name the record cannot hold exactly would point it elsewhere,
             // or have the whole record refused. It costs this tab its name, nobody else.
             let unspeakable = tab.file().is_some_and(|p| !p.to_str().is_some_and(recordable));
@@ -453,7 +453,7 @@ impl App {
                 (e.top, e.caret, e.anchor, e.x) = (tab.view.top, tab.view.caret, tab.view.anchor, clamp_x(tab.view.x));
                 if unspeakable && !separate {
                     (e.path, e.digest, e.confirm_original, e.local_only) = (None, None, false, false);
-                    if b.path.is_some() || b.wanted.is_some() {
+                    if b.path.is_some() || b.wanted().is_some() {
                         e.untitled = number();
                     }
                 }
@@ -900,7 +900,7 @@ mod tests {
     fn start(d: &Area) -> App {
         let mut a = App::new(HWND::default(), 96.0).unwrap();
         a.begin_session(Some(d.0.clone()));
-        run_posted(&mut a, |a| a.journal.loading.is_none() && !a.tab().buf.restoring && a.tab().buf.state == State::Ready);
+        run_posted(&mut a, |a| a.journal.loading.is_none() && !a.tab().buf.restoring() && a.tab().buf.state == State::Ready);
         a
     }
 
@@ -995,7 +995,7 @@ mod tests {
         let mut a = start(&d);
         assert_eq!(a.active, 0);
         a.activate_at(1);
-        run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted.is_none());
+        run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted().is_none());
         assert!(!a.unsaved());
         assert!(a.finish_sign_out(Duration::from_secs(20)));
         drop(a);

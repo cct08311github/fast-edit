@@ -407,12 +407,12 @@ fn disabling_backup_never_restores_the_disk_file_as_its_unsaved_conversion() {
     let start = || {
         let mut a = App::new(HWND::default(), 96.0).unwrap();
         a.begin_session(Some(b.0.clone()));
-        run_posted(&mut a, |a| a.can_change_backup() && a.tab().buf.wanted.is_none());
+        run_posted(&mut a, |a| a.can_change_backup() && a.tab().buf.wanted().is_none());
         a
     };
     let mut a = start();
     a.open_file(path.clone());
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.can_change_format());
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.can_change_format());
     a.change_format(Action::Rewrite(Target::Encoding { enc: Enc::Utf16Le, bom: true }));
     run_posted(&mut a, |a| !a.tab().buf.converting());
     assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Utf16Le);

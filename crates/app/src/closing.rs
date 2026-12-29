@@ -137,10 +137,10 @@ impl App {
                     // A rejected start cancels this round synchronously.
                     let already_active = self.id() == tab;
                     self.activate(tab);
-                    if already_active && !self.tab().buf.restoring {
+                    if already_active && !self.tab().buf.restoring() {
                         self.resume_file();
                     }
-                    if !self.tab().buf.restoring {
+                    if !self.tab().buf.restoring() {
                         self.call_off();
                     }
                     return;

@@ -127,7 +127,13 @@ fn saving_onto_a_file_another_tab_has_is_refused_before_anything_is_written() {
     for (loading, asked) in [(false, "Taken.TXT"), (true, "taken.txt")] {
         let i = a.at(other).unwrap();
         let held = d.0.join("taken.txt");
-        (a.tabs[i].buf.path, a.tabs[i].buf.wanted) = if loading { (None, Some(held)) } else { (Some(held), None) };
+        if loading {
+            a.tabs[i].buf.path = None;
+            a.tabs[i].buf.pretend_opening(held, false);
+        } else {
+            a.tabs[i].buf.path = Some(held);
+            a.tabs[i].buf.pretend_arrived();
+        }
         a.quit_asked();
         a.modals.clear();
         a.save_then_to(mine, d.0.join(asked));

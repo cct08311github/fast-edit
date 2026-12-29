@@ -3,7 +3,7 @@
 //! version it was started for.
 mod doing;
 pub(crate) use doing::Op;
-use doing::{Check, Doing, Saving};
+use doing::{Check, Doing, Incoming, Saving};
 
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
@@ -113,7 +113,6 @@ pub struct Buffer {
     pub state: State,
     /// The encoding is provisional until the initial scan completes.
     pub guessing: bool,
-    pub restoring: bool,
     pub receipt: Option<crate::session::Receipt>,
     pub backup_warning: Option<String>,
     /// A draft whose session record may or may not have been published.
@@ -143,10 +142,7 @@ pub struct Buffer {
     pub token: u64,
     /// The latest request to open a file; the current one stays usable until it succeeds.
     pub opening: u64,
-    /// The file that request is for, until it has been answered.
-    pub wanted: Option<PathBuf>,
-    /// The latest request is to read this document's file again.
-    pub reloading: bool,
+    incoming: Incoming,
     /// Keeps repeated paints from asking twice about the same queued input.
     pub copy_asked: bool,
     /// The number an unnamed document is called by.
@@ -265,7 +261,7 @@ impl Buffer {
     }
 
     pub(crate) fn pending_paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.wanted.iter().chain(self.saving_to())
+        self.wanted().into_iter().chain(self.saving_to())
     }
 
     /// Typing and saving in a blank tab can give it a file of its own
@@ -294,7 +290,7 @@ impl Buffer {
     /// Only a separate pending open uses the incoming file's restrictions.
     /// A write or rename belongs to the current document.
     pub(crate) fn local_only_for(&self, path: &Path) -> bool {
-        if self.wanted.as_ref().is_some_and(|p| files::name_key(p) == files::name_key(path)) {
+        if self.wanted().is_some_and(|p| files::name_key(p) == files::name_key(path)) {
             self.destination.local_only || (self.local_only && self.same_name(path))
         } else {
             self.local_only
@@ -307,7 +303,7 @@ impl Buffer {
 
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
     pub fn is_blank(&self) -> bool {
-        self.path.is_none() && self.fixed.is_none() && self.wanted.is_none() && self.parked.is_none() && !self.doc.dirty()
+        self.path.is_none() && self.fixed.is_none() && self.wanted().is_none() && self.parked.is_none() && !self.doc.dirty()
             && !self.doc.has_history() && !self.converting() && !self.writing() && self.doc.snapshot().is_empty() && self.state == State::Ready
     }
 
@@ -319,7 +315,7 @@ impl Buffer {
             && self.parked.is_none()
             && !self.writing()
             && self.fixed.is_none()
-            && (self.wanted.is_none() || self.path.is_some() || self.doc.dirty())
+            && (self.wanted().is_none() || self.path.is_some() || self.doc.dirty())
     }
     /// Stops what runs for it, and hands over what takes time to free.
     pub fn close(self) {
@@ -356,7 +352,6 @@ impl Tab {
             stamp: None,
             state: State::Ready,
             guessing: false,
-            restoring: false,
             receipt: None,
             backup_warning: None,
             unconfirmed: None,
@@ -376,8 +371,7 @@ impl Tab {
             digest: None,
             token: 0,
             opening: 0,
-            wanted: None,
-            reloading: false,
+            incoming: Incoming::None,
             copy_asked: false,
             untitled: 1,
             fixed: None,
@@ -404,7 +398,7 @@ impl Tab {
 
     /// The file it has, or is waiting for.
     pub fn file(&self) -> Option<&PathBuf> {
-        self.buf.path.as_ref().or(self.buf.wanted.as_ref())
+        self.buf.path.as_ref().or(self.buf.wanted())
     }
     /// The short name, as shown on the tab and the window.
     pub fn name(&self) -> String {
@@ -468,7 +462,7 @@ impl Tab {
         b.owner_consent = None;
         b.digest = None;
         b.guessing = false;
-        b.restoring = false;
+        b.end_restoring();
         b.backup_warning = None;
         b.confirm_original = false;
         b.local_only = false;
@@ -528,7 +522,8 @@ impl App {
         let (doc, source) = empty();
         t.reset(doc, source);
         (t.buf.path, t.buf.stamp, t.buf.state, t.buf.crlf) = (None, None, State::Ready, true);
-        (t.buf.wanted, t.buf.untitled) = (None, number);
+        t.buf.end_opening();
+        t.buf.untitled = number;
         watch::unwatch(tab);
     }
 
@@ -857,7 +852,7 @@ impl App {
                 if !buf.doc.dirty() && !approved && !buf.confirm_original && buf.stamp.is_some() {
                     return self.finish(tab);
                 }
-            } else if buf.wanted.as_ref().is_some_and(|p| !buf.reloading && files::name_key(p) == files::name_key(&path))
+            } else if buf.wanted().is_some_and(|p| !buf.reloading() && files::name_key(p) == files::name_key(&path))
                 || self.held_elsewhere(tab, &path)
             {
                 return self.refuse_save(tab, &path);
@@ -897,7 +892,7 @@ impl App {
         if !same {
             // A reload belongs to the current document. A separate pending
             // open in this tab keeps its name even after saving the draft.
-            if let Some(p) = buf.wanted.as_ref().filter(|_| !buf.reloading) {
+            if let Some(p) = buf.wanted().filter(|_| !buf.reloading()) {
                 if files::name_key(p) == files::name_key(&path) {
                     return self.refuse_save(tab, &path);
                 }
@@ -1107,10 +1102,10 @@ impl App {
         // A reload started before a possible switch must not replace the
         // document even when the save acknowledgement never arrived.
         let cancel_reload = !copy && matches!(r, Ok(_) | Err(SaveError::Unconfirmed(..)))
-            && buf.reloading && buf.wanted.take().is_some();
+            && buf.reloading();
         if cancel_reload {
             buf.opening += 1;
-            buf.reloading = false;
+            buf.end_opening();
         }
         match r {
             Ok(_) if copy => {

@@ -94,10 +94,10 @@ fn ready(t: &Tab) -> bool {
     let b = &t.buf;
     b.fixed.is_none()
         && b.parked.is_none()
-        && b.wanted.is_none()
+        && b.wanted().is_none()
         && b.after.is_none()
         && !b.writing()
-        && !b.restoring
+        && !b.restoring()
         && !b.guessing
         && !b.comparing()
         && !b.copy_asked

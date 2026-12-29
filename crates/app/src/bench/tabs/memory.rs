@@ -162,7 +162,7 @@ fn footprint(a: &App, tabs: &Batch) -> Result<(usize, u64), String> {
     for (n, (id, path)) in tabs.iter().enumerate() {
         let i = a.at(*id).ok_or_else(|| format!("找不到頁籤 {n:03}"))?;
         let b = &a.tabs[i].buf;
-        if b.path.as_ref() != Some(path) || b.wanted.is_some() {
+        if b.path.as_ref() != Some(path) || b.wanted().is_some() {
             return Err(format!("頁籤 {n:03} 的路徑或載入狀態不符"));
         }
         if b.source.in_memory() {
@@ -189,7 +189,7 @@ fn visit(tabs: &Batch, n: usize, most: &mut u64) -> Result<(f64, u64, Weak<Sourc
         move |a| a.activate(id),
         |a, visible| {
             let t = a.tab();
-            visible && t.buf.parked.is_none() && t.buf.wanted.is_none() && t.buf.state == State::Ready && t.view.pending() == 0
+            visible && t.buf.parked.is_none() && t.buf.wanted().is_none() && t.buf.state == State::Ready && t.view.pending() == 0
         },
     )?;
     let batch = tabs.clone();
@@ -238,7 +238,7 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch, before: super::Activity)
             && batch.iter().all(|(id, _)| {
                 a.at(*id).is_none_or(|i| {
                     let b = &a.tabs[i].buf;
-                    b.wanted.is_none() && (b.parked.is_some() || !matches!(b.state, State::Loading | State::Copying))
+                    b.wanted().is_none() && (b.parked.is_some() || !matches!(b.state, State::Loading | State::Copying))
                 })
             })
     })?;

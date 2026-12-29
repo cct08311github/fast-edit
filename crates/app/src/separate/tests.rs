@@ -211,7 +211,7 @@ fn the_actual_scan_restores_encoding_selection_and_read_only_before_replying() {
     REPLY.set(None);
     child.accept_window(request);
     assert_eq!(REPLY.get(), None);
-    run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
+    run_posted(&mut child, |a| a.tab().buf.wanted().is_none());
     assert_eq!(REPLY.get(), Some(Answer::Ready));
     assert!(child.window_request.is_none());
     let t = child.tab();
@@ -236,7 +236,7 @@ fn a_changed_file_is_never_acknowledged() {
     assert!(pinned(&request.entry).is_err());
     REPLY.set(None);
     child.accept_window(request);
-    run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
+    run_posted(&mut child, |a| a.tab().buf.wanted().is_none());
     assert_eq!(REPLY.get(), Some(Answer::Retained));
     assert!(child.window_request.is_none());
     assert!(child.tab().buf.parked.is_some());
@@ -321,7 +321,7 @@ fn a_successful_scan_with_a_different_bom_or_adjusted_caret_cannot_close_the_ori
         let mut child = app();
         REPLY.set(None);
         child.accept_window(request);
-        run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
+        run_posted(&mut child, |a| a.tab().buf.wanted().is_none());
         assert!(child.tab().buf.state == State::Ready);
         assert!(child.window_request.is_none());
         assert_eq!(REPLY.get(), Some(Answer::Retained));
@@ -416,7 +416,7 @@ fn a_bom_and_a_large_read_only_file_are_acknowledged_after_indexing() {
         parent.open_file(path);
         run_posted(&mut parent, |a| {
             let b = &a.tab().buf;
-            b.wanted.is_none() && b.path.is_some() && b.state == state && b.doc.snapshot().newlines().is_some()
+            b.wanted().is_none() && b.path.is_some() && b.state == state && b.doc.snapshot().newlines().is_some()
         });
         let origin = Origin::capture(parent.tab()).unwrap();
         assert_eq!((origin.start, origin.entry.enc), (start, Some(enc)));

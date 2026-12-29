@@ -41,6 +41,17 @@ pub(crate) enum Check {
     Moved(Op),
 }
 
+/// What is on its way into the tab from disk. `Buffer::opening` numbers the request.
+#[derive(Default)]
+pub(crate) enum Incoming {
+    #[default]
+    None,
+    /// `reload` asks for this document's own file again.
+    Opening { path: PathBuf, reload: bool },
+    /// A draft being read back.
+    Restoring,
+}
+
 /// A save that has been sent to the writer.
 pub(crate) struct Saving {
     op: Op,
@@ -67,6 +78,45 @@ impl Doing {
 }
 
 impl Buffer {
+    /// The file that has been asked for, until it has been answered.
+    pub(crate) fn wanted(&self) -> Option<&PathBuf> {
+        match &self.incoming {
+            Incoming::Opening { path, .. } => Some(path),
+            Incoming::None | Incoming::Restoring => None,
+        }
+    }
+
+    /// The latest request is to read this document's file again.
+    pub(crate) fn reloading(&self) -> bool {
+        matches!(self.incoming, Incoming::Opening { reload: true, .. })
+    }
+
+    pub(crate) fn restoring(&self) -> bool {
+        matches!(self.incoming, Incoming::Restoring)
+    }
+
+    pub(crate) fn set_opening(&mut self, path: PathBuf, reload: bool) {
+        self.incoming = Incoming::Opening { path, reload };
+    }
+
+    /// Leaves a draft being read back alone.
+    pub(crate) fn end_opening(&mut self) {
+        if let Incoming::Opening { .. } = self.incoming {
+            self.incoming = Incoming::None;
+        }
+    }
+
+    pub(crate) fn begin_restoring(&mut self) {
+        self.incoming = Incoming::Restoring;
+    }
+
+    /// Leaves a file on its way alone.
+    pub(crate) fn end_restoring(&mut self) {
+        if let Incoming::Restoring = self.incoming {
+            self.incoming = Incoming::None;
+        }
+    }
+
     /// A save or a file operation is under way, or waits for something before it.
     pub(crate) fn writing(&self) -> bool {
         match self.doing {
@@ -290,6 +340,14 @@ impl Buffer {
 
     pub(crate) fn pretend_saving(&mut self, to: PathBuf, copy: bool) -> Op {
         self.begin_saving(to, copy, None)
+    }
+
+    pub(crate) fn pretend_opening(&mut self, path: PathBuf, reload: bool) {
+        self.set_opening(path, reload);
+    }
+
+    pub(crate) fn pretend_arrived(&mut self) {
+        self.end_opening();
     }
 
     pub(crate) fn pretend_idle(&mut self) {

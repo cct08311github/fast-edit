@@ -1132,7 +1132,7 @@ pub fn drive(args: &[std::ffi::OsString]) {
 
 fn driven_target(a: &App, path: &Path) -> bool {
     let t = a.tab();
-    a.tabs.len() == 1 && t.buf.path.as_deref() == Some(path) && t.buf.wanted.is_none()
+    a.tabs.len() == 1 && t.buf.path.as_deref() == Some(path) && t.buf.wanted().is_none()
         && !a.unsaved() && !t.buf.converting() && t.buf.doc.snapshot().enc == Enc::Utf8
         && t.view.selection() == (t.view.caret, t.view.caret)
 }
@@ -1197,7 +1197,7 @@ impl DrivenInput {
 
     fn original(a: &App, file: &Path, before: MeasuredEdit) -> bool {
         let t = a.tab();
-        a.tabs.len() == 1 && t.buf.path.as_deref() == Some(file) && t.buf.wanted.is_none()
+        a.tabs.len() == 1 && t.buf.path.as_deref() == Some(file) && t.buf.wanted().is_none()
             && (t.id, t.buf.token) == (before.tab, before.token) && !t.buf.writing() && !t.buf.converting()
     }
 

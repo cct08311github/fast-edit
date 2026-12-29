@@ -404,7 +404,7 @@ fn a_modal_during_dispatch_keeps_the_remaining_items_in_order() {
 
 impl Buffer {
     pub(crate) fn temporary_file(&self) -> bool {
-        self.temporary || (self.path.is_none() && self.wanted.is_some() && self.destination.temporary)
+        self.temporary || (self.path.is_none() && self.wanted().is_some() && self.destination.temporary)
     }
 }
 
@@ -472,7 +472,7 @@ impl App {
         let b = &mut tab.buf;
         // Without line counts yet, `lines_counted` comes back here.
         if b.parked.is_some()
-            || b.wanted.is_some()
+            || b.wanted().is_some()
             || matches!(b.state, State::Loading | State::Incomplete)
         {
             return;

@@ -99,7 +99,7 @@ fn a_late_foreground_open_never_parks_before_its_first_scan() {
         a.add_tab();
         let busy = &mut a.tabs[1].buf;
         busy.parked = Some(crate::memory::Parked::First([0; 32]));
-        busy.wanted = Some(path("busy"));
+        busy.pretend_opening(path("busy"), false);
         busy.stamp = Some(Stamp { len: crate::memory::RESIDENT_LIMIT, ..file("busy", 2).unwrap().stamp });
         let first = a.id();
         a.open_file("arriving".into());
@@ -115,7 +115,7 @@ fn a_late_foreground_open_never_parks_before_its_first_scan() {
         assert_eq!(a.tabs.len(), 3);
         assert_eq!(a.active, if composing { 0 } else { 2 });
         assert_eq!(a.tabs[2].buf.parked.is_some(), composing);
-        assert!(a.tabs[2].buf.wanted.is_none());
+        assert!(a.tabs[2].buf.wanted().is_none());
     }
 }
 
@@ -152,8 +152,8 @@ fn a_batch_matches_individual_requests_for_loaded_pending_and_new_names() {
         assert_eq!(a.tabs.len(), 3);
         assert_eq!(a.id(), first);
         assert_eq!(a.tabs[1].id, pending);
-        assert_eq!(a.tabs[1].buf.wanted, Some(path("pending.txt")));
-        assert_eq!(a.tabs[2].buf.wanted, Some(path("new.txt")));
+        assert_eq!(a.tabs[1].buf.wanted(), Some(&path("pending.txt")));
+        assert_eq!(a.tabs[2].buf.wanted(), Some(&path("new.txt")));
         assert!(a.tabs.iter().all(|t| t.buf.opening == 1));
         a.cycle(false);
         assert_eq!(a.id(), a.tabs[2].id);
@@ -252,12 +252,12 @@ fn input_in_the_last_slot_cannot_overflow_the_session_when_the_file_arrives() {
     let first = a.id();
     a.tabs.resize_with(MAX_TABS - SPARE_TABS, Tab::new);
     a.open_file("last.txt".into());
-    assert_eq!(a.tab().buf.wanted, Some(path("last.txt")));
+    assert_eq!(a.tab().buf.wanted(), Some(&path("last.txt")));
     a.tab_mut().buf.doc.edit(0, 0, b"typed", 0, EditKind::Single);
     arrive(&mut a, first, file("last.txt", 9), "last.txt", Load::Asked { made: false });
     assert_eq!((a.tabs.len(), a.id()), (MAX_TABS - SPARE_TABS, first));
     let b = &a.tab().buf;
-    assert!(b.doc.dirty() && b.path.is_none() && b.wanted.is_none());
+    assert!(b.doc.dirty() && b.path.is_none() && b.wanted().is_none());
     assert_eq!(b.doc.snapshot().read(0, 5, crate::view::UI).unwrap(), b"typed");
     assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(t) if t.contains("最多同時開啟"))));
 }
@@ -294,7 +294,7 @@ fn a_reload_uses_the_position_chosen_while_the_file_was_opening() {
     for (top, caret) in [(7, 9), (0, 0)] {
         let token = a.tab().buf.token;
         a.open(a.id(), path.clone(), true);
-        assert!(a.tab().buf.wanted.is_some());
+        assert!(a.tab().buf.wanted().is_some());
         let v = &mut a.tab_mut().view;
         (v.top, v.caret, v.anchor) = (top, caret, caret);
         run_posted(&mut a, |a| a.tab().buf.token != token && a.tab().buf.state == State::Ready);
@@ -439,7 +439,7 @@ fn real_alias_checks_return_to_the_right_tab_or_release_the_stale_result() {
         let o = files::open(&link, repaint_later()).unwrap();
         let source = std::sync::Arc::downgrade(&o.source);
         a.open_ended(1, Ok(o), link.clone(), 0, (0, 0), ASKED);
-        assert_eq!(a.tabs[1].buf.wanted.as_ref(), Some(&link));
+        assert_eq!(a.tabs[1].buf.wanted(), Some(&link));
         if close {
             a.close_tab(second);
             assert!(a.at(second).is_none());
@@ -464,7 +464,7 @@ fn failed_identification_and_scan_keep_the_actionable_failure_first() {
     let o = files::open(&path, repaint_later()).unwrap();
     crate::resources::starved(|| a.open_ended(1, Ok(o), path, 0, (0, 0), ASKED));
     let b = &a.tabs[1].buf;
-    assert!(b.wanted.is_none() && b.state == State::Incomplete && !b.can_save());
+    assert!(b.wanted().is_none() && b.state == State::Incomplete && !b.can_save());
     assert!(b.message.find("F5").unwrap() < b.message.find("無法確認是否與").unwrap());
 }
 
@@ -527,7 +527,7 @@ fn an_identity_alone_does_not_merge_two_files() {
         arrive(&mut a, second, file("b.txt", 1), "b.txt", ASKED);
         assert_eq!(a.tabs.len(), if answer == Some(true) { 1 } else { 2 });
         assert_eq!(!a.tab().buf.message.is_empty(), told);
-        assert!(a.tabs.iter().all(|t| t.buf.wanted.is_none()));
+        assert!(a.tabs.iter().all(|t| t.buf.wanted().is_none()));
         // The file not taken in is let go away from the screen.
         assert_eq!(RELEASED.get() - before, (answer == Some(true)) as u32);
     }

@@ -50,7 +50,7 @@ fn reload_keeps_bytes_selection_encoding_and_pending_input() {
     assert!(!a.tabs[0].buf.can_save());
     assert!(!a.tabs[0].is(Version::Content(token)));
     a.activate(first);
-    assert!(a.tab().buf.wanted.is_some());
+    assert!(a.tab().buf.wanted().is_some());
     a.push(Cmd::Insert("K".into(), EditKind::Typing));
     assert!(a.tab().view.pending_edits());
     run_posted(&mut a, |a| a.tab().buf.parked.is_none());
@@ -81,7 +81,7 @@ fn same_size_and_timestamp_are_not_enough_and_input_survives() {
     a.activate(first);
     a.push(Cmd::Insert("保留\r\n".into(), EditKind::Single));
     a.push(Cmd::Delete);
-    run_posted(&mut a, |a| a.tabs[0].buf.wanted.is_none());
+    run_posted(&mut a, |a| a.tabs[0].buf.wanted().is_none());
     let b = &a.tabs[0].buf;
     assert!(b.parked.is_some() && !b.can_save() && b.message.contains("內容已變更"));
     assert!(b.doc.snapshot().is_empty());
@@ -154,7 +154,7 @@ fn failure_to_start_never_makes_a_placeholder_writable() {
     a.activate(first);
     background::FAIL.set(false);
     assert!(a.tab().buf.parked.is_some());
-    assert!(a.tab().buf.wanted.is_none() && !a.tab().buf.can_save());
+    assert!(a.tab().buf.wanted().is_none() && !a.tab().buf.can_save());
     assert!(a.tab().buf.message.contains("F5"));
     assert!(a.tab().buf.message.contains("無法確認與原檔相同"));
     assert!(!a.tab().buf.message.contains("正在重讀"));
@@ -183,7 +183,7 @@ fn typing_during_manual_reload_of_a_parked_tab_never_gets_stuck() {
         a.push(Cmd::Insert("kept".into(), EditKind::Typing));
         let result = if ok { files::open(&f.0, repaint_later()) } else { Err(io::ErrorKind::NotFound.into()) };
         a.open_ended(0, result, f.0.clone(), 0, (0, 0), crate::opening::Load::Here);
-        assert!(a.tabs[0].buf.parked.is_some() && a.tabs[0].buf.wanted.is_none());
+        assert!(a.tabs[0].buf.parked.is_some() && a.tabs[0].buf.wanted().is_none());
         assert!(!a.tabs[0].view.pending_edits());
         assert!(a.tab().buf.doc.dirty() && a.tab().buf.stamp.unwrap().encrypted);
         assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"kept");
@@ -207,7 +207,7 @@ fn closing_the_source_of_a_temporary_file_does_not_lose_its_bytes() {
     std::fs::remove_file(&path).unwrap();
     a.activate(id);
     assert_eq!(a.tab().buf.token, token);
-    assert!(a.tab().buf.wanted.is_none() && a.tab().buf.temporary_file());
+    assert!(a.tab().buf.wanted().is_none() && a.tab().buf.temporary_file());
     assert!(a.recent_files.files.is_empty() && a.tab().session_entry().unwrap().is_none());
     assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"kept");
 }
@@ -229,16 +229,16 @@ fn a_deferred_first_scan_rechecks_the_header_and_detects_the_final_encoding() {
         // Reserve the budget with an unrelated foreground read in progress.
         let busy = &mut a.tab_mut().buf;
         busy.parked = Some(Parked::First([0; 32]));
-        busy.wanted = Some(f.0.with_extension("busy"));
+        busy.pretend_opening(f.0.with_extension("busy"), false);
         busy.stamp = Some(Stamp { len: RESIDENT_LIMIT, ..o.stamp });
         a.open_ended(0, Ok(o), f.0.clone(), 0, (0, 0), crate::opening::Load::Asked { made: false });
         assert_eq!(a.tabs[0].buf.parked, (!temporary).then_some(Parked::First(head)));
         a.tabs[0].buf.open_notice("無法確認是否為同一個檔案");
-        a.tab_mut().buf.wanted = None;
+        a.tab_mut().buf.pretend_arrived();
         a.activate(first);
         run_posted(&mut a, |a| a.tab().buf.state == State::Ready);
         let b = &a.tab().buf;
-        assert!(b.wanted.is_none() && b.parked.is_none());
+        assert!(b.wanted().is_none() && b.parked.is_none());
         assert_eq!(b.temporary, temporary);
         assert_eq!(b.message.matches("無法確認是否為同一個檔案").count(), 1);
         assert_eq!(b.doc.snapshot().enc, Enc::Big5);
@@ -520,7 +520,9 @@ fn only_a_clean_checked_unused_file_is_reclaimable() {
     held!(stamp, None);
     held!(fixed, Some("built in"));
     held!(temporary, true);
-    held!(wanted, Some(f.0.clone()));
+    a.tabs[0].buf.pretend_opening(f.0.clone(), false);
+    assert!(!a.tabs[0].reclaimable(), "wanted");
+    a.tabs[0].buf.pretend_arrived();
     held!(after, Some(crate::tab::After::Close));
     a.tabs[0].buf.pretend_writing(None);
     assert!(!a.tabs[0].reclaimable(), "writing");

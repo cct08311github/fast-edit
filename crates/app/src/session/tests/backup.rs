@@ -45,7 +45,7 @@ fn clearing_recent_covers_background_opens_and_saves_already_in_flight() {
     let path = PathBuf::from(d.entry(5).path.unwrap());
     a.open_file(path.clone());
     a.forget();
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
     assert!(a.recent_files.on && a.recent_files.files.is_empty());
     insert(&mut a, "new");
@@ -115,7 +115,7 @@ fn late_efs_survives_disconnect_or_refuses_a_plain_draft_without_efs() {
     assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
     assert_eq!(bytes(&a), b"edited again");
     watch::unwatch(a.id());
@@ -146,7 +146,7 @@ fn pending_name_is_never_bound_to_bytes_typed_in_an_empty_tab() {
     let d = Area::new();
     let mut a = start(&d);
     let path = PathBuf::from(d.entry(1).path.unwrap());
-    a.tab_mut().buf.wanted = Some(path.clone());
+    a.tab_mut().buf.pretend_opening(path.clone(), false);
     insert(&mut a, "draft");
     durable(&mut a);
     let entries = &a.journal.last.as_ref().unwrap().tabs;
@@ -165,7 +165,7 @@ fn pending_name_is_never_bound_to_bytes_typed_in_an_empty_tab() {
     assert!(pending.stamp.is_none() && pending.digest.is_none() && !pending.confirm_original);
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
     assert_eq!(bytes(&a), b"draft");
     a.save(a.id(), None, false);
@@ -211,7 +211,7 @@ fn an_efs_upgrade_that_fails_keeps_the_old_draft_readable_and_protects_its_next_
             fs::remove_file(&path).unwrap();
         }
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
         assert_eq!(bytes(&a), b"another tab");
         assert!(a.tabs[0].buf.dormant_draft());
         insert(&mut a, " changed");
@@ -220,7 +220,7 @@ fn an_efs_upgrade_that_fails_keeps_the_old_draft_readable_and_protects_its_next_
         assert!(carried.encrypt_next && carried.backup == Some(first.id));
         assert!(!carried.stamp.is_some_and(|s| s.encrypted));
         a.activate(a.tabs[0].id);
-        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
+        run_posted(&mut a, |a| !a.tab().buf.restoring() && !a.tab().buf.checking_original());
         assert_eq!(bytes(&a), b"old");
         assert_eq!(a.tab().buf.confirm_original, named);
         assert!(a.tab().buf.backup_stamp().unwrap().encrypted && !a.tab().buf.protected());
@@ -332,7 +332,7 @@ fn deleting_or_corrupting_a_published_draft_requires_a_new_copy_before_exit() {
         assert_ne!(a.tab().buf.receipt.unwrap().saved.id, original);
         drop(a);
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
         assert_eq!(bytes(&a), b"only copy");
         assert!(a.tab().buf.doc.dirty());
     }
@@ -378,8 +378,8 @@ fn an_unavailable_comparison_worker_still_registers_the_restored_original() {
     durable(&mut a);
     drop(a);
     let mut a = start(&d);
-    assert!(a.tab().buf.restoring);
-    crate::resources::starved(|| run_posted(&mut a, |a| !a.tab().buf.restoring));
+    assert!(a.tab().buf.restoring());
+    crate::resources::starved(|| run_posted(&mut a, |a| !a.tab().buf.restoring()));
     let b = &a.tab().buf;
     assert_eq!(bytes(&a), b"restored");
     assert!(b.confirm_original && !b.checking_original() && b.message.contains("無法核對"));
@@ -430,7 +430,7 @@ fn successful_quit_restores_untitled_drafts_only_when_selected() {
     assert!(a.quit && a.modals.is_empty() && a.may_quit());
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!((a.tabs.len(), a.active), (2, 1));
     assert_eq!(bytes(&a), expected);
     assert!(a.tab().buf.doc.dirty() && a.tab().buf.protected());
@@ -439,8 +439,8 @@ fn successful_quit_restores_untitled_drafts_only_when_selected() {
     assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.source.is_empty());
     let first = a.tabs[0].id;
     a.close_tab(first);
-    assert!(a.tab().buf.restoring && a.modals.is_empty());
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert!(a.tab().buf.restoring() && a.modals.is_empty());
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(a.id(), first);
     assert_eq!(bytes(&a), "甲🙂".as_bytes());
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Dirty(After::Close))));
@@ -452,7 +452,7 @@ fn a_launch_file_opened_during_the_wait_gives_way_to_its_draft() {
     let d = Area::new();
     let path = d.0.join("kept.txt");
     fs::write(&path, b"on disk").unwrap();
-    let ready = |a: &App| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready;
+    let ready = |a: &App| a.tab().buf.wanted().is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready;
     let mut a = start(&d);
     a.open_file(path.clone());
     run_posted(&mut a, ready);
@@ -470,7 +470,7 @@ fn a_launch_file_opened_during_the_wait_gives_way_to_its_draft() {
     assert!(a.journal.loading.is_some() && !a.tab().buf.doc.dirty());
     a.tab_mut().buf.read_only = true;
     drop(held);
-    run_posted(&mut a, |a| a.journal.loading.is_none() && !a.tab().buf.restoring);
+    run_posted(&mut a, |a| a.journal.loading.is_none() && !a.tab().buf.restoring());
     assert_eq!(a.tabs.len(), 1);
     assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
     assert_eq!(bytes(&a), b"draft on disk");
@@ -497,7 +497,7 @@ fn typing_during_a_write_can_never_authorize_quit_on_the_old_revision() {
     assert!(a.may_quit());
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(bytes(&a), b"first second");
     assert!(a.tab().buf.doc.dirty());
 }
@@ -539,7 +539,7 @@ fn restoring_during_save_as_detaches_the_older_draft_and_keeps_both_revisions() 
     assert!(draft.stamp.is_none_or(|s| s.encrypted && s.identity.is_none() && s.id == (0, 0)));
     let saved = a.id();
     a.activate(a.tabs[1].id);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(bytes(&a), previous);
     assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
     assert_eq!(fs::read(&path).unwrap(), newer);
@@ -568,7 +568,7 @@ fn modified_removed_and_unchanged_originals_never_receive_an_automatic_write() {
         }
         let now = fs::read(&path).ok();
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
+        run_posted(&mut a, |a| !a.tab().buf.restoring() && !a.tab().buf.checking_original());
         assert!(watch::registered(a.id(), a.tab().buf.token, &path));
         assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
         assert_eq!(bytes(&a), edited);
@@ -619,7 +619,7 @@ fn a_draft_compares_the_saved_revision_even_after_more_typing_and_a_same_stamp_c
             other();
         }
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
+        run_posted(&mut a, |a| !a.tab().buf.restoring() && !a.tab().buf.checking_original());
         assert!(watch::registered(a.id(), a.tab().buf.token, &path));
         assert_eq!(bytes(&a), edited);
         assert_eq!(a.tab().buf.confirm_original, matches!(condition, "different bytes" | "no digest"));
@@ -652,7 +652,7 @@ fn a_damaged_draft_is_never_replaced_with_an_empty_document() {
     let mut a = start(&d);
     let first = a.id();
     a.close_tab(first);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(!a.tab().buf.can_save() && a.tab().buf.dormant_draft());
     assert!(a.round.is_none() && a.tabs.len() == 1);
     // Keeping it is the default answer to the question now put.
@@ -661,7 +661,7 @@ fn a_damaged_draft_is_never_replaced_with_an_empty_document() {
     fs::write(&path, intact).unwrap();
     a.resume_file();
     insert(&mut a, "!");
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     a.pump();
     assert_eq!(bytes(&a), b"must survive!");
     assert_eq!(a.tabs.len(), 1);
@@ -720,7 +720,7 @@ fn same_length_conversions_keep_the_previous_draft_but_never_reuse_its_bytes() {
     drop(held);
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Utf16Be);
     assert_eq!(a.tab().buf.start, 2);
     assert_eq!(bytes(&a), be);
@@ -732,7 +732,7 @@ fn open_before_change(d: &Area) -> (App, PathBuf) {
     let path = d.0.join("original.txt");
     fs::write(&path, b"before").unwrap();
     a.open_file(path.clone());
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     assert_eq!(bytes(&a), b"before");
     (a, path)
 }
@@ -832,7 +832,7 @@ fn undo_while_saving_as_keeps_the_draft_separate_from_the_new_name() {
         let mut a = start(&d);
         run_posted(&mut a, |a| {
             let b = &a.tab().buf;
-            !b.restoring && b.protected() && original.as_ref().is_none_or(|p| watch::registered(a.id(), b.token, p))
+            !b.restoring() && b.protected() && original.as_ref().is_none_or(|p| watch::registered(a.id(), b.token, p))
         });
         let b = &a.tab().buf;
         assert_eq!(b.path, original);
@@ -873,7 +873,7 @@ fn missing_original_after_lost_reply_preserves_the_backup_encryption_requirement
     let encrypted = encrypt_fixture(&path);
     let mut a = start(&d);
     a.open_file(path.clone());
-    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state == State::Ready);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
     assert_eq!(a.tab().buf.stamp.unwrap().encrypted, encrypted);
     insert(&mut a, "change ");
     fail_at(Point::AfterRename, 64, || before_reply(|| a.save(a.id(), None, false)));
@@ -1026,7 +1026,7 @@ fn an_approved_replacement_protects_both_drafts_without_transferring_identity() 
         let mut a = start(&d);
         run_posted(&mut a, |a| {
             let b = &a.tab().buf;
-            !b.restoring && b.protected() && name.is_none_or(|p| watch::registered(a.id(), b.token, p))
+            !b.restoring() && b.protected() && name.is_none_or(|p| watch::registered(a.id(), b.token, p))
         });
         assert_eq!(a.tab().buf.path.as_ref(), name);
         assert_eq!(a.tab().buf.stamp.is_some_and(|s| s.encrypted), encrypted);
@@ -1185,7 +1185,7 @@ fn a_queued_checkpoint_rechecks_efs_after_a_new_name_is_published() {
         drop(store);
         drop(a);
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring && a.tab().buf.protected());
+        run_posted(&mut a, |a| !a.tab().buf.restoring() && a.tab().buf.protected());
         assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
         assert_eq!(a.tab().buf.stamp.is_some_and(|s| s.encrypted), encrypted);
         assert_eq!(bytes(&a), b"queued");
@@ -1234,7 +1234,7 @@ fn a_new_file_inherits_efs_before_the_reply_or_rejects_an_impossible_upgrade() {
         watch::unwatch(a.id());
         drop(a);
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring && a.tab().buf.protected());
+        run_posted(&mut a, |a| !a.tab().buf.restoring() && a.tab().buf.protected());
         assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
         assert_eq!(a.tab().buf.stamp.is_some_and(|s| s.encrypted), encrypted);
         assert_eq!(bytes(&a), b"draft");
@@ -1325,7 +1325,7 @@ fn assert_conflict_after_recovery(d: &Area, path: &Path, expected: &[u8]) {
     // this recovered revision. An interim confirmation flag is not enough.
     run_posted(&mut a, |a| {
         let b = &a.tab().buf;
-        !b.restoring && b.protected() && watch::registered(a.id(), b.token, path)
+        !b.restoring() && b.protected() && watch::registered(a.id(), b.token, path)
     });
     assert!(!a.tab().buf.message.contains("正在核對"));
     assert_eq!(bytes(&a), expected);
@@ -1392,11 +1392,11 @@ fn a_checkpoint_with_one_lost_reply_protects_its_other_tabs_and_collects_retired
     assert_eq!(count(), 3);
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(bytes(&a), b"first pending");
     assert_eq!((a.tab().view.caret, a.tab().view.anchor), (0, 0));
     a.activate(a.tabs[1].id);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(bytes(&a), b"second two three");
 }
 
@@ -1421,7 +1421,7 @@ fn backup_failure_still_asks_and_leaves_the_previous_generation_recoverable() {
     drop(a);
     assert_eq!(Store::at(d.0.clone()).unwrap().load().session, old);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(bytes(&a), b"one");
 }
 
@@ -1528,7 +1528,7 @@ fn quit_after_delayed_save(case: ExitCase) {
 
 fn restored_draft(d: &Area, path: &Path, current: &[u8], disk: &[u8]) {
     let mut a = start(d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
+    run_posted(&mut a, |a| !a.tab().buf.restoring() && !a.tab().buf.checking_original());
     assert!(watch::registered(a.id(), a.tab().buf.token, path));
     assert_eq!(bytes(&a), current);
     assert!(a.tab().buf.doc.dirty() && a.tab().buf.protected());
@@ -1638,7 +1638,7 @@ fn temporary_pipe_requests_release_capacity_on_cancel_and_after_the_last_slice()
         let Ask::Requested(batch, text) = m.ask else { panic!() };
         assert_eq!(Listener::queue_usage(), held);
         assert!(text.contains("101"));
-        assert!(a.tab().buf.is_blank() && a.tab().buf.wanted.is_none());
+        assert!(a.tab().buf.is_blank() && a.tab().buf.wanted().is_none());
         if consent {
             a.answer(|a| a.requests.push_front(batch));
         } else {
@@ -1649,7 +1649,7 @@ fn temporary_pipe_requests_release_capacity_on_cancel_and_after_the_last_slice()
         if !consent {
             assert!(a.requests.is_empty() && a.modals.is_empty());
             assert_eq!(Listener::queue_usage(), empty);
-            assert!(a.tab().buf.is_blank() && a.tab().buf.wanted.is_none());
+            assert!(a.tab().buf.is_blank() && a.tab().buf.wanted().is_none());
             continue;
         }
         assert!(a.open_requests(None));
@@ -1665,7 +1665,7 @@ fn temporary_pipe_requests_release_capacity_on_cancel_and_after_the_last_slice()
     // Ready precedes the background line/column reply, which consumes at.
     run_posted(&mut a, |a| {
         let b = &a.tab().buf;
-        b.wanted.is_none() && b.state == State::Ready && b.destination.at.is_none()
+        b.wanted().is_none() && b.state == State::Ready && b.destination.at.is_none()
     });
     assert_eq!((a.tab().view.caret, a.tab().view.anchor), (10, 10));
     assert_eq!(a.tabs.len(), 1);
@@ -1719,7 +1719,7 @@ fn temporary_requests_open_distinct_tabs_without_retaining_paths() {
     assert!(a.requests.is_empty() && a.modals.is_empty());
     assert_eq!(Listener::queue_usage(), (0, 0, 0, 0));
     assert_eq!(a.tabs.len(), paths.len());
-    run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted.is_none() && t.buf.state == State::Ready));
+    run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted().is_none() && t.buf.state == State::Ready));
     durable(&mut a);
     assert!(a.journal.last.as_ref().unwrap().tabs.is_empty());
     for (n, path) in paths.iter().enumerate() {
@@ -1785,7 +1785,7 @@ fn an_independent_draft_while_a_temporary_file_loads_can_be_recovered() {
     a.open_requested(path.clone(), crate::instance::Destination { temporary: true, local_only: false, at: None });
     let id = a.id();
     insert(&mut a, "personal draft");
-    assert!(a.tab().buf.wanted.is_some() && a.tab().buf.temporary_file());
+    assert!(a.tab().buf.wanted().is_some() && a.tab().buf.temporary_file());
     assert!(a.unrecoverable(id).is_none());
     a.checkpoint(true);
     finish(&mut a);
@@ -1810,7 +1810,7 @@ fn a_second_open_cannot_turn_off_recovery_or_move_the_caret_after_typing() {
     let path = PathBuf::from(d.entry(3).path.unwrap());
     let mut a = start(&d);
     a.open_file(path.clone());
-    run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted.is_none());
+    run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted().is_none());
     insert(&mut a, "edit");
     durable(&mut a);
     a.open_requested(path, Destination { temporary: true, local_only: false, at: Some((2, 1)) });
@@ -1959,7 +1959,7 @@ fn a_name_that_is_not_text_costs_only_that_tab_its_name() {
     assert!(a.tabs[0].buf.message.contains("未命名") && a.tabs[1].buf.message.contains("不會列入"));
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(a.tabs.len(), 2);
     assert_eq!(bytes(&a), b"plain");
 }
@@ -2096,7 +2096,7 @@ fn unreadable_settings_at_start_allow_recovery_without_writing_new_history() {
     for bad in [&b"broken"[..], b"version=1\nrecent=false\n", b"version=1\nbackup=false\n"] {
         fs::write(&prefs, bad).unwrap();
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
         assert_eq!(bytes(&a), b"kept");
         assert!(a.kept.as_deref().is_some_and(|s| s.contains("最近") && s.contains("備份")));
         assert!(!a.can_change_backup() && !a.backup_enabled());
@@ -2117,7 +2117,7 @@ fn unreadable_settings_at_start_allow_recovery_without_writing_new_history() {
     }
     fs::write(&prefs, original).unwrap();
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(a.backup_enabled() && a.recent_files.on);
     assert_eq!(bytes(&a), b"kept");
 }
@@ -2327,7 +2327,7 @@ fn a_lost_reply_after_disabling_backup_keeps_the_clear_pending() {
     // The file format has no durable clear intent. Report both states and
     // require an explicit new clear, without losing the previous draft.
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(!a.backup_enabled() && a.tab().buf.doc.dirty());
     let notice = a.kept.as_deref().unwrap();
     assert!(notice.contains("已停用") && notice.contains("再次清除") && notice.contains("草稿"), "{notice}");
@@ -2351,7 +2351,7 @@ fn a_lost_reply_after_disabling_backup_keeps_the_clear_pending() {
     drop(a);
 
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(!a.backup_enabled() && a.recent_files.files.is_empty());
     assert_eq!(bytes(&a), b"kept");
     a.set_backup(true);
@@ -2407,13 +2407,13 @@ fn a_draft_that_cannot_be_read_can_be_given_up() {
         let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
         fs::write(&draft, b"broken").unwrap();
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
         let tab = a.id();
         if disabling {
             a.set_backup(false);
         } else {
             a.close_tab(tab);
-            run_posted(&mut a, |a| !a.tab().buf.restoring);
+            run_posted(&mut a, |a| !a.tab().buf.restoring());
         }
         let Ask::Unrestorable { why, disabling: asked } = a.modals.pop_front().unwrap().ask else { panic!("not asked") };
         assert!(!why.is_empty() && asked == disabling);
@@ -2438,7 +2438,7 @@ fn a_draft_is_kept_while_backups_cannot_be_switched_off() {
     let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
     fs::write(&draft, b"broken").unwrap();
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     write_ends(&mut a);
     let tab = a.id();
     a.journal.writing = true;
@@ -2482,18 +2482,18 @@ fn a_draft_being_tried_again_is_not_given_up_by_an_older_answer() {
     let draft = fs::read_dir(draft_dir(&d)).unwrap().next().unwrap().unwrap().path();
     fs::write(&draft, b"broken").unwrap();
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     let tab = a.id();
     a.close_tab(tab);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     a.modals.clear();
     // F5 while the question is still on the screen.
     a.resume_file();
-    assert!(a.tab().buf.restoring);
+    assert!(a.tab().buf.restoring());
     a.drop_unrestorable(tab, true);
     assert!(a.at(tab).is_some() && a.tab().buf.dormant_draft() && a.backup_enabled());
     assert!(a.tab().buf.message.contains("重試"));
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     write_ends(&mut a);
     assert_eq!(fs::read(&draft).unwrap(), b"broken");
 }
@@ -2540,7 +2540,7 @@ fn a_full_session_takes_no_more_files() {
     assert_eq!(a.tabs.len(), MAX_TABS - SPARE_TABS);
     let said = a.modals.iter().filter(|m| matches!(&m.ask, Ask::Error(t) if t.contains("最多同時開啟"))).count();
     assert_eq!(said, 1);
-    run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted.is_none() && t.buf.state != State::Loading));
+    run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted().is_none() && t.buf.state != State::Loading));
     let opened = a.tabs.iter().find(|t| t.buf.path.as_ref() == Some(&first)).unwrap();
     assert_eq!(opened.buf.state, State::Ready);
     watch::unwatch(opened.id);
@@ -2591,7 +2591,7 @@ fn the_first_encryption_observation_survives_a_restart_without_another_write() {
     assert_eq!(entry.confirm_original, encrypted);
     assert!(entry.backup.is_some());
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
+    run_posted(&mut a, |a| !a.tab().buf.restoring() && !a.tab().buf.checking_original());
     assert_eq!(a.tab().buf.confirm_original, encrypted);
     assert_eq!(a.tab().buf.stamp, Some(stamp));
     assert_eq!(bytes(&a), b"draft");
@@ -2727,11 +2727,11 @@ fn an_unavailable_protection_lock_only_holds_back_its_own_tab() {
         assert_eq!(count(&d), record.tabs.len());
         drop(a);
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
         assert_eq!(bytes(&a), b"second");
         if prior {
             a.activate(a.tabs[0].id);
-            run_posted(&mut a, |a| !a.tab().buf.restoring);
+            run_posted(&mut a, |a| !a.tab().buf.restoring());
             assert_eq!(bytes(&a), b"old");
         }
     }
@@ -2956,14 +2956,14 @@ fn enabling_backup_again_cannot_acknowledge_a_lost_settings_reply() {
     assert!(!on_disk() && count(&d) == 1);
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(!a.backup_enabled() && bytes(&a) == b"still here");
     a.set_backup(true);
     finish(&mut a);
     assert!(on_disk() && a.finish_sign_out(Duration::from_secs(20)));
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(a.backup_enabled() && bytes(&a) == b"still here");
 }
 
@@ -3002,7 +3002,7 @@ fn save_as_detaches_a_failed_or_unread_fallback_from_its_old_file() {
         assert!(entry.path.is_none() && entry.digest.is_none() && entry.untitled != 0);
         assert!(entry.stamp.is_none_or(|s| s.encrypted && s.identity.is_none()));
         assert!(!entry.local_only && !entry.confirm_original);
-        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
         assert_eq!(bytes(&a), first);
         assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
         assert_eq!(fs::read(old_path).unwrap(), old_bytes);
@@ -3040,7 +3040,7 @@ fn a_late_efs_result_survives_the_probe_window_and_the_next_checkpoint() {
     assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
+    run_posted(&mut a, |a| !a.tab().buf.restoring() && !a.tab().buf.checking_original());
     assert_eq!(bytes(&a), b"private again");
     assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
     watch::unwatch(a.id());
@@ -3056,17 +3056,17 @@ fn an_interrupted_draft_read_releases_the_placeholder_for_retry() {
     let entry = &a.journal.last.as_ref().unwrap().tabs[0];
     let id = entry.backup.unwrap();
     let mut placeholder = Tab::dormant(entry);
-    placeholder.buf.restoring = true;
+    placeholder.buf.begin_restoring();
     a.tabs[0] = placeholder;
     let (tab, version) = (a.id(), crate::tab::Version::Opening(a.tab().buf.opening));
     background::scan_job(Path::new("backups"), tab, false, move || {
         draft::read_draft(tab, version, id, &AtomicBool::new(false), || panic!("interrupted read"));
     }).unwrap();
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(a.tab().buf.dormant_draft() && a.tab().buf.unrestorable.is_some());
     assert!(a.tab().buf.message.contains("中斷"));
     a.resume_file();
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(bytes(&a), b"draft");
     assert!(a.tab().buf.unrestorable.is_none() && !a.tab().buf.dormant_draft());
 }
@@ -3091,7 +3091,7 @@ fn a_settings_failure_before_rename_can_retry_the_original_choice() {
     assert!(a.checkpoint(true));
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert_eq!(a.settings(), prefs);
     assert_eq!(bytes(&a), b"keep me");
 }

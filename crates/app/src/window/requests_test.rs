@@ -445,7 +445,7 @@ fn exercise_no_text(h: HWND) {
         assert_eq!(a.tab().buf.message, NOT_SENT);
         assert_eq!(a.tab().view.comp, Some((vec![0x3105], 1)));
         assert!(a.modals.is_empty() && !a.quit && a.round.is_none());
-        assert_eq!((a.tabs.len(), a.tab().buf.wanted.is_none()), (1, true));
+        assert_eq!((a.tabs.len(), a.tab().buf.wanted().is_none()), (1, true));
     }).unwrap();
     start();
     assert!(mouse::context_menu(h, LPARAM(-1)));

@@ -274,9 +274,9 @@ pub fn stuck(a: &App) -> ! {
         b.state,
         b.message,
         b.writing(),
-        b.restoring,
+        b.restoring(),
         b.comparing(),
-        b.wanted,
+        b.wanted(),
         a.modals.len(),
         a.saves.is_some(),
     )

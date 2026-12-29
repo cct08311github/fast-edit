@@ -303,8 +303,8 @@ impl Buffer {
 
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
     pub fn is_blank(&self) -> bool {
-        self.path.is_none() && self.fixed.is_none() && self.parked.is_none() && !self.doc.dirty()
-            && !self.doc.has_history() && self.under_way().is_empty() && self.doc.snapshot().is_empty() && self.state == State::Ready
+        self.path.is_none() && self.fixed.is_none() && self.wanted().is_none() && self.parked.is_none() && !self.doc.dirty()
+            && !self.doc.has_history() && !self.converting() && !self.writing() && self.doc.snapshot().is_empty() && self.state == State::Ready
     }
 
     /// Reject a blank placeholder for both Save and Save As. Text typed while

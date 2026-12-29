@@ -267,3 +267,61 @@ fn imported_tabs_must_leave_room_for_a_checkpoint() {
         Session { tabs: vec![Entry { path: Some("x".repeat(2100)), ..Default::default() }; MAX_TABS - 1], ..Default::default() };
     assert!(a.check_room(&large).is_err());
 }
+
+#[test]
+fn a_parked_draft_named_or_not_prevents_export_even_next_to_a_saved_file() {
+    let d = Area::new();
+    for name in [Some(spelling(&d.0.join("old.txt")).unwrap()), None] {
+        let mut a = app();
+        let draft = Entry { path: name, backup: Some([7; 16]), ..Default::default() };
+        a.merge_tabs(&Session { tabs: vec![d.entry(1), draft], ..Default::default() });
+        assert!(a.tabs[1].buf.dormant_draft() && a.tabs[1].buf.doc.dirty());
+        let destination = d.0.join("blocked.fes");
+        a.save_session_file(destination.clone());
+        assert!(idle(&a) && !destination.exists() && a.tabs.len() == 2);
+        assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Error(e)) if e.contains("儲存修改")));
+    }
+}
+
+#[test]
+fn export_rejects_private_fields_before_creating_a_file() {
+    let d = Area::new();
+    let path = d.0.join("private.fes");
+    let file = d.entry(1);
+    let refuse = |s| {
+        assert!(write(&path, s).is_err_and(|e| e.to_string().contains("儲存工作階段")));
+        assert!(!path.exists());
+    };
+    refuse(Session::default());
+    refuse(Session { tabs: vec![file.clone()], recent: vec![file.path.clone().unwrap()], ..Default::default() });
+    for entry in [
+        Entry { path: None, ..file.clone() },
+        Entry { backup: Some([1; 16]), ..file.clone() },
+        Entry { previous_backup: Some([2; 16]), ..file.clone() },
+        Entry { digest: Some([3; 32]), ..file },
+    ] {
+        refuse(Session { tabs: vec![entry], ..Default::default() });
+    }
+}
+
+#[test]
+fn export_and_an_empty_window_leave_the_same_spare_tabs() {
+    let d = Area::new();
+    let a = app();
+    let entry = |n: usize| Entry {
+        path: Some(spelling(&d.0.join(format!("saved-{n}.txt"))).unwrap()),
+        ..Default::default()
+    };
+    let limit = MAX_TABS - SPARE_TABS;
+    let mut list = Session { tabs: (0..limit).map(entry).collect(), ..Default::default() };
+    let path = d.0.join("fits.fes");
+    write(&path, list.clone()).unwrap();
+    let read_back = read(&path).unwrap();
+    assert_eq!(read_back.session.tabs.len(), limit);
+    a.check_room(&read_back.session).unwrap();
+    list.tabs.push(entry(limit));
+    assert!(a.check_room(&list).is_err());
+    let rejected = d.0.join("too-many.fes");
+    assert!(write(&rejected, list).is_err_and(|e| e.to_string().contains("容量上限")));
+    assert!(!rejected.exists());
+}

@@ -43,6 +43,12 @@ impl From<FileState> for Stamp {
     }
 }
 
+/// A draft without an original may require EFS, but no file identity,
+/// length or modification time can be carried over to a future Save As.
+pub(crate) fn detached_stamp(stamp: Option<Stamp>) -> Option<Stamp> {
+    stamp.filter(|s| s.encrypted).map(|_| FileState { encrypted: true, ..Default::default() }.into())
+}
+
 /// Keep both consequences together at the start of the single-line warning.
 pub(crate) const DELAYED_CLEAR: &str = "備份仍保留，清除最近檔案會延後。";
 
@@ -528,11 +534,14 @@ impl App {
                 continue;
             }
             let mut tab = Tab::dormant(e);
-            if duplicate {
+            if duplicate || tab.buf.path.is_none() {
                 // Preserve the older draft separately. A newly opened
                 // document has first claim on the name, never its edits.
                 tab.buf.path = None;
+                tab.buf.stamp = detached_stamp(tab.buf.stamp);
                 tab.buf.digest = None;
+                tab.buf.confirm_original = false;
+                tab.buf.local_only = false;
             }
             if tab.buf.path.is_none() && !untitled.insert(tab.buf.untitled) {
                 // A session is bounded to far fewer than u32::MAX tabs.

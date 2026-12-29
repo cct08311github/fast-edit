@@ -103,7 +103,7 @@ struct Batch {
 #[derive(Default)]
 struct Report {
     receipts: Vec<(u64, u64, Receipt)>,
-    encrypted: Vec<(u64, u64, Stamp)>,
+    encrypted: Vec<(u64, u64, Option<Stamp>)>,
     failed: Vec<(u64, u64, String)>,
     cleanup: Option<String>,
     unsure: bool,
@@ -155,10 +155,13 @@ impl Batch {
             // disconnect. Encryption inherited by the backup directory
             // alone says nothing about the original.
             if matches!(encrypted, Ok(true)) {
-                if let Some(stamp) = w.stamp {
-                    report.encrypted.push((w.tab, w.token, stamp));
-                    self.record.tabs[w.index].stamp = Some(Stamp { encrypted: true, ..stamp }.into());
-                }
+                report.encrypted.push((w.tab, w.token, w.stamp));
+                // A crash can occur before the UI observes the result. Record
+                // the decision now, without attaching a name or file ID to
+                // a draft whose original could not be recorded.
+                let entry = &mut self.record.tabs[w.index];
+                entry.stamp.get_or_insert_default().encrypted = true;
+                entry.confirm_original |= entry.path.is_some();
             }
         }
     }
@@ -185,7 +188,7 @@ impl Batch {
             if required {
                 let entry = &mut self.record.tabs[w.index];
                 entry.stamp.get_or_insert_default().encrypted = true;
-                entry.confirm_original |= w.original.is_some() && !w.stamp.is_some_and(|s| s.encrypted);
+                entry.confirm_original |= entry.path.is_some() && !w.stamp.is_some_and(|s| s.encrypted);
             }
             let encrypted = w.encrypted || required;
             if w.current && (!encrypted || w.previous.is_some_and(|r| r.saved.encrypted)) {
@@ -332,10 +335,10 @@ impl App {
                 // A clean revision only needs a draft if another revision
                 // may already be on disk. Require confirmation after restart.
                 let stamp = b.backup_stamp();
-                e.confirm_original |= b.path.is_some() && (!b.doc.dirty() || stamp != b.stamp);
+                e.confirm_original |= e.path.is_some() && (!b.doc.dirty() || stamp != b.stamp);
                 e.mark = tab.mark;
                 e.untitled = b.untitled;
-                e.stamp = stamp.map(Into::into);
+                e.stamp = if e.path.is_some() { stamp } else { detached_stamp(stamp) }.map(Into::into);
                 e.enc = Some(b.doc.snapshot().enc);
                 e.crlf = b.crlf;
                 (e.top, e.caret, e.anchor, e.x) = (tab.view.top, tab.view.caret, tab.view.anchor, clamp_x(tab.view.x));
@@ -545,8 +548,8 @@ impl App {
                 for (tab, token, stamp) in report.encrypted.drain(..) {
                     if let Some(i) = a.at(tab).filter(|&i| a.tabs[i].is(Version::Content(token))) {
                         let b = &mut a.tabs[i].buf;
-                        if b.stamp == Some(stamp) {
-                            b.stamp = Some(Stamp { encrypted: true, ..stamp });
+                        if b.stamp == stamp && b.path.is_some() {
+                            b.stamp.get_or_insert_with(|| FileState::default().into()).encrypted = true;
                             b.confirm_original = true;
                         }
                     }

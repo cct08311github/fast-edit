@@ -34,6 +34,18 @@ fn location_error(e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("工作階段檔需放在可直接存取的本機資料夾。{e}"))
 }
 
+/// Apply the same rules before opening or publishing a portable list.
+fn portable_list(generation: u64, session: &Session) -> io::Result<()> {
+    if generation != 0 || session.tabs.is_empty() || !session.recent.is_empty()
+        || session.tabs.iter().any(|e| {
+            e.path.is_none() || e.backup.is_some() || e.previous_backup.is_some() || e.digest.is_some()
+        })
+    {
+        return Err(io::Error::other("請選擇由「儲存工作階段」建立的檔案"));
+    }
+    Ok(())
+}
+
 fn read(path: &Path) -> io::Result<Import> {
     let pin = instance::local::pin(path).map_err(location_error)?;
     files::outside_private(pin.file())?;
@@ -44,13 +56,7 @@ fn read(path: &Path) -> io::Result<Import> {
     pin.file().take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
     drop(pin);
     let (generation, mut session) = Session::decode_generation(&bytes)?;
-    if generation != 0
-        || session.tabs.is_empty()
-        || !session.recent.is_empty()
-        || session.tabs.iter().any(|e| e.path.is_none() || e.backup.is_some() || e.digest.is_some())
-    {
-        return Err(io::Error::other("請選擇由「儲存工作階段」建立的檔案"));
-    }
+    portable_list(generation, &session)?;
     let questions = instance::session_questions(&mut session)?;
     Ok(Import { session, questions })
 }
@@ -58,7 +64,8 @@ fn read(path: &Path) -> io::Result<Import> {
 fn write(path: &Path, mut session: Session) -> io::Result<()> {
     // Refuse to produce a list that cannot be safely reopened. This only
     // checks names and drive mappings, never the files they point to.
-    check_total(&session, 0, 0)?;
+    portable_list(0, &session)?;
+    check_total(&session, SPARE_TABS, 0)?;
     instance::session_questions(&mut session)?;
     let encrypted = session.tabs.iter().any(|t| t.stamp.is_some_and(|s| s.encrypted));
     let snap = Snapshot::from_source(Source::from_bytes(session.encode()?, Enc::Utf8), Enc::Utf8);

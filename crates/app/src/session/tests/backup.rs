@@ -348,11 +348,14 @@ fn restoring_during_save_as_detaches_the_older_draft_and_keeps_both_revisions() 
     a.got_session(Ok((store, loaded)));
     assert_eq!(a.tabs.len(), 2);
     assert!(a.tabs[1].buf.dormant_draft() && a.tabs[1].buf.path.is_none());
+    assert!(a.tabs[1].buf.stamp.is_none_or(|s| s.encrypted && s.identity.is_none() && s.id == (0, 0)));
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
     assert_eq!(fs::read(&path).unwrap(), newer);
     durable(&mut a);
     assert_eq!(a.journal.last.as_ref().unwrap().tabs.iter().filter(|t| t.path.is_some()).count(), 1);
+    let draft = &a.journal.last.as_ref().unwrap().tabs[1];
+    assert!(draft.stamp.is_none_or(|s| s.encrypted && s.identity.is_none() && s.id == (0, 0)));
     let saved = a.id();
     a.activate(a.tabs[1].id);
     run_posted(&mut a, |a| !a.tab().buf.restoring);
@@ -2170,5 +2173,62 @@ fn a_name_the_record_cannot_hold_costs_only_that_tab_its_name() {
     // The record's rule is never looser than the one for opening a file.
     for path in [r"C:\dir\file", r"\\server\share\file", r"\\?\C:\dir\file", r"\\?\UNC\server\share\file"] {
         assert!(fastedit_core::session::recordable(path) && files::disk_path(Path::new(path)).is_ok(), "{path}");
+    }
+}
+
+#[test]
+fn the_first_encryption_observation_survives_a_restart_without_another_write() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("empty.txt");
+    fs::File::create_new(&path).unwrap();
+    let encrypted = encrypt_fixture(&path);
+    let stamp = Stamp::of_path(&path).unwrap();
+    let mut a = start(&d);
+    // Keep every field but encryption equal. An empty original does not
+    // need a digest, so the recheck alone would clear the confirmation.
+    a.tab_mut().buf.path = Some(path.clone());
+    a.tab_mut().buf.stamp = Some(Stamp { encrypted: false, ..stamp });
+    insert(&mut a, "draft");
+    durable(&mut a);
+    assert_eq!(a.tab().buf.confirm_original, encrypted);
+    drop(a);
+    let record = Store::at(d.0.clone()).unwrap().load().session;
+    let entry = &record.tabs[0];
+    assert_eq!(entry.stamp, Some(stamp.into()));
+    assert_eq!(entry.confirm_original, encrypted);
+    assert!(entry.backup.is_some());
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+    assert_eq!(a.tab().buf.confirm_original, encrypted);
+    assert_eq!(a.tab().buf.stamp, Some(stamp));
+    assert_eq!(bytes(&a), b"draft");
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn restoring_a_detached_draft_keeps_only_its_encryption_requirement() {
+    let d = Area::new();
+    for encrypted in [false, true] {
+        let mut e = d.entry(1);
+        e.stamp.as_mut().unwrap().encrypted = encrypted;
+        e.digest = Some([1; 32]);
+        e.confirm_original = true;
+        e.local_only = true;
+        e.backup = Some([4; 16]);
+        for duplicate in [false, true] {
+            let mut a = app();
+            let mut old = e.clone();
+            if duplicate {
+                a.tab_mut().buf.path = old.path.as_ref().map(PathBuf::from);
+            } else {
+                old.path = None;
+            }
+            a.merge_tabs(&Session { tabs: vec![old], ..Default::default() });
+            let b = &a.tabs.last().unwrap().buf;
+            assert!(b.dormant_draft() && b.path.is_none() && b.digest.is_none());
+            assert!(!b.confirm_original && !b.local_only);
+            assert_eq!(b.stamp.map(FileState::from), encrypted.then_some(FileState { encrypted, ..Default::default() }));
+        }
     }
 }

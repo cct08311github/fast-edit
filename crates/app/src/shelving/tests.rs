@@ -149,7 +149,9 @@ fn a_draft_does_not_claim_another_tabs_file_under_a_different_name() {
     a.reopen();
     assert_eq!(text(&a), b"draft");
     assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
-    assert_eq!(a.tab().buf.stamp, Some(stamp));
+    // Only the requirement to encrypt survives detaching from the file.
+    let detached = fastedit_core::session::FileState { encrypted: stamp.encrypted, ..Default::default() };
+    assert_eq!(a.tab().buf.stamp, Some(detached.into()));
 }
 
 #[test]
@@ -399,4 +401,106 @@ fn a_long_name_is_counted_before_it_is_brought_back() {
     a.reopen();
     assert_eq!((a.tabs.len(), a.modals.len()), (tabs, 1));
     assert!(!a.closed.is_empty());
+}
+
+#[test]
+fn failed_header_alignment_never_restores_a_byte_inside_a_character() {
+    use crate::files;
+    use fastedit_core::{Document, Enc, Snapshot, Source};
+    use std::sync::Arc;
+    let d = crate::session::tests::Area::new();
+    let path = d.0.join("short.txt");
+    let text = "中文";
+    std::fs::write(&path, text).unwrap();
+    let mut opened = files::open(&path, Arc::new(|| {})).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    opened.source = Source::from_pinned(&path, file, opened.stamp.len, Arc::new(|| {}));
+    std::fs::write(&path, b"").unwrap();
+    let back = super::Back {
+        local_only: false, top: 1, caret: 2, anchor: 4, stamp: Some(opened.stamp),
+        enc: opened.enc, lost: false, generation: 0,
+    };
+    let mut a = app();
+    let b = &mut a.tab_mut().buf;
+    b.stamp = Some(opened.stamp);
+    b.source = Source::from_bytes(text.as_bytes().to_vec(), Enc::Utf8);
+    b.doc = Document::new(Snapshot::from_source(b.source.clone(), Enc::Utf8));
+    assert_eq!(opened.enc, Enc::Utf8);
+    a.restored(0, back.aligned(&opened));
+    let v = &a.tab().view;
+    assert_eq!((v.top, v.caret, v.anchor), (0, 0, 0));
+}
+
+#[test]
+fn a_taken_name_or_a_long_id_detaches_the_draft_but_not_its_protection() {
+    use fastedit_core::session::FileState;
+    let d = crate::session::tests::Area::new();
+    for same_name in [false, true] {
+        for (encrypted, inherited) in [(false, false), (true, false), (false, true)] {
+            let mut a = app();
+            let path = d.0.join("first.txt");
+            let stamp = crate::files::Stamp {
+                id: (0, 0), identity: Some((2, [3; 16])), len: 12, modified: 34, encrypted,
+            };
+            let b = &mut a.tab_mut().buf;
+            b.path = Some(path.clone());
+            b.stamp = Some(stamp);
+            b.digest = Some([8; 32]);
+            b.confirm_original = true;
+            b.local_only = true;
+            if inherited {
+                b.protection.require();
+            }
+            typed(&mut a, "draft");
+            a.tab_mut().buf.locked = true;
+            discard(&mut a);
+            let holder = &mut a.tab_mut().buf;
+            holder.path = Some(if same_name { path } else { d.0.join("alias.txt") });
+            holder.stamp = (!same_name).then_some(stamp);
+            a.reopen();
+            assert_eq!(text(&a), b"draft");
+            let b = &a.tab().buf;
+            assert!(b.path.is_none() && b.doc.dirty() && b.digest.is_none());
+            assert!(!b.local_only && !b.confirm_original && !b.locked);
+            let protection = FileState { encrypted: true, ..Default::default() };
+            assert_eq!(b.stamp.map(FileState::from), (encrypted || inherited).then_some(protection));
+        }
+    }
+}
+
+#[test]
+fn temporary_tabs_and_unread_drafts_take_no_space_from_a_close_round() {
+    let mut a = app();
+    let ids: Vec<_> = (0..KEPT_DOCS + 3).map(|_| filled(&mut a, 1)).collect();
+    a.tabs[0].buf.temporary = true;
+    a.tabs[1].buf.parked = Some(crate::memory::Parked::Draft([1; 16]));
+    a.close(Which::All);
+    assert!(a.round.is_some());
+    assert!(a.unrecoverable(ids[0]).is_some());
+    assert!(a.unrecoverable(ids[KEPT_DOCS + 1]).is_none());
+    assert!(a.unrecoverable(ids[KEPT_DOCS + 2]).is_some());
+    let mut actual = fastedit_core::shelf::Shelf::default();
+    super::shelve(&mut actual, &a.tabs, &ids);
+    for _ in 0..KEPT_DOCS {
+        assert!(matches!(actual.pop(), Some((_, fastedit_core::shelf::Content::Kept(_)))));
+    }
+    assert!(matches!(actual.pop(), Some((_, fastedit_core::shelf::Content::Lost))));
+    assert!(actual.is_empty());
+}
+
+#[test]
+fn two_unpaired_surrogates_do_not_make_the_same_closed_file_name() {
+    use std::os::windows::ffi::OsStringExt;
+    let d = crate::session::tests::Area::new();
+    let name = |u| d.0.join(std::ffi::OsString::from_wide(&[0x61, u, 0x62]));
+    for (was, now) in [(0xd800, 0xd801), (0xd801, 0xd800), (0xd800, 0xd800)] {
+        let mut a = app();
+        a.tab_mut().buf.path = Some(name(was));
+        typed(&mut a, "draft");
+        discard(&mut a);
+        a.tab_mut().buf.path = Some(name(now));
+        a.reopen();
+        assert_eq!(a.tab().buf.path, (was != now).then(|| name(was)));
+        assert_eq!(text(&a), b"draft");
+    }
 }

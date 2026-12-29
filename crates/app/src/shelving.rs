@@ -1,7 +1,7 @@
 //! Closed tabs that can be brought back, and the files opened lately.
 use crate::app::{App, Ask};
 use crate::files::{self, Opened, Stamp};
-use crate::session::position;
+use crate::session::{detached_stamp, position};
 use crate::opening::Load;
 use crate::tab::{State, Tab};
 use crate::text::plain;
@@ -56,6 +56,9 @@ impl Back {
             let place = (self.top, self.caret, self.anchor);
             if let Some(place) = files::header(&snap, Access::Block).and_then(|(start, _)| position(&snap, start, place)) {
                 (self.top, self.caret, self.anchor) = place;
+            } else {
+                // Keep the safe initial view if the bytes could not be read.
+                self.stamp = None;
             }
         }
         self
@@ -81,15 +84,17 @@ fn gives_up(t: &Tab) -> bool {
     t.buf.doc.dirty() && (t.buf.path.is_some() || !t.buf.doc.snapshot().is_empty())
 }
 
+/// Unread drafts hold placeholders. Typing in a blank tab while a
+/// temporary file opens belongs to the tab, not to that file.
+fn can_shelve(t: &Tab) -> bool {
+    !t.buf.temporary && !t.buf.dormant_draft() && (t.buf.doc.dirty() || !t.buf.temporary_file())
+}
+
 /// Remembers the tabs about to be closed, the last one first, so that bringing them back
 /// one by one finds their places. Unsaved content is copied from memory, only if it will
 /// be kept; the disk is not asked for any of it.
 pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
-    let going = || tabs.iter().enumerate().filter(|(_, t)| {
-        // Text typed before the requested file arrived is a separate draft.
-        // A draft that was never read back has only a placeholder to keep.
-        !t.buf.temporary && !t.buf.dormant_draft() && (t.buf.doc.dirty() || !t.buf.temporary_file()) && gone.contains(&t.id)
-    });
+    let going = || tabs.iter().enumerate().filter(|(_, t)| can_shelve(t) && gone.contains(&t.id));
     // The first in the row is remembered last, and so is kept first.
     let mut keep = fits(going().filter(|(_, t)| gives_up(t)).map(|(_, t)| t.buf.doc.snapshot().len()));
     for (index, t) in going().rev() {
@@ -106,14 +111,15 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
                 None => continue,
             }
         };
+        let stamp = t.buf.backup_stamp();
         let gone = Gone {
             index,
             mark: t.mark,
             local_only: path.as_deref().is_some_and(|p| t.buf.local_only_for(p)),
             path,
-            stamp: t.buf.stamp,
+            stamp,
             digest: t.buf.digest,
-            confirm_original: t.buf.confirm_original,
+            confirm_original: t.buf.confirm_original || stamp != t.buf.stamp,
             enc: snap.enc,
             crlf: t.buf.crlf,
             start: t.buf.start,
@@ -184,8 +190,8 @@ impl App {
             Content::Kept(bytes) => {
                 // A second spelling (e.g. a drive and a share) can also be taken.
                 // Keep the draft, without assuming that a shared identity is unique.
-                let alias = g.stamp.is_some_and(|s| s.id.1 != 0 && self.tabs.iter().any(|t|
-                    t.id != id && t.buf.path.is_some() && t.buf.stamp.is_some_and(|other| other.id == s.id)));
+                let alias = g.stamp.is_some_and(|s| self.tabs.iter().any(|t|
+                    t.id != id && t.buf.path.is_some() && t.buf.stamp.is_some_and(|other| s.identity_hint(&other))));
                 self.restore(n, g, bytes, holder.is_some() || alias);
             }
             content => {
@@ -211,9 +217,13 @@ impl App {
             t.buf.digest = g.digest;
             t.buf.confirm_original = g.confirm_original;
             t.buf.local_only = g.local_only;
+            t.buf.locked = g.locked;
+            t.buf.stamp = g.stamp;
+        } else {
+            t.buf.stamp = detached_stamp(g.stamp);
         }
-        (t.buf.stamp, t.buf.state) = (g.stamp, State::Ready);
-        (t.buf.crlf, t.buf.start, t.buf.locked) = (g.crlf, g.start, g.locked);
+        t.buf.state = State::Ready;
+        (t.buf.crlf, t.buf.start) = (g.crlf, g.start);
         t.buf.message = if taken { "原檔可能已在另一個頁籤開啟；還原的內容改為未命名，請用另存新檔" } else { "已還原未存檔的內容" }.into();
         if let (Some(path), Some(stamp)) = (t.buf.path.clone(), t.buf.stamp) {
             if !watch::watch(t.id, t.buf.token, path, stamp, t.buf.local_only) {
@@ -231,7 +241,7 @@ impl App {
         }
         let round = self.round.as_ref().map(|r| &r.plan);
         // At the end of the program nothing closed is kept, as everyone knows.
-        if !gives_up(&self.tabs[i]) || round.is_some_and(|r| r.is_quit()) {
+        if !can_shelve(&self.tabs[i]) || !gives_up(&self.tabs[i]) || round.is_some_and(|r| r.is_quit()) {
             return None;
         }
         let len = |t: &Tab| t.buf.doc.snapshot().len();
@@ -242,7 +252,9 @@ impl App {
             return Some("部分內容可能不在記憶體中，選「否」之後可能無法復原。請先存檔以保留修改。");
         }
         // Those before it that close in the same round are kept in preference to it.
-        let with = self.tabs[..=i].iter().filter(|t| t.id == tab || (gives_up(t) && round.is_some_and(|r| r.covers(t.id))));
+        let with = self.tabs[..=i].iter().filter(|t| {
+            t.id == tab || (can_shelve(t) && gives_up(t) && round.is_some_and(|r| r.covers(t.id)))
+        });
         let room = fits(with.map(len)).pop() == Some(true);
         (!room).then_some("這次關閉的未存檔內容超過保留上限，選「否」之後這一份可能無法復原。")
     }
@@ -276,7 +288,7 @@ impl App {
         let enc = snap.enc;
         if back.lost {
             t.buf.message = "未存檔的修改超過保留上限或無法讀出，沒有保留；開啟的是磁碟上的內容".into();
-        } else if t.buf.stamp == back.stamp && enc == back.enc {
+        } else if back.stamp.is_some() && t.buf.stamp == back.stamp && enc == back.enc {
             let bound = |n: u64| n.clamp(t.buf.start.min(len), len);
             (t.view.top, t.view.caret, t.view.anchor) = (back.top.min(len), bound(back.caret), bound(back.anchor));
         } else if back.stamp.is_some() {

@@ -295,3 +295,65 @@ fn never_launch_for_a_draft_or_temporary_or_unknown_file() {
     a.separate_window(true);
     assert_eq!(a.tab().buf.message, if cfg!(feature = "bench") { BENCH } else { SAVE_FIRST });
 }
+
+#[test]
+fn a_bom_and_a_large_read_only_file_are_acknowledged_after_indexing() {
+    let _one = posted_alone();
+    let area = Area::new();
+    for (name, head, start, enc, state) in [
+        ("short.txt", b"\xff\xfea\0", 2, Enc::Utf16Le, State::Ready),
+        ("large.txt", b"\xef\xbb\xbfa", 3, Enc::Utf8, State::ReadOnly),
+    ] {
+        let path = area.0.join(name);
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(head).unwrap();
+        if state == State::ReadOnly {
+            file.set_len(SMALL_FILE + 1).unwrap();
+        }
+        drop(file);
+        let mut parent = app();
+        parent.open_file(path);
+        run_posted(&mut parent, |a| {
+            let b = &a.tab().buf;
+            b.wanted.is_none() && b.path.is_some() && b.state == state && b.doc.snapshot().newlines().is_some()
+        });
+        let origin = Origin::capture(parent.tab()).unwrap();
+        assert_eq!((origin.start, origin.entry.enc), (start, Some(enc)));
+        let mut child = app();
+        REPLY.set(false);
+        child.accept_window(decode(&origin.encode().unwrap()).unwrap());
+        assert!(!REPLY.get());
+        run_posted(&mut child, |a| a.window_request.is_none());
+        assert!(REPLY.get());
+        let t = child.tab();
+        assert_eq!(t.buf.state, state);
+        assert!(t.buf.doc.snapshot().newlines().is_some());
+        assert_eq!((t.buf.start, t.view.caret, t.view.anchor), (start, start, start));
+        assert_eq!(t.buf.source.in_memory(), state == State::Ready);
+        REPLY.set(false);
+        crate::watch::unwatch(parent.id());
+        crate::watch::unwatch(child.id());
+    }
+}
+
+#[test]
+fn reentry_does_not_release_another_launch_and_a_failed_start_releases_its_own() {
+    let _one = posted_alone();
+    let (_area, mut a) = fixture();
+    let id = a.id();
+    assert!(Origin::capture(a.tab()).is_some());
+    crate::resources::starved(|| {
+        assert!(!STARTING.swap(true, Ordering::AcqRel));
+        let first = Starting;
+        a.separate_window(true);
+        assert!(STARTING.load(Ordering::Acquire));
+        assert_eq!(a.tab().buf.message, if cfg!(feature = "bench") { BENCH } else { "正在等候新視窗，請稍後再試。" });
+        drop(first);
+        for moving in [false, true] {
+            a.separate_window(moving);
+            assert!(!STARTING.load(Ordering::Acquire));
+            assert_eq!(a.tab().buf.message, if cfg!(feature = "bench") { BENCH } else { FAILED });
+            assert_eq!((a.tabs.len(), a.id()), (1, id));
+        }
+    });
+}

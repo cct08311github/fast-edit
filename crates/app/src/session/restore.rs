@@ -8,7 +8,6 @@ use crate::memory::fingerprint;
 use crate::tab::Version;
 use fastedit_core::{Access, Document, Enc, Snapshot, SMALL_FILE};
 use std::io;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Restored {
@@ -44,15 +43,13 @@ pub(crate) fn position(s: &Snapshot, start: u64, (top, caret, anchor): (u64, u64
 }
 
 fn read(
-    path: &Path,
+    mut o: Opened,
     stamp: Option<Stamp>,
     expected: Option<[u8; 32]>,
     enc: Option<Enc>,
     place: (u64, u64, u64),
     cancel: &AtomicBool,
-    local_only: bool,
 ) -> io::Result<Restored> {
-    let mut o = files::open_scoped(path, repaint_later(), local_only)?;
     if stamp.is_some_and(|was| o.stamp != was) {
         return Err(io::Error::other("檔案與上次關閉時不同"));
     }
@@ -78,7 +75,7 @@ fn read(
     let snap = Snapshot::from_source(o.source.clone(), o.enc);
     let (start, crlf) = files::header(&snap, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?;
     let position = position(&snap, start, place).ok_or(io::ErrorKind::UnexpectedEof)?;
-    if Stamp::probe(path, local_only)? != o.stamp {
+    if Stamp::probe(&o.path, o.local_only)? != o.stamp {
         return Err(io::Error::other("檔案在讀取時變動"));
     }
     Ok(Restored { file: o, scan, digest, start, crlf, position })
@@ -103,7 +100,8 @@ impl App {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let result = read(&path, stamp, digest, enc, place, &cancel, local_only);
+            let result = files::open_scoped(&path, repaint_later(), local_only)
+                .and_then(|o| read(o, stamp, digest, enc, place, &cancel));
             deliver(tab, of, move |a, i| a.read_session_entry(i, result));
         });
         if let Err(e) = started {
@@ -133,5 +131,36 @@ impl App {
         t.buf.locked = file.readonly;
         t.buf.message.clear();
         self.start_scan(i, file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests::Area;
+    use std::{fs, sync::Arc};
+
+    #[test]
+    fn a_different_digest_refuses_the_restored_offsets() {
+        let d = Area::new();
+        let path = d.0.join("same-size.txt");
+        fs::write(&path, b"new").unwrap();
+        let opened = files::open(&path, Arc::new(|| {})).unwrap();
+        let expected = crate::memory::sha256(b"old").unwrap();
+        let result = read(opened, None, Some(expected), None, (0, 1, 1), &Default::default());
+        assert!(result.is_err_and(|e| e.to_string().contains("內容與上次關閉時不同")));
+    }
+
+    #[test]
+    fn a_change_after_the_first_page_prevents_large_file_restore() {
+        let d = Area::new();
+        let path = d.0.join("growing.txt");
+        let file = fs::File::create_new(&path).unwrap();
+        file.set_len(SMALL_FILE + 1).unwrap();
+        let opened = files::open(&path, Arc::new(|| {})).unwrap();
+        let stamp = opened.stamp;
+        file.set_len(SMALL_FILE + 2).unwrap();
+        let result = read(opened, Some(stamp), None, None, (0, 1, 1), &Default::default());
+        assert!(result.is_err_and(|e| e.to_string().contains("讀取時變動")));
     }
 }

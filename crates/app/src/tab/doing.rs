@@ -2,6 +2,7 @@
 use super::Buffer;
 #[cfg(test)]
 use crate::app::App;
+use crate::conversion::Pending;
 use crate::file_actions::Change;
 #[cfg(test)]
 use crate::files::{self, SaveError};
@@ -16,6 +17,8 @@ pub(crate) struct Op(u64);
 pub(crate) enum Doing {
     #[default]
     Idle,
+    /// A change of encoding or line ends, being worked out or asked about.
+    Converting(Op, Pending),
     /// A save that starts once a private copy exists.
     CopyFirst { to: PathBuf, copy: bool },
     /// A save that starts once the moved file has been compared.
@@ -46,7 +49,7 @@ impl Doing {
     fn op(&self) -> Option<Op> {
         match self {
             Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => None,
-            Doing::CheckingTarget { op, .. } | Doing::FileAction { op, .. } => Some(*op),
+            Doing::Converting(op, _) | Doing::CheckingTarget { op, .. } | Doing::FileAction { op, .. } => Some(*op),
             Doing::Saving(saving) => Some(saving.op),
         }
     }
@@ -56,7 +59,7 @@ impl Buffer {
     /// A save or a file operation is under way, or waits for something before it.
     pub(crate) fn writing(&self) -> bool {
         match self.doing {
-            Doing::Idle => false,
+            Doing::Idle | Doing::Converting(..) => false,
             Doing::CopyFirst { .. }
             | Doing::CompareFirst { .. }
             | Doing::CheckingTarget { .. }
@@ -68,7 +71,7 @@ impl Buffer {
     /// The name it is going to write, if it takes one.
     pub(crate) fn saving_to(&self) -> Option<&PathBuf> {
         match &self.doing {
-            Doing::Idle => None,
+            Doing::Idle | Doing::Converting(..) => None,
             Doing::CopyFirst { to, .. } => Some(to),
             Doing::CompareFirst { path, .. } => Some(path),
             Doing::CheckingTarget { to, .. } => Some(to),
@@ -81,6 +84,7 @@ impl Buffer {
     pub(crate) fn changing_attribute(&self) -> bool {
         match &self.doing {
             Doing::Idle
+            | Doing::Converting(..)
             | Doing::CopyFirst { .. }
             | Doing::CompareFirst { .. }
             | Doing::CheckingTarget { .. }
@@ -94,6 +98,7 @@ impl Buffer {
     pub(super) fn publishing(&self) -> Option<(u64, bool)> {
         match &self.doing {
             Doing::Idle
+            | Doing::Converting(..)
             | Doing::CopyFirst { .. }
             | Doing::CompareFirst { .. }
             | Doing::CheckingTarget { .. }
@@ -105,6 +110,31 @@ impl Buffer {
     fn next_op(&mut self) -> Op {
         self.next_op += 1;
         Op(self.next_op)
+    }
+
+    pub(crate) fn converting(&self) -> bool {
+        matches!(self.doing, Doing::Converting(..))
+    }
+
+    pub(crate) fn conversion(&self) -> Option<(Op, &Pending)> {
+        let Doing::Converting(op, pending) = &self.doing else { return None };
+        Some((*op, pending))
+    }
+
+    pub(crate) fn begin_conversion(&mut self, pending: Pending) -> Op {
+        debug_assert!(matches!(self.doing, Doing::Idle));
+        let op = self.next_op();
+        self.doing = Doing::Converting(op, pending);
+        op
+    }
+
+    /// Drops a conversion, which tells its worker to stop. Nothing else is touched.
+    pub(crate) fn end_conversion(&mut self) -> bool {
+        let converting = self.converting();
+        if converting {
+            self.doing = Doing::Idle;
+        }
+        converting
     }
 
     pub(crate) fn begin_file_action(&mut self, change: Change) -> Op {
@@ -167,7 +197,7 @@ impl Buffer {
 
     /// Takes what is under way, leaving nothing, for the reply that belongs to it.
     /// A reply to an earlier operation gets nothing and changes nothing.
-    pub(super) fn settle(&mut self, op: Op) -> Option<Doing> {
+    pub(crate) fn settle(&mut self, op: Op) -> Option<Doing> {
         (self.doing.op() == Some(op)).then(|| std::mem::take(&mut self.doing))
     }
 
@@ -181,7 +211,11 @@ impl Buffer {
     pub(crate) fn omit_recent(&mut self) {
         match &mut self.doing {
             // The save they lead to starts over with the list.
-            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => {}
+            Doing::Idle
+            | Doing::Converting(..)
+            | Doing::CopyFirst { .. }
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. } => {}
             Doing::Saving(Saving { omit_recent, .. }) | Doing::FileAction { omit_recent, .. } => *omit_recent = true,
         }
     }
@@ -193,7 +227,9 @@ impl Buffer {
             Doing::Idle | Doing::CheckingTarget { .. } => {}
             // The writer still reports; the new bytes have their own protection.
             Doing::Saving(saving) => saving.publishing = None,
-            Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. } => self.doing = Doing::Idle,
+            Doing::Converting(..) | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. } => {
+                self.doing = Doing::Idle;
+            }
         }
     }
 }

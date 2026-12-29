@@ -171,7 +171,7 @@ fn movable(t: &Tab) -> Option<Stamp> {
     b.path.as_ref()?.to_str()?;
     if b.writing()
         || b.pending_paths().next().is_some()
-        || b.changing.is_some()
+        || b.converting()
         || b.restoring
         || b.comparing
         || b.after.is_some()

@@ -677,7 +677,7 @@ fn same_length_conversions_keep_the_previous_draft_but_never_reuse_its_bytes() {
     insert(&mut a, "a中b");
     let convert = |a: &mut App, enc| {
         a.change_format(Action::Rewrite(Target::Encoding { enc, bom: true }));
-        run_posted(a, |a| a.tab().buf.changing.is_none());
+        run_posted(a, |a| !a.tab().buf.converting());
         assert!(a.modals.is_empty());
         assert_eq!(a.tab().buf.doc.snapshot().enc, enc);
     };

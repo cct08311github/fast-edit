@@ -121,7 +121,7 @@ impl App {
             if b.writing()
                 || b.wanted.is_some()
                 || b.restoring
-                || b.changing.is_some()
+                || b.converting()
                 || b.comparing
                 || (b.state == State::Loading && b.parked.is_none())
             {

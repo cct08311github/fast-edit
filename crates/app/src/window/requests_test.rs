@@ -925,7 +925,7 @@ fn exercise_conversion_commands(h: HWND) {
     let invoke = |name| commands::invoke(h, commands::by_name(name).unwrap());
     let check = || with(|a| {
         let b = &a.tab().buf;
-        assert!(b.changing.is_some() && !b.read_only && !b.doc.dirty());
+        assert!(b.converting() && !b.read_only && !b.doc.dirty());
         assert_eq!(b.doc.snapshot().read(0, 2, Access::Block).unwrap(), [0xa3, 0xe1]);
     }).unwrap();
     invoke("encoding.convert_utf16be");
@@ -941,7 +941,7 @@ fn exercise_conversion_commands(h: HWND) {
     with(|a| {
         assert!(a.tabs[1].buf.read_only, "other tabs remain eligible");
         a.confirm_conversion(tab, *warning, false);
-        assert!(a.tab().buf.changing.is_none() && !a.tab().buf.doc.dirty());
+        assert!(!a.tab().buf.converting() && !a.tab().buf.doc.dirty());
     }).unwrap();
 }
 

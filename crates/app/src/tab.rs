@@ -129,7 +129,6 @@ pub struct Buffer {
     pub local_only: bool,
     /// A move across volumes waits for a byte comparison before Save.
     pub comparing: bool,
-    pub changing: Option<crate::conversion::Pending>,
     pub omit_open: Option<u64>,
     pub temporary: bool,
     pub destination: crate::instance::Destination,
@@ -313,7 +312,7 @@ impl Buffer {
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
     pub fn is_blank(&self) -> bool {
         self.path.is_none() && self.fixed.is_none() && self.wanted.is_none() && self.parked.is_none() && !self.doc.dirty()
-            && !self.doc.has_history() && self.changing.is_none() && !self.writing() && self.doc.snapshot().is_empty() && self.state == State::Ready
+            && !self.doc.has_history() && !self.converting() && !self.writing() && self.doc.snapshot().is_empty() && self.state == State::Ready
     }
 
     /// Reject a blank placeholder for both Save and Save As. Text typed while
@@ -371,7 +370,6 @@ impl Tab {
             checking_original: false,
             local_only: false,
             comparing: false,
-            changing: None,
             omit_open: None,
             temporary: false,
             destination: Default::default(),
@@ -453,7 +451,6 @@ impl Tab {
         b.protection = Arc::default();
         b.comparing = false;
         b.checking_original = false;
-        b.changing = None;
         if let Counting::Running(stop, _) = std::mem::take(&mut b.counting) {
             stop.store(true, Ordering::Relaxed);
         }
@@ -608,7 +605,7 @@ impl App {
             Err(e) => {
                 let tab = *tab;
                 buf.state = State::ReadOnly;
-                buf.changing = None;
+                buf.end_conversion();
                 let saving = buf.take_copy_first().is_some();
                 if saving {
                     buf.message.clear();
@@ -643,7 +640,7 @@ impl App {
                 continue;
             }
             // A conversion or save works on this very snapshot; count afterwards.
-            if !b.lines_pending() || b.changing.is_some() || b.writing() {
+            if !b.lines_pending() || b.converting() || b.writing() {
                 continue;
             }
             let (tab, of) = (t.id, Version::Content(b.token));
@@ -677,7 +674,7 @@ impl App {
         let Counting::Running(_, revision) = std::mem::take(&mut b.counting) else {
             return background::Sources::snapshots(&snap, counted.as_ref().ok()).release((snap, counted));
         };
-        let current = revision == b.doc.revision() && b.changing.is_none() && !b.writing();
+        let current = revision == b.doc.revision() && !b.converting() && !b.writing();
         match &counted {
             Ok(counted) if current && b.doc.counted(&snap, counted.clone()) => {
                 b.count_retry.succeeded();
@@ -796,7 +793,13 @@ impl App {
             Some(Doing::CheckingTarget { .. }) => {}
             Some(Doing::Saving(saving)) => t.buf.end_publication(saving.publishing),
             None
-            | Some(Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. }) => return,
+            | Some(
+                Doing::Idle
+                | Doing::Converting(..)
+                | Doing::CopyFirst { .. }
+                | Doing::CompareFirst { .. }
+                | Doing::FileAction { .. },
+            ) => return,
         }
         t.buf.message.clear();
         if !t.is(request.version) || t.buf.path != request.original {

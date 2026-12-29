@@ -171,7 +171,7 @@ impl App {
                 || !b.can_save()
                 || b.read_only
                 || b.locked
-                || b.changing.is_some()
+                || b.converting()
                 || b.wanted.is_some()
                 || b.state != State::Ready
                 || b.after.is_some()
@@ -213,7 +213,7 @@ impl App {
             if (!all && t.id != current) || t.buf.fixed.is_some() || t.buf.read_only == value {
                 continue;
             }
-            if t.view.pending_edits() || t.buf.writing() || t.buf.changing.is_some() || t.buf.wanted.is_some()
+            if t.view.pending_edits() || t.buf.writing() || t.buf.converting() || t.buf.wanted.is_some()
             {
                 blocked += 1;
                 continue;
@@ -235,7 +235,7 @@ impl App {
             && b.stamp.is_some()
             && b.wanted.is_none()
             && b.parked.is_none()
-            && b.changing.is_none()
+            && !b.converting()
             && b.after.is_none()
             // Save As can clear the warning before the old check returns.
             && !b.checking_original

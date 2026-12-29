@@ -457,10 +457,10 @@ fn an_unavailable_undo_or_redo_keeps_the_conversion_running() {
         let source = Source::from_bytes(b"abc".to_vec(), Enc::Utf8);
         a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
         a.change_format(Action::Rewrite(Target::Encoding { enc: Enc::Utf16Le, bom: true }));
-        assert!(a.tab().buf.changing.is_some());
+        assert!(a.tab().buf.converting());
         a.push(step);
-        assert!(a.tab().buf.changing.is_some() && a.tab().buf.message.contains("沒有可"));
-        crate::window::run_posted(&mut a, |a| a.tab().buf.changing.is_none());
+        assert!(a.tab().buf.converting() && a.tab().buf.message.contains("沒有可"));
+        crate::window::run_posted(&mut a, |a| !a.tab().buf.converting());
         assert_eq!(a.here().enc(), Enc::Utf16Le);
     }
 }
@@ -477,12 +477,12 @@ fn an_immediately_unmappable_history_click_does_not_cancel_conversion() {
     let edits = [Change { start: 0, end: 1, text: "hi" }, Change { start: 5, end: 6, text: "" }];
     assert!(a.tab_mut().buf.doc.edit_many(&edits, 0).unwrap());
     a.change_format(Action::Rewrite(Target::Encoding { enc: Enc::Utf16Le, bom: true }));
-    assert!(a.tab().buf.changing.is_some());
+    assert!(a.tab().buf.converting());
     a.tab_mut().view.queue.extend([Cmd::Undo, Cmd::Word(Point::tracked(0))]);
     a.pump();
-    assert!(a.tab().buf.changing.is_some() && a.tab().buf.message.contains("未變更"));
+    assert!(a.tab().buf.converting() && a.tab().buf.message.contains("未變更"));
     assert_eq!(bytes(&a), b"hibc df");
-    crate::window::run_posted(&mut a, |a| a.tab().buf.changing.is_none());
+    crate::window::run_posted(&mut a, |a| !a.tab().buf.converting());
     assert_eq!(a.here().enc(), Enc::Utf16Le);
 }
 
@@ -529,10 +529,10 @@ fn a_conversion_waits_for_each_target_page_only_once() {
     let click = |start, extend| Cmd::Click { point: Point::Row { start, x }, extend };
     original.chunk(0, Access::Block).unwrap();
     a.change_format(Action::Rewrite(Target::Newlines(Eol::CrLf)));
-    assert!(a.tab().buf.changing.is_some());
+    assert!(a.tab().buf.converting());
     a.tab_mut().view.queue.extend([Cmd::Undo, click(0, false), click(2 * far, true)]);
     a.pump();
-    assert!(a.tab().buf.changing.is_none());
+    assert!(!a.tab().buf.converting());
     assert_eq!(a.tab().view.queue.len(), 3);
     assert_eq!(a.here().enc(), Enc::Utf16Le);
     // Evict the first page while the second click is waiting. The

@@ -3,7 +3,7 @@
 use crate::app::{deliver_sources, repaint_later, App, Ask};
 use crate::background;
 use crate::files::{self, Stamp};
-use crate::tab::{Buffer, State, Tab, Version};
+use crate::tab::{Buffer, Op, State, Tab, Version};
 use crate::view::View;
 use fastedit_core::convert::{convert, Eol, Report, Target};
 use fastedit_core::tree::Format;
@@ -32,7 +32,7 @@ impl Drop for Pending {
 
 impl Buffer {
     pub fn cancel_change(&mut self) -> bool {
-        if self.changing.take().is_none() {
+        if !self.end_conversion() {
             return false;
         }
         self.message = "已取消編碼或換行變更".into();
@@ -108,6 +108,8 @@ fn ready(t: &Tab) -> bool {
 }
 
 struct Request {
+    /// The conversion it belongs to.
+    op: Op,
     action: Action,
     cancel: Arc<AtomicBool>,
     token: u64,
@@ -181,9 +183,10 @@ fn indexed_format(s: &Snapshot, default: Eol) -> io::Result<Format> {
 }
 
 impl Request {
-    fn new(t: &Tab, pending: &Pending) -> Self {
+    fn new(t: &Tab, op: Op, pending: &Pending) -> Self {
         let b = &t.buf;
         Self {
+            op,
             action: pending.action,
             cancel: pending.cancel.clone(),
             token: b.token,
@@ -290,7 +293,7 @@ impl Request {
 impl App {
     pub fn can_change_format(&self) -> bool {
         let t = self.tab();
-        ready(t) && t.buf.changing.is_none() && self.round.is_none() && !self.quit
+        ready(t) && !t.buf.converting() && self.round.is_none() && !self.quit
     }
 
     pub fn change_format(&mut self, action: Action) {
@@ -307,7 +310,7 @@ impl App {
             b.explain_reinterpret();
             return;
         }
-        b.changing = Some(Pending { action, cancel: Default::default() });
+        b.begin_conversion(Pending { action, cancel: Default::default() });
         if matches!(action, Action::Rewrite(_)) && b.state == State::ReadOnly {
             let tab = t.id;
             self.make_copy(tab);
@@ -318,11 +321,11 @@ impl App {
 
     pub(crate) fn after_copy(&mut self, i: usize, same: bool) {
         let t = &mut self.tabs[i];
-        if t.buf.changing.is_none() {
+        if !t.buf.converting() {
             return;
         }
         if !same || !ready(t) || t.buf.read_only || t.buf.locked || self.quit || self.round.is_some() {
-            t.buf.changing = None;
+            t.buf.end_conversion();
             t.buf.message = "複製期間原檔或輸入已改變，未轉換".into();
             return;
         }
@@ -331,12 +334,12 @@ impl App {
 
     fn queue_change(&mut self, i: usize, confirmed: Option<Warning>) {
         let t = &mut self.tabs[i];
-        let Some(pending) = &t.buf.changing else { return };
+        let Some((op, pending)) = t.buf.conversion() else { return };
         // Both passes must map the same offsets, including the original
         // viewport. A scroll during confirmation must not change the report.
         let (mut request, confirmed) = match confirmed {
             Some(Warning { request, report }) => (request, Some(report)),
-            None => (Request::new(t, pending), None),
+            None => (Request::new(t, op, pending), None),
         };
         let input = t.buf.doc.snapshot().clone();
         let path = request.path.clone().unwrap_or_default();
@@ -358,7 +361,7 @@ impl App {
             }
         });
         if let Err(e) = started {
-            t.buf.changing = None;
+            t.buf.end_conversion();
             t.buf.message = "無法啟動編碼工作，文件未變更".into();
             self.ask(tab, Ask::error(crate::diagnostics::Stage::Convert, e.raw_os_error(), format!("無法啟動編碼工作，文件未變更。\n\n{e}")));
         }
@@ -367,11 +370,11 @@ impl App {
     /// Stale answers must not cancel a later operation in the same tab.
     fn current_change(&mut self, i: usize, request: &Request) -> bool {
         let t = &mut self.tabs[i];
-        if !t.buf.changing.as_ref().is_some_and(|p| Arc::ptr_eq(&request.cancel, &p.cancel)) {
+        if !t.buf.conversion().is_some_and(|(op, _)| op == request.op) {
             return false;
         }
         if !request.valid(t) || self.round.is_some() || self.quit {
-            t.buf.changing = None;
+            t.buf.end_conversion();
             t.buf.message = "文件、選取範圍或操作已改變，未套用格式變更".into();
             return false;
         }
@@ -410,8 +413,9 @@ impl App {
         let tab = t.id;
         let name = t.full_name();
         let (b, v) = (&mut t.buf, &mut t.view);
+        // The conversion stays under way while its warning is asked about.
         if !matches!(result, Ok(Output::Warn(_))) {
-            b.changing = None;
+            b.settle(request.op);
         }
         b.message.clear();
         match result {

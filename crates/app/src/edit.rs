@@ -611,7 +611,7 @@ impl Pane<'_> {
                 let undo = matches!(c, Cmd::Undo);
                 if self.buf.doc.history_target(undo).is_none() {
                     self.buf.message = if undo { "沒有可復原的步驟" } else { "沒有可重做的步驟" }.into();
-                    if self.buf.changing.is_some() {
+                    if self.buf.converting() {
                         self.buf.message.push_str("，轉換仍在進行");
                     }
                     return Some(Input::Normal);

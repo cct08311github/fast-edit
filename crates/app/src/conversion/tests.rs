@@ -26,12 +26,12 @@ fn bytes(a: &App) -> Vec<u8> {
 
 #[track_caller]
 fn finish(a: &mut App) {
-    run_posted(a, |a| a.tab().buf.changing.is_none());
+    run_posted(a, |a| !a.tab().buf.converting());
 }
 
 fn change(a: &mut App, target: Target) {
     a.change_format(Action::Rewrite(target));
-    assert!(a.tab().buf.changing.is_some());
+    assert!(a.tab().buf.converting());
     finish(a);
     assert!(a.modals.is_empty(), "unexpected question");
 }
@@ -41,8 +41,8 @@ const UTF16: Target = Target::Encoding { enc: Enc::Utf16Be, bom: true };
 fn pending_conversion(a: &mut App) -> Request {
     let t = a.tab_mut();
     let pending = Pending { action: Action::Rewrite(UTF16), cancel: Default::default() };
-    let request = Request::new(t, &pending);
-    t.buf.changing = Some(pending);
+    let op = t.buf.begin_conversion(pending);
+    let request = Request::new(t, op, t.buf.conversion().unwrap().1);
     request
 }
 
@@ -93,7 +93,7 @@ fn source_encryption_is_not_lost_when_writing_or_applying_a_conversion_fails() {
         a.changed_format(0, request, input, result);
         let b = &a.tab().buf;
         assert_eq!(b.stamp, Some(Stamp { encrypted: true, ..stamp }));
-        assert!(b.confirm_original && b.changing.is_none());
+        assert!(b.confirm_original && !b.converting());
         assert_eq!(b.doc.has_history(), case == "success");
         assert_eq!(b.doc.dirty(), case == "success");
         if case == "success" {
@@ -239,16 +239,16 @@ fn a_copy_that_cannot_start_and_a_cancelled_rewrite_allow_a_later_conversion() {
     b.path = Some(path.clone());
     crate::resources::starved(|| a.change_format(Action::Rewrite(UTF16)));
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
-    assert!(a.tab().buf.changing.is_none() && a.can_change_format());
+    assert!(!a.tab().buf.converting() && a.can_change_format());
     assert_eq!(a.tab().buf.state, State::ReadOnly);
     a.change_format(Action::Rewrite(UTF16));
     assert_eq!(a.tab().buf.state, State::Copying);
     assert!(a.tab_mut().buf.cancel_change());
     a.change_format(Action::Rewrite(UTF16));
-    assert!(a.tab().buf.changing.is_none());
+    assert!(!a.tab().buf.converting());
     run_posted(&mut a, |a| a.tab().buf.state != State::Copying);
     assert_eq!(a.tab().buf.state, State::Ready);
-    assert!(a.tab().buf.changing.is_none() && !a.tab().buf.doc.dirty());
+    assert!(!a.tab().buf.converting() && !a.tab().buf.doc.dirty());
     assert_eq!(bytes(&a), b"x\n");
     change(&mut a, Target::Newlines(Eol::Cr));
     assert_eq!(bytes(&a), b"x\r");
@@ -513,11 +513,11 @@ fn reread_never_replaces_dirty_bytes_and_can_reindex_utf16_without_resaving() {
     a.push(Cmd::Insert("字".into(), EditKind::Single));
     let edited = bytes(&a);
     a.change_format(Action::Read(Enc::Big5));
-    assert!(a.tab().buf.changing.is_none());
+    assert!(!a.tab().buf.converting());
     assert_eq!(bytes(&a), edited);
     a.push(Cmd::Undo);
     a.change_format(Action::Read(Enc::Big5));
-    assert!(a.tab().buf.changing.is_none());
+    assert!(!a.tab().buf.converting());
     a.push(Cmd::Redo);
     assert_eq!(bytes(&a), edited);
 }
@@ -529,7 +529,7 @@ fn no_op_and_background_thread_failure_do_not_mark_the_document_dirty() {
     change(&mut a, Target::Newlines(Eol::Lf));
     assert!(!a.tab().buf.doc.has_history());
     crate::resources::starved(|| a.change_format(Action::Rewrite(UTF16)));
-    assert!(a.tab().buf.changing.is_none());
+    assert!(!a.tab().buf.converting());
     assert!(!a.tab().buf.message.contains("正在"));
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
     assert!(!a.tab().buf.doc.dirty());
@@ -564,14 +564,14 @@ fn late_read_only_refuses_a_rewrite_but_allows_reading_again() {
         let mut a = document(Enc::Utf8, b"abc".to_vec());
         a.change_format(Action::Rewrite(UTF16));
         let b = &mut a.tab_mut().buf;
-        assert!(b.changing.is_some());
+        assert!(b.converting());
         b.locked = locked;
         b.read_only = !locked;
         finish(&mut a);
         assert_eq!(bytes(&a), b"abc");
         assert!(!a.tab().buf.doc.dirty() && a.tab().buf.message.contains("未套用"));
         a.change_format(Action::Rewrite(UTF16));
-        assert!(a.tab().buf.changing.is_none() && a.tab().buf.message.contains("唯讀"));
+        assert!(!a.tab().buf.converting() && a.tab().buf.message.contains("唯讀"));
         let source = a.tab().buf.source.id();
         a.change_format(Action::Read(Enc::Utf8));
         finish(&mut a);
@@ -592,7 +592,7 @@ fn closing_during_copy_scan_or_confirmation_cannot_apply_a_late_conversion() {
             a.tab_mut().buf.state = State::ReadOnly;
         }
         a.change_format(Action::Rewrite(UTF16));
-        let cancel = a.tab().buf.changing.as_ref().unwrap().cancel.clone();
+        let cancel = a.tab().buf.conversion().unwrap().1.cancel.clone();
         let warning = if stage == "confirm" {
             run_posted(&mut a, |a| !a.modals.is_empty());
             let Ask::Conversion(warning) = a.modals.pop_front().unwrap().ask else { panic!() };
@@ -679,7 +679,7 @@ fn the_read_only_commands_skip_the_file_being_copied_converted_or_confirmed() {
         assert!(a.can_manage_file());
         let blocked = |a: &mut App| {
             assert_eq!(a.id(), original);
-            assert!(a.tab().buf.changing.is_some());
+            assert!(a.tab().buf.converting());
             a.set_read_only(false, true);
             assert!(!a.tab().buf.read_only);
             a.set_read_only(true, true);
@@ -689,7 +689,7 @@ fn the_read_only_commands_skip_the_file_being_copied_converted_or_confirmed() {
             a.change_file(None);
             let b = &a.tab().buf;
             assert!(!b.locked && !b.writing() && !b.changing_attribute());
-            assert!(!b.doc.dirty() && b.changing.is_some());
+            assert!(!b.doc.dirty() && b.converting());
             assert_eq!(bytes(a), data);
         };
         a.change_format(Action::Rewrite(UTF16));
@@ -744,7 +744,7 @@ fn a_paged_reread_rechecks_the_original_after_waiting_for_the_drive() {
         }).unwrap();
         started.recv_timeout(Duration::from_secs(10)).unwrap();
         a.change_format(Action::Read(Enc::Windows1252));
-        assert!(a.tab().buf.changing.is_some());
+        assert!(a.tab().buf.converting());
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"next").unwrap();
         release.send(()).unwrap();
         finish(&mut a);

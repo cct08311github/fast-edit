@@ -486,7 +486,7 @@ impl App {
             && !b.doc.has_history()
             && !t.view.pending_edits()
             && !b.writing()
-            && b.changing.is_none()
+            && !b.converting()
             && b.after.is_none()
             && b.fixed.is_none()
             && !self.being_asked(t.id)

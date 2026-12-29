@@ -1,6 +1,17 @@
+#requires -Version 7
 # Runs the built-in measurements on a build machine and shows the result in the log.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/bench-result.ps1"
+$hosted = @{
+    Windows = $IsWindows
+    Process64 = [Environment]::Is64BitProcess
+    Actions = $env:GITHUB_ACTIONS
+    RunnerOS = $env:RUNNER_OS
+    Isolated = $env:FASTEDIT_BENCH_ISOLATED
+    Runner = $env:FASTEDIT_BENCH_RUNNER
+    Environment = $env:RUNNER_ENVIRONMENT
+}
+Assert-BenchRunner @hosted
 New-Item -ItemType Directory -Force out | Out-Null
 $dir = (Resolve-Path out).Path
 $exe = (Resolve-Path exe/fastedit.exe).Path
@@ -54,16 +65,16 @@ function Shot($name, [IntPtr]$handle, $process) {
 function Opens($path, $what, $document = "$PWD/README.md") {
     $p = Start-Process $path "`"$document`"" -PassThru
     try {
-        Start-Sleep 4
-        $p.Refresh()
-        $ok = -not $p.HasExited -and $p.MainWindowTitle.StartsWith([IO.Path]::GetFileName($document))
+        $main = Wait-BenchWindow $p $what 4000 {
+            param($h, [string]$title)
+            $title.StartsWith([IO.Path]::GetFileName($document), [StringComparison]::Ordinal) -and [Win]::OwnedWindow($h, $p.Id)
+        }
         "$what : window title '$($p.MainWindowTitle)'"
-        if ($ok) { Shot $what $p.MainWindowHandle $p }
-        if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
+        Shot $what $main $p
+        Close-BenchWindow $p $what $main
     } finally {
         Finish-Process $p
     }
-    if (-not $ok) { throw "$what : did not open" }
 }
 Add-Type -TypeDefinition @'
 using System;
@@ -126,11 +137,12 @@ foreach ($f in $made) { Set-Content -Encoding utf8 $f "line one`r`n第二行`r`n
 Set-ItemProperty $made[-1] IsReadOnly $true
 $p = Start-Process $exe (($made | ForEach-Object { "`"$_`"" }) -join ' ') -PassThru
 try {
-    Start-Sleep 6
-    $p.Refresh()
-    $title = $p.MainWindowTitle
-    "tabs : $($made.Count) files, window title '$title'"
-    $main = $p.MainWindowHandle
+    $tabTitles = @($made | ForEach-Object { [IO.Path]::GetFileName($_) + ' - FastEdit' })
+    $main = Wait-BenchWindow $p 'tabs' 6000 {
+        param($h, [string]$title)
+        $tabTitles -ccontains $title -and [Win]::OwnedWindow($h, $p.Id)
+    }
+    "tabs : $($made.Count) files, window title '$($p.MainWindowTitle)'"
     function Run($id) { [Win]::PostMessage($main, 0x111, [IntPtr]$id, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 200 }
     # Two pinned tabs and five marked with a colour: the numbers are those of the command
     # table, 81 up choosing a tab by its place, 100 pinning and 101 up colouring.
@@ -195,13 +207,10 @@ try {
             }
         }
     }
-    if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
-    $closed = $p.HasExited
+    Close-BenchWindow $p 'tabs' $main
 } finally {
     Finish-Process $p
 }
-if (-not $title.EndsWith(' - FastEdit')) { throw 'tabs : did not open' }
-if (-not $closed) { throw 'tabs : did not close' }
 # Broken libraries beside the program must not be picked up: if one were, it could not start.
 $planted = (New-Item -ItemType Directory -Path "$fixtures/planted").FullName
 Copy-Item $exe "$planted/fastedit.exe"
@@ -273,7 +282,7 @@ function Dialog($folder, $picture) {
         [Win]::PostMessage($dialog, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
         Start-Sleep 1
         [Win]::PostMessage($main, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-        if (-not $p.WaitForExit(10000)) { throw 'planted dialog: the program did not close' }
+        Assert-BenchExit $p 'planted dialog' 10000
         $modules | Where-Object { $_ -ne $own }
     } finally {
         Finish-Process $p

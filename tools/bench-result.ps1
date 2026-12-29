@@ -1,3 +1,46 @@
+#requires -Version 7
+# This job installs an editor, drives a desktop and publishes its synthetic output.
+function Assert-BenchRunner(
+    [bool]$Windows, [bool]$Process64, [string]$Actions, [string]$RunnerOS,
+    [string]$Isolated, [string]$Runner, [string]$Environment
+) {
+    if (-not $Windows -or -not $Process64 -or $Actions -cne 'true' -or $RunnerOS -cne 'Windows' -or
+        $Isolated -cne '1' -or $Runner -cne 'github-hosted' -or ($Environment -and $Environment -cne 'github-hosted')) {
+        throw 'Bench requires the isolated Windows CI step on a GitHub-hosted runner.'
+    }
+}
+
+function Wait-BenchWindow($Process, [string]$Name, [int]$TimeoutMs, [scriptblock]$Ready,
+                          $Clock = [Diagnostics.Stopwatch]::StartNew()) {
+    while ($true) {
+        $Process.Refresh()
+        if ($Process.HasExited) { throw "$Name : exited before opening (exit code $($Process.ExitCode))" }
+        $handle = $Process.MainWindowHandle
+        if ($handle -ne [IntPtr]::Zero -and (& $Ready $handle $Process.MainWindowTitle) -and
+            $Clock.ElapsedMilliseconds -le $TimeoutMs) {
+            return $handle
+        }
+        $left = $TimeoutMs - $Clock.ElapsedMilliseconds
+        if ($left -le 0) { throw "$Name : did not open within $TimeoutMs ms" }
+        if ($Process.WaitForExit([Math]::Min(100, [int]$left))) {
+            throw "$Name : exited before opening (exit code $($Process.ExitCode))"
+        }
+    }
+}
+
+function Assert-BenchExit($Process, [string]$Name, [int]$TimeoutMs) {
+    if (-not $Process.WaitForExit($TimeoutMs)) { throw "$Name : did not close within $TimeoutMs ms" }
+    if ($Process.ExitCode -ne 0) { throw "$Name : exit code $($Process.ExitCode)" }
+}
+
+function Close-BenchWindow($Process, [string]$Name, [IntPtr]$Handle) {
+    $Process.Refresh()
+    if ($Process.HasExited) { throw "$Name : exited before close request (exit code $($Process.ExitCode))" }
+    if ($Handle -eq [IntPtr]::Zero -or $Process.MainWindowHandle -ne $Handle) { throw "$Name : window changed" }
+    if (-not $Process.CloseMainWindow()) { throw "$Name : close request failed" }
+    Assert-BenchExit $Process $Name 5000
+}
+
 # Match a module prefix or an exact test, never an accidental substring.
 function Get-BenchTests([string[]]$Filters, [string[]]$Listed) {
     if (-not $Filters.Count) { throw 'no benchmark filters' }

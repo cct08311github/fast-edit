@@ -32,10 +32,10 @@ def program(cet=1, extra=b""):
     return bytes(b) + extra
 
 
-def problems(b):
+def problems(b, **options):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        return check(b), out.getvalue()
+        return check(b, **options), out.getvalue()
 
 
 def network_features(tree):
@@ -117,6 +117,26 @@ class Program(unittest.TestCase):
     def test_the_cet_bit_is_required(self):
         self.assertEqual(problems(program(cet=0))[0], ["CETCOMPAT"])
 
+    def test_measurements_require_a_separate_hardened_build(self):
+        markers = b"--bench-window\0" + "icacls.exe".encode("utf-16le")
+        self.assertTrue(problems(program(extra=markers))[0])
+        self.assertEqual(problems(program(extra=markers), bench=True)[0], [])
+        self.assertEqual(problems(program(extra=markers, cet=0), bench=True)[0], ["CETCOMPAT"])
+        for invalid in (b"", b"icacls", b"--bench", markers + b"FASTEDIT_TEST_APPDATA", markers + b"winhttp.dll"):
+            with self.subTest(invalid=invalid):
+                self.assertTrue(problems(program(extra=invalid), bench=True)[0])
+        for offset, value in [(0x98 + 70, 0), (0x44E, 0)]:
+            image = bytearray(program(extra=markers))
+            struct.pack_into("<H", image, offset, value)
+            self.assertTrue(problems(bytes(image), bench=True)[0])
+
+    def test_bench_option_cannot_be_used_for_the_editor(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
+            import check_exe
+            check_exe.main(["--bench", "fastedit.exe"])
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("fastedit-bench.exe", err.getvalue())
+
     def test_the_cet_data_must_lie_in_the_file(self):
         # (size, pointer): no pointer, too short, past the end, running past the end.
         for size, data in [(4, 0), (3, 0x700), (4, 0x10000), (0x200, 0x700), (4, 0x7FE)]:
@@ -135,11 +155,15 @@ class Program(unittest.TestCase):
 
     def test_packaged_windows_features_exclude_network_apis(self):
         # Inspect enabled features, including those added by transitive dependencies.
-        tree = subprocess.check_output(
-            ["cargo", "tree", "--locked", "--offline", "--target", "x86_64-pc-windows-msvc",
-             "-p", "fastedit", "--edges", "normal", "--prefix", "none", "--format", "{p}@{f}@"],
-            cwd=Path(__file__).resolve().parents[1], text=True, encoding="utf-8", timeout=60)
-        self.assertEqual(network_features(tree), set())
+        packages = []
+        for flags in ([], ["--features", "bench"]):
+            tree = subprocess.check_output(
+                ["cargo", "tree", "--locked", "--offline", "--target", "x86_64-pc-windows-msvc",
+                 "-p", "fastedit", "--edges", "normal", "--prefix", "none", "--format", "{p}@{f}@", *flags],
+                cwd=Path(__file__).resolve().parents[1], text=True, encoding="utf-8", timeout=60)
+            self.assertEqual(network_features(tree), set())
+            packages.append({line.rsplit("@", 2)[0] for line in tree.splitlines()})
+        self.assertEqual(*packages, "the two builds must ship the same dependency licences")
         for api in ["Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Networking_Sockets", "Web_Http"]:
             with self.subTest(api=api):
                 sample = f"windows v1.0.0@Win32_UI@\nwindows-sys v2.0.0@Win32,{api}@ (*)"

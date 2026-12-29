@@ -48,14 +48,16 @@ class Licences(unittest.TestCase):
         meta = {
             "workspace_members": ["fastedit"],
             "packages": [package("fastedit", "bin"), package("linked"), package("tests"), package("builder"),
-                         package("macro", "proc-macro"), package("behind-macro")],
+                         package("deep"), package("shared"), package("macro", "proc-macro"), package("behind-macro")],
             "resolve": {"nodes": [
                 node("fastedit", ("linked", None), ("tests", "dev"), ("builder", "build"), ("macro", None)),
-                node("linked"), node("tests"), node("builder"), node("macro", ("behind-macro", None)),
+                node("linked", ("deep", None), ("shared", "dev")), node("deep"), node("shared"),
+                node("tests"), node("builder"), node("macro", ("behind-macro", None)),
                 node("behind-macro"),
             ]},
         }
-        self.assertEqual(sorted(p["name"] for p in linked_packages(meta)), ["linked", "macro"])
+        meta["resolve"]["nodes"][1]["deps"][1]["dep_kinds"].append({"kind": None})
+        self.assertEqual(sorted(p["name"] for p in linked_packages(meta)), ["deep", "linked", "macro", "shared"])
 
     def test_only_the_adopted_text_is_taken(self):
         files = {"license-mit": "M\r\n", "LICENSE-APACHE": "A", "COPYRIGHT": "C"}
@@ -100,7 +102,8 @@ class Licences(unittest.TestCase):
         p = {"name": "fast-protocol", "license": "MIT", "source": f"{url}?rev={rev}#{rev}"}
         self.assertEqual(licence_dir(p, folder), Path("common"))
         self.assertEqual(licence_dir(dict(p, name="another"), folder), folder)
-        for source in [None, url, url + "-other?rev=" + rev + "#" + rev, f"{url}?rev={rev}#" + "b"*40]:
+        for source in [None, url, url + "-other?rev=" + rev + "#" + rev, f"{url}?rev={rev}#" + "b"*40,
+                       f"{url}#{rev}", f"{url}?branch=main#{rev}", f"{url}?tag=v1#{rev}"]:
             with self.assertRaises(Problem):
                 licence_dir(dict(p, source=source), folder)
         with self.assertRaises(Problem):
@@ -120,7 +123,7 @@ class Licences(unittest.TestCase):
 
     def test_crate_collection_and_rendering_keep_suffixed_attributions(self):
         with scratch() as d:
-            package = dict(name="sample", version="1", license="MIT", targets=[], manifest_path=str(Path(d) / "Cargo.toml"))
+            package = dict(id="a", name="sample", version="1", license="MIT", targets=[], manifest_path=str(Path(d) / "Cargo.toml"))
             for filename, text in [("LICENSE", "Terms"), ("NOTICE-APACHE", "Notice A"), ("Copyright-MIT", "Owner B")]:
                 (Path(d) / filename).write_text(text, encoding="utf-8")
             with patch.object(licences, "run", return_value="{}"), patch.object(licences, "linked_packages", return_value=[package]):
@@ -139,7 +142,9 @@ class Licences(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "out of date"):
                     licences.main(["--check"])
                 self.assertEqual(out.read_bytes(), b"old")
-                out.write_bytes(b"current")
+                with patch("builtins.print"):
+                    licences.main([])
+                self.assertEqual(out.read_bytes(), b"current")
                 with patch("builtins.print") as log:
                     licences.main(["--check"])
                     log.assert_called_once()
@@ -179,7 +184,35 @@ class Licences(unittest.TestCase):
             (Path(d) / "e.txt").write_text("\n", encoding="utf-8")
             with self.assertRaisesRegex(Problem, "e.txt"):
                 data(Path(d))
-        self.assertEqual(data(Path(d) / "gone"), [])
+        with self.assertRaisesRegex(Problem, "licenses"):
+            data(Path(d) / "gone")
+
+    def test_unreadable_notices_identify_the_input_and_keep_existing_output(self):
+        with scratch() as d:
+            folder = Path(d)
+            package = dict(id="a", name="sample", version="1", license="MIT", targets=[], manifest_path=str(folder / "Cargo.toml"))
+            (folder / "LICENSE").write_bytes(b"\xff")
+            with self.assertRaisesRegex(Problem, "licenses/LICENSE"):
+                data(folder)
+            with patch.object(licences, "run", return_value="{}"), patch.object(licences, "linked_packages", return_value=[package]):
+                with self.assertRaisesRegex(Problem, "sample 1.*LICENSE"):
+                    licences.crates(ALLOWED)
+            out = folder / "out.txt"
+            out.write_bytes(b"previous")
+            with patch.object(licences, "OUTPUT", out), patch.object(licences, "generate", side_effect=lambda: data(folder)):
+                with self.assertRaisesRegex(SystemExit, "licenses/LICENSE"):
+                    licences.main([])
+            self.assertEqual(out.read_bytes(), b"previous")
+
+    def test_measurements_cannot_pull_in_an_unlisted_source(self):
+        with patch.object(licences, "run", return_value="{}") as run, patch.object(
+            licences, "linked_packages", side_effect=[[{"id": "source-a"}], [{"id": "source-b"}]]
+        ):
+            with self.assertRaisesRegex(Problem, "bench"):
+                licences.crates(ALLOWED)
+            self.assertIn("fastedit/bench", run.call_args.args)
+            self.assertIn("--locked", run.call_args.args)
+            self.assertIn("--offline", run.call_args.args)
 
     def test_nested_or_hidden_licences_cannot_silently_disappear(self):
         for name, nested in [("tables", True), (".terms", False), ("README.md", True)]:

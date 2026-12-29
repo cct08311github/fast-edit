@@ -9,12 +9,14 @@ CHECK = b'import sys\nprint(sys.argv[1], sys.stdin.read().strip())\n'
 SHELL = r'''
 git() { printf '%s\n' "$CACHE"; }
 curl() {
-    while [ "$1" != "-o" ]; do shift; done
+    while [ "$#" -ge 2 ] && [ "$1" != "-o" ]; do shift; done
+    [ "$#" -ge 2 ] || return 2
+    printf '%s\n' "$2" > "$MARK"
     printf 'partial' > "$2"
     case "$MODE" in
         interrupted) return 1 ;;
         invalid) return 0 ;;
-        paired) echo ready; read -r reply ;;
+        paired) printf 'ready %s\n' "$2"; read -r reply ;;
         hit) return 2 ;;
     esac
     cat "$PAYLOAD" > "$2"
@@ -42,7 +44,8 @@ class Cache(unittest.TestCase):
         hook.write_text(source, encoding="utf-8")
         commit = re.search(r"(?m)^commit=([a-f0-9]{40})$", source)[1]
         self.check = cache / f"public-check-{commit}.py"
-        self.env = dict(os.environ, CACHE=str(cache), PAYLOAD=str(payload), HOOK=str(hook))
+        self.mark = root / "called"
+        self.env = dict(os.environ, CACHE=str(cache), PAYLOAD=str(payload), HOOK=str(hook), MARK=str(self.mark))
         self.env.pop("FAST_PRIVATE_TERMS", None)
         self.env.pop("FAST_PRIVATE_TERMS_FILE", None)
 
@@ -83,11 +86,23 @@ class Cache(unittest.TestCase):
     def test_failed_download_keeps_the_previous_file_and_leaves_no_partial(self):
         for mode in ("invalid", "interrupted"):
             with self.subTest(mode=mode):
+                self.mark.unlink(missing_ok=True)
                 self.check.write_bytes(b"old")
                 p = subprocess.run(["sh", "-c", SHELL], env=dict(self.env, MODE=mode), capture_output=True, timeout=15)
+                self.assertTrue(self.mark.is_file())
                 self.assertNotEqual(p.returncode, 0)
+                self.assertIn(b"cannot verify" if mode == "invalid" else b"cannot download", p.stderr)
                 self.assertEqual(self.check.read_bytes(), b"old")
                 self.assertEqual(list(self.check.parent.iterdir()), [self.check])
+
+    def test_a_valid_download_replaces_a_stale_cache(self):
+        self.check.write_bytes(b"old")
+        p = subprocess.run(["sh", "-c", SHELL], env=dict(self.env, MODE="download"), input=b"refs\n",
+                           capture_output=True, timeout=15, check=True)
+        self.assertTrue(self.mark.is_file())
+        self.assertEqual(p.stdout, b"github refs\n")
+        self.assertEqual(self.check.read_bytes(), CHECK)
+        self.assertEqual(list(self.check.parent.iterdir()), [self.check])
 
     def test_hit_keeps_arguments_and_stdin(self):
         self.check.write_bytes(CHECK)
@@ -97,13 +112,21 @@ class Cache(unittest.TestCase):
 
     def test_concurrent_downloads_do_not_expose_a_partial_file(self):
         workers = []
+        paths = set()
         try:
             for _ in range(2):
                 p = subprocess.Popen(["sh", "-c", SHELL], env=dict(self.env, MODE="paired"),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 workers.append(p)
                 self.assertTrue(select.select([p.stdout], [], [], 15)[0], "download did not start")
-                self.assertEqual(p.stdout.readline(), b"ready\n")
+                line = p.stdout.readline()
+                self.assertTrue(line.startswith(b"ready "), line)
+                target = Path(os.fsdecode(line[len(b"ready "):].rstrip(b"\n")))
+                self.assertEqual(target.parent, self.check.parent)
+                self.assertNotEqual(target, self.check)
+                self.assertNotIn(target, paths)
+                self.assertEqual(target.read_bytes(), b"partial")
+                paths.add(target)
                 self.assertFalse(self.check.exists())
             for p in workers:
                 out, err = p.communicate(b"go\n", timeout=15)

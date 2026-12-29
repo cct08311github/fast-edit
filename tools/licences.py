@@ -171,13 +171,20 @@ def linked_packages(meta):
     return [packages[i] for i in seen - set(meta["workspace_members"])]
 
 
+def read_notice(path, label):
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as e:
+        raise Problem(f"{label}: cannot read UTF-8 text ({type(e).__name__})") from e
+
+
 def data_notices(package, folder):
     """Extra terms attached to data shipped inside a dependency."""
     if package != "regex-syntax":
         return []
     relative = "src/unicode_tables/LICENSE-UNICODE"
     path = folder / relative
-    if not path.is_file() or not (text := clean(path.read_text(encoding="utf-8"))):
+    if not path.is_file() or not (text := clean(read_notice(path, f"{package}: {relative}"))):
         raise Problem(f"{package}: missing or empty {relative}")
     return [text]
 
@@ -194,12 +201,16 @@ def licence_dir(package, folder):
 
 
 def crates(allowed):
-    meta = json.loads(run("cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", TARGET))
+    args = ("cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", TARGET)
+    packages = linked_packages(json.loads(run(*args)))
+    bench = linked_packages(json.loads(run(*args, "--features", "fastedit/bench")))
+    if {p["id"] for p in packages} != {p["id"] for p in bench}:
+        raise Problem("bench and editor dependencies differ; verify both licence lists")
     entries = []
-    for p in linked_packages(meta):
+    for p in packages:
         folder = Path(p["manifest_path"]).parent
         files = {
-            f.name: f.read_text(encoding="utf-8")
+            f.name: read_notice(f, f"{p['name']} {p['version']}: {f.name}")
             for f in licence_dir(p, folder).iterdir()
             if f.is_file() and f.name.lower().startswith(("licen", "unlicen", "unicode") + NOTICE_PREFIXES)
         }
@@ -279,12 +290,18 @@ def standard_library(allowed):
 
 def data(folder):
     entries = []
-    for f in sorted(folder.glob("*"), key=lambda f: f.name):
+    if folder.is_symlink() or not folder.is_dir():
+        raise Problem("licenses: expected a directory")
+    try:
+        files = sorted(folder.iterdir(), key=lambda f: f.name)
+    except OSError as e:
+        raise Problem("licenses: cannot list files") from e
+    for f in files:
         if f.name.startswith(".") or f.is_symlink() or not f.is_file():
             raise Problem(f"licenses/{f.name}: expected a non-hidden regular file at the top level")
         if f.name == "README.md":
             continue
-        text = clean(f.read_text(encoding="utf-8"))
+        text = clean(read_notice(f, f"licenses/{f.name}"))
         if not text:
             raise Problem(f"licenses/{f.name}: empty")
         entries.append((f.stem, f"licenses/{f.name}", [text]))
@@ -305,6 +322,8 @@ def main(argv):
         text = generate()
     except Problem as e:
         sys.exit(f"licences: {e}")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"licences: invalid or unreadable input ({type(e).__name__})")
     except subprocess.CalledProcessError as e:
         sys.exit(f"licences: {' '.join(e.cmd)} failed\n{e.stderr}")
     if "--check" in argv:

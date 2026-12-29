@@ -1,3 +1,4 @@
+#requires -Version 7
 # Runs the program's tests with a share of this machine and a drive letter mapped to it,
 # so that one file reached both ways can be tried for real. Only the current account may
 # use the share. Never disconnect a drive or remove a share belonging to another run.

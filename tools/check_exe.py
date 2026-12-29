@@ -1,5 +1,6 @@
 """Fails unless the program is hardened, links only known Windows libraries, and has no network ones."""
-import hashlib, re, struct, sys
+import argparse, hashlib, re, struct, sys
+from pathlib import Path
 
 ALLOWED = {
     "kernel32.dll", "user32.dll", "gdi32.dll", "shell32.dll", "comdlg32.dll", "comctl32.dll", "imm32.dll", "ole32.dll",
@@ -34,15 +35,15 @@ def network(b):
     return found + (["mpr"] if any(re.search(p, low) for p in MPR) else [])
 
 
-def check(b):
+def check(b, *, bench=False):
     """Prints what it sees and returns what is wrong."""
     try:
-        return inspect_pe(b)
+        return inspect_pe(b, bench=bench)
     except (ValueError, struct.error) as e:
         return [f"invalid PE: {e}"]
 
 
-def inspect_pe(b):
+def inspect_pe(b, *, bench=False):
     u16 = lambda o: struct.unpack_from("<H", b, o)[0]
     u32 = lambda o: struct.unpack_from("<I", b, o)[0]
     pe = u32(0x3C)
@@ -107,7 +108,9 @@ def inspect_pe(b):
     bad += [] if depends == 0x800 else ["DependentLoadFlags"]
     low = b.lower()
     for w in ("--bench", "icacls"):
-        bad += ["measuring code"] if w.encode() in low or w.encode("utf-16le") in low else []
+        found = w.encode() in low or w.encode("utf-16le") in low
+        if found != bench:
+            bad.append(f"missing bench marker {w}" if bench else "measuring code")
     # The variable a test build reads to move the program's state.
     hook = "fastedit_test_appdata"
     bad += ["test hooks"] if hook.encode() in low or hook.encode("utf-16le") in low else []
@@ -141,7 +144,17 @@ def inspect_pe(b):
     return bad
 
 
-if __name__ == "__main__":
-    bad = check(open(sys.argv[1], "rb").read())
+def main(argv):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--bench", action="store_true")
+    parser.add_argument("program", type=Path)
+    args = parser.parse_args(argv)
+    if args.bench and args.program.name != "fastedit-bench.exe":
+        parser.error("--bench is only for fastedit-bench.exe")
+    bad = check(args.program.read_bytes(), bench=args.bench)
     if bad:
         sys.exit("problems: " + ", ".join(bad))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

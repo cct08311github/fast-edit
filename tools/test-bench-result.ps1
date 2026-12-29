@@ -1,3 +1,4 @@
+#requires -Version 7
 # No desktop, installers or actual child processes. Exercise the same reporting
 # path as bench-ci against a process with deterministic wait results.
 $ErrorActionPreference = 'Stop'
@@ -12,6 +13,104 @@ function Expect-Rejection([scriptblock]$action, [string]$reason) {
     }
     throw "expected failure matching $reason"
 }
+
+$hosted = @{
+    Windows = $true
+    Process64 = $true
+    Actions = 'true'
+    RunnerOS = 'Windows'
+    Isolated = '1'
+    Runner = 'github-hosted'
+    Environment = 'github-hosted'
+}
+Assert-BenchRunner @hosted
+$optional = $hosted.Clone()
+$optional.Environment = ''
+Assert-BenchRunner @optional
+foreach ($key in 'Windows', 'Process64', 'Actions', 'RunnerOS', 'Isolated', 'Runner', 'Environment') {
+    $bad = $hosted.Clone()
+    $bad[$key] = if ($key -in 'Windows', 'Process64') { $false } else { 'self-hosted' }
+    Expect-Rejection { Assert-BenchRunner @bad } 'isolated Windows'
+    if ($key -ne 'Environment') {
+        $bad.Remove($key)
+        Expect-Rejection { Assert-BenchRunner @bad } 'isolated Windows'
+    }
+}
+
+# A monotonic test clock advances only when the fake process is waited on.
+function New-WindowFixture([int]$ReadyAt = 0, [int]$ExitsAt = -1) {
+    $fixture = [PSCustomObject]@{
+        Clock = [PSCustomObject]@{ ElapsedMilliseconds = 0 }
+        ReadyAt = $ReadyAt
+        ExitsAt = $ExitsAt
+        HasExited = $false
+        ExitCode = 0
+        AcceptsClose = $true
+        Closing = $false
+        Stuck = $false
+        MainWindowHandle = [IntPtr]::Zero
+        MainWindowTitle = 'loading'
+        Waits = @()
+    }
+    $fixture | Add-Member ScriptMethod Refresh {
+        if ($this.Clock.ElapsedMilliseconds -ge $this.ReadyAt) {
+            $this.MainWindowHandle = [IntPtr]42
+            $this.MainWindowTitle = 'sample.txt - FastEdit'
+        }
+    }
+    $fixture | Add-Member ScriptMethod CloseMainWindow {
+        $this.Closing = $this.AcceptsClose
+        return $this.Closing
+    }
+    $fixture | Add-Member ScriptMethod WaitForExit {
+        param([int]$ms)
+        if ($ms -le 0) { throw 'invalid wait' }
+        $this.Waits += $ms
+        $this.Clock.ElapsedMilliseconds += $ms
+        if (($this.Closing -and -not $this.Stuck) -or
+            ($this.ExitsAt -ge 0 -and $this.Clock.ElapsedMilliseconds -ge $this.ExitsAt)) {
+            $this.HasExited = $true
+        }
+        return $this.HasExited
+    }
+    return $fixture
+}
+$ready = { param($handle, $title) $handle -eq [IntPtr]42 -and $title -ceq 'sample.txt - FastEdit' }
+foreach ($deadline in 4000, 6000) {
+    foreach ($delay in 0, 300, $deadline) {
+        $window = New-WindowFixture $delay
+        $observed = Wait-BenchWindow $window 'fixture' $deadline $ready $window.Clock
+        if ($observed -ne [IntPtr]42 -or $window.Clock.ElapsedMilliseconds -ne $delay) { throw 'unexpected readiness time' }
+        Close-BenchWindow $window 'fixture' $observed
+        if (-not $window.Closing -or -not $window.HasExited -or $window.Waits[-1] -ne 5000) { throw 'expected clean close' }
+    }
+    $window = New-WindowFixture ($deadline + 1)
+    Expect-Rejection { Wait-BenchWindow $window 'fixture' $deadline $ready $window.Clock } 'did not open'
+    if ($window.Clock.ElapsedMilliseconds -ne $deadline) { throw 'wrong window timeout' }
+    $window = New-WindowFixture 500 100
+    Expect-Rejection { Wait-BenchWindow $window 'fixture' $deadline $ready $window.Clock } 'exited before'
+    if ($window.Clock.ElapsedMilliseconds -ne 100) { throw 'ignored early exit' }
+}
+$window = New-WindowFixture
+Expect-Rejection { Wait-BenchWindow $window 'fixture' 125 { $false } $window.Clock } 'did not open'
+if (($window.Waits -join ',') -ne '100,25') { throw 'did not respect the remaining window timeout' }
+foreach ($failure in 'exited', 'wrong handle', 'refused', 'stuck', 'code') {
+    $window = New-WindowFixture
+    $window.Refresh()
+    $expected = [IntPtr]42
+    $reason = switch ($failure) {
+        'exited' { $window.HasExited = $true; 'exited before' }
+        'wrong handle' { $expected = [IntPtr]41; 'changed' }
+        'refused' { $window.AcceptsClose = $false; 'close request' }
+        'stuck' { $window.Stuck = $true; 'did not close' }
+        'code' { $window.ExitCode = 8; 'exit code 8' }
+    }
+    Expect-Rejection { Close-BenchWindow $window 'fixture' $expected } $reason
+}
+$window = New-WindowFixture
+$window.Stuck = $true
+Expect-Rejection { Assert-BenchExit $window 'dialog' 10000 } 'did not close'
+if (($window.Waits -join ',') -ne '10000') { throw 'wrong dialog timeout' }
 
 $listed = @('bench::tests::one: test', 'bench::tests::two: test', 'boot::tests::start: test', 'window::tests::name: test')
 $filters = @('bench::', 'boot::', 'window::tests::name')

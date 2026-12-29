@@ -28,6 +28,7 @@ jobs:
         with: { persist-credentials: false }
       - run: cargo install --locked cargo-deny@0.22.3
       - run: cargo deny --locked check
+      - run: cargo deny --locked --all-features check
       # THIRD-PARTY-LICENSES.txt must be what the dependencies and the toolchain give now.
       - run: cargo fetch --locked
       - run: python3 -m unittest discover -s tools
@@ -41,6 +42,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
       - run: tools/test-with-share.ps1
+        env:
+          FASTEDIT_TRANSFER_RUNNER: ${{ runner.environment }}
+          FASTEDIT_TRANSFER_ISOLATED: '1'
       - name: Verify EFS access for both test users
         shell: pwsh
         run: tools/test-efs-users.ps1
@@ -68,6 +72,7 @@ jobs:
       - run: Copy-Item target/release/fastedit.exe target/fastedit-bench.exe
       - run: cargo build --locked --release -p fastedit
       - run: python tools/check_exe.py target/release/fastedit.exe
+      - run: python tools/check_exe.py --bench target/fastedit-bench.exe
       - run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/fastedit.exe, docs/*.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
@@ -114,6 +119,9 @@ jobs:
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with: { name: fastedit-bench, path: exe }
       - shell: pwsh
+        env:
+          FASTEDIT_BENCH_RUNNER: ${{ runner.environment }}
+          FASTEDIT_BENCH_ISOLATED: '1'
         run: tools/bench-ci.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

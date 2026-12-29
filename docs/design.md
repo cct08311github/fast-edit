@@ -125,7 +125,8 @@ Windows 字型驗收環境（含 CI）須有 Microsoft JhengHei UI、Consolas �
 - `window`、`view`、`edit`：視窗切換與對話框重入時保全原輸入和操作對象。驗證選單及視窗建立失敗、焦點改變、剪貼簿與拖放、長列叢集、窄視窗與頁籤邊界。`gfx` 與現有畫面元件須能從繪圖失敗復原，範例也要檢查尺寸和輸出目的地。
 - `core`：分段與整段搜尋遵守同一比對規則，取消不繼續回繞。測試長查詢、多位元組邊界、雙向文字、延後計算行數及讀取中更換來源。背景排程在拒絕啟動或中斷時不重做已接收的工作。
 - 診斷、量測和工具：診斷只留既定欄位。量測失敗應清理自己建立的資源，不能沿用舊結果。用截短、混合及不完整輸入測試執行檔與授權檢查。公開內容檢查只執行校驗過的檔案，測試不連線、不更動本機設定。
-- 本機執行 `cargo test --locked --release --workspace --all-features`、`python3 -m unittest discover -s tools` 與 `python3 tools/licences.py --check`。Windows 依 CI 執行核心、供應鏈、主程式、共用路徑、雙使用者 EFS、畫面及三台量測，保留全部既有門檻。每輪按同一提交核對測試及獨立審查。
+- 本機執行 `cargo test --locked --release --workspace --all-features`、`python3 -m unittest discover -s tools` 與 `python3 tools/licences.py --check`。CI 在 Ubuntu 檢查核心、元件及供應鏈，在 Windows 驗證主程式、共用路徑、雙使用者 EFS、畫面及三台量測，保留全部既有門檻。每輪按同一提交核對測試及獨立審查。
+- Windows 的原生測試與雙使用者 EFS 在同一台測試機執行。另一台從同一提交建置正式版、量測版和元件圖庫。兩份工作各限 30 分鐘。必要檢查 `build` 先核對前一份工作的結果。失敗、取消、略過或沒有結果都要擋下，只有成功才建置。三台量測共用同一對執行檔。
 
 ### 第 1 步複審的回歸案例（#37）
 

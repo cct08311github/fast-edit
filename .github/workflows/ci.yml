@@ -33,8 +33,8 @@ jobs:
       - run: python3 -m unittest discover -s tools
       - run: python3 tools/licences.py --check
 
-  # Builds what people download. No third-party program runs in this job.
-  build:
+  # The EFS test reuses the dependencies fetched by the native tests.
+  windows-tests:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -47,6 +47,23 @@ jobs:
         env:
           FASTEDIT_EFS_RUNNER: ${{ runner.environment }}
           FASTEDIT_EFS_ISOLATED: '1'
+
+  # A skipped dependent job would not block a merge. Keep build required
+  # even when the test runner fails, and package only a tested revision.
+  build:
+    needs: windows-tests
+    if: always()
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Require successful Windows tests
+        if: always()
+        shell: bash
+        env:
+          WINDOWS_TESTS: ${{ needs.windows-tests.result }}
+        run: test "$WINDOWS_TESTS" = success
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
       - run: cargo build --locked --release -p fastedit --features bench
       - run: Copy-Item target/release/fastedit.exe target/fastedit-bench.exe
       - run: cargo build --locked --release -p fastedit

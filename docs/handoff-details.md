@@ -121,6 +121,7 @@ cargo deny --locked check
 
 ## 7. CI 注意事項
 - job 名稱 `engine`、`supply-chain`、`build` 不可更改（main 的保護規則會用到）。
+- `windows-tests` 先跑主程式、共用路徑、管道和雙使用者 EFS。`build` 先確認 `windows-tests` 成功，再從同一提交建置正式版與量測版，驗證元件和圖庫。兩份工作分別限 30 分鐘。若要重跑，核對同一次建置上傳及三台下載的摘要，不混用前次產物。
 - PR、main 和 `ci.yml` 的 `push` 清單列出的分支會觸發，`wip/` 分支不會跑；沒開 PR 時的做法見 [AGENTS.md](../AGENTS.md)。成組再推，節省用量。
 - `measure` 由三台 Windows 下載同一建置，先核對下載摘要一致。逐份看 `measurements-1`、`measurements-2`、`measurements-3` 的「未達標或未完成的項目」是否都是 0，再搜尋「未量測」，每一項都要核對原因；再核對兩種大視窗的打字數據、是否漏畫及重讀結果，依 [#25 的重開條件](HANDOFF.md#未解決與待確認)處理。打開 `ui-gallery` 和各份報告的截圖核對畫面。
 - 失敗先找根本原因，不跳過測試、不放寬斷言。

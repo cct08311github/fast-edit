@@ -231,9 +231,12 @@ impl Session {
         let mut files = HashSet::new();
         let mut backups = HashSet::new();
         let mut unpinned = false;
-        for entry in &self.tabs {
+        for (i, entry) in self.tabs.iter().enumerate() {
+            let problem = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!(
+                "工作階段第 {} 個頁籤的{why}無效", i + 1
+            ));
             if entry.mark.pinned && unpinned || entry.mark.color > COLORS || !(0.0..=MAX_X).contains(&entry.x) {
-                return Err(invalid());
+                return Err(problem("釘選、標色或捲動位置"));
             }
             unpinned |= !entry.mark.pinned;
             if entry.encrypt_next
@@ -241,35 +244,35 @@ impl Session {
                     || entry.stamp.is_some_and(|s| s.encrypted)
                     || (entry.path.is_some() && !entry.confirm_original))
             {
-                return Err(invalid());
+                return Err(problem("加密保護設定"));
             }
             // A backup can contain more bytes than the original file.
             let len = entry.stamp.map_or(0, |s| s.len);
             let limit = if entry.backup.is_some() { MAX_OFFSET } else { len };
             if len > MAX_OFFSET || entry.top.max(entry.caret).max(entry.anchor) > limit {
-                return Err(invalid());
+                return Err(problem("檔案大小或游標位置"));
             }
             size += usize::from(entry.extensions() != 0);
             if let Some(stamp) = entry.stamp {
                 size += 8 + 8 + 4 + 8;
                 if let Some((volume, id)) = stamp.identity {
                     if volume == 0 || volume == u64::MAX || id == [0; 16] || id == [0xff; 16] {
-                        return Err(invalid());
+                        return Err(problem("檔案識別碼"));
                     }
                     size += 8 + 16;
                 }
             }
             if let Some(id) = entry.backup {
                 if !backups.insert(id) {
-                    return Err(invalid());
+                    return Err(problem("草稿引用"));
                 }
                 size += 16;
             } else if entry.path.is_none() {
-                return Err(invalid());
+                return Err(problem("檔案或草稿記錄"));
             }
             if let Some(previous) = entry.previous_backup {
                 if entry.backup.is_none_or(|id| id == previous) {
-                    return Err(invalid());
+                    return Err(problem("前一份草稿引用"));
                 }
                 size += 16;
             }
@@ -280,12 +283,12 @@ impl Session {
             size += 3 + 4 + 3 * 8 + 4 + 4;
             if let Some(path) = &entry.path {
                 if !recordable(path) || !files.insert(path_key(path)) {
-                    return Err(invalid());
+                    return Err(problem("檔案路徑或重複記錄"));
                 }
                 size += path.len();
             }
             if size > MAX_BYTES {
-                return Err(invalid());
+                return Err(problem("累計記錄大小"));
             }
         }
         // An open tab may of course also be a recently opened file.
@@ -396,7 +399,7 @@ impl Session {
         let tabs = (0..count).map(|_| input.entry()).collect::<io::Result<_>>()?;
         let recent = (0..recent).map(|_| input.path()).collect::<io::Result<_>>()?;
         let session = Self { tabs, active, recent };
-        if !input.0.is_empty() || session.checked_size()? != bytes.len() {
+        if !input.0.is_empty() || session.checked_size().map_err(|_| invalid())? != bytes.len() {
             return Err(invalid());
         }
         Ok((generation, session))

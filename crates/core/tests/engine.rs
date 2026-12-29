@@ -85,6 +85,8 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
     let edits = edits.max(2);
     let index_at = 50.min(edits - 1);
     let mut checked_indexed_edit = false;
+    let mut checked_after_index = false;
+    let mut checked_undo = false;
     for i in 0..edits {
         if i == index_at {
             assert!(src.build_index(enc, 3, &no(), &|_| {}));
@@ -102,7 +104,11 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
         };
         // Keep the model's size steady.
         let text = if m.len() > 5 * PAGE { vec![] } else { text };
-        if i % 5000 < 20 {
+        // Add one complete group just after the index arrives, including
+        // short UTF-16BE runs. Keep all original 5,000-edit checkpoints.
+        let extra = index_at >= 20 && (index_at..index_at + 20).contains(&i);
+        let phase = if extra { i - index_at } else { i % 5000 };
+        if phase < 20 {
             history.push(m.clone());
         }
         let before = (i == index_at).then(|| m.clone());
@@ -118,13 +124,19 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
             assert_eq!(all(doc.snapshot()), m);
             checked_indexed_edit = true;
         }
-        if i % 5000 < 20 && i % 5000 > 0 && i > 50 {
+        if (1..20).contains(&phase) && i > index_at {
             // Before counting, which the content must not depend on.
             assert_eq!(all(doc.snapshot()), m);
             resolve(&mut doc);
-            check(doc.snapshot(), &m, &mut r);
+            if extra {
+                check(doc.snapshot(), &m, &mut Rng(seed + i));
+            } else {
+                check(doc.snapshot(), &m, &mut r);
+            }
+            checked_after_index = true;
         }
-        if i % 5000 == 19 {
+        if phase == 19 {
+            checked_undo |= i >= index_at + 19 && history.len() == 20;
             let now = m.clone();
             for h in history.iter().rev() {
                 doc.undo(0).unwrap();
@@ -138,6 +150,9 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
         }
     }
     assert!(checked_indexed_edit);
+    if edits >= index_at + 20 {
+        assert!(checked_after_index && checked_undo);
+    }
     assert_eq!(all(doc.snapshot()), m);
     resolve(&mut doc);
     check(doc.snapshot(), &m, &mut r);
@@ -522,6 +537,10 @@ fn undo_and_redo_do_not_read_the_file() {
 fn a_range_that_cannot_be_changes_nothing() {
     let mut doc = Document::new(Snapshot::from_source(Source::from_bytes(b"abc".to_vec(), Enc::Utf8), Enc::Utf8));
     for (start, end) in [(2, 1), (0, 4), (4, 4), (u64::MAX, u64::MAX)] {
+        let preflight = doc.check_edit(start, end, b"x").unwrap_err();
+        assert_eq!(preflight.kind(), std::io::ErrorKind::InvalidInput);
+        let error = doc.try_edit(start, end, b"x", 0, EditKind::Single).unwrap_err();
+        assert_eq!(error.to_string(), preflight.to_string());
         let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.edit(start, end, b"x", 0, EditKind::Single)));
         assert_eq!(stopped.is_err(), cfg!(debug_assertions));
         assert_eq!((all(doc.snapshot()), doc.dirty(), doc.has_history()), (b"abc".to_vec(), false, false));
@@ -744,4 +763,75 @@ fn temporary_test_files_are_distinct_and_clean_up_on_unwind() {
     assert!(stopped.is_err());
     assert!(!second.unwrap().exists());
     assert_eq!(std::fs::read(&first).unwrap(), b"first");
+}
+
+#[test]
+fn a_single_bad_byte_in_long_utf8_text_does_not_change_the_guess_to_a_legacy_codec() {
+    use fastedit_core::encoding::detect;
+    let text = "編輯記錄的第一項操作，請記住原始檔案。\n".repeat(40);
+    for at in [0, 1, text.len() / 2, text.len() / 2 + 2, text.len()] {
+        let mut data = text.as_bytes().to_vec();
+        data.insert(at, 0xff);
+        assert_eq!(detect(&data), Some(Enc::Utf8), "byte {at}");
+    }
+    assert_ne!(detect(b"OK\xff"), Some(Enc::Utf8));
+    // Several valid UTF-8 sequences, then one invalid UTF-8 byte, can
+    // still be valid legacy text. The original decoder must win.
+    for (codec, tail) in [(encoding_rs::BIG5, &b"\xa4A"[..]), (encoding_rs::GB18030, &b"\x80"[..])] {
+        let mut data = b"\xc2\xa1".repeat(100);
+        data.extend_from_slice(tail);
+        assert!(!codec.decode_without_bom_handling(&data).1);
+        assert_ne!(detect(&data), Some(Enc::Utf8));
+    }
+    for (enc, text) in [
+        (Enc::Big5, "本系統於今日完成交易處理，請確認結果。"),
+        (Enc::Gb18030, "本系统于今日完成交易处理，请确认结果。"),
+    ] {
+        let data = enc.encode(&text.repeat(25)).unwrap();
+        for end in [data.len() - 1, data.len()] {
+            assert_eq!(detect(&data[..end]), Some(enc));
+        }
+    }
+}
+
+#[test]
+fn a_row_cut_at_a_real_break_never_adds_an_empty_row() {
+    use fastedit_core::rows::CUT;
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be, Enc::Big5, Enc::Gb18030] {
+        let u = enc.unit() as u64;
+        for eol in ["\n", "\r", "\r\n"] {
+            for len in [CUT - u, CUT, CUT + u, 2 * CUT - u, 2 * CUT, 2 * CUT + u] {
+                let text = "a".repeat((len / u) as usize) + eol + eol + "b";
+                let snap = Snapshot::from_source(Source::from_bytes(enc.encode(&text).unwrap(), enc), enc);
+                let next = len + eol.len() as u64 * u;
+                let last = next + eol.len() as u64 * u;
+                let mut rows = vec![0];
+                rows.extend((CUT..len).step_by(CUT as usize));
+                rows.extend([next, last]);
+                for (i, &row) in rows.iter().enumerate() {
+                    let msg = (enc, eol, len, row);
+                    assert_eq!(snap.row_start(row, B), Some(row), "{msg:?}");
+                    assert_eq!(snap.next_row(row, B), Some(rows.get(i + 1).copied()), "{msg:?}");
+                    let prev = i.checked_sub(1).map(|j| rows[j]);
+                    assert_eq!(snap.prev_row(row, B), Some(prev), "{msg:?}");
+                }
+                assert_eq!(snap.row_start(len, B), Some(rows[rows.len() - 3]));
+            }
+        }
+    }
+}
+
+#[test]
+fn single_letter_case_folding_still_skips_legacy_trail_bytes() {
+    for enc in [Enc::Big5, Enc::Gb18030, Enc::ShiftJis, Enc::EucKr] {
+        let lead = (0x81..=0xfe).find(|&b| enc.char_len(&[b, b'A']) == (2, true)).unwrap();
+        let data = vec![lead, b'A', b'a', b'A', lead, b'A'];
+        let snap = Snapshot::from_source(Source::from_bytes(data, enc), enc);
+        for letter in ["a", "A"] {
+            let q = Query::new(letter, enc, false).unwrap();
+            assert_eq!(q.next(&snap, 0, &no()).unwrap(), Some(2));
+            assert_eq!(q.prev(&snap, snap.len(), &no()).unwrap(), Some(3));
+            assert_eq!(q.count(&snap, 2, &no()).unwrap(), Some(2));
+        }
+    }
 }

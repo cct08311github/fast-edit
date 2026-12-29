@@ -124,12 +124,21 @@ impl Document {
         debug_assert!(result.is_ok());
     }
 
-    /// As edit, but report stale byte ranges before changing any state.
+    /// Check the range and line endings before moving any view positions.
     /// Callers that require character boundaries must still use can_splice.
-    pub fn try_edit(&mut self, start: u64, end: u64, text: &[u8], caret: u64, kind: EditKind) -> std::io::Result<()> {
+    pub fn check_edit(&self, start: u64, end: u64, text: &[u8]) -> std::io::Result<()> {
         if start > end || end > self.cur.len() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "修改範圍錯誤或超出文件，已保留原文"));
         }
+        if self.cur.cr_only() && self.cur.enc.after_nth_newline(text, 1).is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "純 CR 文件請先統一換行格式"));
+        }
+        Ok(())
+    }
+
+    /// As edit, but report invalid input before changing any state.
+    pub fn try_edit(&mut self, start: u64, end: u64, text: &[u8], caret: u64, kind: EditKind) -> std::io::Result<()> {
+        self.check_edit(start, end, text)?;
         let after = start + text.len() as u64;
         let joins = self.continues_group(start, end, kind);
         let (next, cost) = self.cur.replace(start, end, text);

@@ -111,11 +111,10 @@ impl Recent {
     pub fn remove(&mut self, tab: u64) {
         let Some(i) = self.order.iter().position(|&t| t == tab) else { return };
         self.order.remove(i);
-        if let Some(c) = &mut self.cycle {
-            if i < *c {
-                *c -= 1;
-            }
-            *c = (*c).min(self.order.len().saturating_sub(1));
+        if let Some(c) = self.cycle {
+            // The selected tab disappeared. The tab shifted into its slot
+            // has not been seen, so release must not promote it.
+            self.cycle = if i == c { None } else { Some(c - usize::from(i < c)) };
         }
     }
     /// One step of Ctrl+Tab; the tab to show.

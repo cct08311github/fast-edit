@@ -61,3 +61,16 @@ fn a_drag_ends_when_its_tab_is_taken_away() {
     d.check(|_| false);
     assert!(!d.motion((90, 0), SLACK));
 }
+
+#[test]
+fn drag_thresholds_use_their_own_axis_in_both_directions() {
+    for sign in [-1, 1] {
+        for far in [(3 * sign, 0), (0, 7 * sign)] {
+            let mut drag = Drag::default();
+            drag.press(17, (0, 0));
+            assert!(!drag.motion((2 * sign, 6 * sign), (2, 6)));
+            assert!(drag.motion(far, (2, 6)));
+            assert_eq!(drag.release(), Some(17));
+        }
+    }
+}

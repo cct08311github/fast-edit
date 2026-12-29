@@ -154,9 +154,17 @@ fn stale_positions() {
             let u = enc.unit() as u64;
             let mut at = |n: u64| r.below(n / u + 1) * u;
             let (a, b) = (at(old), at(old));
-            let new = vec![b'\n'; at(6000) as usize];
-            doc.edit(a.min(b), a.max(b), &new, 0, EditKind::Single);
+            let mut new = vec![b'\n'; at(6000) as usize];
+            let (start, end) = (a.min(b), a.max(b));
+            if doc.snapshot().cr_only() && enc.count_newlines(&new) > 0 {
+                let before = doc.snapshot().clone();
+                assert!(doc.try_edit(start, end, &new, 0, EditKind::Single).is_err());
+                assert!(doc.snapshot().same_as(&before));
+                new.fill(b'\r');
+            }
+            doc.try_edit(start, end, &new, 0, EditKind::Single).unwrap();
             let s = doc.snapshot();
+            assert_eq!(s.len(), old - (end - start) + new.len() as u64);
             for p in [old, old + 1, old / 2, a, b, u64::MAX / 2, s.len()] {
                 assert!(s.row_start(p, B).unwrap() <= s.len());
                 assert!(s.next_row(p, B).unwrap().is_none_or(|n| n <= s.len()));

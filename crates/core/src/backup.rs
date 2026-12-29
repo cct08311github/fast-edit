@@ -220,6 +220,15 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
             flags |= LITERAL;
         }
     }
+    // An edit can predate the original line index. Never acknowledge a
+    // CR-only draft containing a later-discovered LF. Inspect just the
+    // chunks we are already streaming, aligned on UTF-16 units.
+    let check_breaks = |bytes: &[u8]| {
+        if flags & CR != 0 && snap.enc.after_nth_newline(bytes, 1).is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    };
     let mut out = Stream { io: out, crc: Checksum::default() };
     out.put(MAGIC)?;
     out.put(&[code as u8 | flags])?;
@@ -227,6 +236,7 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
     out.put(&base.map_or(ABSENT, Source::len).to_le_bytes())?;
     if let Some(base) = base {
         delta(snap, base, |off, n, added| {
+            check_breaks(added)?;
             out.put(&off.to_le_bytes())?;
             out.put(&n.to_le_bytes())?;
             out.put(added)
@@ -235,6 +245,7 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
         let mut buf = Vec::new();
         for off in (0..snap.len()).step_by(CHUNK) {
             snap.read_into(off, (off + CHUNK as u64).min(snap.len()), &mut buf)?;
+            check_breaks(&buf)?;
             out.put(&buf)?;
         }
     }
@@ -319,7 +330,7 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
     let original = u64::from_le_bytes(input.get()?);
     let (base_len, source) = match mode {
         Mode::Restore(base) => {
-            if base.is_some_and(|s| s.index().is_none()) {
+            if base.is_some_and(|s| s.line_index(enc).is_none()) {
                 return Err(invalid());
             }
             (base.map(|s| s.len()), base)
@@ -377,6 +388,9 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
             let n = CHUNK.min(remaining as usize);
             buf.resize(at + n, 0);
             input.fill(&mut buf[at..])?;
+            if flags & CR != 0 && enc.after_nth_newline(&buf[at..], 1).is_some() {
+                return Err(invalid());
+            }
             remaining -= n as u64;
         }
     }

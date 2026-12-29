@@ -124,6 +124,8 @@ pub struct LineIndex {
 struct PageCache {
     map: HashMap<u64, (Arc<Vec<u8>>, u64)>,
     clock: u64,
+    // Captured under the same lock as the lookup, before handing work to a reader.
+    generation: u64,
     pending: HashSet<u64>,
     failed: HashMap<u64, Instant>,
 }
@@ -138,6 +140,10 @@ struct Pager {
     /// For the readers, so that dropping the source ends what is asked for it.
     me: Weak<Source>,
     on_page: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(test)]
+    test_pool: OnceLock<Pool>,
+    #[cfg(test)]
+    before_read: OnceLock<Box<dyn Fn(u64) -> io::Result<()> + Send + Sync>>,
     #[cfg(feature = "bench")]
     first_tail: OnceLock<[Instant; 3]>,
 }
@@ -199,6 +205,9 @@ pub struct Source {
     len: u64,
     mem: OnceLock<Arc<Vec<u8>>>,
     pager: Option<Pager>,
+    // Reserve the line unit before publishing the associated maps. A
+    // byte-oriented index can be reused after a late encoding correction.
+    line_unit: OnceLock<Enc>,
     index: OnceLock<LineIndex>,
     characters: OnceLock<CharacterMap>,
     failures: AtomicU64,
@@ -332,6 +341,7 @@ impl Source {
             len: bytes.len() as u64,
             mem: OnceLock::new(),
             pager: None,
+            line_unit: OnceLock::new(),
             index: OnceLock::new(),
             characters: OnceLock::new(),
             failures: AtomicU64::new(0),
@@ -342,7 +352,9 @@ impl Source {
     }
 
     /// `len` is fixed here: bytes appended later belong to a new source.
-    /// `on_page` runs on a reader thread whenever a requested page arrives or fails.
+    /// `on_page` runs on a reader thread when a submitted read completes.
+    /// If submission itself fails, cached_read reports that failure immediately
+    /// on the requesting thread without invoking a callback there.
     pub fn from_file(
         path: &Path,
         file: File,
@@ -395,15 +407,21 @@ impl Source {
                 cache: Mutex::new(PageCache {
                     map: HashMap::new(),
                     clock: 0,
+                    generation: 0,
                     pending: HashSet::new(),
                     failed: HashMap::new(),
                 }),
                 group: watchplan::group(&path.to_string_lossy()),
                 me: me.clone(),
                 on_page,
+                #[cfg(test)]
+                test_pool: OnceLock::new(),
+                #[cfg(test)]
+                before_read: OnceLock::new(),
                 #[cfg(feature = "bench")]
                 first_tail: OnceLock::new(),
             }),
+            line_unit: OnceLock::new(),
             index: OnceLock::new(),
             characters: OnceLock::new(),
             failures: AtomicU64::new(0),
@@ -432,7 +450,7 @@ impl Source {
         } else {
             Self::resident(self.mem.get().ok_or(io::ErrorKind::NotFound)?.clone())
         };
-        if cancel.load(Ordering::Relaxed) || !copy.build_index(enc, 1, cancel, &|_| {}) {
+        if cancel.load(Ordering::Relaxed) || !copy.build_index_for(enc, 1, cancel, &|_| {}, self) {
             return Err(if cancel.load(Ordering::Relaxed) {
                 io::ErrorKind::Interrupted.into()
             } else {
@@ -443,15 +461,18 @@ impl Source {
     }
 
     /// Hands a page to the readers.
-    fn request(&self, p: &Pager, page: u64) {
+    fn request(&self, p: &Pager, page: u64, generation: u64) {
         let (me, on_page) = (p.me.clone(), p.on_page.clone());
         #[cfg(feature = "bench")]
         let queued = Instant::now();
-        let asked = readers().submit(&p.group, 0, move || {
+        let pool = readers();
+        #[cfg(test)]
+        let pool = p.test_pool.get().unwrap_or(pool);
+        let asked = pool.submit(&p.group, 0, move || {
             let Some(src) = me.upgrade() else { return };
             #[cfg(feature = "bench")]
             let started = Instant::now();
-            let _loaded = src.load_page(page).is_some();
+            let _loaded = src.load_page(page, generation, Access::Cached).is_some();
             #[cfg(feature = "bench")]
             if _loaded && page + 1 == src.len.div_ceil(PAGE as u64) {
                 let _ = src.pager.as_ref().unwrap().first_tail.set([queued, started, Instant::now()]);
@@ -462,8 +483,14 @@ impl Source {
         // No thread to be had: it counts as a failed read, and is asked for again.
         if asked.is_err() {
             let mut c = p.cache.lock().unwrap();
+            if c.generation != generation {
+                return;
+            }
             c.pending.remove(&page);
-            c.failed.insert(page, Instant::now());
+            if c.failed.insert(page, Instant::now()).is_none() {
+                // Retried lookups already counted the earlier failure.
+                FAILED_LOOKUPS.with(|n| n.set(n.get().wrapping_add(1)));
+            }
         }
     }
 
@@ -524,22 +551,33 @@ impl Source {
     pub fn reading(&self) -> bool {
         self.pager.as_ref().is_some_and(|p| !p.cache.lock().unwrap().pending.is_empty())
     }
-    /// Empties the page cache; pages are read again when wanted.
+    /// Evict cached pages without waiting for disk. Older reads cannot
+    /// refill the cache or take ownership of a new request for the same page.
     pub fn drop_pages(&self) {
         if let Some(p) = &self.pager {
-            p.cache.lock().unwrap().map = HashMap::new();
+            let mut c = p.cache.lock().unwrap();
+            c.generation = c.generation.wrapping_add(1);
+            c.pending.clear();
+            let pages = std::mem::take(&mut c.map);
+            drop(c);
+            drop(pages);
         }
     }
     fn page_len(&self, page: u64) -> usize {
         (self.len - page * PAGE as u64).min(PAGE as u64) as usize
     }
 
-    fn load_page(&self, page: u64) -> Option<Arc<Vec<u8>>> {
+    fn load_page(&self, page: u64, generation: u64, access: Access) -> Option<Arc<Vec<u8>>> {
         let p = self.pager.as_ref()?;
         let mut buf = vec![0; self.page_len(page)];
         let res = self.read_at(page * PAGE as u64, &mut buf);
         let mut c = p.cache.lock().unwrap();
-        c.pending.remove(&page);
+        let current = c.generation == generation;
+        if current {
+            c.pending.remove(&page);
+        } else if access == Access::Cached {
+            return None;
+        }
         if let Some(mem) = self.mem.get() {
             // This request started before the full read finished. Prefer
             // the immutable bytes and do not refill an obsolete cache.
@@ -548,6 +586,10 @@ impl Source {
             let end = start + buf.len();
             buf.copy_from_slice(&mem[start..end]);
             return Some(Arc::new(buf));
+        }
+        if !current {
+            // A blocking caller still needs its bytes, independent of caching.
+            return res.ok().map(|_| Arc::new(buf));
         }
         if res.is_err() {
             c.failed.insert(page, Instant::now());
@@ -583,9 +625,10 @@ impl Source {
             e.1 = clock;
             return Some(Chunk { data: e.0.clone(), start, end: e.0.len() });
         }
+        let generation = c.generation;
         if access == Access::Block {
             drop(c);
-            let data = self.load_page(page)?;
+            let data = self.load_page(page, generation, access)?;
             return Some(Chunk { start, end: data.len(), data });
         }
         let waiting = c.failed.get(&page).is_some_and(|t| {
@@ -594,7 +637,7 @@ impl Source {
         });
         if !waiting && c.pending.insert(page) {
             drop(c);
-            self.request(p, page);
+            self.request(p, page, generation);
         }
         None
     }
@@ -612,6 +655,10 @@ impl Source {
             buf.copy_from_slice(&m[o..o + buf.len()]);
             return Ok(());
         };
+        #[cfg(test)]
+        if let Some(before) = p.before_read.get() {
+            before(off)?;
+        }
         let Err(e) = read_full_at(&file, off, buf) else { return Ok(()) };
         self.failures.fetch_add(1, Ordering::Relaxed);
         // A handle to a share is dead after a disconnect. Reopen only if it is
@@ -723,7 +770,17 @@ impl Source {
         }
     }
 
-    /// Counts newlines per page on `threads` threads. Returns false if cancelled or unreadable.
+    fn compatible_lines(&self, enc: Enc) -> bool {
+        self.line_unit.get().is_none_or(|&built| built == enc || (built.unit() == 1 && enc.unit() == 1))
+    }
+
+    pub(crate) fn line_index(&self, enc: Enc) -> Option<&LineIndex> {
+        self.index.get().filter(|_| self.compatible_lines(enc))
+    }
+
+    /// Counts newlines per page on `threads` threads.
+    /// Incompatible line units must use reinterpret. Returns false on
+    /// incompatibility, cancellation or a read error.
     pub fn build_index(
         &self,
         enc: Enc,
@@ -731,6 +788,20 @@ impl Source {
         cancel: &AtomicBool,
         progress: &(dyn Fn(u64) + Sync),
     ) -> bool {
+        self.build_index_for(enc, threads, cancel, progress, self)
+    }
+
+    fn build_index_for(
+        &self,
+        enc: Enc,
+        threads: usize,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u64) + Sync),
+        visible: &Source,
+    ) -> bool {
+        if !self.compatible_lines(enc) {
+            return false;
+        }
         let pages = self.len.div_ceil(PAGE as u64) as usize;
         let counts: Vec<_> = (0..pages).map(|_| OnceLock::new()).collect();
         let head = OnceLock::new();
@@ -750,7 +821,7 @@ impl Source {
                 while let Some(first) = jobs.take(pages) {
                     let off = (first * PAGE) as u64;
                     let n = (self.len - off).min(BATCH as u64) as usize;
-                    self.yield_to_screen(cancel, &mut waiting);
+                    visible.yield_to_screen(cancel, &mut waiting);
                     if cancel.load(Ordering::Relaxed) || jobs.failed() {
                         jobs.fail();
                         return;
@@ -792,6 +863,12 @@ impl Source {
         if jobs.failed() || cancel.load(Ordering::Relaxed) {
             return false;
         }
+        // Two successful scans may have started with no index. Only the
+        // winner and scans with compatible line units can publish results.
+        self.line_unit.get_or_init(|| enc);
+        if !self.compatible_lines(enc) {
+            return false;
+        }
         // A late encoding correction may add this map to an existing UTF-8 line index.
         if let Some(scan) = characters {
             let _ = self.characters.set(scan.finish());
@@ -805,7 +882,7 @@ impl Source {
 
     /// Newlines in `[0, off)`, or `None` if the index or the page is not there yet.
     pub fn newlines_before(&self, off: u64, enc: Enc, access: Access) -> Option<u64> {
-        let ix = self.index.get()?;
+        let ix = self.line_index(enc)?;
         if off >= self.len {
             return Some(ix.total);
         }
@@ -821,7 +898,7 @@ impl Source {
 
     /// Offset just past newline number `n` (counted from 1).
     pub fn after_newline(&self, n: u64, enc: Enc, access: Access) -> Option<u64> {
-        let ix = self.index.get()?;
+        let ix = self.line_index(enc)?;
         if n == 0 || n > ix.total {
             return None;
         }
@@ -1078,6 +1155,61 @@ mod tests {
         assert_eq!(read(s.len() - 1), Some(times));
     }
 
+    /// Sparse and much longer than a worker's first search block.
+    fn counting_source(name: &str, gate: impl Fn(u64) -> io::Result<()> + Send + Sync + 'static) -> Temp {
+        let path = support::TempFile::new(name, &[]);
+        let len = 64 << 20;
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+        let src = Source::from_pinned(&path, open_shared(&path).unwrap(), len, Arc::new(|| {}));
+        assert!(src.pager.as_ref().unwrap().before_read.set(Box::new(gate)).is_ok());
+        Temp { src, path, lines: 0 }
+    }
+
+    #[test]
+    fn count_stops_other_ranges_on_io_failure_without_cancelling_the_caller() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        let t = counting_source("count-failure", move |off| {
+            if off == 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let snap = crate::Snapshot::from_source(t.src.clone(), Enc::Utf8);
+        let q = crate::search::Query::new("missing", Enc::Utf8, true).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(q.count(&snap, 2, &cancel).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(reads.load(Ordering::Relaxed) < 4);
+    }
+
+    #[test]
+    fn cancel_after_search_has_started_prevents_the_next_read() {
+        use std::sync::mpsc;
+        let (began, reading) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let gate = Mutex::new(wait);
+        let t = counting_source("cancel-query", move |off| {
+            assert_eq!(off, 0, "extra read after cancellation");
+            began.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        let snap = crate::Snapshot::from_source(t.src.clone(), Enc::Utf8);
+        let q = crate::search::Query::new("missing", Enc::Utf8, true).unwrap();
+        for count in [true, false] {
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| if count { q.count(&snap, 1, &cancel) } else { q.next(&snap, 0, &cancel) });
+                reading.recv_timeout(Duration::from_secs(5)).unwrap();
+                cancel.store(true, Ordering::Relaxed);
+                resume.send(()).unwrap();
+                assert_eq!(worker.join().unwrap().unwrap(), None);
+            });
+        }
+    }
+
     #[test]
     fn background_scan_preserves_every_byte_and_stops_on_error_or_cancel() {
         let t = Temp::new("sequential", (4 << 20) + 17);
@@ -1203,12 +1335,13 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
         pager.reconnected(&first, open_shared(&t.path).unwrap());
         assert!(Arc::ptr_eq(&second, pager.file.read().unwrap().as_ref().unwrap()));
+        let generation = t.pending().generation;
         t.pending().pending.insert(1);
         t.src.load_all(&AtomicBool::new(false)).unwrap();
         std::fs::write(&t.path, b"changed").unwrap();
         pager.reconnected(&second, open_shared(&t.path).unwrap());
         assert!(pager.file.read().unwrap().is_none());
-        let last = t.src.load_page(1).unwrap();
+        let last = t.src.load_page(1, generation, Access::Cached).unwrap();
         assert_eq!(&last[..], &t.src.mem.get().unwrap()[PAGE..]);
         assert_eq!(last.len(), 19);
         assert!(t.pending().pending.is_empty());
@@ -1276,6 +1409,221 @@ mod tests {
                 assert_eq!(s.read_at(off, &mut bytes).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             }
         }
+    }
+
+    #[test]
+    fn rejected_page_submission_is_visible_immediately_and_retried_after_the_deadline() {
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        let t = Temp::new("rejected-submit", 7);
+        let p = t.src.pager.as_ref().unwrap();
+        let pool = Pool::with_spawner(1, 1, Duration::ZERO, |_| {
+            ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            Err(io::ErrorKind::WouldBlock.into())
+        });
+        assert!(p.test_pool.set(pool).is_ok());
+        let lookup = || cached_read(|| t.src.chunk(0, Access::Cached));
+        let (result, failed) = lookup();
+        assert!(result.is_none() && failed);
+        assert!(t.pending().pending.is_empty());
+        assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 1);
+        *t.pending().failed.get_mut(&0).unwrap() -= RETRY;
+        assert!(lookup().1);
+        assert!(t.pending().pending.is_empty());
+        assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 2);
+    }
+
+    // Each disk read gets its own gate. Completion of a reader is observed
+    // after it has released the cache lock, regardless of scheduling.
+    struct PausedPage {
+        file: Temp,
+        reading: std::sync::mpsc::Receiver<std::sync::mpsc::Sender<io::Result<()>>>,
+        notified: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl PausedPage {
+        fn new() -> Self {
+            use std::sync::mpsc;
+            let (notify, notified) = mpsc::channel();
+            let (begin, reading) = mpsc::channel();
+            let path = support::TempFile::new("drop-pages", &vec![b'a'; PAGE]);
+            let src = Source::from_pinned(&path, open_shared(&path).unwrap(), PAGE as u64, Arc::new(move || {
+                let _ = notify.send(());
+            }));
+            let file = Temp { src, path, lines: 0 };
+            assert!(file.build(&AtomicBool::new(false)));
+            let pager = file.src.pager.as_ref().unwrap();
+            assert!(pager.test_pool.set(Pool::new(2, 2, Duration::ZERO)).is_ok());
+            assert!(pager.before_read.set(Box::new(move |at| {
+                assert_eq!(at, 0);
+                let (release, wait) = mpsc::channel();
+                begin.send(release).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).map_err(|_| io::ErrorKind::TimedOut)?
+            })).is_ok());
+            Self { file, reading, notified }
+        }
+
+        fn started(&self) -> std::sync::mpsc::Sender<io::Result<()>> {
+            self.reading.recv_timeout(Duration::from_secs(5)).unwrap()
+        }
+
+        fn completed(&self) {
+            self.notified.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+
+    #[test]
+    fn drop_pages_discards_an_edit_read_that_finishes_late() {
+        use crate::{Document, EditKind, Snapshot};
+        let t = PausedPage::new();
+        let src = &t.file.src;
+        let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
+        doc.check_edit(7, 11, b"x\ny").unwrap();
+        assert!(t.file.pending().pending.is_empty());
+        doc.try_edit(7, 11, b"x\ny", 0, EditKind::Single).unwrap();
+        let release = t.started();
+        src.drop_pages();
+        release.send(Ok(())).unwrap();
+        t.completed();
+        assert_eq!(src.cached_bytes(), 0);
+        assert!(t.file.pending().pending.is_empty());
+    }
+
+    #[test]
+    fn drop_pages_separates_a_new_request_from_an_older_failure() {
+        let t = PausedPage::new();
+        let src = &t.file.src;
+        assert!(src.chunk(0, Access::Cached).is_none());
+        let old = t.started();
+        src.drop_pages();
+        assert!(t.file.pending().pending.is_empty());
+        assert!(src.chunk(0, Access::Cached).is_none());
+        let current = t.started();
+        old.send(Err(io::ErrorKind::PermissionDenied.into())).unwrap();
+        t.completed();
+        assert!(t.file.pending().pending.contains(&0));
+        let (data, failed) = cached_read(|| src.chunk(0, Access::Cached));
+        assert!(data.is_none() && !failed);
+        current.send(Ok(())).unwrap();
+        t.completed();
+        assert_eq!(src.chunk(0, Access::Cached).unwrap()[0], b'a');
+        assert!(t.file.pending().pending.is_empty());
+        assert_eq!(src.cached_bytes(), PAGE);
+    }
+
+    #[test]
+    fn drop_pages_preserves_a_blocking_read_without_refilling_the_cache() {
+        let t = PausedPage::new();
+        let src = &t.file.src;
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| src.chunk(0, Access::Block).unwrap());
+            let release = t.started();
+            src.drop_pages();
+            release.send(Ok(())).unwrap();
+            let bytes = read.join().unwrap();
+            assert_eq!((bytes.len(), bytes[0]), (PAGE, b'a'));
+        });
+        assert_eq!(src.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn cached_returns_while_the_reader_is_still_blocked() {
+        use std::sync::mpsc;
+        let t = Temp::new("gated-page", 7);
+        let pager = t.src.pager.as_ref().unwrap();
+        let (began, reading) = mpsc::channel();
+        let (open, wait) = mpsc::channel();
+        let gate = Mutex::new(wait);
+        assert!(pager.before_read.set(Box::new(move |_| {
+            began.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        })).is_ok());
+        let (returned, cached) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| returned.send(cached_read(|| t.src.chunk(0, Access::Cached))).unwrap());
+            reading.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (page, failed) = cached.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(page.is_none() && !failed);
+            assert!(t.pending().pending.contains(&0));
+            open.send(()).unwrap();
+        });
+        let start = Instant::now();
+        while t.src.chunk(0, Access::Cached).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn reinterpret_waits_for_the_visible_original_page_and_can_be_cancelled() {
+        let t = Temp::new("visible-reinterpret", PAGE);
+        for stop in [false, true] {
+            t.pending().pending.insert(0);
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    cancel.store(stop, Ordering::Relaxed);
+                    t.pending().pending.remove(&0);
+                });
+                let result = t.src.reinterpret(Enc::Big5, &cancel);
+                if stop {
+                    assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+                } else {
+                    assert_eq!(result.unwrap().index().unwrap().total, t.lines);
+                    assert!(t.pending().pending.is_empty());
+                }
+            });
+            assert!(t.src.index().is_none());
+        }
+    }
+
+    #[test]
+    fn incompatible_line_indexes_are_refused_without_replacing_a_valid_one() {
+        let cancel = AtomicBool::new(false);
+        for (first, other) in [
+            (Enc::Utf8, Enc::Utf16Le),
+            (Enc::Utf16Le, Enc::Utf16Be),
+            (Enc::Utf16Be, Enc::Big5),
+        ] {
+            let s = Source::from_bytes(first.encode("a\nb").unwrap(), first);
+            assert!(!s.build_index(other, 2, &cancel, &|_| {}));
+            assert_eq!(s.newlines_before(s.len(), first, Access::Block), Some(1));
+            assert_eq!(s.after_newline(1, first, Access::Block), Some(2 * first.unit() as u64));
+            assert_eq!(s.newlines_before(s.len(), other, Access::Block), None);
+            assert_eq!(s.after_newline(1, other, Access::Block), None);
+            assert!(s.reinterpret(other, &cancel).is_ok());
+        }
+        let s = Source::from_bytes(vec![0xa4, 0x40, b'\n'], Enc::Utf8);
+        assert!(s.build_index(Enc::Big5, 2, &cancel, &|_| {}));
+        assert!(s.character_anchor(Enc::Big5, 1).is_some());
+        assert_eq!(s.after_newline(1, Enc::Big5, Access::Block), Some(3));
+    }
+
+    #[test]
+    fn concurrent_indexes_cannot_both_publish_incompatible_line_units() {
+        let t = Temp::new("index-race", PAGE);
+        let barrier = std::sync::Barrier::new(2);
+        let cancel = AtomicBool::new(false);
+        let index = |enc| t.src.build_index(enc, 1, &cancel, &|_| { barrier.wait(); });
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| index(Enc::Utf16Le));
+            let first = index(Enc::Utf8);
+            assert_ne!(first, other.join().unwrap());
+            assert_eq!(t.total(), if first { t.lines } else { 0 });
+        });
+    }
+
+    #[test]
+    fn short_or_cancelled_multibyte_indexes_never_publish_a_partial_map() {
+        let t = Temp::new("partial-map", BATCH + 2);
+        let cancel = AtomicBool::new(false);
+        assert!(!t.src.build_index(Enc::Big5, 1, &cancel, &|_| cancel.store(true, Ordering::Relaxed)));
+        assert!(t.src.index().is_none() && t.src.character_anchor(Enc::Big5, 0).is_none());
+        cancel.store(false, Ordering::Relaxed);
+        std::fs::OpenOptions::new().write(true).open(&t.path).unwrap().set_len(BATCH as u64).unwrap();
+        assert!(!t.src.build_index(Enc::Big5, 2, &cancel, &|_| {}));
+        assert!(t.src.index().is_none() && t.src.character_anchor(Enc::Big5, 0).is_none());
     }
 
     #[test]

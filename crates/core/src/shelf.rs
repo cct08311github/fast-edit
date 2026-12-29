@@ -69,6 +69,11 @@ impl<T> Shelf<T> {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+    /// Would clearing the list discard a recoverable edit, even a
+    /// deletion that left the document empty?
+    pub fn has_content(&self) -> bool {
+        self.items.iter().any(|(_, content)| content.kept().is_some())
+    }
     pub fn clear(&mut self) {
         self.items.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -155,5 +160,33 @@ mod names {
         recent.add(Path::new("kept"));
         recent.add(Path::new(std::ffi::OsStr::from_bytes(b"lost\xff")));
         assert_eq!(recent.files, [PathBuf::from("kept")]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clear_can_lose_even_an_empty_document_below_the_top_entry() {
+        let mut shelf = Shelf::default();
+        assert!(!shelf.has_content());
+        shelf.push(1, Content::Lost);
+        shelf.push(2, Content::Disk);
+        assert!(!shelf.has_content());
+        let generation = shelf.generation();
+        for bytes in [vec![], vec![1, 2]] {
+            shelf.push(3, Content::Kept(bytes.clone()));
+            shelf.push(4, Content::Disk);
+            assert!(shelf.has_content());
+            assert_eq!(shelf.pop(), Some((4, Content::Disk)));
+            assert!(shelf.has_content());
+            assert_eq!(shelf.pop(), Some((3, Content::Kept(bytes))));
+            assert!(!shelf.has_content());
+        }
+        assert_eq!(shelf.generation(), generation);
+        shelf.push(5, Content::Kept(vec![]));
+        shelf.clear();
+        assert!(!shelf.has_content());
     }
 }

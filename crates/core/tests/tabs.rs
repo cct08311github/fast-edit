@@ -145,7 +145,7 @@ fn waiting_for_a_server_grows_up_to_half_a_minute() {
     assert_eq!(wait, LONGEST);
     assert_eq!(longer(std::time::Duration::MAX), LONGEST);
     assert!(unreachable(53) && unreachable(121) && !unreachable(2) && !unreachable(3) && !unreachable(5));
-    for code in [55, 1167] {
+    for code in [55, 1167, 1225, 1236] {
         assert!(unreachable(code), "disconnected device {code}");
     }
 }
@@ -190,6 +190,8 @@ fn only_a_change_is_news() {
 fn spellings_of_one_path_are_the_same() {
     use fastedit_core::filelist::same_path;
     assert!(same_path(r"C:\Data\A.txt", "c:/data/a.TXT"));
+    assert!(same_path(r"C:\É\Ａ.txt", "c:/é/ａ.TXT"));
+    assert!(!same_path(r"C:\É\Ａ.txt", "c:/é/a.TXT"));
     assert!(same_path(r"\\?\C:\a", r"c:\A"));
     assert!(same_path(r"\\?\UNC\Server\Share\a", r"\\server\share\A"));
     assert!(!same_path(r"C:\a", r"D:\a") && !same_path(r"C:\a", r"C:\a.txt"));
@@ -323,4 +325,27 @@ fn identity_requires_complete_device_paths_and_preserves_case_sensitive_tails() 
         assert_eq!(one_file(Some(true), &upper, &lower), Some(true));
         assert_eq!(one_file(None, &upper, &upper.replace("Device", "DEVICE")), Some(true));
     }
+}
+
+#[test]
+fn closing_the_cycled_tab_does_not_promote_an_unseen_neighbour() {
+    let mut r = used(&[4, 3, 2, 1]);
+    assert_eq!(r.step(false), Some(2));
+    r.remove(2);
+    r.used(4);
+    assert_eq!(r.oldest_first().collect::<Vec<_>>(), [3, 1, 4]);
+    assert_eq!(r.step(false), Some(1));
+
+    for removed in [1, 3, 4] {
+        let mut r = used(&[4, 3, 2, 1]);
+        assert_eq!(r.step(false), Some(2));
+        r.remove(removed);
+        r.release();
+        assert_eq!(r.oldest_first().last(), Some(2));
+    }
+    let mut r = used(&[4, 3, 2, 1]);
+    assert_eq!(r.step(true), Some(4));
+    r.remove(4);
+    r.release();
+    assert_eq!(r.oldest_first().collect::<Vec<_>>(), [3, 2, 1]);
 }

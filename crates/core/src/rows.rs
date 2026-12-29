@@ -3,6 +3,7 @@
 //! A cut sits at or near a multiple of `CUT` when no newline lies in the
 //! `CUT` bytes before that multiple. The rule only looks at nearby
 //! bytes, so any position in a 500 MB line finds its row without scanning the line.
+use crate::encoding::Eol;
 use crate::source::Access;
 use crate::tree::Snapshot;
 use crate::Enc;
@@ -64,6 +65,21 @@ impl Snapshot {
         Some(from + next as u64)
     }
 
+    /// A physical line ending belongs to the preceding row, even when
+    /// adjusting a cut to a character boundary lands exactly on the break.
+    fn row_cut(&self, b: &[u8], base: u64, i: usize, access: Access) -> Option<Option<u64>> {
+        let e = self.enc;
+        let cr = self.cr_only();
+        if e.splits_crlf(b, i) || e.count_breaks(&b[i - CUT as usize..i], cr) != 0 {
+            return Some(None);
+        }
+        let cut = self.cut(b, base, i, access)?;
+        let tail = &b[(cut - base) as usize..];
+        let ending = if cr { Eol::Cr } else { Eol::Lf };
+        let at_break = tail.starts_with(ending.bytes(e)) || (!cr && tail.starts_with(Eol::CrLf.bytes(e)));
+        Some((!at_break && cut < self.len()).then_some(cut))
+    }
+
     /// Start of the row containing `p`. Positions past the end, left over from before an
     /// edit, count as the end.
     pub fn row_start(&self, p: u64, access: Access) -> Option<u64> {
@@ -82,9 +98,8 @@ impl Snapshot {
                 continue;
             }
             let i = (k - base) as usize;
-            if !e.splits_crlf(&b, i) && e.count_breaks(&b[i - CUT as usize..i], self.cr_only()) == 0 {
-                let cut = self.cut(&b, base, i, access)?;
-                if cut <= p && cut < self.len() {
+            if let Some(cut) = self.row_cut(&b, base, i, access)? {
+                if cut <= p {
                     best = Some(best.map_or(cut, |x| x.max(cut)));
                 }
             }
@@ -109,9 +124,8 @@ impl Snapshot {
                 break;
             }
             let i = (k - base) as usize;
-            if k >= CUT && !e.splits_crlf(&b, i) && e.count_breaks(&b[i - CUT as usize..i], self.cr_only()) == 0 {
-                let cut = self.cut(&b, base, i, access)?;
-                if cut > row && cut < self.len() {
+            if let Some(cut) = self.row_cut(&b, base, i, access)? {
+                if cut > row {
                     return Some(Some(cut));
                 }
             }

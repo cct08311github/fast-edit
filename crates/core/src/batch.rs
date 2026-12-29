@@ -95,7 +95,8 @@ impl Snapshot {
     pub fn can_splice(&self, start: u64, end: u64, text: &[u8], access: Access) -> Option<bool> {
         let enc = self.enc;
         let unit = enc.unit() as u64;
-        if start > end || end > self.len() || !start.is_multiple_of(unit)
+        if (self.cr_only() && enc.after_nth_newline(text, 1).is_some())
+            || start > end || end > self.len() || !start.is_multiple_of(unit)
             || (end != self.len() && !end.is_multiple_of(unit)) || (start < 3 && start < self.signature()?)
         {
             return Some(false);

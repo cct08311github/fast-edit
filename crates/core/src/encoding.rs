@@ -613,6 +613,31 @@ pub fn detect_prefix(head: &[u8], limit: usize) -> Option<Enc> {
     detect(sample)
 }
 
+/// Require substantial multibyte evidence and one isolated fault. An
+/// inserted FF can also split a valid scalar into two invalid fragments.
+fn one_bad_byte_in_utf8(b: &[u8]) -> bool {
+    let mut valid = 0;
+    let mut gap = Vec::with_capacity(5);
+    for chunk in b.utf8_chunks() {
+        if !chunk.invalid().is_empty() {
+            if (!gap.is_empty() && !chunk.valid().is_empty()) || gap.len() + chunk.invalid().len() > 5 {
+                return false;
+            }
+            gap.extend_from_slice(chunk.invalid());
+        }
+        valid += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+    }
+    if valid < 16 {
+        return false;
+    }
+    if gap.len() == 1 {
+        return true;
+    }
+    let Some(bad) = gap.iter().position(|&byte| byte == 0xff) else { return false };
+    gap.remove(bad);
+    std::str::from_utf8(&gap).is_ok()
+}
+
 /// Guess from a sample. `None` means pure ASCII: any single-byte-compatible guess fits.
 pub fn detect(b: &[u8]) -> Option<Enc> {
     for e in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
@@ -650,13 +675,17 @@ pub fn detect(b: &[u8]) -> Option<Enc> {
     }
     // Common characters sit in the first Big5 plane (A4-C6) and in GB2312 (B0-D7 with a high trail).
     let score = |e: Enc| {
-        let (mut i, mut s) = (0, 0i64);
+        let (mut i, mut s, mut invalid) = (0, 0i64, false);
         while i < b.len() {
             let (n, ok) = e.char_len(&b[i..]);
             if !ok {
+                // A sample can end partway through a four-byte GB18030
+                // character. FF cannot belong to either legacy encoding.
+                invalid |= b.len() - i >= 4 || b[i] == 0xff;
                 s -= 20;
             } else if n > 1 {
                 let bad = e.rs().decode_without_bom_handling(&b[i..i + n]).1;
+                invalid |= bad;
                 let common = match e {
                     Enc::Big5 => matches!(b[i], 0xA4..=0xC6),
                     _ => matches!(b[i], 0xB0..=0xD7) && b[i + 1] >= 0xA1,
@@ -665,9 +694,15 @@ pub fn detect(b: &[u8]) -> Option<Enc> {
             }
             i += n;
         }
-        s
+        (s, invalid)
     };
-    let (big5, gb) = (score(Enc::Big5), score(Enc::Gb18030));
+    let (big5, bad_big5) = score(Enc::Big5);
+    let (gb, bad_gb) = score(Enc::Gb18030);
+    // Keep a well-supported UTF-8 reading through a single corrupt byte
+    // only when neither legacy decoder could consume a legal sample.
+    if bad_big5 && bad_gb && one_bad_byte_in_utf8(b) {
+        return Some(Enc::Utf8);
+    }
     Some(if big5 >= gb { Enc::Big5 } else { Enc::Gb18030 })
 }
 

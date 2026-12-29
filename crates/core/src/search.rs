@@ -16,9 +16,16 @@ const LEAD: u64 = 4096;
 /// For searches before indexing finishes, cache only ambiguous runs for one
 /// search. At most one entry per 64 KiB plus scan edges, across all workers.
 #[derive(Default)]
-struct Boundaries(Mutex<HashMap<u64, u8>>);
+struct Boundaries {
+    known: Mutex<HashMap<u64, u8>>,
+    failed: AtomicBool,
+}
 
 impl Boundaries {
+    fn stopped(&self, cancel: &AtomicBool) -> bool {
+        cancel.load(Ordering::Relaxed) || self.failed.load(Ordering::Relaxed)
+    }
+
     fn skip(&self, snap: &Snapshot, enc: Enc, mut at: u64, cancel: &AtomicBool) -> io::Result<Option<usize>> {
         const BLOCK: u64 = 64 * 1024;
         let mut data = Vec::new();
@@ -26,10 +33,10 @@ impl Boundaries {
         // Walk blocks backwards until the possible alignments converge or
         // reach a known checkpoint. Each block needs only four transitions.
         let mut skip = loop {
-            if cancel.load(Ordering::Relaxed) {
+            if self.stopped(cancel) {
                 return Ok(None);
             }
-            if let Some(&k) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&at) {
+            if let Some(&k) = self.known.lock().unwrap_or_else(|e| e.into_inner()).get(&at) {
                 break k;
             }
             let base = at.saturating_sub(1) / BLOCK * BLOCK;
@@ -43,7 +50,7 @@ impl Boundaries {
         };
         // Concurrent workers may have computed the same checkpoints. Only
         // publish completed transitions, never hold the cache over I/O.
-        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         known.insert(at, skip);
         for (offset, skips) in path.into_iter().rev() {
             skip = skips[skip as usize];
@@ -154,7 +161,7 @@ impl Query {
         let anchor = if self.enc.mbcs() && self.enc == snap.enc { snap.character_anchor(start) } else { None };
         let base = anchor.unwrap_or_else(|| start.saturating_sub(LEAD) / 2 * 2);
         snap.read_into(base, end.saturating_add((self.len() - 1).max(3)).min(snap.len()), buf)?;
-        if cancel.load(Ordering::Relaxed) {
+        if boundaries.stopped(cancel) {
             return Ok(());
         }
         if self.lower && !self.enc.mbcs() {
@@ -186,13 +193,18 @@ impl Query {
         };
         let mut tries = 0u32;
         while at < last {
-            let found = match &self.fold {
-                Some(r) => r.find_at(buf, at).map(|m| m.start()),
-                None => self.finder.find(&haystack[at..]).map(|i| at + i),
+            let found = match (&self.fold, self.finder.needle()) {
+                // Dense single-letter searches need only the two ASCII
+                // spellings. Check every candidate's alignment below.
+                (Some(_), [c]) if c.is_ascii_alphabetic() => {
+                    memchr::memchr2(c.to_ascii_lowercase(), c.to_ascii_uppercase(), &buf[at..]).map(|i| at + i)
+                }
+                (Some(r), _) => r.find_at(buf, at).map(|m| m.start()),
+                (None, _) => self.finder.find(&haystack[at..]).map(|i| at + i),
             };
             let Some(i) = found.filter(|&i| i < last) else { break };
             tries += 1;
-            if tries.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) {
+            if tries.is_multiple_of(4096) && boundaries.stopped(cancel) {
                 break;
             }
             // No need to resolve a long ambiguous prefix in a block without
@@ -257,7 +269,7 @@ impl Query {
     ) -> io::Result<Matches> {
         let mut hits = Matches::default();
         let mut at = range.start;
-        while at < range.end && !cancel.load(Ordering::Relaxed) {
+        while at < range.end && !boundaries.stopped(cancel) {
             let end = at.saturating_add(STEP.max(self.len())).min(range.end);
             self.scan(snap, at..end, buf, boundaries, cancel, &mut |i| {
                 hits.first.get_or_insert(i);
@@ -333,7 +345,13 @@ impl Query {
         let workers = if self.len() > STEP { 1 } else { threads.max(1) as u64 };
         let width = snap.len().div_ceil(STEP).div_ceil(workers).saturating_mul(STEP);
         std::thread::scope(|scope| {
-            let scan = |r: Range<u64>| self.matches(snap, r, &mut Vec::new(), &boundaries, cancel);
+            // Stop the other ranges as soon as any worker fails, including
+            // before the coordinator joins it. Keep the caller's cancellation
+            // flag separate so the error still reaches the caller.
+            let scan = |r: Range<u64>| {
+                self.matches(snap, r, &mut Vec::new(), &boundaries, cancel)
+                    .inspect_err(|_| boundaries.failed.store(true, Ordering::Relaxed))
+            };
             let mut others = Vec::new();
             let mut start = width;
             while start < snap.len() {
@@ -379,12 +397,12 @@ mod tests {
         let cache = Arc::new(Boundaries::default());
         let during_read = cache.clone();
         let src = Source::from_checked(&path, file, 64, Arc::new(|| {}), move |_| {
-            assert!(during_read.0.try_lock().is_ok());
+            assert!(during_read.known.try_lock().is_ok());
             true
         });
         let snap = Snapshot::from_source(src.clone(), Enc::Big5);
         assert_eq!(cache.skip(&snap, Enc::Big5, 33, &AtomicBool::new(false)).unwrap(), Some(1));
         assert_eq!(src.read_failures(), 1);
-        assert_eq!(cache.0.lock().unwrap().get(&33), Some(&1));
+        assert_eq!(cache.known.lock().unwrap().get(&33), Some(&1));
     }
 }

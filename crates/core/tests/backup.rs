@@ -438,3 +438,71 @@ fn a_truncated_base_cannot_supply_a_short_piece_to_a_delta() {
     assert!(snap.read(0, 8, Access::Block).is_none());
     assert_eq!(decode(&delta, Some(&base)).err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
 }
+
+#[test]
+fn a_cr_document_rejects_lf_before_mutating_history_or_publishing_a_draft() {
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be, Enc::Big5, Enc::Gb18030] {
+        let src = Source::from_bytes(enc.encode("a\rb").unwrap(), enc);
+        let mut doc = Document::new(Snapshot::from_source(src.clone(), enc));
+        let at = enc.unit() as u64;
+        let valid = enc.encode(if enc.unit() == 2 { "\u{010a}" } else { "\r" }).unwrap();
+        doc.check_edit(at, at, &valid).unwrap();
+        doc.try_edit(at, at, &valid, at, EditKind::Single).unwrap();
+        assert!(doc.undo(0).is_some());
+        let before = doc.snapshot().clone();
+        let state = (doc.revision(), doc.history_bytes());
+        for ending in ["\n", "\r\n", "before\nafter"] {
+            let inserted = enc.encode(ending).unwrap();
+            assert_eq!(before.can_splice(at, at, &inserted, Access::Block), Some(false), "{enc:?}");
+            let preflight = doc.check_edit(at, at, &inserted).unwrap_err();
+            assert_eq!(preflight.kind(), io::ErrorKind::InvalidInput);
+            let error = doc.try_edit(at, at, &inserted, at, EditKind::Single).unwrap_err();
+            assert_eq!(error.to_string(), preflight.to_string());
+            assert!(doc.snapshot().same_as(&before));
+            assert_eq!((doc.revision(), doc.history_bytes()), state);
+        }
+        assert!(doc.redo(0).is_some());
+        for original in [None, Some(&src)] {
+            let snap = doc.snapshot();
+            let bytes = encode(snap, original.map(Arc::as_ref));
+            let n = backup::verify(&bytes[..], bytes.len() as u64, original.map(|s| s.len()), enc).unwrap();
+            let (restored, _) = decode(&bytes, original).unwrap();
+            assert!(restored.cr_only());
+            assert_eq!(restored.newlines(), snap.newlines());
+            assert_eq!(restored.read(0, n, Access::Block), snap.read(0, n, Access::Block));
+        }
+    }
+}
+
+#[test]
+fn a_late_cr_index_cannot_publish_a_contradictory_backup() {
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        let bytes = enc.encode("a\rb").unwrap();
+        let path = support::TempFile::new("late-cr", &bytes);
+        let src = Source::from_file(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+        let mut doc = Document::new(Snapshot::from_source(src.clone(), enc));
+        let at = enc.unit() as u64;
+        doc.try_edit(at, at, &enc.encode("x\ny").unwrap(), at, EditKind::Single).unwrap();
+        assert!(src.build_index(enc, 1, &AtomicBool::new(false), &|_| {}));
+        assert!(doc.snapshot().cr_only());
+        for original in [None, Some(src.as_ref())] {
+            assert!(backup::write(io::sink(), doc.snapshot(), original).is_err());
+        }
+        assert!(doc.undo(0).is_some());
+        assert!(backup::write(io::sink(), doc.snapshot(), None).is_ok());
+    }
+}
+
+#[test]
+fn verification_rejects_a_full_lf_document_tagged_as_cr_even_with_a_valid_checksum() {
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        let snap = Snapshot::from_source(Source::from_bytes(enc.encode("a\nb").unwrap(), enc), enc);
+        let mut data = encode(&snap, None);
+        data[8] |= 0x40;
+        let body = data.len() - 4;
+        let sum = checksum(&data[..body]);
+        data[body..].copy_from_slice(&sum.to_le_bytes());
+        assert!(decode(&data, None).is_err());
+        assert!(backup::verify(&data[..], data.len() as u64, None, enc).is_err());
+    }
+}

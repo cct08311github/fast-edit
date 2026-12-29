@@ -298,9 +298,14 @@ fn block_and_piece_edges_do_not_split_a_character_or_crlf() {
                 let head = "x".repeat(count);
                 let mut data = enc.encode(&head).unwrap();
                 data.extend_from_slice(&bytes[..overlap]);
+                let at = data.len() as u64;
+                if split == "\r\n" {
+                    // Retain the CR on the original side of the 64 KiB
+                    // seam without making the source a CR-only document.
+                    data.extend(enc.encode("x\n").unwrap());
+                }
                 let mut doc = Document::new(snapshot(enc, data));
-                let at = doc.snapshot().len();
-                doc.edit(at, at, &bytes[overlap..], at, EditKind::Single);
+                doc.try_edit(at, doc.snapshot().len(), &bytes[overlap..], at, EditKind::Single).unwrap();
                 let end = doc.snapshot().len();
                 let tail = enc.encode("tail\r").unwrap();
                 doc.edit(end, end, &tail, end, EditKind::Single);

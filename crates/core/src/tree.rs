@@ -303,7 +303,7 @@ impl Snapshot {
     fn cr_mode(&self) -> Option<bool> {
         match (self.format, self.base()) {
             (Some(f), _) => Some(f.eol == Eol::Cr),
-            (None, Some(src)) if !src.is_empty() => src.index().map(|ix| ix.cr_only),
+            (None, Some(src)) if !src.is_empty() => src.line_index(self.enc).map(|ix| ix.cr_only),
             _ => Some(false),
         }
     }
@@ -347,9 +347,15 @@ impl Snapshot {
 
     /// Append a checked, nonempty range without creating undo states.
     pub(crate) fn append_part(&mut self, part: Part<'_>) -> io::Result<()> {
+        let cr = self.cr_mode().ok_or_else(|| io::Error::other("尚未完成換行索引"))?;
         let (text, off, len) = match part {
-            Part::File(src, off, len) => (Text::File(src.clone()), off, len),
-            Part::Added(b) => (Text::added(b.into(), self.cr_mode(), self.enc), 0, b.len() as u64),
+            Part::File(src, off, len) => {
+                if src.line_index(self.enc).is_none() {
+                    return Err(io::Error::other("尚未完成換行索引"));
+                }
+                (Text::File(src.clone()), off, len)
+            }
+            Part::Added(b) => (Text::added(b.into(), Some(cr), self.enc), 0, b.len() as u64),
         };
         let mut piece = Piece { text, off, len, newlines: None };
         // Many short ranges can share one page. Count each directly rather
@@ -357,7 +363,7 @@ impl Snapshot {
         let page = crate::source::PAGE as u64;
         piece.newlines = match &piece.text {
             Text::File(src) if off / page == (off + len - 1) / page => {
-                src.chunk(off, Access::Block).map(|c| self.enc.count_breaks(&c[..len as usize], self.cr_only()))
+                src.chunk(off, Access::Block).map(|c| self.enc.count_breaks(&c[..len as usize], cr))
             }
             _ => piece.newlines_in(len, self.enc, Access::Block),
         };
@@ -370,7 +376,7 @@ impl Snapshot {
     }
 
     pub fn from_source(src: Arc<Source>, enc: Enc) -> Snapshot {
-        let (len, newlines) = (src.len(), src.index().map(|i| i.total));
+        let (len, newlines) = (src.len(), src.line_index(enc).map(|i| i.total));
         let root = if len == 0 {
             None
         } else {
@@ -666,6 +672,22 @@ mod tests {
         }
         assert_eq!(max, height(&s.root));
         max
+    }
+
+    #[test]
+    fn a_single_page_delta_requires_the_original_cr_mode() {
+        let path = crate::source::support::TempFile::new("unknown-cr", b"a\rb\r");
+        let src = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), 4, Arc::new(|| {}));
+        let mut s = Snapshot::empty(Enc::Utf8);
+        assert!(s.append_part(Part::File(&src, 0, 4)).is_err());
+        assert!(s.is_empty());
+        s.base = Some(src.clone());
+        assert!(s.append_part(Part::File(&src, 0, 4)).is_err());
+        assert!(s.is_empty());
+        assert!(src.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|_| {}));
+        s.append_part(Part::File(&src, 0, 4)).unwrap();
+        assert_eq!(s.newlines(), Some(2));
+        assert_eq!(s.line_start(1, Access::Block), Some(2));
     }
 
     #[test]

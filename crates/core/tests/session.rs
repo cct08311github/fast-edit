@@ -60,6 +60,7 @@ fn case_variants_share_a_path_reservation_and_an_unrelated_draft_round_trips() {
     use fastedit_core::filelist::path_key;
     for (path, alias) in [
         (r"C:\docs\a.txt", r"\\?\c:\DOCS\A.TXT"),
+        (r"C:\É\Ａ.txt", r"\\?\c:\é\ａ.TXT"),
         (r"\\host\share\a.txt", r"\\?\UNC\HOST\share\A.TXT"),
     ] {
         // Opening reserves this spelling even if the filesystem can
@@ -87,6 +88,10 @@ fn unknown_identifiers_are_never_persisted_as_known() {
     for id in [(0, [1; 16]), (u64::MAX, [2; 16]), (5, [0; 16]), (6, [255; 16])] {
         entry.stamp = Some(FileState { identity: Some(id), ..old });
         assert!(tabs(vec![entry.clone()]).encode().is_err());
+        let error = tabs(vec![file(r"C:\first"), entry.clone()]).encode().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let why = error.to_string();
+        assert!(why.contains("第 2") && why.contains("識別") && !why.contains("notes"), "{why}");
     }
 }
 
@@ -287,6 +292,12 @@ fn errors_identify_the_settings_line_including_invalid_utf8() {
         bad(format!("version=1\n# test\n\n{line}").as_bytes(), 4);
     }
     bad(&vec![b'#'; settings::MAX_BYTES + 1], 1);
+    let mut exact = Settings::default().encode();
+    exact.extend_from_slice(b"\n#");
+    exact.resize(settings::MAX_BYTES, b'#');
+    assert_eq!(Settings::decode_persisted(&exact).unwrap(), Settings::default());
+    exact.push(b'#');
+    assert!(Settings::decode_persisted(&exact).is_err());
 }
 
 #[test]

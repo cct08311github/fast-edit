@@ -1,5 +1,5 @@
 """Exercise the hook offline, with a private directory and a synthetic checker."""
-import hashlib, os, re, select, shutil, subprocess, tempfile, unittest
+import hashlib, os, re, select, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +43,42 @@ class Cache(unittest.TestCase):
         commit = re.search(r"(?m)^commit=([a-f0-9]{40})$", source)[1]
         self.check = cache / f"public-check-{commit}.py"
         self.env = dict(os.environ, CACHE=str(cache), PAYLOAD=str(payload), HOOK=str(hook))
+        self.env.pop("FAST_PRIVATE_TERMS", None)
+        self.env.pop("FAST_PRIVATE_TERMS_FILE", None)
+
+    def test_uses_working_python_without_consuming_push_input(self):
+        self.check.write_bytes(CHECK)
+        root = self.check.parent.parent
+        env = dict(self.env, MODE="hit", TEST_INTERPRETER=sys.executable,
+                   PATH=str(root) + os.pathsep + os.environ["PATH"])
+        script = SHELL.replace("set -- github", "set -- origin repo")
+        for name in ("python3", "python"):
+            exe = root / name
+            exe.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n")
+            exe.chmod(0o700)
+        p = subprocess.run(["sh", "-c", script], env=env, input=b"refs\n",
+                           capture_output=True, timeout=15)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(b"needs Python 3", p.stderr)
+        (root / "python").write_text('#!/bin/sh\nexec "$TEST_INTERPRETER" "$@"\n')
+        p = subprocess.run(["sh", "-c", script], env=env, input=b"refs\n",
+                           capture_output=True, timeout=15, check=True)
+        self.assertEqual(p.stdout, b"pre-push refs\n")
+        self.assertNotIn(b"::warning::", p.stderr)
+
+    def test_github_warns_for_missing_or_empty_terms_without_printing_them(self):
+        self.check.write_bytes(CHECK)
+        for terms, warn in ((None, True), ("", True), ("  \n # ExampleOnly\n", True),
+                            (" # note\n ExampleOnly ", False)):
+            with self.subTest(terms=terms):
+                env = dict(self.env, MODE="hit")
+                if terms is not None:
+                    env["FAST_PRIVATE_TERMS"] = terms
+                p = subprocess.run(["sh", "-c", SHELL], env=env, input=b"refs\n",
+                                   capture_output=True, timeout=15, check=True)
+                self.assertEqual(p.stdout, b"github refs\n")
+                self.assertEqual(b"::warning::" in p.stderr, warn)
+                self.assertNotIn(b"ExampleOnly", p.stderr)
 
     def test_failed_download_keeps_the_previous_file_and_leaves_no_partial(self):
         for mode in ("invalid", "interrupted"):

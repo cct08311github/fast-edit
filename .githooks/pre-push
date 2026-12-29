@@ -7,7 +7,22 @@ commit=78becbee051b572f8a034571b0f521caa43a6596
 sha256=8cb79fcb83d8ed85238c3f99f83ba5ad11447edae22293c1864ca374c16175e9
 
 [ $# = 1 ] || set -- pre-push
-python=$(command -v python3 || command -v python) || { echo "public-check: needs Python 3" >&2; exit 1; }
+# A Windows app execution alias can exist even when there is no interpreter.
+# Keep the list of refs on stdin for the checker.
+python=
+for candidate in python3 python; do
+  if major=$("$candidate" -I -c 'import sys; print(sys.version_info.major)' </dev/null 2>/dev/null) && [ "$major" = 3 ]; then
+    python=$candidate
+    break
+  fi
+done
+[ -n "$python" ] || { echo "public-check: needs Python 3" >&2; exit 1; }
+if [ "$1" = github ]; then
+  "$python" -I -c 'import os, sys
+lines = os.environ.get("FAST_PRIVATE_TERMS", "").splitlines()
+if not any(line.strip() and not line.lstrip().startswith("#") for line in lines):
+    print("::warning::Public rules only. Verify the full private list locally before merging.", file=sys.stderr)'
+fi
 check="$(git rev-parse --git-common-dir)/public-check-$commit.py"
 matches() {
   "$python" -I -c 'import hashlib, os, sys
@@ -29,4 +44,4 @@ if ! matches "$check"; then
   matches "$tmp" "$check" || { echo "public-check: cannot verify or publish the check, nothing was pushed" >&2; exit 1; }
   trap - EXIT HUP INT TERM
 fi
-exec "$python" "$check" "$@"
+exec "$python" -I "$check" "$@"

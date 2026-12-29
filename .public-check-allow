@@ -1,5 +1,5 @@
 # 看過、可以公開的內容。寫法見 fast-common 的 public-check/README.md。
 # 自造的測試資料
 private-address crates/core/tests/* 10\.0\.0\.1
-# 2026-12-27 以前的歷史已逐項看過；其中部分提交帶著舊的提交信箱
+# 已逐項核對至下列提交。
 reviewed 9e7fc28fd64ec50f7ce4c9e50aa05dff7a4e9c36

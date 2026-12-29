@@ -342,6 +342,42 @@ fn save_all_continues_after_either_answer_to_an_external_change() {
     }
 }
 
+#[test]
+fn save_all_rejects_an_overwrite_answer_if_input_arrives_during_the_question() {
+    let _one = posted_alone();
+    for composing in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let first = named(&mut a, &dir, "conflict.txt");
+        let tab = a.id();
+        let second = named(&mut a, &dir, "next.txt");
+        fs::write(&first, b"outside").unwrap();
+        a.save_all();
+        run_posted(&mut a, |a| !a.modals.is_empty());
+        let question = a.next_question(None).unwrap();
+        assert!(question.tab == tab && a.present(tab, &question.ask));
+        let Ask::SaveChanged(approval) = question.ask else { panic!("expected a conflict") };
+        assert!(a.save_answer_is_current(tab));
+        if composing {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        } else {
+            a.tab_mut().view.queue.push_back(Cmd::Insert("late ".into(), EditKind::Typing));
+        }
+        assert!(!a.save_answer_is_current(tab));
+        a.answer(|a| a.replace_named_file(tab, *approval));
+        assert!(!a.tabs[0].buf.saving && a.tabs[1].buf.saving);
+        run_posted(&mut a, |a| a.saves.is_none());
+        assert_eq!(fs::read(first).unwrap(), b"outside");
+        assert_eq!(fs::read(second).unwrap(), b"edited");
+        assert_eq!(bytes(&a.tabs[0]), b"edited");
+        assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].view.pending_edits());
+        assert!(!a.tabs[1].buf.doc.dirty() && !a.being_asked(tab));
+        assert!(matches!(a.modals.pop_front().unwrap().ask,
+            Ask::Error(s) if s.contains("已儲存 1 份，仍需處理 1 份") && s.contains("conflict.txt")));
+        assert!(a.modals.is_empty());
+    }
+}
+
 fn overwrite_without_changing_stamp(path: &Path, replacement: &[u8]) {
     let stamp = Stamp::of_path(path).unwrap();
     let time = fs::metadata(path).unwrap().modified().unwrap();
@@ -353,34 +389,39 @@ fn overwrite_without_changing_stamp(path: &Path, replacement: &[u8]) {
 #[test]
 fn a_second_save_without_a_digest_never_trusts_timestamps_alone() {
     let _one = posted_alone();
-    for (all, trim) in [(false, false), (true, false), (false, true), (true, true)] {
-        let dir = Area::new();
-        let mut a = app();
-        let path = named(&mut a, &dir, "repeat.txt");
-        a.tab_mut().buf.local_only = all;
-        a.save(a.id(), None, false);
-        run_posted(&mut a, |a| !a.tab().buf.saving);
-        assert!(!a.tab().buf.doc.dirty());
-        assert_eq!(fs::read(&path).unwrap(), b"edited");
-        // A saved private copy can lack a digest. Its precise revision can
-        // still be available, unless the global undo budget has evicted it.
-        a.tab_mut().buf.digest = None;
-        a.push(Cmd::Insert("more ".into(), EditKind::Single));
-        if trim {
-            fastedit_core::document::trim_history(&mut a.tabs, 0, 0, |t| &mut t.buf.doc);
-        }
-        assert_eq!(a.tab().buf.doc.saved_snapshot().is_none(), trim);
-        overwrite_without_changing_stamp(&path, b"theirs");
-        if all {
-            a.save_all();
-        } else {
+    for local_only in [false, true] {
+        for (all, trim) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = Area::new();
+            let mut a = app();
+            let path = named(&mut a, &dir, "repeat.txt");
+            a.tab_mut().buf.local_only = local_only;
             a.save(a.id(), None, false);
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            assert!(!a.tab().buf.doc.dirty() && a.modals.is_empty());
+            assert_eq!(a.tab().buf.local_only, local_only);
+            assert_eq!(fs::read(&path).unwrap(), b"edited");
+            // A saved private copy can lack a digest. Its precise revision can
+            // still be available, unless the global undo budget has evicted it.
+            a.tab_mut().buf.digest = None;
+            a.push(Cmd::Insert("more ".into(), EditKind::Single));
+            if trim {
+                fastedit_core::document::trim_history(&mut a.tabs, 0, 0, |t| &mut t.buf.doc);
+            }
+            assert_eq!(a.tab().buf.doc.saved_snapshot().is_none(), trim);
+            overwrite_without_changing_stamp(&path, b"theirs");
+            if all {
+                a.save_all();
+            } else {
+                a.save(a.id(), None, false);
+            }
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            let m = a.modals.front().unwrap();
+            assert!(m.tab == a.id() && matches!(&m.ask, Ask::SaveChanged(request) if request.path == path));
+            assert_eq!(a.saves.is_some(), all);
+            assert_eq!(fs::read(&path).unwrap(), b"theirs");
+            assert!(a.tab().buf.doc.dirty());
+            assert_eq!(bytes(a.tab()), b"more edited");
         }
-        run_posted(&mut a, |a| !a.tab().buf.saving);
-        assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(_))));
-        assert_eq!(fs::read(&path).unwrap(), b"theirs");
-        assert!(a.tab().buf.doc.dirty());
-        assert_eq!(bytes(a.tab()), b"more edited");
     }
 }
 
@@ -606,6 +647,72 @@ fn a_reload_or_old_discard_during_save_copy_cannot_drop_later_input() {
 }
 
 #[test]
+fn a_pending_original_check_blocks_file_changes_even_after_save_as() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let original = named(&mut a, &dir, "original.txt");
+    let saved = dir.0.join("saved.txt");
+    let renamed = dir.0.join("renamed.txt");
+    assert!(a.can_manage_file());
+    // Hold the original check open as when a restored draft is on screen.
+    a.tab_mut().buf.confirm_original = true;
+    a.tab_mut().buf.checking_original = true;
+    for path in [&original, &saved] {
+        if path == &saved {
+            a.save(a.id(), Some(saved.clone()), false);
+            assert!(a.tab().buf.saving);
+            run_posted(&mut a, |a| !a.tab().buf.saving);
+            assert!(!a.tab().buf.confirm_original && !a.tab().buf.doc.dirty());
+            assert_eq!(fs::read(&saved).unwrap(), b"edited");
+        }
+        assert!(a.tab().buf.checking_original && !a.can_manage_file());
+        for target in [None, Some(renamed.clone())] {
+            a.change_file(target);
+            let b = &a.tab().buf;
+            assert!(!b.saving && b.saving_to.is_none() && b.file_action.is_none() && !b.locked);
+            assert!(b.message.contains("未變更檔案") && a.modals.is_empty());
+            assert_eq!(b.path.as_ref(), Some(path));
+            assert!(!fs::metadata(path).unwrap().permissions().readonly() && !renamed.exists());
+            assert_eq!(bytes(a.tab()), b"edited");
+            assert_eq!(fs::read(&original).unwrap(), b"initial");
+        }
+    }
+    a.tab_mut().buf.checking_original = false;
+    assert!(a.can_manage_file());
+}
+
+#[test]
+fn queued_edits_prevent_a_windows_attribute_change_until_they_finish() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let path = named(&mut a, &dir, "pending.txt");
+    for edit in [
+        Cmd::Insert("late ".into(), EditKind::Typing), Cmd::Backspace, Cmd::Delete,
+        Cmd::Undo, Cmd::Redo, Cmd::Copy { cut: true }, Cmd::Paste(vec![65, 0].into()),
+    ] {
+        assert!(a.can_manage_file());
+        a.tab_mut().view.queue.push_back(edit);
+        assert!(a.tab().view.pending_edits() && !a.can_manage_file());
+        a.change_file(None);
+        assert!(!a.tab().buf.saving && a.tab().buf.file_action.is_none());
+        assert!(a.tab_mut().view.queue.pop_front().is_some());
+    }
+    // The paste is still a pending edit after conversion has been dispatched.
+    let mut units = vec![0; 1 << 20];
+    units[0] = b'!' as u16;
+    a.push(Cmd::Paste(units.into()));
+    assert!(matches!(a.tab().view.queue.front(), Some(Cmd::Pasting(_))));
+    a.change_file(None);
+    assert!(!a.tab().buf.saving && !a.can_manage_file());
+    run_posted(&mut a, |a| !a.tab().view.pending_edits());
+    assert!(a.can_manage_file() && a.modals.is_empty());
+    assert_eq!(bytes(a.tab()), b"!edited");
+    assert!(!fs::metadata(path).unwrap().permissions().readonly());
+}
+
+#[test]
 fn switching_the_windows_attribute_rejects_edits_before_they_can_wait_for_a_page() {
     let _one = posted_alone();
     let dir = Area::new();
@@ -614,10 +721,12 @@ fn switching_the_windows_attribute_rejects_edits_before_they_can_wait_for_a_page
     a.change_file(None);
     assert!(a.tab().buf.changing_attribute());
     a.tab_mut().view.queue.push_back(Cmd::Select(0, 0));
-    a.push(Cmd::Insert("input".into(), EditKind::Single));
-    assert!(!a.tab().view.pending_edits());
-    assert!(a.tab().buf.message.contains("暫時不能編輯"));
-    assert_eq!(bytes(a.tab()), b"edited");
+    for edit in [Cmd::Insert("input".into(), EditKind::Single), Cmd::Undo, Cmd::Redo, Cmd::Paste(vec![65, 0].into())] {
+        a.push(edit);
+        assert!(!a.tab().view.pending_edits());
+        assert!(a.tab().buf.message.contains("暫時不能編輯"));
+        assert_eq!(bytes(a.tab()), b"edited");
+    }
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert!(a.tab().buf.locked && !a.tab().buf.changing_attribute());
     a.pump();
@@ -868,69 +977,112 @@ fn replacing_a_document_releases_only_its_own_file_action() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StaleBy {
+    Content,
+    Path,
+    Operation,
+}
+
 #[test]
 fn stale_file_action_replies_do_not_release_the_next_documents_save() {
+    use operations::ChangeError::{Rejected, Unconfirmed};
+    use StaleBy::*;
     let _one = posted_alone();
-    for reset in [false, true] {
-        for success in [false, true] {
-            let dir = Area::new();
-            let mut a = app();
-            let from = named(&mut a, &dir, "old.txt");
-            let token = a.tab().buf.token;
-            let old = a.tab().buf.stamp.unwrap();
-            a.recent_files.add(&from);
-            a.recent_shown = a.recent_files.files.clone();
-            if reset {
-                // A different document at the same path.
-                let source = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
-                a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
-                assert_ne!(a.tab().buf.token, token);
-                assert_eq!(a.tab().buf.path.as_ref(), Some(&from));
-            } else {
-                // The token still matches, but the name no longer does.
-                a.tab_mut().buf.path = Some(dir.0.join("other.txt"));
+    let dir = Area::new();
+    for reply in [Change::Rename(dir.0.join("renamed.txt")), Change::ReadOnly(true), Change::ReadOnly(false)] {
+        let check = |stale, action: Option<Change>| {
+            let finish = |error| stale_reply(&dir, stale, action.clone(), reply.clone(), error);
+            finish(None);
+            finish(Some(Rejected(io::ErrorKind::PermissionDenied.into())));
+            if matches!(reply, Change::ReadOnly(_)) {
+                finish(Some(Unconfirmed(io::ErrorKind::NotConnected.into())));
             }
-            let path = a.tab().buf.path.clone();
-            // The new document either reserves a name for a save or is
-            // changing its own Windows attribute.
-            let reserved = reset.then(|| dir.0.join("reserved.txt"));
-            let b = &mut a.tab_mut().buf;
-            b.saving = true;
-            b.file_action = reserved.is_none().then_some(Change::ReadOnly(true));
-            b.saving_to = reserved.clone();
-            b.message = "new work".into();
-            b.stamp = None;
-            let result = if success { Ok(old) } else { Err(operations::ChangeError::Rejected(io::ErrorKind::PermissionDenied.into())) };
-            let reply = if reset { Change::ReadOnly(true) } else { Change::Rename(dir.0.join("renamed.txt")) };
-            a.receive(a.id(), Version::Any, move |a, i| a.change_finished(i, token, from, reply, result));
-            let b = &a.tab().buf;
-            assert!(b.saving && !b.locked);
-            assert_eq!(b.changing_attribute(), reserved.is_none());
-            assert_eq!(b.saving_to, reserved);
-            assert_eq!(b.path, path);
-            assert_eq!(b.message, "new work");
-            assert!(b.stamp.is_none());
-            let Ask::Error(why) = &a.modals.front().unwrap().ask else { panic!("missing notice") };
-            if success && !reset {
-                assert!(why.contains("old.txt") && why.contains("renamed.txt"));
-                assert!(a.recent_files.files.is_empty() && a.recent_shown.is_empty());
-            } else {
-                assert_eq!(a.recent_files.files.len(), 1);
-            }
+        };
+        for stale in [Content, Path] {
+            check(stale, None); // A save now owns the reservation.
+            check(stale, Some(reply.clone())); // Only the token or path differs.
         }
+        check(Operation, None);
+        if matches!(reply, Change::Rename(_)) {
+            check(Path, Some(Change::ReadOnly(true)));
+        }
+    }
+}
+
+fn stale_reply(dir: &Area, stale: StaleBy, action: Option<Change>, reply: Change, error: Option<operations::ChangeError>) {
+    let mut a = app();
+    let from = named(&mut a, dir, "old.txt");
+    let token = a.tab().buf.token;
+    let old = a.tab().buf.stamp.unwrap();
+    let other = dir.0.join("other.txt");
+    a.recent_files.add(&from);
+    a.recent_files.add(&other);
+    let recent = a.recent_files.files.clone();
+    a.recent_shown = recent.clone();
+    match stale {
+        StaleBy::Content => {
+            let source = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
+            a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+            assert_ne!(a.tab().buf.token, token);
+            assert_eq!(a.tab().buf.path.as_ref(), Some(&from));
+        }
+        StaleBy::Path => a.tab_mut().buf.path = Some(other.clone()),
+        StaleBy::Operation => assert!(action.as_ref() != Some(&reply)),
+    }
+    let path = a.tab().buf.path.clone();
+    let reserved = match &action {
+        Some(Change::Rename(to)) => Some(to.clone()),
+        Some(Change::ReadOnly(_)) => None,
+        None => Some(dir.0.join("reserved.txt")),
+    };
+    let locked = matches!(reply, Change::ReadOnly(false));
+    let b = &mut a.tab_mut().buf;
+    b.saving = true;
+    b.file_action = action.clone();
+    b.saving_to = reserved.clone();
+    b.message = "new work".into();
+    b.locked = locked;
+    b.stamp = None;
+    let renamed = error.is_none() && matches!(reply, Change::Rename(_));
+    let unknown = matches!(error, Some(operations::ChangeError::Unconfirmed(_)));
+    let result = error.map_or(Ok(old), Err);
+    a.receive(a.id(), Version::Any, move |a, i| a.change_finished(i, token, from, reply, result));
+    let b = &a.tab().buf;
+    assert!(b.saving && !b.confirm_original && b.stamp.is_none());
+    assert!(b.file_action == action);
+    assert_eq!(b.changing_attribute(), reserved.is_none());
+    assert_eq!(b.locked, locked);
+    assert_eq!(b.saving_to, reserved);
+    assert_eq!(b.path, path);
+    assert_eq!(b.message, "new work");
+    let notice = a.modals.pop_front().expect("missing notice");
+    assert!(notice.tab == a.id() && a.modals.is_empty());
+    let Ask::Error(why) = notice.ask else { panic!("expected a notice") };
+    assert_eq!(why.contains("唯讀屬性未確認"), unknown);
+    if renamed {
+        // The rename happened on disk even though the tab moved on.
+        assert!(why.contains("old.txt") && why.contains("renamed.txt"));
+        assert_eq!(a.recent_files.files, [other]);
+        assert!(a.recent_shown.is_empty());
+    } else {
+        assert_eq!(a.recent_files.files, recent);
+        assert_eq!(a.recent_shown, recent);
     }
 }
 
 #[test]
 fn a_successful_attribute_write_without_confirmation_protects_the_document() {
     let _one = posted_alone();
-    for unconfirmed in [true, false] {
+    for (target, unconfirmed) in [(true, true), (true, false), (false, true), (false, false)] {
         let dir = Area::new();
         let mut a = app();
         let from = named(&mut a, &dir, "attribute.txt");
-        let change = Change::ReadOnly(true);
+        a.recent_files.add(&from);
+        let change = Change::ReadOnly(target);
         let b = &mut a.tab_mut().buf;
         let token = b.token;
+        b.locked = !target;
         b.file_action = Some(change.clone());
         b.saving = true;
         let e = io::Error::other("test");
@@ -940,17 +1092,24 @@ fn a_successful_attribute_write_without_confirmation_protects_the_document() {
             operations::ChangeError::Rejected(e)
         };
         a.change_finished(a.active, token, from.clone(), change, Err(error));
-        assert!(!a.tab().buf.saving && !a.tab().buf.changing_attribute());
-        assert_eq!(a.tab().buf.locked, unconfirmed);
-        assert_eq!(a.tab().buf.confirm_original, unconfirmed);
+        let b = &a.tab().buf;
+        assert!(!b.saving && b.saving_to.is_none() && b.file_action.is_none());
+        assert_eq!(b.path.as_ref(), Some(&from));
+        assert_eq!(b.locked, unconfirmed || !target);
+        assert_eq!(b.confirm_original, unconfirmed);
         assert_eq!(a.can_manage_file(), !unconfirmed);
-        assert_eq!(a.tab().buf.message.contains("未確認"), unconfirmed);
+        assert_eq!(b.message.contains("未確認"), unconfirmed);
         assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
         if unconfirmed {
             a.push(Cmd::Insert("abc".into(), EditKind::Single));
             assert_eq!(bytes(a.tab()), b"edited");
             assert!(a.tab().buf.doc.dirty());
+            a.save(a.id(), None, false);
+            assert!(!a.tab().buf.saving && a.tab().buf.confirm_original);
+            rejected(&mut a, "唯讀");
         }
+        assert!(a.modals.is_empty());
+        assert_eq!(a.recent_files.files, std::slice::from_ref(&from));
         assert_eq!(fs::read(from).unwrap(), b"initial");
     }
 }
@@ -1090,13 +1249,19 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
         assert_eq!(fs::read(&first).unwrap(), if damaged { &b"first"[..] } else { b"edit first" });
         let told = a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("仍需處理 1 份")));
         assert_eq!(told, damaged);
+        if !damaged {
+            assert!(a.modals.is_empty());
+        }
     }
 }
 
 #[test]
 fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
     let _one = posted_alone();
-    for (changed, upgraded) in [(false, false), (true, false), (false, true)] {
+    // Also submit Save All after the upgrade check to verify its idle notice.
+    for (changed, upgraded, waiting) in [
+        (false, false, true), (true, false, true), (false, true, true), (true, true, true), (false, true, false),
+    ] {
         let dir = Area::new();
         let path = dir.0.join("one.txt");
         fs::write(&path, b"first").unwrap();
@@ -1119,37 +1284,48 @@ fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
         run_posted(&mut a, |a| !a.journal.starting() && a.tab().buf.checking_original);
         assert_eq!(bytes(a.tab()), b"edit first");
         assert!(a.tab().buf.doc.dirty());
+        if waiting {
+            a.save_all();
+            assert!(a.saves.is_some() && !a.tab().buf.saving && a.modals.is_empty());
+        }
         if upgraded {
             let tab = a.id();
             let b = &mut a.tab_mut().buf;
             assert!(!b.stamp.unwrap().encrypted);
             b.observed_encryption(tab, b.token, Some(&path), b.stamp);
-            run_posted(&mut a, |a| !a.tab().buf.checking_original);
-            let b = &a.tab().buf;
+        }
+        run_posted(&mut a, |a| !a.tab().buf.checking_original);
+        let b = &a.tab().buf;
+        assert!(watch::registered(a.id(), b.token, &path));
+        if upgraded {
             assert!(b.stamp.unwrap().encrypted && b.confirm_original);
+        }
+        if !waiting {
             assert!(!b.message.contains("正在核對") && b.message.contains("確認"));
-            assert!(watch::registered(a.id(), b.token, &path));
             assert_eq!(bytes(a.tab()), b"edit first");
             assert_eq!(fs::read(&path).unwrap(), b"first");
-            continue;
+            a.save_all();
         }
-        a.save_all();
-        assert!(a.saves.is_some() && !a.tab().buf.saving && a.modals.is_empty());
-        run_posted(&mut a, |a| !a.tab().buf.checking_original);
-        assert!(watch::registered(a.id(), a.tab().buf.token, &path));
         assert!(a.tab().buf.saving && a.saves.is_some());
-        if changed {
+        let confirm = changed || upgraded;
+        let original = if changed { &b"outside"[..] } else { b"first" };
+        if confirm {
             run_posted(&mut a, |a| !a.modals.is_empty());
             let question = a.next_question(None).unwrap();
+            assert_eq!(question.tab, a.id());
             assert!(matches!(&question.ask, Ask::SaveChanged(p) if p.path == path));
+            assert_eq!(fs::read(&path).unwrap(), original);
             assert!(a.present(question.tab, &question.ask));
             a.answer(|a| a.stay(question.tab));
         }
         run_posted(&mut a, |a| a.saves.is_none() && !a.tab().buf.saving);
-        assert_eq!(a.tab().buf.doc.dirty(), changed);
+        assert_eq!(a.tab().buf.doc.dirty(), confirm);
         assert_eq!(bytes(a.tab()), b"edit first");
-        assert_eq!(fs::read(&path).unwrap(), if changed { &b"outside"[..] } else { b"edit first" });
-        assert_eq!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("仍需處理 1 份"))), changed);
+        assert_eq!(fs::read(&path).unwrap(), if confirm { original } else { b"edit first" });
+        if confirm {
+            rejected(&mut a, "已儲存 0 份，仍需處理 1 份");
+        }
+        assert!(a.modals.is_empty());
     }
 }
 
@@ -1163,18 +1339,52 @@ fn closing_during_save_all_drops_the_batch_and_asks_again() {
         let second = named(&mut a, &dir, "two.txt");
         a.save_all();
         assert!(a.saves.is_some() && a.tabs[0].buf.saving);
+        let waiting = a.tabs[1].id;
         if whole {
             a.quit_asked();
         } else {
-            a.close_tab(a.tabs[1].id);
+            a.close_tab(waiting);
         }
         assert!(a.saves.is_none());
         run_posted(&mut a, |a| a.tabs.iter().all(|t| !t.buf.saving) && !a.modals.is_empty());
         assert!(a.saves.is_none() && !a.quit);
-        assert!(a.modals.iter().any(|m| matches!(m.ask, Ask::Dirty(_))));
+        let m = a.next_question(None).unwrap();
+        assert_eq!(m.tab, waiting);
+        assert!(matches!(m.ask, Ask::Dirty(crate::tab::After::Close)) && a.present(m.tab, &m.ask));
+        assert_eq!(a.id(), waiting);
+        a.answer(|a| a.stay(waiting));
+        assert!(a.modals.is_empty() && a.round.is_none() && !a.quit);
+        assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[1].buf.doc.dirty());
         assert_eq!(fs::read(&first).unwrap(), b"edited");
         assert_eq!(fs::read(&second).unwrap(), b"initial");
     }
+}
+
+#[test]
+fn closing_the_tab_being_saved_waits_for_a_second_request_without_asking_again() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let first = named(&mut a, &dir, "one.txt");
+    let saving = a.id();
+    let second = named(&mut a, &dir, "two.txt");
+    let waiting = a.id();
+    a.activate(saving);
+    a.save_all();
+    assert!(a.tab().buf.saving);
+    a.close_tab(saving);
+    assert!(a.saves.is_some() && a.round.is_none() && a.modals.is_empty());
+    assert!(a.tab().buf.message.contains("存完後請再關一次"));
+    assert_eq!(a.id(), saving);
+    run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[1].buf.saving);
+    assert_eq!(fs::read(first).unwrap(), b"edited");
+    a.close_tab(saving);
+    assert!(a.at(saving).is_none() && a.saves.is_none() && a.round.is_none());
+    assert_eq!(a.id(), waiting);
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.modals.is_empty() && !a.quit && !a.tab().buf.doc.dirty());
+    assert_eq!(fs::read(second).unwrap(), b"edited");
 }
 
 const PAGE_BYTES: usize = fastedit_core::source::PAGE;

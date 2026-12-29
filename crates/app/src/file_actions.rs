@@ -49,7 +49,10 @@ impl App {
         let Some(item) = self.saves.as_ref().and_then(|batch| batch.current.as_ref()).filter(|i| i.tab == tab) else {
             return true;
         };
-        self.at(tab).is_some_and(|i| self.tabs[i].is(item.version) && self.tabs[i].buf.path == item.path)
+        self.at(tab).is_some_and(|i| {
+            let t = &self.tabs[i];
+            t.is(item.version) && t.buf.path == item.path && !t.view.pending_edits()
+        })
     }
 
     pub fn can_save_all(&self) -> bool {
@@ -206,6 +209,8 @@ impl App {
             && b.parked.is_none()
             && b.changing.is_none()
             && b.after.is_none()
+            // Save As can clear the warning before the old check returns.
+            && !b.checking_original
             && !b.confirm_original
             && b.external.is_none()
             && !b.comparing

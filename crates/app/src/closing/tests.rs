@@ -263,6 +263,36 @@ fn a_question_that_no_longer_stands_is_not_put() {
 }
 
 #[test]
+fn save_all_skips_a_question_if_input_is_waiting_before_it_is_shown() {
+    use crate::edit::Cmd;
+    let (mut a, ids) = five(&[1, 2]);
+    a.save_all();
+    let m = a.next_question(None).unwrap();
+    assert!(m.tab == ids[1] && matches!(m.ask, Ask::SaveAs));
+    assert!(a.save_answer_is_current(m.tab));
+    let version = a.tabs[1].buf.doc.revision();
+    a.tabs[1].view.queue.push_back(Cmd::Insert("late ".into(), EditKind::Typing));
+    assert!(!a.save_answer_is_current(m.tab));
+    assert!(!a.present(m.tab, &m.ask));
+    assert_eq!(a.id(), ids[0]);
+    // The window acknowledges a skipped question with an empty answer.
+    a.answer(|_| {});
+    assert!(!a.being_asked(ids[1]) && !a.tabs[1].buf.saving);
+    assert_eq!(a.tabs[1].buf.doc.revision(), version);
+    assert!(a.tabs[1].view.pending_edits());
+    let next = a.next_question(None).unwrap();
+    assert!(next.tab == ids[2] && matches!(next.ask, Ask::SaveAs));
+    assert!(a.present(next.tab, &next.ask));
+    a.answer(|a| a.stay(next.tab));
+    assert!(a.saves.is_none() && !a.being_asked(ids[2]));
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(s) if s.contains("已儲存 0 份，仍需處理 2 份")));
+    assert!(a.modals.is_empty());
+    a.activate(ids[1]);
+    assert_eq!(text(&a, ids[1]), b"late text 1");
+    assert!(a.tabs[1].buf.doc.dirty() && !a.tabs[1].view.pending_edits());
+}
+
+#[test]
 fn a_question_being_shown_or_answered_is_not_asked_again() {
     let (mut a, ids) = five(&[1]);
     a.quit_asked();

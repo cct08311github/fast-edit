@@ -30,15 +30,26 @@ fn waiting(a: &App) -> bool {
 #[test]
 fn a_lone_surrogate_is_refused_whatever_the_size() {
     let _one = posted_alone();
-    for len in [2, PASTE_NOW] {
-        let mut a = app("abc");
-        let mut units = vec![b'x' as u16; len];
-        units[1] = 0xd800;
-        paste(&mut a, units);
-        run_posted(&mut a, |a| !waiting(a));
-        assert_eq!(bytes(&a), b"abc");
-        assert!(a.tab().buf.message.contains("不成對的代理字元"), "{}", a.tab().buf.message);
-        assert!(len > 2 || a.tab().buf.message == UNPAIRED);
+    // PASTE_NOW counts bytes, while the clipboard holds UTF-16 units.
+    let limit = PASTE_NOW / 2;
+    for len in [2, limit, limit + 1, PASTE_NOW] {
+        for bad in [&[0xd800][..], &[0xdc00], &[0xdc00, 0xd800]] {
+            let mut a = app("abc");
+            let revision = a.tab().buf.doc.revision();
+            let mut units = vec![b'x' as u16; len];
+            // Keep both malformed text before a valid suffix and a dangling
+            // surrogate at the end, including on the background path.
+            let start = if len == PASTE_NOW { 1 } else { len - bad.len() };
+            units[start..start + bad.len()].copy_from_slice(bad);
+            paste(&mut a, units);
+            assert_eq!(waiting(&a), len > limit);
+            assert_eq!(matches!(a.tab().view.queue.front(), Some(Cmd::Pasting(_))), len > limit);
+            run_posted(&mut a, settled);
+            assert_eq!(bytes(&a), b"abc");
+            assert_eq!(a.tab().buf.doc.revision(), revision);
+            assert_eq!(a.tab().buf.message, UNPAIRED);
+            assert!(a.modals.is_empty());
+        }
     }
 }
 
@@ -208,11 +219,14 @@ fn a_tab_with_a_paste_on_the_way_is_kept_and_receives_it_behind_another() {
 fn a_paste_that_cannot_be_prepared_does_not_hold_the_queue() {
     let _one = posted_alone();
     let mut a = app("abc");
-    crate::background::FAIL.set(true);
-    paste(&mut a, large());
-    crate::background::FAIL.set(false);
+    crate::resources::starved(|| paste(&mut a, large()));
     assert!(a.tab().view.queue.is_empty());
     assert!(a.tab().buf.message.contains("沒有貼上"));
+    assert_eq!(bytes(&a), b"abc");
+    paste(&mut a, large());
+    assert!(waiting(&a));
+    run_posted(&mut a, settled);
+    assert_eq!(bytes(&a), format!("{}abc", pasted_text()).as_bytes());
 }
 
 fn click(start: u64, x: f32) -> Cmd {

@@ -20,6 +20,19 @@ fn observed(hit: std::io::Result<Option<u64>>) -> std::io::Result<Option<u64>> {
     hit
 }
 
+fn wrapped(
+    from: u64, wrap: u64, cancel: &std::sync::atomic::AtomicBool,
+    mut search: impl FnMut(u64) -> std::io::Result<Option<u64>>,
+) -> std::io::Result<Option<u64>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    match search(from)? {
+        None if from != wrap && !cancel.load(Ordering::Relaxed) => search(wrap),
+        hit => Ok(hit),
+    }
+}
+
 impl App {
     pub fn find(&mut self, text: String, back: bool) {
         let match_case = self.match_case;
@@ -43,15 +56,9 @@ impl App {
         let of = Version::Revision(buf.token, buf.doc.revision());
         let started = background::spawn(move || {
             let hit = observed(if back {
-                q.prev(&snap, a, &cancel).and_then(|h| match h {
-                    None => q.prev(&snap, snap.len(), &cancel),
-                    h => Ok(h),
-                })
+                wrapped(a, snap.len(), &cancel, |at| q.prev(&snap, at, &cancel))
             } else {
-                q.next(&snap, b, &cancel).and_then(|h| match h {
-                    None => q.next(&snap, 0, &cancel),
-                    h => Ok(h),
-                })
+                wrapped(b, 0, &cancel, |at| q.next(&snap, at, &cancel))
             });
             let n = q.len();
             if cancel.load(Ordering::Relaxed) {
@@ -112,6 +119,37 @@ impl App {
             Ok(None) => return,
         };
     }
+}
+
+#[test]
+fn only_an_uncancelled_miss_wraps_the_search() {
+    use std::sync::atomic::AtomicBool;
+    let cancel = AtomicBool::new(false);
+    for (from, wrap) in [(3, 0), (3, 8)] {
+        let mut calls = Vec::new();
+        let result = wrapped(from, wrap, &cancel, |at| {
+            calls.push(at);
+            Ok((at == wrap).then_some(5))
+        });
+        assert_eq!(result.unwrap(), Some(5));
+        assert_eq!(calls, [from, wrap]);
+        assert_eq!(wrapped(from, wrap, &cancel, |at| Ok(Some(at))).unwrap(), Some(from));
+        assert!(wrapped(from, wrap, &cancel, |at| {
+            assert_eq!(at, from);
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        }).is_err());
+        let stopped = wrapped(from, wrap, &cancel, |at| {
+            assert_eq!(at, from);
+            cancel.store(true, Ordering::Relaxed);
+            Ok(None)
+        });
+        assert_eq!(stopped.unwrap(), None);
+        assert_eq!(wrapped(from, wrap, &cancel, |_| panic!("cancelled")).unwrap(), None);
+        cancel.store(false, Ordering::Relaxed);
+    }
+    let mut calls = 0;
+    assert_eq!(wrapped(0, 0, &cancel, |_| { calls += 1; Ok(None) }).unwrap(), None);
+    assert_eq!(calls, 1);
 }
 
 #[test]

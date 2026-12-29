@@ -270,6 +270,7 @@ impl App {
     pub(crate) fn request_position(&mut self, i: usize, to: Option<(u64, u64)>) {
         let b = &mut self.tabs[i].buf;
         b.location_ticket += 1;
+        b.location_pending = None;
         b.destination.at = to;
         self.position_if_ready(i);
     }
@@ -288,10 +289,16 @@ impl App {
         let Some((line, column)) = b.destination.at else { return };
         if tab.view.comp.is_some() || !tab.view.queue.is_empty() {
             b.destination.at = None;
+            b.location_pending = None;
             return;
         }
         let Some(path) = b.path.clone() else { return };
         let (id, ticket, start) = (tab.id, b.location_ticket, b.start);
+        let pending = (ticket, b.token, b.doc.revision());
+        if b.location_pending == Some(pending) {
+            return;
+        }
+        b.location_pending = Some(pending);
         let version = Version::Revision(b.token, b.doc.revision());
         let (snap, cancel) = (b.doc.snapshot().clone(), b.cancel.clone());
         let old = (tab.view.top, tab.view.caret, tab.view.anchor);
@@ -300,9 +307,10 @@ impl App {
             let result = location::position(&snap, start, line, column, &cancel);
             deliver(id, version, move |a, i| {
                 let tab = &mut a.tabs[i];
-                if ticket != tab.buf.location_ticket {
+                if ticket != tab.buf.location_ticket || tab.buf.location_pending != Some(pending) {
                     return;
                 }
+                tab.buf.location_pending = None;
                 // A parked tab invalidates the old version and will retry
                 // this destination on reload. A current result consumes it.
                 tab.buf.destination.at = None;
@@ -327,6 +335,7 @@ impl App {
             });
         });
         if let Err(e) = job {
+            b.location_pending = None;
             b.destination.at = None;
             crate::diagnostics::failure(crate::diagnostics::Stage::Position, e.raw_os_error());
             b.message = format!("無法定位至指定行列（{e}）");

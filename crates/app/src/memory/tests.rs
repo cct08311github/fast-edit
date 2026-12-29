@@ -278,6 +278,31 @@ fn incomplete_open_without_a_scan_worker_rescues_later_typing() {
 }
 
 #[test]
+fn repeated_readiness_does_not_resubmit_or_consume_a_newer_position() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"first\nsecond\nthird");
+    let mut a = f.open();
+    a.request_position(0, Some((2, 3)));
+    let pending = a.tab().buf.location_pending.unwrap();
+    // A duplicate dispatch would fail here and clear the pending request.
+    crate::background::FAIL.set(true);
+    a.position_if_ready(0);
+    crate::background::FAIL.set(false);
+    assert_eq!(a.tab().buf.destination.at, Some((2, 3)));
+    assert_eq!(a.tab().buf.location_pending, Some(pending));
+    a.request_position(0, Some((3, 2)));
+    assert_ne!(a.tab().buf.location_pending, Some(pending));
+    run_posted(&mut a, |a| a.tab().buf.destination.at.is_none());
+    assert_eq!(a.tab().view.selection(), (14, 14));
+    assert!(a.tab().buf.location_pending.is_none());
+    crate::background::FAIL.set(true);
+    a.request_position(0, Some((1, 1)));
+    crate::background::FAIL.set(false);
+    assert!(a.tab().buf.destination.at.is_none() && a.tab().buf.location_pending.is_none());
+    assert_eq!(a.tab().view.caret, 14);
+}
+
+#[test]
 fn a_parked_request_retries_its_position_but_a_recoded_one_drops_it() {
     let _one = posted_alone();
     let f = TestFile::new("一二三\n4".as_bytes());

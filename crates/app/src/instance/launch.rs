@@ -233,9 +233,9 @@ fn cold(request: Request, until: Instant, serving: &AtomicBool) -> (Option<Start
         }
         _ => Code::ACTION.into(),
     };
-    // A server that is not kept is joined here, after its waiting callers
-    // have their answer.
-    let start = server.filter(|_| answer.code == Code::TAKEN).map(|server| Start { server: Some(server), ..Start::default() });
+    // Once serving, other callers may have been told that their files
+    // were taken, independently of this request's answer.
+    let start = server.map(|server| Start { server: Some(server), ..Start::default() });
     (start, answer)
 }
 
@@ -267,9 +267,14 @@ pub(crate) fn launch() -> Option<Start> {
     chosen(args)
 }
 
+fn file_args(args: Vec<std::ffi::OsString>, separate: bool) -> Vec<PathBuf> {
+    let first = usize::from(separate);
+    let skip = first + usize::from(args.get(first).is_some_and(|a| a == "--"));
+    args.into_iter().skip(skip).map(PathBuf::from).collect()
+}
+
 fn chosen(args: Vec<std::ffi::OsString>) -> Option<Start> {
-    let flag = |name: &str| args.first().is_some_and(|a| a == name);
-    let separate = flag("--new-window");
+    let separate = args.first().is_some_and(|a| a == "--new-window");
     if separate && args.get(1).is_some_and(|a| a == crate::separate::FROM_TAB) {
         if args.len() != 2 {
             std::process::exit(2);
@@ -277,8 +282,7 @@ fn chosen(args: Vec<std::ffi::OsString>) -> Option<Start> {
         let request = crate::separate::receive().unwrap_or_else(|| std::process::exit(2));
         return Some(Start { window_request: Some(request), ..Start::default() });
     }
-    let drop_first = separate || flag("--");
-    let files = args.into_iter().skip(usize::from(drop_first)).map(PathBuf::from).collect();
+    let files = file_args(args, separate);
     if separate {
         Some(Start { files, ..Start::default() })
     } else {
@@ -529,6 +533,19 @@ mod tests {
             assert_eq!(settle(&rx, Instant::now(), &serving).map(|s| s.is_some()), Ok(start));
             late.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_separator_keeps_flags_and_another_separator_as_file_names() {
+        for name in [crate::separate::FROM_TAB, "--", "--request", "--new-window", "--capabilities", "file.txt"] {
+            let start = chosen(vec!["--new-window".into(), "--".into(), name.into()]).unwrap();
+            assert_eq!(start.files, [PathBuf::from(name)]);
+            assert!(start.window_request.is_none() && !start.primary());
+            assert_eq!(file_args(vec!["--".into(), name.into()], false), [PathBuf::from(name)]);
+        }
+        assert!(chosen(vec!["--new-window".into(), "--".into()]).unwrap().files.is_empty());
+        let named = chosen(vec!["--new-window".into(), "a".into(), "--".into()]).unwrap();
+        assert_eq!(named.files, [PathBuf::from("a"), PathBuf::from("--")]);
     }
 
     #[test]

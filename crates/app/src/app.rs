@@ -308,6 +308,7 @@ impl App {
     pub fn push(&mut self, c: Cmd) {
         let b = &mut self.tab_mut().buf;
         b.location_ticket += 1;
+        b.location_pending = None;
         if b.path.is_some() {
             b.destination.at = None;
         }

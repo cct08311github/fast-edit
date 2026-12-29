@@ -198,6 +198,7 @@ impl App {
         let Some(path) = t.buf.path.clone() else { return };
         let (tab, of) = (t.id, Version::Content(t.buf.token));
         t.buf.location_ticket += 1;
+        t.buf.location_pending = None;
         let ticket = t.buf.location_ticket;
         let started = background::open_job(&path.clone(), tab, move || {
             let checked = files::Stamp::probe(&path, true);

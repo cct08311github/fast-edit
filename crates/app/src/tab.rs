@@ -102,6 +102,8 @@ pub struct Buffer {
     pub temporary: bool,
     pub destination: crate::instance::Destination,
     pub location_ticket: u64,
+    /// Request, content and revision of the outstanding placement scan.
+    pub location_pending: Option<(u64, u64, u64)>,
     /// Empty document until we have verified the bytes in the background.
     pub parked: Option<crate::memory::Parked>,
     pub counting: Counting,
@@ -303,6 +305,7 @@ impl Tab {
             temporary: false,
             destination: Default::default(),
             location_ticket: 0,
+            location_pending: None,
             parked: None,
             counting: Counting::Idle,
             count_retry: Retry::default(),
@@ -373,6 +376,7 @@ impl Tab {
         b.cancel = Default::default();
         b.progress = Default::default();
         b.token += 1;
+        b.location_pending = None;
         b.publishing = None;
         b.protection = Arc::default();
         b.comparing = false;

@@ -526,7 +526,7 @@ impl App {
     }
     /// Whether leaving now would lose something or cut a save short.
     pub fn unsaved(&self) -> bool {
-        self.journal.manual_writing() || self.tabs.iter().any(|t| t.buf.doc.dirty() || t.buf.writing() || t.view.pending_edits())
+        self.journal.manual_writing() || self.tabs.iter().any(|t| t.buf.doc.dirty() || !t.keeps_open().is_empty())
     }
 
     // ---- Window --------------------------------------------------------------------

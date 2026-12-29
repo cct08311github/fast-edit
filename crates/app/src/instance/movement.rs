@@ -4,7 +4,7 @@ use super::{listener::Permit, local, move_commit::MoveCommit, redirect::{Match, 
 use crate::app::App;
 use crate::background;
 use crate::files::{store::Store, Stamp};
-use crate::tab::{State, Tab};
+use crate::tab::{Act, State, Tab};
 use crate::window;
 use fast_protocol::{Answer, Code, Moved};
 use fastedit_core::{filelist::path_key, session::MAX_BYTES};
@@ -169,12 +169,7 @@ fn movable(t: &Tab) -> Option<Stamp> {
     let b = &t.buf;
     // An incomplete name can count as kept, never as a move target.
     b.path.as_ref()?.to_str()?;
-    if b.writing()
-        || b.pending_paths().next().is_some()
-        || b.converting()
-        || b.restoring()
-        || b.comparing()
-        || b.after.is_some()
+    if !t.can_start(Act::Move)
         || matches!(b.state, State::Copying | State::Incomplete)
         || (b.state == State::Loading && b.parked.is_none())
     {

@@ -5,7 +5,7 @@ use crate::background;
 use crate::files::store::{Loaded, Store};
 use crate::files::Stamp;
 use crate::memory::Parked;
-use crate::tab::{State, Tab};
+use crate::tab::{Act, State, Tab};
 use crate::watch;
 use crate::window::post;
 use fastedit_core::filelist::path_key;
@@ -484,10 +484,7 @@ impl App {
         let b = &t.buf;
         !b.doc.dirty()
             && !b.doc.has_history()
-            && !t.view.pending_edits()
-            && !b.writing()
-            && !b.converting()
-            && b.after.is_none()
+            && t.can_start(Act::Discard)
             && b.fixed.is_none()
             && !self.being_asked(t.id)
     }

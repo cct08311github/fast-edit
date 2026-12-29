@@ -1,5 +1,6 @@
 //! A portable list of saved files, separate from the leased automatic
 //! journal. No draft IDs, private file contents or recent-file history.
+use crate::tab::Act;
 use super::*;
 use crate::files::{self, SaveError};
 use crate::instance;
@@ -118,11 +119,7 @@ impl App {
             if b.is_blank() {
                 continue;
             }
-            if b.writing()
-                || b.wanted().is_some()
-                || b.restoring()
-                || b.converting()
-                || b.comparing()
+            if !t.can_start(Act::Record)
                 || (b.state == State::Loading && b.parked.is_none())
             {
                 return Err(io::Error::other("有頁籤正在處理檔案，請稍後再試"));

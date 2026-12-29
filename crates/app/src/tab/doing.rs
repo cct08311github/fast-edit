@@ -1,5 +1,5 @@
 //! What is being done to a document's file or bytes.
-use super::Buffer;
+use super::{Buffer, Tab};
 #[cfg(test)]
 use crate::app::App;
 use crate::conversion::Pending;
@@ -52,6 +52,104 @@ pub(crate) enum Incoming {
     Restoring,
 }
 
+/// The reasons a tab is not free for something else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct UnderWay(u16);
+
+impl UnderWay {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const WRITING: Self = Self(1);
+    pub(crate) const CONVERTING: Self = Self(2);
+    pub(crate) const COMPARING: Self = Self(4);
+    pub(crate) const CHECKING: Self = Self(8);
+    pub(crate) const OPENING: Self = Self(16);
+    pub(crate) const RESTORING: Self = Self(32);
+    pub(crate) const TYPING: Self = Self(64);
+    /// Something is to follow: a close, or another file.
+    pub(crate) const LEAVING: Self = Self(128);
+
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub(crate) const fn minus(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn when(self, now: bool, reason: Self) -> Self {
+        if now { self.union(reason) } else { self }
+    }
+}
+
+/// What may be asked of a tab while something else is under way.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Act {
+    Save,
+    /// The answer "replace" to the question about a target.
+    Replace,
+    SaveInBatch,
+    EditorLock,
+    FileAction,
+    Convert,
+    ApplyConversion,
+    Reload,
+    Move,
+    Separate,
+    /// Into a session saved by hand.
+    Record,
+    /// Giving up the bytes to save memory.
+    Park,
+    Discard,
+}
+
+impl Act {
+    /// What this act can go on beside. A reason that is not named blocks it.
+    fn tolerates(self) -> UnderWay {
+        type U = UnderWay;
+        // A save ends a conversion, and waits or refuses by itself for the rest.
+        const SAVE: U = U::CONVERTING.union(U::COMPARING).union(U::CHECKING).union(U::OPENING).union(U::RESTORING).union(U::LEAVING);
+        match self {
+            Act::Save | Act::Reload => SAVE,
+            // The save it starts answers typing with its own message.
+            Act::Replace => SAVE.union(U::TYPING),
+            Act::SaveInBatch => U::COMPARING.union(U::CHECKING).union(U::RESTORING),
+            Act::EditorLock => U::COMPARING.union(U::CHECKING).union(U::RESTORING).union(U::LEAVING),
+            Act::FileAction => U::NONE,
+            Act::Convert => U::CHECKING,
+            Act::ApplyConversion => U::CHECKING.union(U::CONVERTING),
+            Act::Move => U::TYPING.union(U::CHECKING),
+            Act::Separate => U::CHECKING,
+            Act::Record => U::CHECKING.union(U::LEAVING),
+            Act::Park => U::CHECKING.union(U::RESTORING),
+            Act::Discard => U::OPENING.union(U::RESTORING).union(U::COMPARING).union(U::CHECKING),
+        }
+    }
+}
+
+impl Tab {
+    pub(crate) fn under_way(&self) -> UnderWay {
+        self.buf.under_way().when(self.view.pending_edits(), UnderWay::TYPING)
+    }
+
+    pub(crate) fn can_start(&self, act: Act) -> bool {
+        self.under_way().minus(act.tolerates()).is_empty()
+    }
+
+    /// What closing the tab or leaving has to wait for.
+    pub(crate) fn keeps_open(&self) -> UnderWay {
+        let all = self.under_way();
+        all.minus(all.minus(UnderWay::WRITING.union(UnderWay::TYPING)))
+    }
+}
+
 /// A save that has been sent to the writer.
 pub(crate) struct Saving {
     op: Op,
@@ -78,6 +176,18 @@ impl Doing {
 }
 
 impl Buffer {
+    /// All but typing, which only the tab's view knows of.
+    pub(crate) fn under_way(&self) -> UnderWay {
+        UnderWay::NONE
+            .when(self.writing(), UnderWay::WRITING)
+            .when(self.converting(), UnderWay::CONVERTING)
+            .when(self.comparing(), UnderWay::COMPARING)
+            .when(self.checking_original(), UnderWay::CHECKING)
+            .when(self.wanted().is_some(), UnderWay::OPENING)
+            .when(self.restoring(), UnderWay::RESTORING)
+            .when(self.after.is_some(), UnderWay::LEAVING)
+    }
+
     /// The file that has been asked for, until it has been answered.
     pub(crate) fn wanted(&self) -> Option<&PathBuf> {
         match &self.incoming {
@@ -406,3 +516,6 @@ impl App {
         self.save_result(i, op, r, false);
     }
 }
+
+#[cfg(test)]
+mod tests;

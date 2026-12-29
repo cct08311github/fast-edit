@@ -4,7 +4,7 @@ use crate::app::{deliver, App};
 use crate::background;
 use crate::files::Stamp;
 use crate::instance::{local, same_saved};
-use crate::tab::{State, Tab, Version};
+use crate::tab::{Act, State, Tab, Version};
 use fastedit_core::session::{Entry, Session};
 use fastedit_core::{Snapshot, SMALL_FILE};
 use std::io::{self, Read, Write};
@@ -279,15 +279,9 @@ fn settled(t: &Tab) -> bool {
     let b = &t.buf;
     (b.state == State::Ready || (b.state == State::ReadOnly && b.doc.snapshot().len() > SMALL_FILE))
         && b.parked.is_none()
-        && b.wanted().is_none()
-        && !b.restoring()
+        && t.can_start(Act::Separate)
         && !b.guessing
-        && !b.writing()
-        && b.saving_to().is_none()
-        && b.after.is_none()
         && !b.copy_asked
-        && !b.comparing()
-        && !b.converting()
         && !b.confirm_original
         && b.external.is_none()
         && !b.temporary_file()

@@ -3,7 +3,7 @@
 use crate::app::{deliver_sources, repaint_later, App, Ask};
 use crate::background;
 use crate::files::{self, Stamp};
-use crate::tab::{Buffer, Op, State, Tab, Version};
+use crate::tab::{Act, Buffer, Op, State, Tab, Version};
 use crate::view::View;
 use fastedit_core::convert::{convert, Eol, Report, Target};
 use fastedit_core::tree::Format;
@@ -27,6 +27,13 @@ pub struct Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Buffer {
+    pub(crate) fn pretend_converting(&mut self) -> Op {
+        self.begin_conversion(Pending { action: Action::Rewrite(Target::Encoding { enc: Enc::Utf16Be, bom: true }), cancel: Default::default() })
     }
 }
 
@@ -94,12 +101,8 @@ fn ready(t: &Tab) -> bool {
     let b = &t.buf;
     b.fixed.is_none()
         && b.parked.is_none()
-        && b.wanted().is_none()
-        && b.after.is_none()
-        && !b.writing()
-        && !b.restoring()
+        && t.can_start(Act::ApplyConversion)
         && !b.guessing
-        && !b.comparing()
         && !b.copy_asked
         && matches!(b.state, State::Ready | State::ReadOnly)
         && b.source.index().is_some()
@@ -293,7 +296,7 @@ impl Request {
 impl App {
     pub fn can_change_format(&self) -> bool {
         let t = self.tab();
-        ready(t) && !t.buf.converting() && self.round.is_none() && !self.quit
+        ready(t) && t.can_start(Act::Convert) && self.round.is_none() && !self.quit
     }
 
     pub fn change_format(&mut self, action: Action) {

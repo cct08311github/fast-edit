@@ -3,7 +3,7 @@
 //! of them closes nothing.
 use crate::app::{App, Ask};
 use crate::shelving;
-use crate::tab::{After, Tab};
+use crate::tab::{After, Tab, UnderWay};
 use crate::watch;
 use fastedit_core::tabs::{chosen, spare_pinned, survivor, Closing, Facts, Step, Which};
 
@@ -32,7 +32,7 @@ pub struct Round {
 impl Tab {
     pub fn facts(&self) -> Facts {
         let buf = &self.buf;
-        Facts { dirty: buf.doc.dirty(), saving: buf.writing(), content: (buf.token, buf.doc.revision()) }
+        Facts { dirty: buf.doc.dirty(), saving: self.keeps_open().contains(UnderWay::WRITING), content: (buf.token, buf.doc.revision()) }
     }
 }
 
@@ -77,7 +77,7 @@ impl App {
         let mut skipped = false;
         ids.retain(|&t| {
             let Some(i) = self.at(t) else { return false };
-            if self.tabs[i].buf.writing() {
+            if self.tabs[i].keeps_open().contains(UnderWay::WRITING) {
                 skipped = true;
                 return false;
             }
@@ -117,7 +117,7 @@ impl App {
         let Some(round) = &self.round else { return };
         // Even a round closing other tabs can bring a draft forward or
         // return to its starting tab after a background save.
-        if let Some(t) = self.tabs.iter().find(|t| t.view.comp.is_some() || (round.plan.covers(t.id) && t.view.pending_edits())) {
+        if let Some(t) = self.tabs.iter().find(|t| t.view.comp.is_some() || (round.plan.covers(t.id) && t.keeps_open().contains(UnderWay::TYPING))) {
             let name = t.name();
             self.call_off();
             self.tab_mut().buf.message = format!("「{name}」仍有輸入尚未完成，沒有關閉。請等輸入完成後再試");
@@ -184,7 +184,7 @@ impl App {
             // An automatic exit has no permission to discard changes.
             None => !self.unsaved(),
         };
-        if settled && !self.tabs.iter().any(|t| t.view.pending_edits()) && self.modals.iter().all(|m| m.ask.is_notice()) {
+        if settled && !self.tabs.iter().any(|t| t.keeps_open().contains(UnderWay::TYPING)) && self.modals.iter().all(|m| m.ask.is_notice()) {
             return self.checkpoint(true);
         }
         (self.quit, self.leaving) = (false, None);
@@ -239,7 +239,7 @@ impl App {
             after: b.after.clone(),
             closing: self.round.as_ref().is_some_and(|r| r.plan.covers(tab)),
             batch: self.saves.as_ref().is_some_and(|batch| batch.is_current(tab)),
-            pending: b.writing() || t.view.pending_edits(),
+            pending: !t.keeps_open().is_empty(),
         })
     }
 

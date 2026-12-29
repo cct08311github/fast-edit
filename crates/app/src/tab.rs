@@ -2,7 +2,7 @@
 //! Work for it runs on other threads and comes back with the tab's number and the
 //! version it was started for.
 mod doing;
-pub(crate) use doing::Op;
+pub(crate) use doing::{Act, Op, UnderWay};
 use doing::{Check, Doing, Incoming, Saving};
 
 use crate::app::{deliver, repaint_later, App, Ask};
@@ -303,8 +303,8 @@ impl Buffer {
 
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
     pub fn is_blank(&self) -> bool {
-        self.path.is_none() && self.fixed.is_none() && self.wanted().is_none() && self.parked.is_none() && !self.doc.dirty()
-            && !self.doc.has_history() && !self.converting() && !self.writing() && self.doc.snapshot().is_empty() && self.state == State::Ready
+        self.path.is_none() && self.fixed.is_none() && self.parked.is_none() && !self.doc.dirty()
+            && !self.doc.has_history() && self.under_way().is_empty() && self.doc.snapshot().is_empty() && self.state == State::Ready
     }
 
     /// Reject a blank placeholder for both Save and Save As. Text typed while
@@ -714,7 +714,7 @@ impl App {
     pub(crate) fn replace_named_file(&mut self, tab: u64, request: Replacement) {
         let Some(i) = self.at(tab) else { return };
         let t = &self.tabs[i];
-        if !t.is(request.version) || t.buf.path != request.original || t.buf.writing() || t.buf.state != State::Ready {
+        if !t.is(request.version) || t.buf.path != request.original || !t.can_start(Act::Replace) || t.buf.state != State::Ready {
             return self.give_up_saving(tab, "確認時文件或位置已變更，未取代檔案。".into());
         }
         self.start_save(tab, Some(request.path), SaveMode::Approved(request.target));
@@ -725,8 +725,8 @@ impl App {
         let Some(i) = self.at(tab) else { return };
         let t = &self.tabs[i];
         // Consent survives the retry. Reject stale answers before recording it.
-        if !t.is(request.version) || t.buf.path != request.original || t.buf.writing() || t.buf.state != State::Ready
-            || t.view.pending_edits() || !self.save_answer_is_current(tab)
+        if !t.is(request.version) || t.buf.path != request.original || !t.can_start(Act::Save) || t.buf.state != State::Ready
+            || !self.save_answer_is_current(tab)
         {
             return self.give_up_saving(tab, "確認時文件或位置已變更，沒有寫入。".into());
         }
@@ -810,7 +810,8 @@ impl App {
             self.cancel_pending_save(tab);
             return;
         }
-        if self.tabs[i].view.pending_edits() {
+        // Writing is answered above, so what Save does not tolerate here is typing.
+        if !self.tabs[i].can_start(Act::Save) {
             self.tabs[i].buf.message = "仍有輸入尚未完成，請等輸入完成後再存檔".into();
             self.cancel_pending_save(tab);
             return;
@@ -1194,7 +1195,7 @@ impl App {
             return false;
         }
         let t = &mut self.tabs[i];
-        if t.buf.writing() || t.view.pending_edits() {
+        if !t.can_start(Act::Reload) {
             t.buf.message = "檔案操作或輸入尚未完成，沒有重新載入".into();
             return true;
         }

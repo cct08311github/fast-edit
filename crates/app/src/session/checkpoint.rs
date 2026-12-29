@@ -817,7 +817,7 @@ impl App {
             && self.journal.unrecorded.is_empty()
             && !self.journal.manual_writing()
             && self.tabs.iter().all(|t| {
-                !t.buf.writing() && !t.view.pending_edits()
+                t.keeps_open().is_empty()
                     && (!t.buf.doc.dirty() || t.buf.dormant_draft() || (self.backup_enabled() && t.buf.protected()))
             })
     }

@@ -3,7 +3,7 @@ use crate::app::{deliver, App, Ask};
 use crate::background;
 use crate::files::{self, operations, Stamp};
 use crate::memory::Parked;
-use crate::tab::{Op, State, Tab, Version};
+use crate::tab::{Act, Op, State, Tab, Version};
 use crate::watch;
 use std::collections::VecDeque;
 #[cfg(test)]
@@ -171,11 +171,8 @@ impl App {
                 || !b.can_save()
                 || b.read_only
                 || b.locked
-                || b.converting()
-                || b.wanted().is_some()
+                || !t.can_start(Act::SaveInBatch)
                 || b.state != State::Ready
-                || b.after.is_some()
-                || t.view.pending_edits()
                 || self.being_asked(t.id)
             {
                 batch.missed(Some(t));
@@ -213,8 +210,7 @@ impl App {
             if (!all && t.id != current) || t.buf.fixed.is_some() || t.buf.read_only == value {
                 continue;
             }
-            if t.view.pending_edits() || t.buf.writing() || t.buf.converting() || t.buf.wanted().is_some()
-            {
+            if !t.can_start(Act::EditorLock) {
                 blocked += 1;
                 continue;
             }
@@ -233,22 +229,15 @@ impl App {
         b.fixed.is_none()
             && b.path.is_some()
             && b.stamp.is_some()
-            && b.wanted().is_none()
             && b.parked.is_none()
-            && !b.converting()
-            && b.after.is_none()
-            // Save As can clear the warning before the old check returns.
-            && !b.checking_original()
+            // Save As can clear the warning before the old check of the original returns.
+            && t.can_start(Act::FileAction)
             && !b.confirm_original
             && b.external.is_none()
-            && !b.comparing()
-            && !b.writing()
             && !b.temporary
-            && !b.restoring()
             && !b.copy_asked
             && b.source.index().is_some()
             && matches!(b.state, State::Ready | State::ReadOnly)
-            && !t.view.pending_edits()
             && self.saves.is_none()
             && self.round.is_none()
             && !self.quit

@@ -4,7 +4,7 @@ use crate::app::{deliver, repaint_later, App};
 use crate::background;
 use crate::edit::Cmd;
 use crate::files::{self, Opened, Scan, Stamp};
-use crate::tab::{State, Tab, Version};
+use crate::tab::{Act, State, Tab, Version};
 use crate::watch;
 use fastedit_core::document::{trim_history, HISTORY_BYTES};
 use fastedit_core::{Access, Document, Enc, Snapshot, Source, SMALL_FILE};
@@ -100,11 +100,7 @@ impl Tab {
             && !b.temporary_file()
             && b.stamp.is_some()
             && b.fixed.is_none()
-            && b.wanted().is_none()
-            && b.after.is_none()
-            && !b.writing()
-            && !b.comparing()
-            && !b.converting()
+            && self.can_start(Act::Park)
             && !b.confirm_original
             && b.external.is_none()
             && !b.doc.dirty()

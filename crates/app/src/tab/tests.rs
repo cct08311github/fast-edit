@@ -126,11 +126,11 @@ fn a_different_spelling_keeps_local_checks_but_does_not_extend_owner_consent() {
     b.path = Some(old.clone());
     b.local_only = true;
     b.wanted = Some(new.clone());
-    b.owner_consent = Some(old);
+    b.owner_consent = Some((old, files::OwnerSid::example()));
     assert!(b.local_only_for(&new));
-    assert!(b.owns_approval(b.path.as_deref().unwrap()));
-    assert!(!b.owns_approval(&new));
-    assert!(!b.owns_approval(Path::new("C:/Dir/Name")));
+    assert!(b.owner_approval(b.path.as_deref().unwrap()).is_some());
+    assert!(b.owner_approval(&new).is_none());
+    assert!(b.owner_approval(Path::new("C:/Dir/Name")).is_none());
     b.wanted = None;
     let (id, token) = (b.doc.revision(), b.token);
     a.save_ended(0, Ok(STAMP.into()), new.clone(), false, id, token);
@@ -167,6 +167,73 @@ fn a_stale_or_blocked_save_answer_cannot_reload_after_a_later_save() {
         assert!(a.tab().buf.wanted.is_none() && a.tab().buf.opening == opening);
         watch::unwatch(tab);
     }
+}
+
+#[test]
+fn cancelling_one_save_does_not_stop_another_tabs_close() {
+    for comparing in [false, true] {
+        let (mut a, first, other) = two();
+        a.close_tab(other);
+        assert!(a.being_asked(other));
+        a.tabs[0].buf.after = Some(After::Close);
+        if comparing {
+            let b = &mut a.tabs[0].buf;
+            b.comparing = true;
+            b.saving = true;
+            b.waiting_revision = Some((b.doc.revision(), None));
+            b.doc.edit(0, 0, b"!", 0, EditKind::Single);
+            a.compared(0, true);
+        } else {
+            a.tabs[0].view.queue.push_back(Cmd::Insert("!".into(), EditKind::Single));
+            a.save(first, None, false);
+        }
+        assert!(a.tabs[0].buf.after.is_none() && !a.tabs[0].buf.saving);
+        assert!(a.round.as_ref().unwrap().plan.covers(other));
+        let m = asked(&mut a);
+        assert_eq!(m.tab, other);
+        assert!(a.present(m.tab, &m.ask));
+        a.discard_then(other, After::Close);
+        assert_eq!(a.tabs.len(), 1);
+        assert_eq!(a.id(), first);
+    }
+}
+
+#[test]
+fn an_unusable_large_file_destination_never_starts_a_local_copy() {
+    for (copy, locked, taken) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let first = a.id();
+        let b = &mut a.tab_mut().buf;
+        b.path = Some(r"C:\test\original.txt".into());
+        b.stamp = Some(STAMP);
+        b.state = State::ReadOnly;
+        b.locked = locked;
+        let mut to = b.path.clone().unwrap();
+        if taken {
+            to = to.with_file_name("taken.txt");
+            let other = a.add_tab();
+            let i = a.at(other).unwrap();
+            a.tabs[i].buf.wanted = Some(to.clone());
+        }
+        crate::resources::starved(|| a.save(first, Some(to), copy));
+        let b = &a.tabs[a.at(first).unwrap()].buf;
+        assert_eq!(b.state, State::ReadOnly);
+        assert!(!b.saving && b.saving_to.is_none() && b.save_after_copy.is_none());
+        if copy || locked || taken {
+            let Ask::Error(why) = asked(&mut a).ask else { panic!("missing refusal") };
+            assert!(why.contains("複本不能") || why.contains("唯讀") || why.contains("頁籤使用"), "{why}");
+        } else {
+            assert!(a.modals.is_empty());
+        }
+    }
+}
+
+#[test]
+fn even_an_empty_parked_draft_is_not_a_spare_tab() {
+    let mut t = Tab::new();
+    assert!(t.is_unused());
+    t.buf.parked = Some(crate::memory::Parked::Draft([7; 16]));
+    assert!(!t.buf.is_blank() && !t.is_unused());
 }
 
 #[test]
@@ -494,6 +561,35 @@ fn saving_over_another_tabs_file_under_another_name_is_refused() {
 }
 
 #[test]
+fn consent_to_recreate_a_missing_file_never_replaces_a_new_arrival() {
+    let _one = crate::window::posted_alone();
+    for restricted in [false, true] {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("missing");
+        let (mut a, first, other) = two();
+        let b = &mut a.tabs[0].buf;
+        b.path = Some(path.clone());
+        b.confirm_original = true;
+        b.local_only = restricted;
+        a.save(first, None, false);
+        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+        let Ask::SaveChanged(request) = asked(&mut a).ask else { panic!("missing original") };
+        assert!(request.missing());
+        std::fs::write(&path, b"new arrival").unwrap();
+        let before = Stamp::of_path(&path).unwrap();
+        a.replace_named_file(first, *request);
+        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+        assert!(matches!(asked(&mut a).ask, Ask::Error(_)));
+        assert_eq!(Stamp::of_path(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new arrival");
+        assert_eq!(std::fs::read_dir(&area.0).unwrap().count(), 1);
+        assert!(a.tabs[0].buf.doc.dirty());
+        assert_eq!(content(&a, first), b"first");
+        untouched(&a, other);
+    }
+}
+
+#[test]
 fn an_unverifiable_source_allows_only_a_new_name_without_confirmation() {
     let _one = crate::window::posted_alone();
     for read_only in [true, false] {
@@ -517,14 +613,86 @@ fn an_unverifiable_source_allows_only_a_new_name_without_confirmation() {
             assert_eq!(std::fs::read(&to).unwrap(), b"untouched");
             std::fs::remove_file(&to).unwrap();
             assert_eq!(same(), Some(false));
+            // The new name is safe, but the source is still a directory.
+            // Unknown protection also blocks creation of a new plaintext file.
+            a.save(first, Some(to.clone()), copy);
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("無法確認原檔目前的加密狀態")));
+            assert!(!to.try_exists().unwrap());
+            assert!(a.tabs[0].buf.doc.dirty());
+            // A known missing original still permits a new name.
+            a.tabs[0].buf.path = Some(area.0.join("missing"));
             a.save(first, Some(to.clone()), copy);
             crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
             assert!(a.modals.is_empty());
+            assert!(a.tabs[0].buf.message.contains("無法確認原檔目前的加密狀態"));
             assert_eq!(std::fs::read(&to).unwrap(), b"first");
             assert_eq!(a.tabs[0].buf.doc.dirty(), copy);
             watch::unwatch(first);
         }
     }
+}
+
+#[test]
+fn only_a_missing_or_disconnected_source_can_use_the_previous_protection_with_notice() {
+    use crate::files::interruption::{before_reply, fail_at, Point};
+    let _one = crate::window::posted_alone();
+    for copy in [false, true] {
+        for code in [2, 3, 5, 32, 53, 64, 87] {
+            let area = crate::session::tests::Area::new();
+            let old = area.0.join("source");
+            let to = area.0.join("new");
+            std::fs::write(&old, b"original").unwrap();
+            let before = Stamp::of_path(&old).unwrap();
+            let (mut a, first, other) = two();
+            a.tabs[0].buf.path = Some(old.clone());
+            a.tabs[0].buf.stamp = Some(before);
+            fail_at(Point::SourceEncryption, code, || before_reply(|| a.save(first, Some(to.clone()), copy)));
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            assert_eq!(std::fs::read(&old).unwrap(), b"original");
+            assert_eq!(Stamp::of_path(&old).unwrap(), before);
+            assert_eq!(content(&a, first), b"first");
+            if matches!(code, 2 | 3 | 53 | 64) {
+                assert!(a.modals.is_empty());
+                assert!(a.tabs[0].buf.message.contains("無法確認原檔目前的加密狀態"));
+            } else {
+                assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("無法確認原檔目前的加密狀態")));
+                assert_eq!(a.tabs[0].buf.path.as_ref(), Some(&old));
+                assert!(a.tabs[0].buf.doc.dirty() && !to.try_exists().unwrap());
+                assert_eq!(std::fs::read_dir(&area.0).unwrap().count(), 1);
+                a.save(first, Some(to.clone()), copy);
+                crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+                assert!(a.modals.is_empty());
+                assert!(!a.tabs[0].buf.message.contains("無法確認原檔目前的加密狀態"));
+            }
+            assert_eq!(std::fs::read(&to).unwrap(), b"first");
+            assert_eq!(a.tabs[0].buf.doc.dirty(), copy);
+            assert_eq!(a.tabs[0].buf.path.as_ref(), Some(if copy { &old } else { &to }));
+            untouched(&a, other);
+            watch::unwatch(first);
+        }
+    }
+}
+
+#[test]
+fn a_missing_target_does_not_let_a_disconnected_destination_probe_pass() {
+    use crate::files::interruption::{before_reply, fail_at, Point};
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let (mut a, first, other) = two();
+    let old = area.0.join("original");
+    let to = area.0.join("new");
+    std::fs::write(&old, b"old").unwrap();
+    a.tabs[0].buf.path = Some(old.clone());
+    a.tabs[0].buf.stamp = Some(Stamp::of_path(&old).unwrap());
+    // Save As captures the destination before checking source encryption.
+    fail_at(Point::Inspect, 64, || before_reply(|| a.save(first, Some(to.clone()), false)));
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    assert!(matches!(asked(&mut a).ask, Ask::Error(t) if !t.contains("無法確認原檔目前的加密狀態")));
+    assert!(!to.try_exists().unwrap());
+    assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.as_ref() == Some(&old));
+    untouched(&a, other);
 }
 
 #[test]
@@ -715,7 +883,7 @@ fn owned_by_another(area: &crate::session::tests::Area) -> (App, u64, PathBuf) {
     a.tabs[0].buf.stamp = Some(Stamp::of_path(&path).unwrap());
     a.tabs[0].buf.digest = Some(crate::memory::sha256(b"theirs").unwrap());
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
-    a.save_ended(0, Err(SaveError::Owner(None)), path.clone(), false, id, token);
+    a.save_ended(0, Err(SaveError::Owner(None, files::OwnerSid::example())), path.clone(), false, id, token);
     (a, first, path)
 }
 fn owner_question(a: &mut App) -> Replacement {
@@ -734,13 +902,13 @@ fn taking_over_a_file_is_asked_once_for_its_tab_and_path() {
     crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
     assert!(a.modals.is_empty() && !a.tabs[0].buf.doc.dirty());
     assert_eq!(std::fs::read(&path).unwrap(), b"first");
-    assert_eq!(a.tabs[0].buf.owner_consent.as_ref(), Some(&path));
+    assert!(a.tabs[0].buf.owner_approval(&path) == Some(&files::OwnerSid::example()));
     // Saved under another name, and so no longer agreed to.
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
     a.save_ended(0, Ok(STAMP.into()), area.0.join("new.txt"), false, id, token);
     assert!(a.tabs[0].buf.owner_consent.is_none());
     // Nor does another document in the tab inherit it.
-    a.tabs[0].buf.owner_consent = Some(path);
+    a.tabs[0].buf.owner_consent = Some((path, files::OwnerSid::example()));
     a.new_file(first);
     assert!(a.tabs[0].buf.owner_consent.is_none());
 }
@@ -749,7 +917,7 @@ fn taking_over_a_file_is_asked_once_for_its_tab_and_path() {
 fn a_file_found_replaced_has_to_be_agreed_to_again() {
     let (mut a, _, _) = two();
     let path: PathBuf = "a.txt".into();
-    a.tabs[0].buf.owner_consent = Some(path.clone());
+    a.tabs[0].buf.owner_consent = Some((path.clone(), files::OwnerSid::example()));
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
     a.save_ended(0, Err(SaveError::Changed), path, false, id, token);
     assert!(a.tabs[0].buf.owner_consent.is_none());
@@ -763,9 +931,9 @@ fn an_approved_target_found_replaced_has_to_be_agreed_to_again() {
     let path = area.0.join("replaced.txt");
     std::fs::write(&path, "newer").unwrap();
     a.tabs[0].buf.path = Some(path.clone());
-    a.tabs[0].buf.owner_consent = Some(path.clone());
+    a.tabs[0].buf.owner_consent = Some((path.clone(), files::OwnerSid::example()));
     let version = Version::Revision(a.tabs[0].buf.token, a.tabs[0].buf.doc.revision());
-    let request = Replacement { path: path.clone(), target: Some(STAMP.into()), original: Some(path), version };
+    let request = Replacement { path: path.clone(), target: Some(STAMP.into()), owner: None, original: Some(path), version };
     a.replace_named_file(first, request);
     crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
     assert!(a.tabs[0].buf.owner_consent.is_none());
@@ -794,7 +962,7 @@ fn closing_waits_for_the_answer_about_the_owner() {
     a.tabs[0].buf.after = Some(After::Close);
     a.tabs[0].buf.saving = true;
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
-    a.receive(first, Version::Any, move |a, i| a.save_ended(i, Err(SaveError::Owner(None)), "a.txt".into(), false, id, token));
+    a.receive(first, Version::Any, move |a, i| a.save_ended(i, Err(SaveError::Owner(None, files::OwnerSid::example())), "a.txt".into(), false, id, token));
     // One question: the round does not ask about the changes again beside it.
     assert!(matches!(asked(&mut a).ask, Ask::Owner(_)));
     assert!(a.round.is_some() && a.tabs[0].buf.after.is_some() && !a.tabs[0].buf.saving);

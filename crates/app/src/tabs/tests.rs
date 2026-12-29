@@ -82,6 +82,34 @@ fn a_short_window_shows_fewer_rows_and_keeps_room_for_text() {
 }
 
 #[test]
+fn retrying_a_label_does_not_undo_wheel_or_drag_scrolling() {
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) { UNLAID.set(self.0.take()); }
+    }
+    for single in [false, true] {
+        let mut a = app(100);
+        let _reset = Reset(UNLAID.replace(Some("missing.txt".into())));
+        a.tabs[1].buf.path = Some("missing.txt".into());
+        a.strip.single = single;
+        a.activate_at(0);
+        a.lay_strip();
+        a.strip.scroll(1000);
+        let before = (a.strip.first, a.strip.offset);
+        for _ in 0..2 {
+            assert!(a.strip.retry_after.is_some());
+            a.strip.retry_after = Some(Instant::now());
+            a.lay_strip();
+            assert!(a.strip.rect_of(a.id()).is_none());
+            assert_eq!((a.strip.first, a.strip.offset), before);
+        }
+        a.strip.reveal_again();
+        a.lay_strip();
+        assert!(a.strip.rect_of(a.id()).is_some());
+    }
+}
+
+#[test]
 fn a_name_that_cannot_be_laid_out_keeps_its_place_in_the_row() {
     struct Restore(Option<String>);
     impl Drop for Restore {

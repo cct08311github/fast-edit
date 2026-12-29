@@ -144,6 +144,35 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
 }
 
 #[test]
+fn menu_ticks_and_availability_survive_a_reentrant_refresh() {
+    let popup = Menu::popup().unwrap();
+    let raw = popup.raw();
+    let id = by_name("tab.pin").unwrap().id as u32;
+    append(raw, "tab.pin").unwrap();
+    // SAFETY: this thread owns the popup and keeps it alive throughout.
+    unsafe {
+        CheckMenuItem(raw, id, (MF_BYCOMMAND | MF_CHECKED).0);
+        let _ = EnableMenuItem(raw, id, MF_BYCOMMAND | MF_GRAYED);
+        let state = GetMenuState(raw, id, MF_BYCOMMAND);
+        assert_ne!(state, u32::MAX);
+        assert_ne!(state & MF_CHECKED.0, 0);
+        assert_ne!(state & MF_GRAYED.0, 0);
+        assert!(with(|_| ()).is_none());
+        about_to_show(raw);
+        assert_eq!(state, GetMenuState(raw, id, MF_BYCOMMAND));
+    }
+}
+
+#[test]
+fn an_unavailable_code_page_is_explicit_for_reading_and_writing() {
+    for name in ["encoding.read_ansi", "encoding.convert_ansi"] {
+        let c = by_name(name).unwrap();
+        assert!(ansi_label(c, 99999, None).contains("99999，未支援"));
+        assert!(ansi_label(c, 65001, Some(Enc::Utf8)).contains("UTF-8"));
+    }
+}
+
+#[test]
 fn about_shows_the_version_and_the_licence() {
     let t = about_text();
     assert!(t.contains(env!("CARGO_PKG_VERSION")) && t.contains("MIT License") && t.contains("WITHOUT WARRANTY"));
@@ -177,8 +206,13 @@ fn a_window_owns_its_menu_tree_only_after_successful_creation() {
         assert!(unsafe { IsMenu(first) }.as_bool());
         let class = if succeeds { w!("STATIC") } else { w!("FastEditNoSuchWindowClass37") };
         // SAFETY: a hidden, top-level test window created and destroyed on this thread.
-        let created = menu.into_window(|menu| unsafe {
-            CreateWindowExW(WINDOW_EX_STYLE(0), class, None, WS_OVERLAPPEDWINDOW, 0, 0, 200, 120, None, Some(menu), None, None)
+        let created = menu.into_window(|| unsafe {
+            let result = CreateWindowExW(WINDOW_EX_STYLE(0), class, None, WS_OVERLAPPEDWINDOW, 0, 0, 200, 120, None, None, None, None);
+            if let Ok(h) = result.as_ref() {
+                assert!(GetMenu(*h).is_invalid());
+            }
+            assert!(IsMenu(bar).as_bool());
+            result
         });
         if succeeds {
             let h = created.unwrap();

@@ -20,6 +20,12 @@ pub(crate) enum Point {
     Encrypt,
     /// Looking up a version or checking whether a private copy needs encryption.
     Inspect,
+    /// The source-only EFS lookup when saving a document.
+    SourceEncryption,
+    /// Reading a second sample after the main index is complete.
+    ScanSample,
+    /// Refreshing the identity after a confirmed document rename.
+    PublishedStamp,
     /// Clearing recent paths from the previous generation.
     CleanRecent,
     /// Starting a newly created diagnostic segment.
@@ -173,7 +179,7 @@ fn a_required_but_missing_efs_attribute_stops_publication_before_rename() {
     }
     let required = Protection::new(true);
     let checked = Cell::new(false);
-    let result = pending.publish(&staged, &target, Some(before), None, &required, |_| {
+    let result = pending.publish(&staged, &target, Some(before), None, &required, |_, _| {
         checked.set(true);
         Err(SaveError::Changed)
     });
@@ -188,6 +194,144 @@ fn a_required_but_missing_efs_attribute_stops_publication_before_rename() {
     assert!(!temp.try_exists().unwrap());
     assert_eq!(Stamp::of_path(&target).unwrap(), before);
     assert_eq!(fs::read(target).unwrap(), b"original");
+}
+
+#[test]
+fn a_late_encryption_requirement_stops_a_plaintext_replacement() {
+    let area = Area::new();
+    let target = area.0.join("original");
+    fs::write(&target, b"old").unwrap();
+    let before = Stamp::of_path(&target).unwrap();
+    let temp = area.0.join("staged");
+    let mut pending = PendingFile::new(&temp, false).unwrap();
+    pending.file.write_all(b"plain").unwrap();
+    let staged = store::single_name(&pending.file).unwrap();
+    let required = Protection::new(false);
+    let reply = pending.publish(&staged, &target, Some(before), None, &required, |file, _| {
+        assert!(!Stamp::of(file)?.encrypted);
+        required.require();
+        Ok(())
+    });
+    assert!(matches!(reply, Err(SaveError::Io(e)) if e.to_string().contains("加密保護")));
+    assert!(required.required());
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+    assert_eq!(Stamp::of_path(&target).unwrap(), before);
+    assert!(!temp.try_exists().unwrap());
+}
+
+#[test]
+fn a_confirmed_rename_survives_a_lost_stamp_query() {
+    let area = Area::new();
+    let path = area.0.join("published");
+    let update = Snapshot::from_source(Source::from_bytes(b"edited".to_vec(), Enc::Utf8), Enc::Utf8);
+    let result = fail_at(Point::PublishedStamp, 64, || save_new(&update, &path, &Protection::new(false)));
+    let Ok(version) = result else { panic!("confirmed publication reported as failed") };
+    assert_eq!(fs::read(&path).unwrap(), b"edited");
+    assert_eq!(version.stamp, Stamp::of_path(&path).unwrap());
+    let Ok(second) = save(&update, &path, Some(version), false) else { panic!("next save failed") };
+    assert_eq!(second.stamp, Stamp::of_path(&path).unwrap());
+    assert_eq!(fs::read_dir(&area.0).unwrap().count(), 1);
+}
+
+#[test]
+fn a_transient_check_lock_restarts_verification_but_other_errors_stop() {
+    for code in [5, 32, 33, 64] {
+        let area = Area::new();
+        let path = area.0.join("original");
+        fs::write(&path, b"old").unwrap();
+        let before = Stamp::of_path(&path).unwrap();
+        let temp = area.0.join("temp");
+        let mut pending = PendingFile::new(&temp, false).unwrap();
+        pending.file.write_all(b"complete").unwrap();
+        let staged = store::single_name(&pending.file).unwrap();
+        let checks = Cell::new(0);
+        let reply = pending.publish(&staged, &path, Some(before), None, &Protection::new(false), |_, _| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 1 {
+                return Err(io::Error::from_raw_os_error(code).into());
+            }
+            assert_eq!(Stamp::of_path(&path).unwrap(), before);
+            Ok(())
+        });
+        if matches!(code, 32 | 33) {
+            assert_eq!(checks.get(), 2);
+            assert!(reply.is_ok());
+            assert_eq!(fs::read(path).unwrap(), b"complete");
+        } else {
+            assert_eq!(checks.get(), 1);
+            assert!(matches!(reply, Err(SaveError::Io(e)) if e.raw_os_error() == Some(code)));
+            assert_eq!(Stamp::of_path(&path).unwrap(), before);
+            assert_eq!(fs::read(path).unwrap(), b"old");
+        }
+        assert!(!temp.try_exists().unwrap());
+    }
+}
+
+#[test]
+fn an_expired_retry_or_cancelled_document_never_authorizes_a_replacement() {
+    let area = Area::new();
+    let path = area.0.join("saved");
+    let data = vec![b'a'; (1 << 20) + 1];
+    fs::write(&path, &data).unwrap();
+    let expected = FileVersion::capture(&path, false).unwrap().unwrap();
+    let source = Snapshot::from_source(Source::from_bytes(data.clone(), Enc::Utf8), Enc::Utf8);
+    let edited = Snapshot::from_source(Source::from_bytes(b"edit".to_vec(), Enc::Utf8), Enc::Utf8);
+    let cancel = AtomicBool::new(true);
+    let error = FileVersion::hash(&File::open(&path).unwrap(), expected.stamp.len, None, Some(Instant::now())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    for saved in [None, Some(&source)] {
+        let options = SaveOptions { cancel: Some(&cancel), ..Default::default() };
+        let result = save_checked(&edited, &path, expected, saved, &Protection::new(false), options);
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(Stamp::of_path(&path).unwrap(), expected.stamp);
+        assert_eq!(fs::read(&path).unwrap(), data);
+        assert_eq!(fs::read_dir(&area.0).unwrap().count(), 1);
+    }
+    assert!(save(&edited, &path, Some(expected), false).is_ok());
+    assert_eq!(fs::read(&path).unwrap(), b"edit");
+}
+
+#[test]
+fn a_short_writer_lock_during_the_final_byte_check_can_clear_before_retry() {
+    for restricted in [false, true] {
+        let area = Area::new();
+        let path = area.0.join("source");
+        fs::write(&path, b"original").unwrap();
+        let expected = FileVersion::capture(&path, restricted).unwrap().unwrap();
+        let edited = Snapshot::from_source(Source::from_bytes(b"updated".to_vec(), Enc::Utf8), Enc::Utf8);
+        let mut options = OpenOptions::new();
+        let held = options.write(true).open(&path).unwrap();
+        let clear = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let write = SaveOptions { local_only: restricted, ..Default::default() };
+        let result = save_checked(&edited, &path, expected, None, &Protection::new(false), write);
+        clear.join().unwrap();
+        assert!(result.is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"updated");
+        assert_eq!(fs::read_dir(&area.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn the_confirmed_stamp_is_queried_from_the_renamed_file_itself() {
+    let area = Area::new();
+    let target = area.0.join("saved");
+    let temp = area.0.join("staging");
+    let mut pending = PendingFile::new(&temp, false).unwrap();
+    pending.file.write_all(b"data").unwrap();
+    let staged = store::single_name(&pending.file).unwrap();
+    let before = Stamp::of(&pending.file).unwrap();
+    let result = pending.publish(&staged, &target, None, None, &Protection::new(false), |file, _| {
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+        Ok(())
+    });
+    let Ok(saved) = result else { panic!("publish failed") };
+    assert_ne!(saved.modified, before.modified);
+    assert_eq!(saved, Stamp::of_path(&target).unwrap());
+    assert_eq!(fs::read(target).unwrap(), b"data");
+    assert!(!temp.try_exists().unwrap());
 }
 
 #[test]
@@ -297,7 +441,7 @@ fn replace_after_check(dir: &Path, restricted: bool, retry: bool, change: Switch
         Some(original),
         pin.as_ref(),
         &Protection::new(false),
-        |_| {
+        |_, _| {
             checks.set(checks.get() + 1);
             drop(lock.take());
             assert_eq!(Stamp::of_path(&path).unwrap(), original);
@@ -378,7 +522,7 @@ fn local_conflict(changed: bool) {
         Some(original),
         None,
         &Protection::new(false),
-        |_| {
+        |_, _| {
             checks.set(checks.get() + 1);
             if checks.get() == 2 {
                 drop(lock.take());
@@ -437,7 +581,7 @@ fn unconfirmed(staged: Option<&Path>, locked: bool) {
             original,
             None,
             &Protection::new(false),
-            |_| {
+            |_, _| {
                 checks.set(checks.get() + 1);
                 Ok(())
             },
@@ -475,7 +619,7 @@ fn refused_and_cleaned(target: &Path, staged: Option<&Path>) {
         Some(original),
         None,
         &Protection::new(false),
-        |_| {
+        |_, _| {
             checks.set(checks.get() + 1);
             Ok(())
         },
@@ -542,7 +686,7 @@ fn new_name_on_share(dir: &Path) {
             &name
         };
         let publish = || {
-            pending.publish(&staged, target, None, None, &Protection::new(false), |_| {
+            pending.publish(&staged, target, None, None, &Protection::new(false), |_, _| {
                 checks.set(checks.get() + 1);
                 if matches!(case, Occupied | Unknown | WrongSpelling | WrongFolder) {
                     File::create_new(target)?.write_all(theirs)?;

@@ -1,6 +1,6 @@
 //! A move notification may change a name. It never supplies bytes, opens
 //! a document, or grants permission to overwrite the new file.
-use super::{local, move_commit::MoveCommit, redirect::{Match, Redirect}, status, status::Identity};
+use super::{listener::Permit, local, move_commit::MoveCommit, redirect::{Match, Redirect}, status, status::Identity};
 use crate::app::App;
 use crate::background;
 use crate::files::{store::Store, Stamp};
@@ -11,7 +11,7 @@ use fastedit_core::{filelist::path_key, session::MAX_BYTES};
 use serde_json::Map;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -265,7 +265,9 @@ fn apply(a: &mut App, checked: Vec<Checked>) -> Answer {
 
 // A slow device cannot hold the pipe or create a succession of stranded
 // workers. An expired job is discarded before it can update a tab.
-struct Active;
+struct Active {
+    _permit: Permit,
+}
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 impl Drop for Active {
@@ -274,14 +276,36 @@ impl Drop for Active {
     }
 }
 
-pub(super) fn live(request: Moved, until: Instant) -> Answer {
-    if Instant::now() >= until || ACTIVE.swap(true, Ordering::AcqRel) {
-        return Code::BUSY.into();
+const QUEUED: u8 = 0;
+const REACHED: u8 = 1;
+const APPLYING: u8 = 2;
+
+struct PendingMove {
+    rx: mpsc::Receiver<Answer>,
+    stage: Arc<AtomicU8>,
+    until: Instant,
+}
+
+impl PendingMove {
+    fn wait(self) -> Answer {
+        self.rx.recv_timeout(self.until.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|e| unanswered(e, self.stage.load(Ordering::SeqCst)))
     }
-    let guard = Active;
+}
+
+pub(super) fn live(request: Moved, until: Instant) -> Answer {
+    queue(request, until).map_or_else(|| Code::BUSY.into(), PendingMove::wait)
+}
+
+fn queue(request: Moved, until: Instant) -> Option<PendingMove> {
+    let permit = Permit::for_move(&request)?;
+    if Instant::now() >= until || ACTIVE.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let guard = Arc::new(Active { _permit: permit });
     let (tx, rx) = mpsc::sync_channel(1);
-    let reached = Arc::new(AtomicBool::new(false));
-    let theirs = reached.clone();
+    let stage = Arc::new(AtomicU8::new(QUEUED));
+    let theirs = stage.clone();
     window::post(move |a| {
         if Instant::now() >= until || !available(a) {
             return;
@@ -296,11 +320,20 @@ pub(super) fn live(request: Moved, until: Instant) -> Answer {
             let (done, completed) = mpsc::sync_channel(1);
             let pending = MoveCommit::new(until);
             let ui = pending.clone();
+            // An abandoned callback still occupies the window queue.
+            // Its captured names and single move slot stay charged until
+            // the callback has run or the window drops it.
+            let slot = active.clone();
             window::post(move |a| {
-                theirs.store(true, Ordering::SeqCst);
-                if ui.begin() && available(a) {
-                    let _ = done.send(apply(a, checked));
-                }
+                theirs.store(REACHED, Ordering::SeqCst);
+                let answer = if ui.begin() && available(a) {
+                    theirs.store(APPLYING, Ordering::SeqCst);
+                    apply(a, checked)
+                } else {
+                    Code::BUSY.into()
+                };
+                drop(slot);
+                let _ = done.send(answer);
             });
             let answer = pending.wait(completed);
             drop(pins);
@@ -310,16 +343,15 @@ pub(super) fn live(request: Moved, until: Instant) -> Answer {
             }
         });
     });
-    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
-        .unwrap_or_else(|e| unanswered(e, reached.load(Ordering::SeqCst)))
+    Some(PendingMove { rx, stage, until })
 }
 
-/// BUSY says that nothing was done. Once the window has the move and the
-/// answer is only late, that is no longer known.
-fn unanswered(why: mpsc::RecvTimeoutError, reached: bool) -> Answer {
-    match why {
-        mpsc::RecvTimeoutError::Timeout if reached => Code::NO_ANSWER.into(),
-        _ => Code::BUSY.into(),
+/// A dropped callback before applying changed nothing. Once application
+/// begins, even losing the channel cannot prove the tabs are unchanged.
+fn unanswered(why: mpsc::RecvTimeoutError, stage: u8) -> Answer {
+    match (why, stage) {
+        (_, QUEUED) | (mpsc::RecvTimeoutError::Disconnected, REACHED) => Code::BUSY.into(),
+        _ => Code::NO_ANSWER.into(),
     }
 }
 

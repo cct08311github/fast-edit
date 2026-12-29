@@ -26,6 +26,7 @@ fn with_find(check: impl FnOnce(HWND, HWND)) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
+            release_find_font();
             FIND.set(HWND::default());
             LAST_FIND.take();
             drop(APP.take());
@@ -256,4 +257,96 @@ fn posting_across_attach_and_detach_never_runs_an_abandoned_job() {
     assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     assert!(JOBS.lock().unwrap().is_none());
     println!("{DONE}");
+}
+
+#[test]
+fn repeated_find_keeps_and_selects_the_entire_query() {
+    with_find(|h, e| {
+        with(|a| a.push(Cmd::Insert("x term y".into(), EditKind::Typing))).unwrap();
+        show_find(h, Some(false));
+        for query in ["字📝", "term"] {
+            set(e, query);
+            show_find(h, Some(false));
+            assert_eq!(find_text().as_deref(), Some(query));
+            // SAFETY: query is short enough for both offsets in EM_GETSEL's return value.
+            let selection = unsafe { SendMessageW(e, windows::Win32::UI::Controls::EM_GETSEL, None, None) };
+            assert_eq!(selection.0 as usize, query.encode_utf16().count() << 16);
+        }
+        assert!(find_key(h, VK_F, false, false, true));
+        assert!(find_key(h, VK_F3, false, false, false));
+        assert_eq!(selected(), (2, 6));
+        show_find(h, Some(true));
+        assert_eq!(find_text().as_deref(), Some(""));
+    });
+}
+
+#[test]
+fn scroll_bar_moves_to_the_first_and_last_row() {
+    with_find(|h, _| {
+        let scroll = |cmd: SCROLLBAR_COMMAND, expected| {
+            assert_eq!(handle(h, WM_VSCROLL, WPARAM(cmd.0 as usize), LPARAM(0)), Some(0));
+            assert_eq!(with(|a| a.tab().view.top), Some(expected));
+        };
+        scroll(SB_BOTTOM, 0);
+        let last = with(|a| {
+            a.push(Cmd::Insert("one\ntwo\nthree".into(), EditKind::Typing));
+            a.tab().buf.doc.snapshot().len() - 5
+        }).unwrap();
+        scroll(SB_BOTTOM, last);
+        scroll(SB_TOP, 0);
+    });
+}
+
+#[test]
+fn find_font_follows_dpi_and_survives_a_failed_replacement() {
+    with_find(|h, e| {
+        let font = || {
+            // SAFETY: WM_GETFONT returns the font in use by our live edit.
+            HGDIOBJ(unsafe { SendMessageW(e, WM_GETFONT, None, None) }.0 as _)
+        };
+        let r = RECT { left: 0, top: 0, right: 800, bottom: 600 };
+        for dpi in [96, 144, 192, 96] {
+            let l = LPARAM((&r as *const RECT) as isize);
+            assert_eq!(handle(h, WM_DPICHANGED, WPARAM(dpi | dpi << 16), l), Some(0));
+            let live = font();
+            assert!(!live.is_invalid());
+            let mut data = LOGFONTW::default();
+            let size = size_of::<LOGFONTW>() as i32;
+            // SAFETY: the control still uses live and data is the requested size.
+            assert_eq!(unsafe { GetObjectW(live, size, Some(std::ptr::from_mut(&mut data).cast())) }, size);
+            assert_eq!(data.lfHeight, -(14 * dpi as i32 / 96));
+            set_find_font(HFONT::default());
+            assert_eq!(font(), live);
+        }
+        release_find_font();
+        assert!(FIND_FONT.with_borrow(Option::is_none));
+        // SAFETY: restoring a stock font lets us free the last owned one.
+        assert_eq!(font(), unsafe { GetStockObject(DEFAULT_GUI_FONT) });
+    });
+}
+
+#[test]
+fn busy_clipboard_retries_are_short_bounded_and_visible_on_failure() {
+    with_find(|h, _| {
+        let before = with(|a| a.tab().buf.doc.revision());
+        for (err, busy, attempts, success) in [
+            (ERROR_ACCESS_DENIED, 0, 1, true),
+            (ERROR_ACCESS_DENIED, 2, 3, true),
+            (ERROR_BUSY, 1, 2, true),
+            (ERROR_ACCESS_DENIED, 3, 3, false),
+            (ERROR_INVALID_HANDLE, 1, 1, false),
+        ] {
+            with(|a| a.tab_mut().buf.message.clear()).unwrap();
+            let (mut called, mut waits) = (0, Vec::new());
+            let opened = open_for_paste(h, || {
+                called += 1;
+                if called <= busy { Err(windows::core::Error::from_hresult(err.to_hresult())) } else { Ok(()) }
+            }, |d| waits.push(d));
+            assert_eq!(opened, success);
+            assert_eq!(called, attempts);
+            assert_eq!(waits, vec![Duration::from_millis(1); attempts - 1]);
+            assert_eq!(with(|a| a.tab().buf.message.contains("剪貼簿")), Some(!success));
+            assert_eq!(with(|a| a.tab().buf.doc.revision()), before);
+        }
+    });
 }

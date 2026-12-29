@@ -69,11 +69,11 @@ impl App {
         }
     }
 
-    pub(crate) fn resume_draft(&mut self, id: Id) {
+    pub(crate) fn resume_draft_at(&mut self, i: usize, id: Id) {
         let Some(store) = self.journal.store.as_ref().or(self.journal.recovery.as_ref()).cloned() else { return };
-        let t = self.tab_mut();
+        let t = &mut self.tabs[i];
         let b = &mut t.buf;
-        if b.restoring {
+        if b.restoring || !matches!(b.parked, Some(Parked::Draft(was)) if was == id) {
             return;
         }
         b.restoring = true;
@@ -104,7 +104,7 @@ impl App {
             }
         });
         if let Err(e) = started {
-            self.got_draft(self.active, id, Err(e));
+            self.got_draft(i, id, Err(e));
         }
     }
 
@@ -157,16 +157,24 @@ impl App {
                 deliver(tab, Version::Content(token), move |a, i| {
                     let b = &mut a.tabs[i].buf;
                     b.checking_original = false;
-                    if b.stamp != stamp || b.path.as_ref() != Some(&path) {
+                    if b.path.as_ref() != Some(&path) {
                         return;
                     }
-                    b.confirm_original = needs_confirmation || changed.is_some();
+                    // Observing EFS during the check can upgrade the same stamp.
+                    // This never authorizes overwriting the now protected file.
+                    let upgraded = b.stamp != stamp && b.stamp.is_some_and(|s| {
+                        s.encrypted && s == Stamp { encrypted: true, ..stamp.unwrap_or_else(|| fastedit_core::session::FileState::default().into()) }
+                    });
+                    if b.stamp != stamp && !upgraded {
+                        return;
+                    }
+                    b.confirm_original = needs_confirmation || upgraded || changed.is_some();
                     b.message = match changed {
                         Some(why) => format!("已還原未儲存的修改。{why}，存檔前會再詢問"),
-                        None if needs_confirmation => "已還原未儲存的修改，存檔前仍須確認原檔".into(),
+                        None if b.confirm_original => "已還原未儲存的修改，存檔前仍須確認原檔".into(),
                         None => "已還原未儲存的修改".into(),
                     };
-                    if let Some(s) = stamp {
+                    if let Some(s) = b.stamp {
                         watch::watch(tab, token, path, s, local_only);
                     }
                 });

@@ -11,7 +11,20 @@ enum Root {
 
 /// Only keep a snapshot for one request. Even a failed lookup is cached.
 #[derive(Default)]
-pub(super) struct Drives([Option<Root>; 26]);
+pub(super) struct Drives([Option<Binding>; 26]);
+
+struct Binding {
+    root: Root,
+    target: Option<std::sync::Arc<str>>,
+}
+
+impl Binding {
+    fn new(target: Option<String>) -> Self {
+        Self { root: target.as_deref().map_or(Root::Unknown, device), target: target.map(Into::into) }
+    }
+}
+
+pub(super) type Mapping = Vec<std::sync::Arc<str>>;
 
 // Bound each allocation while joining drive mappings. A UTF-16 unit
 // takes at most three UTF-8 bytes. Check the exact protocol limit on
@@ -31,6 +44,21 @@ impl Drives {
         self.resolve(path, query)
     }
 
+    /// Preserve each exact device spelling for the duration of the prompt.
+    /// Comparing only the broad drive class misses local-to-local changes.
+    pub(super) fn mapping(&mut self, path: &str) -> Option<Mapping> {
+        self.remote(path);
+        let Root::Drive(mut letter, _) = drive(path) else { return None };
+        let mut chain = Vec::new();
+        for _ in 0..self.0.len() {
+            let binding = self.0[usize::from(letter - b'A')].as_ref()?;
+            chain.push(binding.target.clone()?);
+            let Root::Drive(next, _) = binding.root else { return Some(chain) };
+            letter = next;
+        }
+        None
+    }
+
     /// Resolve the exact UNC spelling for an SMB drive without opening
     /// anything. Only this spelling can outlive a change to the mapping.
     /// Keep share and directory case, including any nested SUBST paths.
@@ -40,7 +68,7 @@ impl Drives {
         }
         let Root::Drive(mut letter, mut tail) = drive(path) else { return None };
         for _ in 0..self.0.len() {
-            match self.0[usize::from(letter - b'A')].as_ref()? {
+            match &self.0[usize::from(letter - b'A')].as_ref()?.root {
                 Root::Drive(next, sub) => {
                     prepend(&mut tail, sub)?;
                     letter = *next;
@@ -65,7 +93,7 @@ impl Drives {
         }
         let Root::Drive(mut letter, mut tail) = drive(plain) else { return None };
         for step in 0..self.0.len() {
-            match self.0[usize::from(letter - b'A')].as_ref()? {
+            match &self.0[usize::from(letter - b'A')].as_ref()?.root {
                 Root::Drive(next, sub) => {
                     prepend(&mut tail, sub)?;
                     letter = *next;
@@ -106,7 +134,7 @@ impl Drives {
 
     #[cfg(test)]
     pub(super) fn set(&mut self, letter: u8, target: &str) {
-        self.0[usize::from(letter - b'A')] = Some(device(target));
+        self.0[usize::from(letter - b'A')] = Some(Binding::new(Some(target.to_owned())));
     }
 
     fn resolve(&mut self, path: &str, mut lookup: impl FnMut(u8) -> Option<String>) -> Option<String> {
@@ -116,8 +144,8 @@ impl Drives {
         for _ in 0..self.0.len() {
             let Root::Drive(letter, _) = root else { break };
             root = self.0[usize::from(letter - b'A')]
-                .get_or_insert_with(|| lookup(letter).as_deref().map_or(Root::Unknown, device))
-                .clone();
+                .get_or_insert_with(|| Binding::new(lookup(letter)))
+                .root.clone();
         }
         match root {
             Root::Local => None,
@@ -281,6 +309,31 @@ mod tests {
         }
         assert_eq!(current(&[]), None);
         assert_eq!(current(&old.encode_utf16().collect::<Vec<_>>()), None);
+    }
+
+    #[test]
+    fn a_mapping_keeps_exact_substitutions_devices_and_lookup_failures_distinct() {
+        let path = r"X:\file";
+        let mut original = Drives::simulated(b'X', r"\??\Y:\Old");
+        original.set(b'Y', r"\Device\HarddiskVolume1");
+        let mapped = original.mapping(path).unwrap();
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped, original.mapping(path).unwrap());
+        original.set(b'Y', r"\Device\HarddiskVolume2");
+        assert_ne!(mapped, original.mapping(path).unwrap());
+        original.set(b'Y', r"\Device\HarddiskVolume1");
+        original.set(b'X', r"\??\Y:\old");
+        assert_ne!(mapped, original.mapping(path).unwrap());
+        original.set(b'Y', r"\??\X:\loop");
+        assert!(original.mapping(path).is_none());
+
+        let mut unknown = Drives::simulated(b'X', r"\Device\UnknownA");
+        let seen = unknown.mapping(path).unwrap();
+        unknown.set(b'X', r"\Device\UnknownB");
+        assert_ne!(seen, unknown.mapping(path).unwrap());
+        let mut failed = Drives::default();
+        assert_eq!(failed.resolve(path, |_| None), Some(String::new()));
+        assert!(failed.mapping(path).is_none());
     }
 
     #[test]

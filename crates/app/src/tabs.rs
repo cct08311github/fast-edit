@@ -180,7 +180,13 @@ impl Strip {
             && self.names.len() == tabs.len()
             && self.names.iter().zip(tabs).all(|(n, t)| n.0 == t.id && n.1.as_ref() == t.file() && n.2 == t.buf.untitled && n.3 == t.buf.fixed);
         if !same || self.retry_after.is_some_and(|at| Instant::now() >= at) {
+            let previous = self.version;
             self.relayout(tabs, width, gfx);
+            // A label retry invalidates painted text. It is not navigation:
+            // keep the user's scroll, unless a reveal was explicitly requested.
+            if same && self.revealed.1 == previous {
+                self.revealed.1 = self.version;
+            }
         }
         self.first = tabstrip::clamp_scroll(self.first, self.rows(), self.shown());
         self.offset = tabstrip::clamp_offset(self.offset, self.total(), self.view());

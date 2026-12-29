@@ -1,4 +1,6 @@
-//! Run the normal executable as an independent child, without a session.
+//! The shipping build ignores FASTEDIT_TEST_APPDATA. Only run that
+//! build on a disposable Windows machine. The hooks build verifies
+//! session isolation in its own directory.
 #![cfg(all(windows, not(feature = "bench")))]
 mod support;
 
@@ -34,7 +36,50 @@ fn state(file: &File) -> FileState {
     }
 }
 
+fn permitted(hooks: bool, actions: bool, runner: Option<&str>, isolated: bool) -> bool {
+    hooks || isolated && (!actions || runner == Some("github-hosted"))
+}
+
+fn require_isolation() {
+    let allowed = permitted(
+        cfg!(feature = "test-hooks"),
+        std::env::var_os("GITHUB_ACTIONS").is_some(),
+        std::env::var("FASTEDIT_TRANSFER_RUNNER").ok().as_deref(),
+        std::env::var("FASTEDIT_TRANSFER_ISOLATED").as_deref() == Ok("1"),
+    );
+    assert!(allowed, "Use --features test-hooks for private state. The normal binary requires a disposable Windows machine and FASTEDIT_TRANSFER_ISOLATED=1. GitHub Actions also requires FASTEDIT_TRANSFER_RUNNER=github-hosted.");
+}
+
+#[cfg(feature = "test-hooks")]
+fn no_state(private: &support::Workspace) -> bool {
+    !private.0.join(r"FastEdit\state").try_exists().unwrap()
+}
+
+#[test]
+fn the_normal_binary_requires_a_disposable_test_environment() {
+    assert!(permitted(true, false, None, false));
+    assert!(permitted(true, true, None, false));
+    assert!(permitted(false, false, None, true));
+    assert!(permitted(false, true, Some("github-hosted"), true));
+    for runner in [None, Some("self-hosted"), Some("github-hosted")] {
+        assert!(!permitted(false, false, runner, false));
+        assert!(!permitted(false, true, runner, false));
+    }
+    assert!(!permitted(false, true, Some("self-hosted"), true));
+    assert!(!permitted(false, true, None, true));
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_session_created_in_the_private_folder_is_detected() {
+    let area = support::Workspace::new("session-check");
+    assert!(no_state(&area));
+    std::fs::create_dir_all(area.0.join(r"FastEdit\state")).unwrap();
+    assert!(!no_state(&area));
+}
+
 fn transfer(entry: Entry) -> (Option<[u8; 3]>, bool) {
+    require_isolation();
     let private = support::Workspace::new("window-state");
     let mut input = vec![1, 0]; // editor read-only, no BOM
     input.extend(Session { tabs: vec![entry], ..Default::default() }.encode().unwrap());
@@ -60,7 +105,8 @@ fn transfer(entry: Entry) -> (Option<[u8; 3]>, bool) {
     drop(guard);
     child.wait().unwrap();
     worker.join().unwrap();
-    assert!(!private.0.join(r"FastEdit\state").try_exists().unwrap());
+    #[cfg(feature = "test-hooks")]
+    assert!(no_state(&private));
     (result.expect("child did not respond or exit"), running)
 }
 

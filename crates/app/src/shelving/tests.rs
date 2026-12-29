@@ -406,6 +406,46 @@ fn a_file_brought_back_gets_its_caret_and_scroll_again() {
 }
 
 #[test]
+fn reopening_and_closing_while_waiting_preserves_the_position_and_lost_notice() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("waiting.txt");
+    std::fs::write(&path, b"unchanged").unwrap();
+    let mut a = app();
+    a.open_file(path.clone());
+    crate::window::run_posted(&mut a, |a| a.tab().buf.digest.is_some());
+    let stamp = a.tab().buf.stamp;
+    let v = &mut a.tab_mut().view;
+    (v.top, v.caret, v.anchor) = (0, 6, 2);
+    a.close_tab(a.id());
+    let (g, _) = a.closed.pop().unwrap();
+    a.closed.push(g, fastedit_core::shelf::Content::Lost);
+    a.reopen();
+    assert_eq!(a.tab().buf.wanted.as_ref(), Some(&path));
+    a.close_tab(a.id());
+    let (g, content) = a.closed.peek().unwrap();
+    assert_eq!((g.stamp, g.top, g.caret, g.anchor), (stamp, 0, 6, 2));
+    assert!(matches!(content, fastedit_core::shelf::Content::Lost));
+    a.reopen();
+    crate::window::run_posted(&mut a, |a| a.tab().buf.digest.is_some());
+    assert!(a.tab().buf.message.contains("沒有保留"));
+    crate::watch::unwatch(a.id());
+}
+
+#[test]
+fn reopening_keeps_other_notices_alongside_every_reason_for_a_missing_position() {
+    let mut a = app();
+    let stamp = crate::files::Stamp { len: 20, modified: 1, id: (1, 2), identity: None, encrypted: false };
+    for (lost, unaligned, reason) in [(true, false, "沒有保留"), (false, false, "與關閉時不同"), (false, true, "無法確認文字位置")] {
+        a.tab_mut().buf.message = "檔案通知".into();
+        a.restored(0, super::Back {
+            local_only: false, top: 0, caret: 0, anchor: 0, stamp: Some(stamp), enc: fastedit_core::Enc::Utf8, unaligned, lost, generation: 0,
+        });
+        assert!(a.tab().buf.message.contains(reason) && a.tab().buf.message.contains("檔案通知"));
+    }
+}
+
+#[test]
 fn a_deferred_restore_bounds_offsets_against_the_file_not_the_placeholder() {
     let mut a = app();
     let stamp = crate::files::Stamp { len: 20, modified: 1, id: (1, 2), identity: None, encrypted: false };
@@ -422,6 +462,24 @@ fn a_deferred_restore_bounds_offsets_against_the_file_not_the_placeholder() {
     a.restored(0, super::Back { top: 0, caret: 0, anchor: 0, ..back });
     let v = &a.tab().view;
     assert_eq!((v.top, v.caret, v.anchor), (0, 3, 3));
+}
+
+#[test]
+fn clearing_needs_consent_only_if_there_is_still_text_to_lose() {
+    let mut a = app();
+    a.recent_files.add(std::path::Path::new(r"X:\one.txt"));
+    assert!(a.forget_if_safe(false));
+    filled(&mut a, 3);
+    discard(&mut a);
+    a.recent_files.add(std::path::Path::new(r"X:\two.txt"));
+    a.recent_shown = a.recent_files.files.clone();
+    assert!(a.closed.has_content());
+    assert!(!a.forget_if_safe(false));
+    assert!(a.closed.has_content());
+    assert_eq!(a.recent_files.files, a.recent_shown);
+    assert!(!a.recent_shown.is_empty());
+    assert!(a.forget_if_safe(true));
+    assert!(a.closed.is_empty() && a.recent_files.files.is_empty() && a.recent_shown.is_empty());
 }
 
 #[test]
@@ -584,6 +642,7 @@ fn temporary_tabs_and_unread_drafts_take_no_space_from_a_close_round() {
     a.close(Which::All);
     assert!(a.round.is_some());
     assert!(a.unrecoverable(ids[0]).is_some());
+    assert!(a.unrecoverable(ids[1]).unwrap().contains("草稿"));
     assert!(a.unrecoverable(ids[KEPT_DOCS + 1]).is_none());
     assert!(a.unrecoverable(ids[KEPT_DOCS + 2]).is_some());
     let mut actual = fastedit_core::shelf::Shelf::default();

@@ -38,12 +38,30 @@ pub(super) fn copy_held(original: &File, to: &File, before: &dyn Fn() -> io::Res
     Ok(())
 }
 
+pub(super) fn local(file: &File) -> bool {
+    real_path(file).is_ok_and(|path| crate::instance::local_disk_name(&path))
+}
+
+fn named(path: &Path, name: &[u16]) -> std::ffi::OsString {
+    let mut s = path.as_os_str().to_owned();
+    s.push(std::ffi::OsString::from_wide(name));
+    s
+}
+
+fn stream_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .security_qos_flags(SECURITY_IDENTIFICATION.0);
+    options
+}
+
 /// A normal save can still use the handles on a local disk. Some file
 /// servers require names when opening individual streams.
 pub(super) fn copy_named(
     original: &File, from: &Path, target: &File, to: &Path, before: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
-    if real_path(original).is_ok_and(|path| crate::instance::local_disk_name(&path)) {
+    if local(original) {
         return copy_held(original, target, before);
     }
     copy_by_name(original, from, target, to, before)
@@ -58,29 +76,91 @@ fn copy_by_name(
         if !is_named(&name)? {
             continue;
         }
-        let of = |p: &Path| {
-            let mut s = p.as_os_str().to_owned();
-            s.push(std::ffi::OsString::from_wide(&name));
-            s
-        };
-        let mut options = OpenOptions::new();
-        options.share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .security_qos_flags(SECURITY_IDENTIFICATION.0);
-        let src = options.clone().read(true).open(of(from))?;
-        require_file(original, &src)?;
+        let src = reader(original, Some(from), &name)?;
         copy(src, size, before, || {
             // The caller only just cleared the temporary file's deletion
             // mark. Check its name before creating anything through it.
-            let named = super::attribute_options().custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(to)?;
-            require_file(target, &named)?;
-            let dst = options.access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES).0)
-                .create_new(true).write(true).open(of(to))?;
+            let observed = super::attribute_options().custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(to)?;
+            require_file(target, &observed)?;
+            let dst = stream_options().access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES).0)
+                .create_new(true).write(true).open(named(to, &name))?;
             require_file(target, &dst)?;
             Ok(dst)
         })?;
     }
     Ok(())
+}
+
+fn reader(file: &File, path: Option<&Path>, name: &[u16]) -> io::Result<File> {
+    if let Some(path) = path {
+        let stream = stream_options().read(true).open(named(path, name))?;
+        require_file(file, &stream)?;
+        Ok(stream)
+    } else {
+        nt_open(Some(file), name, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN)
+    }
+}
+
+fn catalog(file: &File) -> io::Result<Vec<(Vec<u16>, i64)>> {
+    let mut streams = Vec::new();
+    for (name, size) in list(file)? {
+        if is_named(&name)? {
+            streams.push((name, size));
+        }
+    }
+    streams.sort_unstable();
+    Ok(streams)
+}
+
+/// The readers exclude writers until the caller finishes the last
+/// enumeration, permissions and link checks, then releases them for rename.
+pub(super) struct Verified {
+    names: Vec<(Vec<u16>, i64)>,
+    readers: Vec<(File, File)>,
+}
+
+impl Verified {
+    pub(super) fn current(&self, original: &File, target: &File) -> io::Result<bool> {
+        Ok(catalog(original)? == self.names && catalog(target)? == self.names)
+    }
+}
+
+/// Compare all bytes on every publication attempt, even when neither
+/// the main file's timestamp nor the sizes of its streams have changed.
+pub(super) fn verify(
+    original: &File, target: &File, paths: Option<(&Path, &Path)>, check: impl Fn() -> io::Result<()>,
+) -> io::Result<Option<Verified>> {
+    let names = catalog(original)?;
+    let mut held = Verified { names, readers: Vec::new() };
+    if held.names.is_empty() {
+        return Ok(Some(held));
+    }
+    if held.names != catalog(target)? {
+        return Ok(None);
+    }
+    let mut a = vec![0; 64 * 1024];
+    let mut b = vec![0; a.len()];
+    for (name, size) in &held.names {
+        check()?;
+        let mut source = reader(original, paths.map(|p| p.0), name)?;
+        let mut staged = reader(target, paths.map(|p| p.1), name)?;
+        let mut left = u64::try_from(*size).map_err(|_| io::ErrorKind::InvalidData)?;
+        while left != 0 {
+            check()?;
+            let n = left.min(a.len() as u64) as usize;
+            source.read_exact(&mut a[..n])?;
+            staged.read_exact(&mut b[..n])?;
+            if a[..n] != b[..n] {
+                return Ok(None);
+            }
+            left -= n as u64;
+        }
+        if source.read(&mut [0])? != 0 || staged.read(&mut [0])? != 0 {
+            return Ok(None);
+        }
+        held.readers.push((source, staged));
+    }
+    Ok(Some(held))
 }
 
 /// The main stream and a named stream differ in length and spelling.
@@ -153,13 +233,22 @@ fn check_volume(flags: u32, refused: windows::core::Error) -> io::Result<()> {
 
 /// The names and sizes of the streams of an open file.
 fn list(file: &File) -> io::Result<Vec<(Vec<u16>, i64)>> {
+    list_with(file, |words| {
+        let bytes = std::mem::size_of_val(words) as u32;
+        // SAFETY: the handle is open and the buffer, aligned to 8, is of the size passed.
+        unsafe {
+            GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileStreamInfo, words.as_mut_ptr().cast(), bytes)
+        }
+    })
+}
+
+fn list_with(
+    file: &File, mut query: impl FnMut(&mut [u64]) -> windows::core::Result<()>,
+) -> io::Result<Vec<(Vec<u16>, i64)>> {
     let mut words = vec![0u64; FIRST_LIST];
     loop {
         let bytes = words.len() * size_of::<u64>();
-        // SAFETY: the handle is open and the buffer, aligned to 8, is of the size passed.
-        let asked = unsafe {
-            GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileStreamInfo, words.as_mut_ptr().cast(), bytes as u32)
-        };
+        let asked = query(&mut words);
         let Err(e) = asked else {
             // SAFETY: the same initialized memory, seen as bytes while `words` is borrowed.
             return parse(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), bytes) });
@@ -286,6 +375,53 @@ pub(super) mod tests {
             drop(pending);
             assert_eq!(fs::read(stream(&to, "note")).unwrap(), b"data");
             assert!(fs::read(stream(&to, "empty")).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn verified_streams_are_held_until_the_last_enumeration_on_both_routes() {
+        use std::fs;
+        let area = crate::session::tests::Area::new();
+        let from = area.0.join("source");
+        let to = area.0.join("target");
+        for path in [&from, &to] {
+            fs::write(path, b"base").unwrap();
+            fs::write(stream(path, "first"), b"one").unwrap();
+            fs::write(stream(path, "second"), vec![b'x'; 150_000]).unwrap();
+        }
+        let source = File::open(&from).unwrap();
+        let staged = File::open(&to).unwrap();
+        for by_name in [false, true] {
+            let names = by_name.then_some((from.as_path(), to.as_path()));
+            let checked = verify(&source, &staged, names, || Ok(())).unwrap().unwrap();
+            assert!(checked.current(&source, &staged).unwrap());
+            for path in [&from, &to] {
+                let writer = OpenOptions::new().write(true).open(stream(path, "first"));
+                assert_eq!(writer.unwrap_err().raw_os_error(), Some(32));
+            }
+            let addition = stream(&from, "late");
+            fs::write(&addition, b"extra").unwrap();
+            assert!(!checked.current(&source, &staged).unwrap());
+            drop(checked);
+            fs::remove_file(addition).unwrap();
+            fs::write(stream(&to, "first"), b"two").unwrap();
+            assert!(verify(&source, &staged, names, || Ok(())).unwrap().is_none());
+            fs::write(stream(&to, "first"), b"one").unwrap();
+        }
+    }
+
+    #[test]
+    fn enumeration_grows_until_one_mib_but_never_accepts_a_partial_reply() {
+        let area = crate::session::tests::Area::new();
+        let original = File::create_new(area.0.join("list")).unwrap();
+        for code in [ERROR_MORE_DATA, ERROR_INSUFFICIENT_BUFFER] {
+            let mut sizes = Vec::new();
+            let result = list_with(&original, |words| {
+                sizes.push(std::mem::size_of_val(words));
+                Err(code.into())
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code.0 as i32));
+            assert_eq!(sizes, [64, 128, 256, 512, 1024].map(|k| k * 1024));
         }
     }
 

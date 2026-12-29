@@ -28,6 +28,7 @@ pub struct Store {
     folder: PrivateFolder,
     settings: Option<Vec<u8>>,
     settings_missing: bool,
+    settings_unsure: bool,
     generation: Option<u64>,
     /// The last record whose publication got no usable answer.
     attempt: Option<(u64, Session)>,
@@ -91,6 +92,7 @@ impl Store {
             folder,
             settings: None,
             settings_missing: false,
+            settings_unsure: false,
             generation: None,
             attempt: None,
             unsure: false,
@@ -122,6 +124,7 @@ impl Store {
                 ));
             }
         }
+        self.settings_unsure = out.settings_unavailable;
         self.generation = None;
         self.attempt = None;
         for name in SLOTS {
@@ -139,8 +142,14 @@ impl Store {
         // were there before this run made anything.
         match self.set_aside() {
             Ok(bad) if !bad.is_empty() => {
-                out.notice =
-                    format!("有 {} 份待檢查的舊工作階段（*.bad），位置：{}", bad.len(), self.folder.path.display());
+                let size = self.backup_bytes().map_or_else(
+                    |_| "無法統計備份檔案大小".into(),
+                    |bytes| format!("備份檔案共 {bytes} 位元組"),
+                );
+                out.notice = format!(
+                    "有 {} 份待檢查的舊工作階段（*.bad）。無法辨識時會暫停清理先前的備份。{size}，位置：{}",
+                    bad.len(), self.folder.path.display()
+                );
                 let mut since = self.since.borrow_mut();
                 bad.into_iter().for_each(|name| since.saw(name));
             }
@@ -150,7 +159,7 @@ impl Store {
         out
     }
 
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(test)]
     pub fn write_session(&mut self, s: &Session) -> io::Result<()> {
         self.write_checked(s, &std::collections::HashSet::new())
     }
@@ -205,19 +214,21 @@ impl Store {
         let next = n.checked_add(1).ok_or_else(|| io::Error::other("工作階段版本號已達上限"))?;
         let bytes = s.encode_generation(next)?;
         check_paths(s)?;
+        // Both handles are pinned. Finish the potentially long verification
+        // before creating a temporary record that contains private paths.
+        // A sound session can still point to a damaged dormant
+        // draft. Preserve its predecessor before losing the last
+        // reference, using the same handles that chose the target.
+        let archive = match (&slots[1 - target], &slots[target]) {
+            (Some(Slot { decoded: Ok((_, current)), .. }), Some(Slot { decoded: Ok((_, old)), .. })) => {
+                self.needs_fallback(old, current, s, unverified)
+            }
+            _ => false,
+        };
         let sent = self.publish(
             SLOTS[target],
             |f| f.write_all(&bytes),
             || {
-                // A sound session can still point to a damaged dormant
-                // draft. Preserve its predecessor before losing the last
-                // reference, using the same handles that chose the target.
-                let archive = match (&slots[1 - target], &slots[target]) {
-                    (Some(Slot { decoded: Ok((_, current)), .. }), Some(Slot { decoded: Ok((_, old)), .. })) => {
-                        self.needs_fallback(old, current, s, unverified)
-                    }
-                    _ => false,
-                };
                 claim()?;
                 // Never replace a prior diagnostic or follow a swapped path.
                 for (i, slot) in slots.iter().enumerate() {
@@ -246,16 +257,81 @@ impl Store {
         self.unsure
     }
 
-    /// Once the new generation is safe, honour a clear request in the
-    /// fallback too. Do not change its tabs, drafts or generation number.
-    pub fn forget_old_recent(&self) -> io::Result<()> {
+    /// The current generation can already contain newer opens. Clear only
+    /// older history and preserve all draft references, including archives.
+    pub fn forget_old_recent(&self) -> io::Result<Option<String>> {
         #[cfg(test)]
         crate::files::interruption::at(crate::files::interruption::Point::CleanRecent)?;
         self.edit_fallback(|s, _| {
             let changed = !s.recent.is_empty();
             s.recent.clear();
             changed
-        })
+        })?;
+        let mut unknown = 0;
+        let mut failure = None;
+        for name in self.set_aside()? {
+            match self.clear_archive(&name) {
+                Ok(true) => continue,
+                Ok(false) => unknown += 1,
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+            self.since.borrow_mut().saw(name);
+        }
+        // A busy file or interrupted publication can be retried. Do not
+        // retry damaged or unrelated records on every checkpoint forever.
+        if let Some(e) = failure {
+            return Err(io::Error::new(e.kind(), format!("封存的最近檔案紀錄可能尚未清除（{e}）")));
+        }
+        Ok((unknown > 0).then(|| format!(
+            "有 {unknown} 份無法辨識的封存可能仍含最近檔案紀錄，已保留原檔。請檢查 {}",
+            self.folder.path.display()
+        )))
+    }
+
+    /// Only the names we generate and fully decoded sessions are editable.
+    /// A .bad suffix by itself authorizes neither replacement nor removal.
+    fn clear_archive(&self, name: &std::ffi::OsStr) -> io::Result<bool> {
+        let Some(name) = name.to_str() else { return Ok(false) };
+        let own = SLOTS.iter().any(|slot| {
+            name.strip_prefix(slot).and_then(|s| s.strip_prefix('.')).and_then(|s| s.strip_suffix(".bad"))
+                .is_some_and(|nonce| super::is_copy_name(&format!("{nonce}.tmp")))
+        });
+        if !own {
+            return Ok(false);
+        }
+        let Some(slot) = self.slot(name, true)? else { return Err(io::ErrorKind::NotFound.into()) };
+        let Ok((generation, mut session)) = slot.decoded else { return Ok(false) };
+        if session.recent.is_empty() {
+            return Ok(true);
+        }
+        session.recent.clear();
+        let bytes = session.encode_generation(generation)?;
+        let file = slot.file;
+        let stamp = super::Stamp::of(&file)?;
+        let held = file.try_clone()?;
+        self.publish(
+            name,
+            move |pending| {
+                // A private record never owns other streams. Do not discard
+                // one, publish with different access, or downgrade EFS.
+                if stamp.encrypted && !super::is_encrypted(&pending.metadata()?) {
+                    return Err(io::Error::other("無法保留封存的加密保護"));
+                }
+                super::access::Descriptor::of(&held)?.require(pending)?;
+                super::streams::copy_held(&held, pending, &|| Err(io::Error::other("封存另有附加資料流")))?;
+                pending.write_all(&bytes)
+            },
+            move || {
+                check_file(&file, &self.folder.expected.join(name))?;
+                drop(file);
+                super::recheck_target(&self.folder.path.join(name), None, stamp)
+                    .map_err(|_| io::Error::other("封存已變動或無法核對"))?;
+                Ok(true)
+            },
+        )?;
+        Ok(true)
     }
 
     /// Disabling backup requires a confirmed session without draft
@@ -330,12 +406,16 @@ impl Store {
     }
 
     pub fn write_settings(&mut self, s: &Settings) -> io::Result<()> {
+        // A later rollback to the old bytes does not confirm our write.
+        if self.settings_unsure {
+            return Err(io::Error::other("無法確認上一次設定寫入結果，請重新載入"));
+        }
         let bytes = s.try_encode()?;
         let old = self.preferences()?;
         if old.as_ref().map(|(_, b, _)| b) != self.settings.as_ref() {
             return Err(io::Error::other("設定檔已變動，請重新載入。原檔已保留"));
         }
-        self.publish(
+        let sent = self.publish(
             SETTINGS,
             |f| f.write_all(&bytes),
             move || {
@@ -343,9 +423,13 @@ impl Store {
                 drop(old);
                 Ok(replace)
             },
-        )?;
+        );
+        self.settings_unsure = sent.is_err() && self.lost.get();
+        if sent.is_ok() || self.settings_unsure {
+            self.settings_missing = false;
+        }
+        sent?;
         self.settings = Some(bytes);
-        self.settings_missing = false;
         Ok(())
     }
 

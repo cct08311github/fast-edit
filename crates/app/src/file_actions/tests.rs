@@ -878,6 +878,8 @@ fn stale_file_action_replies_do_not_release_the_next_documents_save() {
             let from = named(&mut a, &dir, "old.txt");
             let token = a.tab().buf.token;
             let old = a.tab().buf.stamp.unwrap();
+            a.recent_files.add(&from);
+            a.recent_shown = a.recent_files.files.clone();
             if reset {
                 // A different document at the same path.
                 let source = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
@@ -898,7 +900,7 @@ fn stale_file_action_replies_do_not_release_the_next_documents_save() {
             b.saving_to = reserved.clone();
             b.message = "new work".into();
             b.stamp = None;
-            let result = if success { Ok(old) } else { Err(io::ErrorKind::PermissionDenied.into()) };
+            let result = if success { Ok(old) } else { Err(operations::ChangeError::Rejected(io::ErrorKind::PermissionDenied.into())) };
             let reply = if reset { Change::ReadOnly(true) } else { Change::Rename(dir.0.join("renamed.txt")) };
             a.receive(a.id(), Version::Any, move |a, i| a.change_finished(i, token, from, reply, result));
             let b = &a.tab().buf;
@@ -908,8 +910,48 @@ fn stale_file_action_replies_do_not_release_the_next_documents_save() {
             assert_eq!(b.path, path);
             assert_eq!(b.message, "new work");
             assert!(b.stamp.is_none());
-            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Error(_))));
+            let Ask::Error(why) = &a.modals.front().unwrap().ask else { panic!("missing notice") };
+            if success && !reset {
+                assert!(why.contains("old.txt") && why.contains("renamed.txt"));
+                assert!(a.recent_files.files.is_empty() && a.recent_shown.is_empty());
+            } else {
+                assert_eq!(a.recent_files.files.len(), 1);
+            }
         }
+    }
+}
+
+#[test]
+fn a_successful_attribute_write_without_confirmation_protects_the_document() {
+    let _one = posted_alone();
+    for unconfirmed in [true, false] {
+        let dir = Area::new();
+        let mut a = app();
+        let from = named(&mut a, &dir, "attribute.txt");
+        let change = Change::ReadOnly(true);
+        let b = &mut a.tab_mut().buf;
+        let token = b.token;
+        b.file_action = Some(change.clone());
+        b.saving = true;
+        let e = io::Error::other("test");
+        let error = if unconfirmed {
+            operations::ChangeError::Unconfirmed(e)
+        } else {
+            operations::ChangeError::Rejected(e)
+        };
+        a.change_finished(a.active, token, from.clone(), change, Err(error));
+        assert!(!a.tab().buf.saving && !a.tab().buf.changing_attribute());
+        assert_eq!(a.tab().buf.locked, unconfirmed);
+        assert_eq!(a.tab().buf.confirm_original, unconfirmed);
+        assert_eq!(a.can_manage_file(), !unconfirmed);
+        assert_eq!(a.tab().buf.message.contains("未確認"), unconfirmed);
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+        if unconfirmed {
+            a.push(Cmd::Insert("abc".into(), EditKind::Single));
+            assert_eq!(bytes(a.tab()), b"edited");
+            assert!(a.tab().buf.doc.dirty());
+        }
+        assert_eq!(fs::read(from).unwrap(), b"initial");
     }
 }
 
@@ -1036,8 +1078,14 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
             // A draft may also have a separate base copy in this directory.
             assert!(broken >= count);
         }
+        let focus = a.id();
+        assert_ne!(focus, a.tabs[0].id);
         a.save_all();
-        run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving));
+        assert_eq!(a.id(), focus);
+        run_posted(&mut a, |a| {
+            assert_eq!(a.id(), focus);
+            a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving)
+        });
         assert_eq!(fs::read(&second).unwrap(), b"edit second");
         assert_eq!(fs::read(&first).unwrap(), if damaged { &b"first"[..] } else { b"edit first" });
         let told = a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("仍需處理 1 份")));
@@ -1048,7 +1096,7 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
 #[test]
 fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
     let _one = posted_alone();
-    for changed in [false, true] {
+    for (changed, upgraded) in [(false, false), (true, false), (false, true)] {
         let dir = Area::new();
         let path = dir.0.join("one.txt");
         fs::write(&path, b"first").unwrap();
@@ -1071,6 +1119,19 @@ fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
         run_posted(&mut a, |a| !a.journal.starting() && a.tab().buf.checking_original);
         assert_eq!(bytes(a.tab()), b"edit first");
         assert!(a.tab().buf.doc.dirty());
+        if upgraded {
+            let b = &mut a.tab_mut().buf;
+            assert!(!b.stamp.unwrap().encrypted);
+            b.observed_encryption(b.token, Some(&path), b.stamp);
+            run_posted(&mut a, |a| !a.tab().buf.checking_original);
+            let b = &a.tab().buf;
+            assert!(b.stamp.unwrap().encrypted && b.confirm_original);
+            assert!(!b.message.contains("正在核對") && b.message.contains("確認"));
+            assert!(watch::registered(a.id(), b.token, &path));
+            assert_eq!(bytes(a.tab()), b"edit first");
+            assert_eq!(fs::read(&path).unwrap(), b"first");
+            continue;
+        }
         a.save_all();
         assert!(a.saves.is_some() && !a.tab().buf.saving && a.modals.is_empty());
         run_posted(&mut a, |a| !a.tab().buf.checking_original);

@@ -555,6 +555,10 @@ impl Store {
     fn verify_draft(&self, id: Id, enc: Enc, encrypted: bool) -> io::Result<Saved> {
         let dir = Backups::at(self, false)?;
         let (mut saved, file, bytes) = dir.draft(id, encrypted)?;
+        #[cfg(test)]
+        if tests::STOP_CHECK.get() {
+            std::process::exit(77);
+        }
         let len = backup::verify(BufReader::new(&file), bytes, saved.base.map(|b| b.len), enc)?;
         if (len > SMALL_FILE) != saved.base.is_some() {
             return Err(invalid());
@@ -694,6 +698,29 @@ impl Store {
                 copies_safe = false;
             }
         }
+    }
+
+    /// Only for the startup notice when there are set-aside records.
+    /// Use directory metadata, not a read of every draft or its base.
+    pub(super) fn backup_bytes(&self) -> io::Result<u64> {
+        let dir = match Backups::at(self, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            result => result?,
+        };
+        let mut bytes = 0u64;
+        for (i, entry) in fs::read_dir(&dir.path)?.enumerate() {
+            check_count(i)?;
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().and_then(|n| Key::parse(n.strip_suffix(".part").unwrap_or(n))).is_some() {
+                let meta = entry.metadata()?;
+                if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    return Err(invalid());
+                }
+                bytes = bytes.checked_add(meta.len()).ok_or_else(invalid)?;
+            }
+        }
+        Ok(bytes)
     }
 
     /// How many backups are still there, and where: drafts, or the copies

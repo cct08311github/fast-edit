@@ -21,7 +21,14 @@ use std::sync::{Arc, Mutex};
 
 const OPENING: &str = "正在開啟…";
 
-fn append_notice(message: &mut String, notice: &str) {
+impl crate::tab::Buffer {
+    pub(crate) fn open_notice(&mut self, notice: &str) {
+        append_notice(&mut self.message, notice);
+        append_notice(&mut self.resume_notice, notice);
+    }
+}
+
+pub(crate) fn append_notice(message: &mut String, notice: &str) {
     if notice.is_empty() || message.contains(notice) {
         return;
     }
@@ -261,9 +268,9 @@ impl App {
 
     pub(crate) fn load(&mut self, tab: u64, path: PathBuf, keep: bool, how: Load) {
         let Some(i) = self.at(tab) else { return };
-        let Tab { buf, view, .. } = &mut self.tabs[i];
+        let buf = &mut self.tabs[i].buf;
         let seen = buf.doc.revision();
-        let at = if keep { (view.top, view.caret) } else { (0, 0) };
+        buf.pending_back = if let Load::Back(back) = how { Some(back) } else { None };
         buf.opening += 1;
         let of = Version::Opening(buf.opening);
         buf.wanted = Some(path.clone());
@@ -288,10 +295,15 @@ impl App {
                 (Load::Back(back), Ok(o)) => Load::Back(back.aligned(o)),
                 _ => how,
             };
-            deliver(tab, of, move |a, i| a.open_ended(i, r, path, seen, at, how));
+            deliver(tab, of, move |a, i| {
+                // F5 may still be opening the handle when the user navigates.
+                let v = &a.tabs[i].view;
+                let at = if keep { (v.top, v.caret) } else { (0, 0) };
+                a.open_ended(i, r, path, seen, at, how);
+            });
         });
         match queued {
-            Err(e) => self.open_ended(i, Err(e), asked, seen, at, how),
+            Err(e) => self.open_ended(i, Err(e), asked, seen, (0, 0), how),
             Ok(()) if tab == self.id() => background::first(tab),
             Ok(()) => {}
         }
@@ -304,6 +316,7 @@ impl App {
             Ok(o) => o,
             Err(e) => {
                 self.tabs[i].buf.destination = Destination::default();
+                self.tabs[i].buf.pending_back = None;
                 if let Load::Back(back) = how {
                     self.not_brought_back(i, &path, back, &e);
                 }
@@ -379,6 +392,7 @@ impl App {
             return self.identify(i, a, unasked);
         }
         let Arrival { o, at, how, .. } = a;
+        self.tabs[i].buf.pending_back = None;
         let shown = self.active == i;
         // A background result never takes the screen from someone who is composing.
         let composing = self.tab().view.comp.is_some();
@@ -428,7 +442,7 @@ impl App {
         }
         self.opened(n, o, at);
         if let Some(note) = note {
-            append_notice(&mut self.tabs[n].buf.message, &note);
+            self.tabs[n].buf.open_notice(&note);
         }
         if let Load::Back(back) = how {
             self.restored(n, back);

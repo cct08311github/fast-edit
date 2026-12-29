@@ -40,7 +40,7 @@ impl Descriptor {
             GetSecurityInfo(
                 HANDLE(file.as_raw_handle()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
                 None,
                 None,
                 None,
@@ -90,15 +90,7 @@ impl Descriptor {
         // Null and empty DACLs have opposite meanings. A string without
         // entries cannot establish which one we were given.
         self.dacl()?;
-        let mut t = PWSTR::null();
-        // SAFETY: the descriptor is owned and the returned allocation is
-        // freed once, even if decoding its string fails.
-        let s = unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(self.0, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut t, None)?;
-            let decoded = t.to_string();
-            let _ = LocalFree(Some(HLOCAL(t.0.cast())));
-            decoded.map_err(|_| io::ErrorKind::InvalidData)?
-        };
+        let s = self.serialize(DACL_SECURITY_INFORMATION)?;
         let (flags, list) = s.split_at(s.find('(').unwrap_or(s.len()));
         if !flags.starts_with("D:") {
             return Err(io::ErrorKind::InvalidData.into());
@@ -106,6 +98,60 @@ impl Descriptor {
         let prefix = if list.is_empty() { "D:" } else { "" };
         let protection = if self.control()? & SE_DACL_PROTECTED.0 != 0 { "P" } else { "" };
         Ok(format!("{prefix}{protection}{list}"))
+    }
+
+    fn serialize(&self, what: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
+        let mut t = PWSTR::null();
+        // SAFETY: the descriptor is owned and the returned allocation is
+        // freed once, even if decoding its string fails.
+        unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(self.0, SDDL_REVISION_1, what, &mut t, None)?;
+            let decoded = t.to_string();
+            let _ = LocalFree(Some(HLOCAL(t.0.cast())));
+            decoded.map_err(|_| io::ErrorKind::InvalidData.into())
+        }
+    }
+
+    /// Only LABEL was requested from the file, using READ_CONTROL.
+    /// Serialize the resulting in-memory ACL without asking for audit access.
+    pub(super) fn labels(&self) -> io::Result<String> {
+        let (mut present, mut defaulted) = (false.into(), false.into());
+        let mut acl = std::ptr::null_mut();
+        // SAFETY: the descriptor owns the ACL throughout this inspection.
+        unsafe {
+            GetSecurityDescriptorSacl(self.0, &mut present, &mut acl, &mut defaulted)?;
+            if !present.as_bool() || acl.is_null() || (*acl).AceCount == 0 {
+                return Ok(String::new());
+            }
+        }
+        let labels = self.serialize(SACL_SECURITY_INFORMATION)?;
+        if !labels.contains("(ML;") {
+            return Err(io::Error::other("無法讀取檔案的完整性標籤"));
+        }
+        Ok(labels)
+    }
+
+    fn same_labels(&self, other: &Self) -> io::Result<()> {
+        // Creation templates describe the DACL only. An original file
+        // always has an owner, even when it has no mandatory label.
+        if self.owner()?.is_some() && self.labels()? != other.labels()? {
+            return Err(io::Error::other("無法保留檔案的完整性標籤，請另存新檔"));
+        }
+        Ok(())
+    }
+
+    /// The question outlives the security descriptor on the saving thread.
+    pub(super) fn owner_sid(&self) -> io::Result<super::OwnerSid> {
+        let sid = self.owner()?.ok_or(io::ErrorKind::InvalidData)?;
+        let mut text = PWSTR::null();
+        // SAFETY: the descriptor owns the SID and we free the returned
+        // string once after copying it, including on a decoding failure.
+        unsafe {
+            ConvertSidToStringSidW(sid, &mut text)?;
+            let value = text.to_string();
+            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+            Ok(super::OwnerSid(value.map_err(|_| io::ErrorKind::InvalidData)?))
+        }
     }
 
     // The owning SID can have implicit rights as well as explicit
@@ -135,6 +181,7 @@ impl Descriptor {
     pub(super) fn require_as(&self, file: &File, owner: &Self) -> io::Result<()> {
         let actual = Self::of(file)?;
         owner.same_owner(&actual)?;
+        self.same_labels(&actual)?;
         if self.text()? == actual.text()? {
             Ok(())
         } else {
@@ -247,6 +294,7 @@ impl Descriptor {
     /// owner stays only if `accept` says the person agreed to it.
     pub(super) fn copy_to(&self, file: &File, accept: bool) -> io::Result<Owned> {
         let mut actual = Self::of(file)?;
+        self.same_labels(&actual)?;
         if self.same_owner(&actual).is_err() {
             // Whether it worked is read back rather than assumed.
             let _ = self.give_owner(file);
@@ -292,15 +340,7 @@ impl Descriptor {
 fn described(p: &std::path::Path, what: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
     use std::os::windows::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new().access_mode(windows::Win32::Storage::FileSystem::READ_CONTROL.0).open(p)?;
-    let captured = Descriptor::of(&file)?;
-    let mut t = PWSTR::null();
-    // SAFETY: as in `text`.
-    unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(captured.0, SDDL_REVISION_1, what, &mut t, None)?;
-        let decoded = t.to_string();
-        let _ = LocalFree(Some(HLOCAL(t.0.cast())));
-        Ok(decoded.map_err(|_| io::ErrorKind::InvalidData)?)
-    }
+    Descriptor::of(&file)?.serialize(what)
 }
 #[cfg(test)]
 pub(super) fn owner_of(p: &std::path::Path) -> io::Result<String> {
@@ -314,6 +354,21 @@ pub(super) fn sddl(p: &std::path::Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_access_lists_do_not_hide_different_integrity_labels_or_policies() {
+        let normal = Descriptor::parse("O:SYD:(A;;FA;;;SY)").unwrap();
+        let low = Descriptor::parse("O:SYD:(A;;FA;;;SY)S:(ML;;NW;;;LW)").unwrap();
+        let high = Descriptor::parse("O:SYD:(A;;FA;;;SY)S:(ML;;NW;;;HI)").unwrap();
+        let policy = Descriptor::parse("O:SYD:(A;;FA;;;SY)S:(ML;;NRNW;;;HI)").unwrap();
+        for other in [&normal, &low, &policy] {
+            assert_eq!(high.text().unwrap(), other.text().unwrap());
+            assert!(high.same_labels(other).is_err());
+        }
+        normal.same_labels(&normal).unwrap();
+        low.same_labels(&low).unwrap();
+        high.same_labels(&high).unwrap();
+    }
 
     #[test]
     fn an_empty_acl_keeps_protection_but_not_inheritance_history() {

@@ -29,7 +29,7 @@ struct Wanted {
     mapped: Option<String>,
     /// For a path that could not be resolved, what its drive looked like when
     /// the person was asked.
-    seen: Option<Option<String>>,
+    seen: Option<network::Mapping>,
     destination: Destination,
 }
 
@@ -43,7 +43,7 @@ impl Wanted {
             // No drive lookup in the worker, watcher or a later session.
             return Ok(PathBuf::from(unc));
         }
-        if self.seen.as_ref().is_some_and(|seen| *seen != drives.remote(&name)) {
+        if self.seen.as_ref().is_some_and(|seen| Some(seen) != drives.mapping(&name).as_ref()) {
             return Err(self.path);
         }
         if self.destination.local_only && drives.remote(&name).is_some() {
@@ -84,16 +84,22 @@ fn an_unknown_or_local_drive_cannot_silently_change_to_a_server() {
         seen,
         destination: Destination { local_only, ..Default::default() },
     };
+    let local_seen = || Drives::simulated(b'X', r"\Device\HarddiskVolume1").mapping(path);
+    let unknown_seen = || Drives::simulated(b'X', r"\Device\Unknown").mapping(path);
     let mut remote = Drives::simulated(b'X', r"\Device\Mup\Host\Share");
-    for item in [wanted(Some(None), false), wanted(Some(Some(String::new())), false), wanted(None, true)] {
+    for item in [wanted(local_seen(), false), wanted(unknown_seen(), false), wanted(None, true)] {
         assert_eq!(item.confirmed(&mut remote), Err(path.into()));
     }
     let mut local = Drives::simulated(b'X', r"\Device\HarddiskVolume1");
-    assert_eq!(wanted(Some(None), false).confirmed(&mut local), Ok(path.into()));
+    assert_eq!(wanted(local_seen(), false).confirmed(&mut local), Ok(path.into()));
     assert_eq!(wanted(None, true).confirmed(&mut local), Ok(path.into()));
     let mut unsure = Drives::simulated(b'X', r"\Device\Unknown");
     assert_eq!(wanted(None, true).confirmed(&mut unsure), Err(path.into()));
-    assert_eq!(wanted(Some(Some(String::new())), false).confirmed(&mut unsure), Ok(path.into()));
+    assert_eq!(wanted(unknown_seen(), false).confirmed(&mut unsure), Ok(path.into()));
+    local.set(b'X', r"\Device\HarddiskVolume2");
+    unsure.set(b'X', r"\Device\UnknownB");
+    assert_eq!(wanted(local_seen(), false).confirmed(&mut local), Err(path.into()));
+    assert_eq!(wanted(unknown_seen(), false).confirmed(&mut unsure), Err(path.into()));
 }
 
 #[test]
@@ -180,10 +186,16 @@ impl Batch {
                     Resolved::Unsure(reason) => why = Some(reason),
                 },
             }
-            let seen = why.map(|why| {
+            let seen = if let Some(why) = why {
+                // No repeatable observation means that a later consent
+                // cannot be matched to this drive.
+                let mapping = drives.mapping(name).ok_or(Code::PATH)?;
+                slot.reserve(mapping.iter().map(|s| s.len()).sum())?;
                 unsure.push(format!("{}（{why}）", plain(name)));
-                server.clone()
-            });
+                Some(mapping)
+            } else {
+                None
+            };
             let at = (place.line.is_some() || place.column.is_some()).then(|| (place.line.unwrap_or(1), place.column.unwrap_or(1)));
             let destination = Destination { temporary: open.temporary, local_only, at };
             pending.push_back(Wanted { path, mapped, seen, destination });
@@ -347,6 +359,7 @@ impl App {
     pub(crate) fn request_position(&mut self, i: usize, to: Option<(u64, u64)>) {
         let b = &mut self.tabs[i].buf;
         b.location_ticket += 1;
+        b.location_origin = None;
         b.location_pending = None;
         b.destination.at = to;
         self.position_if_ready(i);
@@ -359,14 +372,20 @@ impl App {
         if b.parked.is_some()
             || b.wanted.is_some()
             || matches!(b.state, State::Loading | State::Incomplete)
-            || b.doc.snapshot().newlines().is_none()
         {
             return;
         }
         let Some((line, column)) = b.destination.at else { return };
-        if tab.view.comp.is_some() || !tab.view.queue.is_empty() {
+        // Observe the revision and the view *before* waiting for counts.
+        // Scrolling and some edits do not go through App::push.
+        let here = (b.doc.revision(), tab.view.top, tab.view.caret, tab.view.anchor);
+        if *b.location_origin.get_or_insert(here) != here || tab.view.comp.is_some() || !tab.view.queue.is_empty() {
             b.destination.at = None;
             b.location_pending = None;
+            b.location_origin = None;
+            return;
+        }
+        if b.doc.snapshot().newlines().is_none() {
             return;
         }
         let Some(path) = b.path.clone() else { return };
@@ -376,7 +395,8 @@ impl App {
             return;
         }
         b.location_pending = Some(pending);
-        let version = Version::Revision(b.token, b.doc.revision());
+        // A late edit still needs the callback to retire its own pending ticket.
+        let version = Version::Content(b.token);
         let (snap, cancel) = (b.doc.snapshot().clone(), b.cancel.clone());
         let old = (tab.view.top, tab.view.caret, tab.view.anchor);
         let job = background::scan_job(&path, id, snap.len() > SMALL_FILE, move || {
@@ -388,11 +408,13 @@ impl App {
                     return;
                 }
                 tab.buf.location_pending = None;
+                tab.buf.location_origin = None;
                 // A parked tab invalidates the old version and will retry
                 // this destination on reload. A current result consumes it.
                 tab.buf.destination.at = None;
                 let view = &mut tab.view;
-                if encoding != tab.buf.doc.snapshot().enc
+                if tab.buf.doc.revision() != pending.2
+                    || encoding != tab.buf.doc.snapshot().enc
                     || !view.queue.is_empty()
                     || view.comp.is_some()
                     || old != (view.top, view.caret, view.anchor)
@@ -412,6 +434,7 @@ impl App {
             });
         });
         if let Err(e) = job {
+            b.location_origin = None;
             b.location_pending = None;
             b.destination.at = None;
             crate::diagnostics::failure(crate::diagnostics::Stage::Position, e.raw_os_error());

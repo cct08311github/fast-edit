@@ -107,6 +107,20 @@ fn readonly_changes_preserve_other_flags_times_identity_and_contents() {
 }
 
 #[test]
+fn pinning_policy_is_never_stripped_by_an_attribute_request() {
+    for policy in [FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED, FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED] {
+        for readonly in [false, true] {
+            assert!(attribute_flags((policy | FILE_ATTRIBUTE_ARCHIVE).0, readonly).is_err());
+        }
+    }
+    assert_eq!(attribute_flags(FILE_ATTRIBUTE_NORMAL.0, true).unwrap(), FILE_ATTRIBUTE_READONLY.0);
+    for observed in [Err(io::Error::other("metadata")), Ok(false)] {
+        assert!(matches!(verify_attribute(observed, true), Err(ChangeError::Unconfirmed(_))));
+    }
+    assert!(verify_attribute(Ok(true), true).is_ok());
+}
+
+#[test]
 fn readonly_requests_include_only_settable_attributes() {
     let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE
         | FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;

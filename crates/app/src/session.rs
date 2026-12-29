@@ -143,6 +143,10 @@ fn as_opened(t: &Tab, saved: &Entry) -> bool {
         && b.stamp.zip(saved.stamp).is_none_or(|(now, then)| now == then.into())
 }
 
+fn has_unreadable_draft(session: &Session) -> bool {
+    session.tabs.iter().any(|t| t.backup.is_some() && t.enc.is_none())
+}
+
 fn spelling(path: &Path) -> io::Result<String> {
     path.to_str().map(String::from).ok_or_else(|| io::Error::other("檔名無法無損轉成文字，未更新工作階段"))
 }
@@ -265,7 +269,7 @@ impl App {
             };
             let r = leased.map(|mut store| {
                 let mut contents = store.load();
-                if contents.warning.is_empty() && !cfg!(feature = "bench") {
+                if contents.warning.is_empty() && !has_unreadable_draft(&contents.session) && !cfg!(feature = "bench") {
                     // An open base can only be retired after the last
                     // editor using it has closed. Retry on the next start.
                     if let Err(e) = store.clean_backups() {
@@ -346,11 +350,15 @@ impl App {
         if !warning.is_empty() {
             crate::diagnostics::failure(crate::diagnostics::Stage::Session, None);
         }
-        let unreadable_draft = session.tabs.iter().any(|t| t.backup.is_some() && t.enc.is_none());
+        let unreadable_draft = has_unreadable_draft(&session);
         let mut said = [warning, notice].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
         if unreadable_draft {
             crate::diagnostics::failure(crate::diagnostics::Stage::Restore, None);
             said.insert_str(0, "工作階段含有無法還原的備份，已保留原檔並停止更新。");
+        } else if !settings_unavailable && !settings.backup && session.tabs.iter().any(|t| t.backup.is_some()) {
+            // A settings rename may have landed without its reply. No
+            // durable flag tells us whether a clear was also requested.
+            said.insert_str(0, "已停用備份，仍保留上次的草稿。新修改請自行存檔。若先前清除最近檔案未完成，請再次清除。");
         }
         if !said.is_empty() {
             self.kept = Some(said);
@@ -496,7 +504,7 @@ impl App {
         let mut spare: Vec<u64> = asked.iter().rev().copied()
             .filter(|&id| self.at(id).is_some_and(|n| {
                 let t = &self.tabs[n];
-                t.buf.held_paths().next().is_some() && self.holds_nothing(t)
+                t.buf.held_paths().next().is_some() && !t.buf.read_only && self.holds_nothing(t)
             }))
             .collect();
         spare.sort_by_key(|&id| id == current);
@@ -547,12 +555,14 @@ impl App {
             let untouched = e.path.as_ref().filter(|_| duplicate).map(|p| path_key(p)).filter(|key| early.contains(key));
             let mut in_front = false;
             let mut early_mark = None;
+            let mut read_only = false;
             if let Some(n) = untouched.and_then(|key| self.untouched(&key)) {
                 let id = self.tabs[n].id;
                 if (e.backup.is_some() || as_opened(&self.tabs[n], e)) && !replaced.contains(&id) {
                     // The session's entry takes this place, as it would have at startup.
                     replaced.push(id);
                     in_front = id == current;
+                    read_only = self.tabs[n].buf.read_only;
                     if self.tabs[n].mark != Default::default() {
                         early_mark = Some(self.tabs[n].mark);
                     }
@@ -566,6 +576,7 @@ impl App {
                 continue;
             }
             let mut tab = Tab::dormant(e);
+            tab.buf.read_only = read_only;
             if let Some(mark) = early_mark {
                 tab.mark = mark;
             }

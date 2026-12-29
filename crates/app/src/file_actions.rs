@@ -6,6 +6,7 @@ use crate::memory::Parked;
 use crate::tab::{State, Tab, Version};
 use crate::watch;
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::io;
 use std::path::PathBuf;
 
@@ -111,14 +112,8 @@ impl App {
                 if matches!(b.parked, Some(Parked::Draft(was)) if was == id) {
                     if !b.restoring && !item.requested {
                         item.requested = true;
-                        if self.tab().view.comp.is_some() {
-                            batch.missed(Some(t));
-                            continue;
-                        }
-                        self.activate(item.tab);
-                        if !self.tabs[i].buf.restoring {
-                            self.resume_file();
-                        }
+                        // Loading a draft for Save All must never move the focus.
+                        self.resume_draft_at(i, id);
                     }
                     if self.tabs[i].buf.restoring {
                         batch.todo.push_front(item);
@@ -250,7 +245,7 @@ impl App {
         b.file_action = Some(change.clone());
         let started = background::spawn(move || {
             let result = match &change {
-                Change::Rename(to) => operations::rename(&from, to, stamp),
+                Change::Rename(to) => operations::rename(&from, to, stamp).map_err(operations::ChangeError::Rejected),
                 Change::ReadOnly(target) => operations::attribute(&from, stamp, *target),
             };
             deliver(tab, Version::Any, move |a, i| a.change_finished(i, token, from, change, result));
@@ -262,7 +257,16 @@ impl App {
         }
     }
 
-    fn change_finished(&mut self, i: usize, token: u64, from: PathBuf, change: Change, result: io::Result<Stamp>) {
+    fn change_finished(&mut self, i: usize, token: u64, from: PathBuf, change: Change, result: Result<Stamp, operations::ChangeError>) {
+        use operations::ChangeError::{Rejected, Unconfirmed};
+        if result.is_ok() && matches!(change, Change::Rename(_)) {
+            let old = files::name_key(&from);
+            self.recent_files.files.retain(|p| files::name_key(p) != old);
+            // Do not shift the indices of an already displayed menu.
+            if self.recent_shown.iter().any(|p| files::name_key(p) == old) {
+                self.recent_shown.clear();
+            }
+        }
         let t = &mut self.tabs[i];
         let tab = t.id;
         let b = &mut t.buf;
@@ -270,8 +274,13 @@ impl App {
         // reserved name may now belong to a different document.
         if b.token != token || b.path.as_ref() != Some(&from) || b.file_action.as_ref() != Some(&change) {
             let (code, why) = match result {
-                Ok(_) => (None, "磁碟操作已完成，但頁籤在操作期間已更換，請確認目前的檔案。".into()),
-                Err(e) => (e.raw_os_error(), format!("先前文件的檔案操作失敗。\n\n{e}")),
+                Ok(_) => (None, match change {
+                    Change::Rename(to) => format!("檔案已從「{}」重新命名為「{}」。頁籤在操作期間已更換，請確認目前的檔案。",
+                        crate::text::plain(&from.to_string_lossy()), crate::text::plain(&to.to_string_lossy())),
+                    Change::ReadOnly(_) => "磁碟操作已完成，但頁籤在操作期間已更換，請確認目前的檔案。".into(),
+                }),
+                Err(Rejected(e)) => (e.raw_os_error(), format!("先前文件的檔案操作失敗。\n\n{e}")),
+                Err(Unconfirmed(e)) => (e.raw_os_error(), format!("先前文件的唯讀屬性未確認，請檢查檔案。\n\n{e}")),
             };
             self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, code, why));
             return;
@@ -279,7 +288,17 @@ impl App {
         b.end_file_action();
         b.message.clear();
         let stamp = match result {
-            Err(e) => {
+            Err(Unconfirmed(e)) => {
+                // Do not permit edits based on an obsolete read-only flag.
+                // Reloading or saving as a new document obtains the actual state.
+                b.locked = true;
+                b.confirm_original = true;
+                b.message = "Windows 唯讀屬性未確認，暫停編輯。請另存修改或重新載入原檔".into();
+                let why = format!("{}。\n\n{e}", b.message);
+                self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, e.raw_os_error(), why));
+                return;
+            }
+            Err(Rejected(e)) => {
                 let why = if matches!(change, Change::Rename(_)) {
                     "無法重新命名。請在本機原資料夾指定未使用的名稱。"
                 } else {
@@ -292,8 +311,6 @@ impl App {
         };
         let path = match change {
             Change::Rename(to) => {
-                let old = files::name_key(&from);
-                self.recent_files.files.retain(|p| files::name_key(p) != old);
                 if !b.omit_save {
                     self.recent_files.add(&to);
                 }

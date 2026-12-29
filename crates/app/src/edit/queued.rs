@@ -36,6 +36,21 @@ fn bytes(a: &App, i: usize) -> Vec<u8> {
 }
 
 #[test]
+fn a_failed_line_count_does_not_promise_a_later_jump() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let mut a = loading(&area);
+    a.push(Cmd::GotoLine(3));
+    assert_eq!(a.tab().view.queue.len(), 1);
+    a.tab_mut().buf.state = State::Incomplete;
+    a.pump();
+    assert!(a.tab().view.queue.is_empty());
+    assert_eq!(a.tab().view.caret, 0);
+    assert!(a.tab().buf.message.contains("未跳轉"));
+    assert!(!a.tab().buf.message.contains("計算中"));
+}
+
+#[test]
 fn the_sixty_fifth_key_keeps_the_jump_and_every_relative_move() {
     let _one = posted_alone();
     let area = Area::new();

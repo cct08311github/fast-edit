@@ -50,6 +50,14 @@ pub struct Back {
 }
 
 impl Back {
+    fn entry(self, t: &Tab, index: usize, path: PathBuf) -> Gone {
+        Gone {
+            local_only: self.local_only, index, mark: t.mark, path: Some(path), stamp: self.stamp,
+            digest: None, confirm_original: false, enc: self.enc, crlf: true, start: 0, locked: false,
+            untitled: t.buf.untitled, caret: self.caret, anchor: self.anchor, top: self.top,
+        }
+    }
+
     /// Runs on the opening thread. An unchanged stamp does not prove the
     /// bytes are the same, so no position may end up inside a character.
     pub(crate) fn aligned(mut self, o: &Opened) -> Self {
@@ -100,6 +108,16 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
     // The first in the row is remembered last, and so is kept first.
     let mut keep = fits(going().filter(|(_, t)| gives_up(t)).map(|(_, t)| t.buf.doc.snapshot().len()));
     for (index, t) in going().rev() {
+        // The placeholder has neither the file version nor its old position.
+        // Preserve the original entry until the read succeeds. A draft
+        // typed into this tab in the meantime takes precedence.
+        if let Some(back) = t.buf.pending_back.filter(|_| !t.buf.doc.dirty() && t.buf.path.is_none()) {
+            if let Some(path) = t.buf.wanted.clone().filter(|_| back.generation == closed.generation()) {
+                let gone = back.entry(t, index, path);
+                closed.push(gone, if back.lost { Content::Lost } else { Content::Disk });
+            }
+            continue;
+        }
         let snap = t.buf.doc.snapshot();
         let (path, content) = if t.buf.doc.dirty() {
             if !gives_up(t) {
@@ -163,7 +181,7 @@ impl App {
             }
             self.activate(tab);
             if content == Content::Lost {
-                self.tab_mut().buf.message = "沒有保留關閉時的未存檔修改，顯示的是先前已開啟的頁籤".into();
+                self.tab_mut().buf.open_notice("沒有保留關閉時的未存檔修改，顯示的是先前已開啟的頁籤");
             }
             return;
         }
@@ -241,6 +259,9 @@ impl App {
         if self.tabs[i].buf.temporary {
             return Some("暫時檔案不會保留備份或關閉紀錄。請先儲存需要的內容。");
         }
+        if self.tabs[i].buf.dormant_draft() {
+            return Some("這份草稿尚未讀入，放棄後無法用「復原關閉的頁籤」找回。");
+        }
         let round = self.round.as_ref().map(|r| &r.plan);
         // At the end of the program nothing closed is kept, as everyone knows.
         if !can_shelve(&self.tabs[i]) || !gives_up(&self.tabs[i]) || round.is_some_and(|r| r.is_quit()) {
@@ -268,10 +289,17 @@ impl App {
         if e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable) {
             return;
         }
-        let t = &self.tabs[i];
-        let Back { local_only, top, caret, anchor, stamp, enc, lost, generation, .. } = back;
-        let gone = Gone { local_only, index: i, mark: t.mark, path: Some(path.to_path_buf()), stamp, digest: None, confirm_original: false, enc, crlf: true, start: 0, locked: false, untitled: t.buf.untitled, caret, anchor, top };
-        self.closed.retry(gone, lost, generation);
+        let gone = back.entry(&self.tabs[i], i, path.to_path_buf());
+        self.closed.retry(gone, back.lost, back.generation);
+    }
+
+    /// Check again at the point of deletion, including entries below the top one.
+    pub fn forget_if_safe(&mut self, confirmed: bool) -> bool {
+        if !confirmed && self.closed.has_content() {
+            return false;
+        }
+        self.forget();
+        true
     }
 
     /// Empties the recent list and forgets the closed tabs, with any content kept.
@@ -289,17 +317,14 @@ impl App {
         let len = if t.buf.parked.is_some() { t.buf.stamp.map_or(0, |s| s.len) } else { snap.len() };
         let enc = snap.enc;
         if back.lost {
-            t.buf.message = "未存檔的修改超過保留上限或無法讀出，沒有保留；開啟的是磁碟上的內容".into();
+            t.buf.open_notice("未存檔的修改超過保留上限或無法讀出，沒有保留；開啟的是磁碟上的內容");
         } else if back.unaligned {
-            if !t.buf.message.is_empty() {
-                t.buf.message.push('；');
-            }
-            t.buf.message.push_str("無法確認文字位置，游標與捲動位置沒有還原");
+            t.buf.open_notice("無法確認文字位置，游標與捲動位置沒有還原");
         } else if back.stamp.is_some() && t.buf.stamp == back.stamp && enc == back.enc {
             let bound = |n: u64| n.clamp(t.buf.start.min(len), len);
             (t.view.top, t.view.caret, t.view.anchor) = (back.top.min(len), bound(back.caret), bound(back.anchor));
         } else if back.stamp.is_some() {
-            t.buf.message = "檔案或編碼與關閉時不同，游標與捲動位置沒有還原".into();
+            t.buf.open_notice("檔案或編碼與關閉時不同，游標與捲動位置沒有還原");
         }
     }
 

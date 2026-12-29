@@ -252,6 +252,34 @@ fn new_navigation_cancels_an_earlier_search_without_an_edit() {
 }
 
 #[test]
+fn previous_match_starts_at_the_left_edge_and_wraps_at_the_start() {
+    use crate::window::{posted_alone, run_posted};
+    use windows::Win32::Foundation::HWND;
+    let _one = posted_alone();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tab_mut().buf.doc.edit(0, 0, b"abc xyz abc abc", 0, fastedit_core::EditKind::Single);
+    let version = a.tab().buf.doc.revision();
+    let previous = |a: &mut App, at| {
+        a.find("abc".into(), true);
+        run_posted(a, |a| a.tab().view.find_note.starts_with("共 3 筆"));
+        assert_eq!(a.tab().view.selection(), (at, at + 3));
+        assert!(a.tab().view.queue.is_empty());
+        assert_eq!(a.tab().buf.doc.revision(), version);
+    };
+    a.push(Cmd::Select(15, 15));
+    for at in [12, 8, 0, 12] {
+        previous(&mut a, at);
+    }
+    a.push(Cmd::Select(0, 0));
+    previous(&mut a, 12);
+    for (anchor, caret) in [(8, 15), (15, 8)] {
+        a.push(Cmd::Select(anchor, caret));
+        assert_eq!(a.tab().view.selection(), (8, 15));
+        previous(&mut a, 0);
+    }
+}
+
+#[test]
 fn a_search_on_a_parked_tab_explains_why_it_cannot_start() {
     use windows::Win32::Foundation::HWND;
     let mut a = App::new(HWND::default(), 96.0).unwrap();

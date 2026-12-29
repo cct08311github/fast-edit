@@ -36,7 +36,7 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
     r.head(&format!("{COUNT} 個頁籤"));
     let recent = call(|a| a.recent_files.files.clone())?;
     let sub = dir.join(SUB);
-    std::fs::create_dir(&sub).map_err(|e| e.to_string())?;
+    let folder = SampleDir::create(&sub).map_err(|e| e.to_string())?;
     let files: Vec<PathBuf> = (0..COUNT).map(|i| sub.join(name(i))).collect();
     let mut samples = Samples::default();
     let result = measure(r, &sub, &files, &mut samples);
@@ -45,7 +45,7 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
     let closed = call(move |a| close_samples(a, paths, recent));
     std::thread::sleep(Duration::from_millis(500));
     let cleaned = samples.cleanup();
-    let removed = retry_cleanup(|| std::fs::remove_dir(&sub));
+    let removed = folder.remove();
     finish_batch(result, closed, cleaned.and(removed))?;
     memory::run(r, dir)?;
     session::run(r, dir)
@@ -134,7 +134,7 @@ fn measure(r: &mut Report, sub: &Path, files: &[PathBuf], samples: &mut Samples)
     stall()?;
     for i in 0..200 {
         continuing()?;
-        input(HWND(hwnd as _), 2 * (i / 25 % 2) + 1);
+        input(HWND(hwnd as _), 2 * (i / 25 % 2) + 1)?;
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(200));
@@ -163,6 +163,27 @@ fn threads() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_folders_and_opened_files_use_the_same_spelling() {
+        for raw in [r".\samples\..\example", r"C:\example", r"\\?\C:\example"] {
+            let dir = measurement_folder(Path::new(raw)).unwrap();
+            assert!(dir.is_absolute());
+            let folder = dir.join(FOLDER).join(SUB);
+            let path = folder.join(name(7));
+            let opened = files::disk_path(&path).unwrap();
+            assert!(opened.starts_with(&folder));
+            assert_eq!(opened, path);
+            let mut a = App::new(HWND::default(), 96.0).unwrap();
+            a.tab_mut().buf.path = Some(opened.clone());
+            assert!(finish_sample(&mut a, std::slice::from_ref(&path)));
+            assert!(a.tab().buf.is_blank());
+            a.tab_mut().buf.path = Some(opened);
+            assert!(close_samples(&mut a, [path].into_iter().collect(), vec![]));
+            assert!(a.tab().buf.is_blank());
+        }
+        assert!(measurement_folder(Path::new(r"\\.\pipe\invalid")).is_err());
+    }
 
     #[test]
     fn closing_measurement_tabs_keeps_history_and_reports_both_errors() {

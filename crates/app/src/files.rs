@@ -143,6 +143,21 @@ pub fn must_encrypt(opened: Option<Stamp>, path: Option<&Path>, local_only: bool
     Ok([opened, now].into_iter().flatten().any(|s| s.encrypted))
 }
 
+/// Save As may rescue a document whose original is missing or offline.
+/// None requests a notice and retains the previously known requirement.
+/// Unlike a missing source, an untitled document needs no such notice.
+pub(crate) fn save_source_encryption(path: Option<&Path>, local_only: bool) -> io::Result<Option<bool>> {
+    let Some(path) = path else { return Ok(Some(false)) };
+    let result = Stamp::probe(path, local_only);
+    #[cfg(test)]
+    let result = interruption::at(interruption::Point::SourceEncryption).and(result);
+    match if_present(result) {
+        Ok(current) => Ok(current.map(|stamp| stamp.encrypted)),
+        Err(e) if e.raw_os_error().is_some_and(watchplan::unreachable) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub struct Opened {
     /// Only large files on a verified fixed volume qualify for read-ahead.
     pub prefetch_tail: bool,
@@ -332,7 +347,13 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
         return Scan::Done { enc: o.enc, stray: true };
     }
     let mut b = vec![0; (o.stamp.len - at).min(256 * 1024) as usize];
-    let enc = o.source.read_at(at, &mut b).ok().and_then(|_| detect(&b)).unwrap_or(Enc::Utf8);
+    let sample = o.source.read_at(at, &mut b);
+    #[cfg(test)]
+    let sample = interruption::at(interruption::Point::ScanSample).and(sample);
+    if sample.is_err() {
+        return Scan::Failed;
+    }
+    let enc = detect(&b).unwrap_or(Enc::Utf8);
     // A newline is one 0x0A byte in all of these, so the index stays valid.
     let enc = if enc.unit() == 1 { enc } else { Enc::Utf8 };
     // A long ambiguous run must also have character boundaries for the
@@ -499,6 +520,17 @@ fn is_copy_name(name: &str) -> bool {
     parts.next().is_none()
 }
 
+/// Opaque, in-memory identity of the original owner named by a consent.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OwnerSid(String);
+
+#[cfg(test)]
+impl OwnerSid {
+    pub(crate) fn example() -> Self {
+        Self("S-1-5-21-1-2-3-4".into())
+    }
+}
+
 pub enum SaveError {
     /// The file on disk is no longer the one that was opened.
     Changed,
@@ -512,7 +544,9 @@ pub enum SaveError {
     NoTemp(io::Error),
     /// The file is someone else's and replacing it makes it the current
     /// user's: ask first. Nothing was changed. Holds the expected version.
-    Owner(Option<FileVersion>),
+    Owner(Option<Box<FileVersion>>, OwnerSid),
+    /// A source lookup failed for a reason other than absence or disconnection.
+    SourceEncryption(io::Error),
     /// Publication may have reached the destination. Do not retry or
     /// assume either version is on disk until the user checks it. Holds the
     /// name of the temporary file, which may have been left behind.
@@ -615,7 +649,7 @@ impl Probe {
 /// `IDENTIFY`. Ends early at the first that is the same.
 pub fn which_are(path: Probe, others: Vec<Probe>) -> Vec<Option<bool>> {
     let count = others.len();
-    match compare_probes(path, others, Probe::same_file) {
+    match compare_probes(path, others, Instant::now() + IDENTIFY, Probe::same_file) {
         Ok(found) => found.into_iter().map(Option::flatten).collect(),
         Err(_) => vec![None; count],
     }
@@ -625,6 +659,7 @@ pub fn which_are(path: Probe, others: Vec<Probe>) -> Vec<Option<bool>> {
 fn compare_probes(
     path: Probe,
     others: Vec<Probe>,
+    end: Instant,
     compare: impl Fn(&Probe, &Probe) -> Option<bool> + Send + 'static,
 ) -> io::Result<Vec<Option<Option<bool>>>> {
     let mut found = vec![None; others.len()];
@@ -632,7 +667,6 @@ fn compare_probes(
     // first, then other drives before unrelated shares. A stale UNC tab
     // must not consume the whole budget ahead of a pending local alias.
     // Only the names are used for scheduling, never for identity.
-    let end = Instant::now() + IDENTIFY;
     let (tx, rx) = std::sync::mpsc::channel();
     background::spawn(move || {
         let target = watchplan::group(&path.path.to_string_lossy());
@@ -674,12 +708,38 @@ pub enum Elsewhere {
 /// the paths still being opened. An identity that matches is only a hint, confirmed by
 /// `same_file`. If that gets no answer in time, a matching loaded file counts as `NoAnswer`
 /// and nothing is written: the person can choose another name. A file still being opened
-/// with no answer does not count, or one dead share would stop every "save as".
+/// with an inconclusive or missing answer does not count, or one dead share
+/// would stop every "save as". The destination itself must always answer.
 pub fn open_elsewhere(path: &Path, open: &[(Stamp, Probe)], loading: Vec<Probe>) -> Elsewhere {
-    let target = Stamp::peek(path).ok();
+    open_elsewhere_with(path, open, loading, Instant::now() + IDENTIFY, Stamp::peek)
+}
+
+fn open_elsewhere_with(
+    path: &Path,
+    open: &[(Stamp, Probe)],
+    loading: Vec<Probe>,
+    end: Instant,
+    peek: impl FnOnce(&Path) -> io::Result<Stamp> + Send + 'static,
+) -> Elsewhere {
+    if open.is_empty() && loading.is_empty() {
+        return Elsewhere::No;
+    }
+    let name = path.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if background::spawn(move || { let _ = tx.send(peek(&name)); }).is_err() {
+        return Elsewhere::NoAnswer;
+    }
+    let target = match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        Ok(_) if Instant::now() >= end => return Elsewhere::NoAnswer,
+        Ok(Ok(stamp)) if replacement_identity(stamp).is_err() => return Elsewhere::Unsure,
+        Ok(Ok(stamp)) => stamp,
+        Ok(Err(e)) if is_missing(&e) => return Elsewhere::No,
+        Ok(Err(_)) => return Elsewhere::Unsure,
+        Err(_) => return Elsewhere::NoAnswer,
+    };
     let mut others: Vec<Probe> = open
         .iter()
-        .filter(|(s, _)| target.is_some_and(|t| t.identity_hint(s)))
+        .filter(|(s, _)| target.identity_hint(s))
         .map(|(_, p)| p.clone())
         .collect();
     let hinted = others.len();
@@ -687,7 +747,7 @@ pub fn open_elsewhere(path: &Path, open: &[(Stamp, Probe)], loading: Vec<Probe>)
     if others.is_empty() {
         return Elsewhere::No;
     }
-    let Ok(found) = compare_probes(Probe::new(path, false), others, Probe::same_file) else {
+    let Ok(found) = compare_probes(Probe::new(path, false), others, end, Probe::same_file) else {
         // No worker at all is different from one unrelated slow share.
         return Elsewhere::NoAnswer;
     };
@@ -751,6 +811,16 @@ pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, 
     Ok(!cancelled() && file.read(&mut disk[..1])? == 0 && Stamp::of(file)? == stamp)
 }
 
+fn check_save(cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if until.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "重試核對逾時，未取代檔案，請重新儲存"));
+    }
+    Ok(())
+}
+
 impl FileVersion {
     /// Observe the destination before asking for consent, even for Save As.
     /// Missing is an explicit create-only decision. Other failures stop it.
@@ -760,7 +830,7 @@ impl FileVersion {
             return Ok(None);
         };
         let stamp = Stamp::of(&file)?;
-        let digest = Self::hash(&file, stamp.len, None)?;
+        let digest = Self::hash(&file, stamp.len, None, None)?;
         if Stamp::of(&file)? != stamp || Stamp::probe(&path, local_only)? != stamp {
             return Err(io::Error::other("核對時檔案已變更，請重新儲存"));
         }
@@ -768,28 +838,28 @@ impl FileVersion {
     }
 
     /// Hash a fixed extent in bounded chunks, including large destinations.
-    fn hash(file: &File, len: u64, cancel: Option<&AtomicBool>) -> io::Result<[u8; 32]> {
+    fn hash(file: &File, len: u64, cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result<[u8; 32]> {
+        check_save(cancel, until)?;
         let mut hash = crate::memory::Fingerprint::new()?;
         let mut buf = vec![0; len.min(1 << 20) as usize];
         let mut at = 0;
         while at < len {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
+            check_save(cancel, until)?;
             let n = (len - at).min(buf.len() as u64) as usize;
             fastedit_core::source::read_full_at(file, at, &mut buf[..n])?;
             hash.update(&buf[..n])?;
             at += n as u64;
         }
+        check_save(cancel, until)?;
         hash.finish()
     }
 
-    fn matches(&self, file: &File, cancel: Option<&AtomicBool>) -> io::Result<bool> {
+    fn matches(&self, file: &File, cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result<bool> {
         if Stamp::of(file)? != self.stamp {
             return Ok(false);
         }
         let Some(expected) = self.digest else { return Ok(true) };
-        match Self::hash(file, self.stamp.len, cancel) {
+        match Self::hash(file, self.stamp.len, cancel, until) {
             Ok(digest) => Ok(digest == expected && Stamp::of(file)? == self.stamp),
             Err(e)
                 if e.kind() == io::ErrorKind::UnexpectedEof && Stamp::of(file)? != self.stamp =>
@@ -801,7 +871,7 @@ impl FileVersion {
     }
 
     pub(crate) fn matches_original(&self, path: &Path, local_only: bool, cancel: &AtomicBool) -> io::Result<bool> {
-        self.matches(&open_document(&disk_path(path)?, local_only)?, Some(cancel))
+        self.matches(&open_document(&disk_path(path)?, local_only)?, Some(cancel), None)
     }
 }
 
@@ -1017,35 +1087,57 @@ impl PendingFile {
         opened: Option<Stamp>,
         pin: Option<&crate::instance::local::Parent>,
         protection: &Protection,
-        check: impl Fn(&File) -> Result<(), SaveError>,
+        check: impl Fn(&File, Option<Instant>) -> Result<(), SaveError>,
     ) -> Result<Stamp, SaveError> {
         let replace = opened.is_some();
         self.sync()?;
         let stamp = Stamp::of(&self.file)?;
         protection.before_rename(stamp.encrypted)?;
+        // A full first comparison can legitimately take a long time.
+        // Bound only additional work, starting at the first refusal.
+        let mut until = None;
         for attempt in 0..10 {
-            check(&self.file)?;
-            let verified = opened
-                .map(|original| recheck_target(path, pin, original))
-                .transpose()?;
-            match self.rename_checked(staged, path, replace, verified) {
-                Ok(()) => {
-                    // A disconnected share after the switch cannot turn a
-                    // successful replacement into an apparent failed save.
-                    return Ok(stamp);
+            check_save(None, until)?;
+            let verified = check(&self.file, until).and_then(|()| {
+                // A queued operation can raise the requirement during a
+                // comparison. Never insert this after the identity check.
+                if !stamp.encrypted {
+                    protection.before_rename(false)?;
                 }
-                Err(e) if !self.cleanup => {
-                    let name = staged.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    return Err(SaveError::Unconfirmed(e, name));
-                }
-                Err(e) if !replace && matches!(e.kind(), io::ErrorKind::AlreadyExists) => {
-                    return Err(SaveError::Io(std::io::Error::other("目標已存在，請換一個名稱")));
-                }
-                Err(e) if replace && attempt < 9 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(e.into()),
+                check_save(None, until)?;
+                opened.map(|original| recheck_target(path, pin, original)).transpose()
+            });
+            let refused = match verified {
+                Err(SaveError::Io(e)) if matches!(e.raw_os_error(), Some(32 | 33)) => e,
+                Err(e) => return Err(e),
+                Ok(identity) => match self.rename_checked(staged, path, replace, identity) {
+                    Ok(()) => {
+                        // The switch is confirmed. A file index can change
+                        // with the name. A lost follow-up reply cannot undo
+                        // the switch or trigger another attempt.
+                        let current = Stamp::of(&self.file);
+                        #[cfg(test)]
+                        let current = interruption::at(interruption::Point::PublishedStamp).and(current);
+                        // Stamp::of can also lose both ID queries while
+                        // still returning metadata from the same handle.
+                        return Ok(current.ok().filter(|s| replacement_identity(*s).is_ok()).unwrap_or(stamp));
+                    }
+                    Err(e) if !self.cleanup => {
+                        let name = staged.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        return Err(SaveError::Unconfirmed(e, name));
+                    }
+                    Err(e) if !replace && e.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(SaveError::Io(io::Error::other("目標已存在，請換一個名稱")));
+                    }
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => e,
+                    Err(e) => return Err(e.into()),
+                },
+            };
+            if !replace || attempt == 9 {
+                return Err(refused.into());
             }
+            until.get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(50));
         }
         unreachable!()
     }
@@ -1064,37 +1156,55 @@ pub(crate) fn outside_private(f: &File) -> io::Result<PathBuf> {
 /// A new name never grants permission to replace an existing file, even
 /// one created after the selection dialog closed.
 pub fn save_new(s: &Snapshot, path: &Path, protection: &Protection) -> Result<FileVersion, SaveError> {
-    save_to(s, disk_path(path)?, None, None, Publish::New, protection, None)
+    save_to(s, disk_path(path)?, None, Publish::New, protection, None)
 }
 
 pub fn save_new_local(s: &Snapshot, mut pin: crate::instance::local::Parent, protection: &Protection) -> Result<FileVersion, SaveError> {
-    save_to(s, pin.path().to_owned(), None, None, Publish::New, protection, Some(&mut pin))
+    save_to(s, pin.path().to_owned(), None, Publish::New, protection, Some(&mut pin))
 }
 
 #[cfg(test)]
 pub fn save(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_checked(s, path, expect, None, &Protection::new(keep_encrypted), false, false)
+    let protection = Protection::new(keep_encrypted);
+    match expect {
+        Some(version) => save_checked(s, path, version, None, &protection, SaveOptions::default()),
+        None => save_to(s, disk_path(path)?, None, Publish::Current, &protection, None),
+    }
 }
 
 #[cfg(test)]
 pub fn save_local(s: &Snapshot, path: &Path, expect: Option<FileVersion>, keep_encrypted: bool) -> Result<FileVersion, SaveError> {
-    save_checked(s, path, expect, None, &Protection::new(keep_encrypted), true, false)
+    let protection = Protection::new(keep_encrypted);
+    if let Some(version) = expect {
+        let options = SaveOptions { local_only: true, ..Default::default() };
+        return save_checked(s, path, version, None, &protection, options);
+    }
+    let mut pin = crate::instance::local::pin_for_save(path)?;
+    save_to(s, pin.path().to_owned(), None, Publish::Current, &protection, Some(&mut pin))
 }
 
+#[derive(Default)]
+pub(crate) struct SaveOptions<'a> {
+    pub local_only: bool,
+    pub owner: Option<&'a OwnerSid>,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// A missing destination always goes through save_new or save_new_local.
 pub fn save_checked(
     s: &Snapshot,
     path: &Path,
-    expect: Option<FileVersion>,
+    expect: FileVersion,
     saved: Option<&Snapshot>,
     protection: &Protection,
-    local_only: bool,
-    accept_owner: bool,
+    options: SaveOptions<'_>,
 ) -> Result<FileVersion, SaveError> {
-    if local_only {
+    let publish = Publish::Replace { expect, owner: options.owner, cancel: options.cancel };
+    if options.local_only {
         let mut pin = crate::instance::local::pin_for_save(path)?;
-        save_to(s, pin.path().to_owned(), expect, saved, Publish::Replace { accept_owner }, protection, Some(&mut pin))
+        save_to(s, pin.path().to_owned(), saved, publish, protection, Some(&mut pin))
     } else {
-        save_to(s, disk_path(path)?, expect, saved, Publish::Replace { accept_owner }, protection, None)
+        save_to(s, disk_path(path)?, saved, publish, protection, None)
     }
 }
 
@@ -1108,13 +1218,14 @@ fn by_name<T>(pin: Option<&crate::instance::local::Parent>, seen: &File, call: i
 }
 
 /// What a save may do to the name it writes.
-#[derive(Clone, Copy, PartialEq)]
-enum Publish {
+enum Publish<'a> {
     /// Only create it.
     New,
-    /// Replace what was expected. `accept_owner`: the person agreed that
-    /// someone else's file becomes theirs.
-    Replace { accept_owner: bool },
+    /// The caller can authorize only the specific version and owner it observed.
+    Replace { expect: FileVersion, owner: Option<&'a OwnerSid>, cancel: Option<&'a AtomicBool> },
+    /// Test fixtures that exercise the writer with the version it opens.
+    #[cfg(test)]
+    Current,
 }
 
 /// Complete and verify the whole temporary file beside the target. Only
@@ -1122,14 +1233,19 @@ enum Publish {
 fn save_to(
     s: &Snapshot,
     mut path: PathBuf,
-    expect: Option<FileVersion>,
     saved: Option<&Snapshot>,
-    publish: Publish,
+    publish: Publish<'_>,
     protection: &Protection,
     local: Option<&mut crate::instance::local::Parent>,
 ) -> Result<FileVersion, SaveError> {
-    let new_only = publish == Publish::New;
-    let accept_owner = publish == Publish::Replace { accept_owner: true };
+    let new_only = matches!(publish, Publish::New);
+    let (expect, approval, cancel) = match publish {
+        Publish::Replace { expect, owner, cancel } => (Some(expect), owner, cancel),
+        Publish::New => (None, None, None),
+        #[cfg(test)]
+        Publish::Current => (None, None, None),
+    };
+    check_save(cancel, None)?;
     let keep_encrypted = protection.required();
     // Never follow links on behalf of a local-only open. Do not inspect
     // the leaf at all when publication will require a new name.
@@ -1177,7 +1293,8 @@ fn save_to(
         }
         Ok(())
     };
-    let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File, mine: Option<&access::Descriptor>| -> Result<(), SaveError> {
+    let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File, mine: Option<&access::Descriptor>, until| -> Result<(), SaveError> {
+        check_save(cancel, until)?;
         // Deny writers during the byte comparison. Hold the handle until
         // the final identity, authorization and metadata checks are over.
         let mut checked = None;
@@ -1202,9 +1319,10 @@ fn save_to(
                 }
             })?;
             let same = match saved {
-                Some(snapshot) => matches_snapshot(&f, version.stamp, snapshot, None, None)?,
-                None => version.matches(&f, None)?,
+                Some(snapshot) => matches_snapshot(&f, version.stamp, snapshot, cancel, until)?,
+                None => version.matches(&f, cancel, until)?,
             };
+            check_save(cancel, until)?;
             if !same {
                 return Err(SaveError::Changed);
             }
@@ -1230,7 +1348,12 @@ fn save_to(
             persist(pending)?;
             by_name(local, seen, || g.verify(path, &tmp))?;
         }
-        drop(seen);
+        let streams = if let Some(original) = &seen {
+            let names = (local.is_none() && !streams::local(original)).then_some((path, tmp.as_path()));
+            Some(streams::verify(original, pending, names, || check_save(cancel, until))?.ok_or(SaveError::Changed)?)
+        } else {
+            None
+        };
         if let Some(original) = &rights {
             original.require_as(pending, mine.unwrap_or(original))?;
             #[cfg(test)]
@@ -1239,6 +1362,12 @@ fn save_to(
             }
         }
         save_link::verify(&links, path)?;
+        if let (Some(checked), Some(original)) = (&streams, &seen) {
+            if !checked.current(original, pending)? {
+                return Err(SaveError::Changed);
+            }
+        }
+        drop(seen);
         // Ordinary files need only the handle for the access check. Keep
         // the deletion mark until that check is over. Count links after the
         // mark is gone, before reopening the destination for the last time.
@@ -1249,7 +1378,9 @@ fn save_to(
             )));
         }
         // Without an original, the kernel enforces create-only publication.
+        drop(streams);
         drop(checked);
+        check_save(cancel, until)?;
         Ok(())
     };
     if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
@@ -1274,10 +1405,14 @@ fn save_to(
     let staged = outside_private(f)?;
     let mut mine = None;
     if let Some(rights) = &rights {
-        match rights.copy_to(f, accept_owner).map_err(SaveError::NoTemp)? {
+        let accepted = match approval {
+            Some(sid) => *sid == rights.owner_sid()?,
+            None => false,
+        };
+        match rights.copy_to(f, accepted).map_err(SaveError::NoTemp)? {
             access::Owned::Original => {}
             access::Owned::Mine(owner) => mine = Some(owner),
-            access::Owned::Ask => return Err(SaveError::Owner(expect)),
+            access::Owned::Ask => return Err(SaveError::Owner(expect.map(Box::new), rights.owner_sid()?)),
         }
     }
     // A killed writer then leaves nothing behind. Where the file system cannot
@@ -1323,7 +1458,7 @@ fn save_to(
     } else {
         None
     };
-    let stamp = pending.publish(&staged, path, opened, pin, protection, |file| {
+    let stamp = pending.publish(&staged, path, opened, pin, protection, |file, until| {
         // The pinned parent now shares directory writes, so the test
         // writer can change the name just before we compare the bytes.
         #[cfg(test)]
@@ -1338,7 +1473,7 @@ fn save_to(
                 assert!(!path.try_exists().unwrap());
             }
         }
-        unchanged(pin, file, mine.as_ref())
+        unchanged(pin, file, mine.as_ref(), until)
     })?;
     Ok(FileVersion { stamp, digest })
 }
@@ -1366,6 +1501,7 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     thread_local! {
+        static CHANGE_STREAM: Cell<Option<&'static str>> = const { Cell::new(None) };
         pub(super) static CHANGE_ACCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static MOVE_ORIGINAL: Cell<Option<bool>> = const { Cell::new(None) };
         /// Stands in for a user who may not give a file to someone else.
@@ -1433,6 +1569,16 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
     pub(super) fn try_writing(path: &Path) {
+        if let Some(action) = CHANGE_STREAM.take() {
+            let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+            match action {
+                "rewrite" => std::fs::write(stream(path, "first"), b"late").unwrap(),
+                "add" => std::fs::write(stream(path, "third"), b"added").unwrap(),
+                "remove" => std::fs::remove_file(stream(path, "first")).unwrap(),
+                _ => unreachable!(),
+            }
+            OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).open(path).unwrap().set_modified(modified).unwrap();
+        }
         if let Some((link, other)) = REDIRECT.take() {
             std::fs::remove_file(&link).unwrap();
             std::os::windows::fs::symlink_file(other, link).unwrap();
@@ -1525,7 +1671,8 @@ pub(crate) mod tests {
                     }
                     MOVE_ORIGINAL.set(Some(directory));
                     let result = save_checked(
-                        &current, &path, Some(expected), (!digest).then_some(&previous), &Protection::new(false), local, false,
+                        &current, &path, expected, (!digest).then_some(&previous), &Protection::new(false),
+                        SaveOptions { local_only: local, ..Default::default() },
                     );
                     assert_eq!(MOVE_ORIGINAL.take(), None);
                     match result {
@@ -1565,7 +1712,8 @@ pub(crate) mod tests {
             assert_eq!(capture.unwrap_err().raw_os_error(), Some(code));
             for restricted in [false, true] {
                 let outcome = fail_at(Inspect, code, || {
-                    save_checked(&snapshot, &path, Some(stamp.into()), None, &Protection::new(false), restricted, false)
+                    let options = SaveOptions { local_only: restricted, ..Default::default() };
+                    save_checked(&snapshot, &path, stamp.into(), None, &Protection::new(false), options)
                 });
                 assert!(matches!(outcome, Err(SaveError::Io(e)) if e.raw_os_error() == Some(code)));
             }
@@ -1576,13 +1724,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_target_probe_must_answer_before_aliases_can_be_excluded() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("held");
+        std::fs::write(&path, b"held").unwrap();
+        let held = [(Stamp::of_path(&path).unwrap(), Probe::new(&path, false))];
+        for code in [5, 53, 64] {
+            let found = open_elsewhere_with(&path, &held, vec![], Instant::now() + IDENTIFY, move |_| {
+                Err(io::Error::from_raw_os_error(code))
+            });
+            assert_eq!(found, Elsewhere::Unsure);
+        }
+        let incomplete = Stamp { id: (0, 0), identity: None, ..held[0].0 };
+        assert_eq!(open_elsewhere_with(&path, &held, vec![], Instant::now() + IDENTIFY, move |_| Ok(incomplete)), Elsewhere::Unsure);
+        assert_eq!(open_elsewhere_with(&path, &held, vec![], Instant::now(), Stamp::peek), Elsewhere::NoAnswer);
+        let (send, wait) = std::sync::mpsc::channel::<()>();
+        let found = open_elsewhere_with(&path, &held, vec![], Instant::now() + Duration::from_millis(40), move |p| {
+            let _ = wait.recv_timeout(IDENTIFY);
+            Stamp::peek(p)
+        });
+        drop(send);
+        assert_eq!(found, Elsewhere::NoAnswer);
+        assert_eq!(open_elsewhere(&area.0.join("missing"), &held, vec![]), Elsewhere::No);
+        assert_eq!(open_elsewhere(&path, &held, vec![]), Elsewhere::Yes);
+        assert_eq!(std::fs::read(path).unwrap(), b"held");
+    }
+
+    #[test]
+    fn an_unreadable_second_encoding_sample_fails_the_scan() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("ambiguous");
+        let mut input = vec![b'a'; PAGE];
+        input.extend([0xff, b'\n']);
+        std::fs::write(&path, &input).unwrap();
+        let opened = open(&path, Arc::new(|| {})).unwrap();
+        assert!(opened.guess && opened.enc == Enc::Utf8);
+        let result = interruption::fail_at(interruption::Point::ScanSample, 64, || {
+            scan(&opened, &AtomicBool::new(false), &|_| {})
+        });
+        assert!(matches!(result, Scan::Failed));
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+        let reopened = open(&path, Arc::new(|| {})).unwrap();
+        assert!(matches!(scan(&reopened, &AtomicBool::new(false), &|_| {}), Scan::Done { .. }));
+    }
+
+    #[test]
     fn a_stalled_share_cannot_hide_a_local_alias_in_the_loading_list() {
         use std::sync::mpsc;
         let share = Probe::new(Path::new(r"\\slow.invalid\share\a"), false);
         let local = Probe::new(Path::new(r"C:\pending.txt"), true);
         let target = Probe::new(Path::new(r"C:\saved.txt"), false);
         let (release, stalled) = mpsc::channel::<()>();
-        let answers = compare_probes(target, vec![share, local.clone()], move |_, other| {
+        let answers = compare_probes(target, vec![share, local.clone()], Instant::now() + IDENTIFY, move |_, other| {
             if other == &local {
                 Some(true)
             } else {
@@ -1639,12 +1832,14 @@ pub(crate) mod tests {
         // Written straight to stderr, so it shows even when the test passes.
         let say = |s: String| writeln!(io::stderr(), "{s}").unwrap();
         if let Err(e) = unsafe { EncryptFileW(PCWSTR(wide(&p).as_ptr())) } {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "EFS fixture required in CI: {e}");
             say(format!("EFS not available: {e}"));
             let _ = std::fs::remove_dir_all(&d);
             return;
         }
         // Wine claims success without doing anything.
         if wine() && !encrypted(&p) {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "Windows EFS required in CI");
             say("EFS not available: Wine".into());
             let _ = std::fs::remove_dir_all(&d);
             return;
@@ -2230,6 +2425,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn changed_streams_with_unchanged_main_file_stamp_block_a_save() {
+        use std::fs;
+        for local in [false, true] {
+            for action in ["rewrite", "add", "remove"] {
+                let area = crate::session::tests::Area::new();
+                let path = area.0.join("source");
+                fs::write(&path, b"original").unwrap();
+                fs::write(stream(&path, "first"), b"data").unwrap();
+                fs::write(stream(&path, "second"), b"other").unwrap();
+                let expected = FileVersion::capture(&path, local).unwrap().unwrap();
+                let update = snap(b"edited".to_vec());
+                let attempt = || {
+                    let options = SaveOptions { local_only: local, ..Default::default() };
+                    save_checked(&update, &path, expected, None, &Protection::new(false), options)
+                };
+                CHANGE_STREAM.set(Some(action));
+                let reply = attempt();
+                assert!(CHANGE_STREAM.take().is_none());
+                assert!(matches!(reply, Err(SaveError::Changed)), "{local} {action}");
+                assert_eq!(Stamp::of_path(&path).unwrap(), expected.stamp);
+                assert_eq!(fs::read(&path).unwrap(), b"original");
+                assert_eq!(files_in(&area.0), std::slice::from_ref(&path));
+                let verify = || {
+                    assert_eq!(fs::read(stream(&path, "second")).unwrap(), b"other");
+                    let first = stream(&path, "first");
+                    if action == "remove" {
+                        assert!(File::open(first).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+                    } else {
+                        assert_eq!(fs::read(first).unwrap(), if action == "rewrite" { b"late" } else { b"data" });
+                    }
+                    if action == "add" {
+                        assert_eq!(fs::read(stream(&path, "third")).unwrap(), b"added");
+                    }
+                };
+                verify();
+                assert!(attempt().is_ok());
+                assert_eq!(fs::read(&path).unwrap(), b"edited");
+                verify();
+            }
+        }
+    }
+
+    #[test]
     fn a_restricted_save_keeps_every_stream() {
         // Under Wine there are no streams.
         if wine() {
@@ -2383,15 +2621,16 @@ pub(crate) mod tests {
         let list = access_list(&path).unwrap();
         let was = Stamp::of_path(&path).unwrap();
         let attempt = |accept| {
-            save_checked(&snap(b"new".to_vec()), &path, Some(was.into()), None, &Protection::new(false), false, accept)
+            save_checked(&snap(b"new".to_vec()), &path, was.into(), None, &Protection::new(false), SaveOptions { owner: accept, ..Default::default() })
         };
         KEEP_OWNER.set(true);
-        assert!(matches!(attempt(false), Err(SaveError::Owner(Some(v))) if v.stamp == was));
+        let Err(SaveError::Owner(Some(v), sid)) = attempt(None) else { panic!("owner not requested") };
+        assert_eq!(v.stamp, was);
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert_eq!(Stamp::of_path(&path).unwrap(), was);
         assert_eq!(access::owner_of(&path).unwrap(), theirs);
         assert_eq!(files_in(&d), std::slice::from_ref(&path));
-        let saved = attempt(true);
+        let saved = attempt(Some(&sid));
         KEEP_OWNER.set(false);
         assert!(saved.is_ok());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
@@ -2399,6 +2638,59 @@ pub(crate) mod tests {
         assert_eq!(access_list(&path).unwrap(), list);
         assert_eq!(files_in(&d), std::slice::from_ref(&path));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn consent_to_one_owner_is_not_consent_to_another_with_the_same_stamp() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("owner");
+        std::fs::write(&path, b"original").unwrap();
+        let mine = access::owner_of(&path).unwrap();
+        if !give_away(&path, "*S-1-5-19") {
+            return;
+        }
+        let expected = FileVersion::capture(&path, false).unwrap().unwrap();
+        let update = snap(b"edited".to_vec());
+        let attempt = |owner| {
+            save_checked(&update, &path, expected, None, &Protection::new(false), SaveOptions { owner, ..Default::default() })
+        };
+        KEEP_OWNER.set(true);
+        let Err(SaveError::Owner(Some(first), sid)) = attempt(None) else { panic!("first question") };
+        assert_eq!(first.stamp, expected.stamp);
+        assert!(give_away(&path, "*S-1-5-20"));
+        assert_eq!(Stamp::of_path(&path).unwrap(), first.stamp);
+        let second = access::owner_of(&path).unwrap();
+        let Err(SaveError::Owner(Some(again), new_sid)) = attempt(Some(&sid)) else { panic!("second question") };
+        assert!(sid != new_sid);
+        assert_eq!(again.stamp, first.stamp);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(access::owner_of(&path).unwrap(), second);
+        assert_eq!(files_in(&area.0), std::slice::from_ref(&path));
+        let saved = attempt(Some(&new_sid));
+        KEEP_OWNER.set(false);
+        assert!(saved.is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        assert_eq!(access::owner_of(&path).unwrap(), mine);
+    }
+
+    #[test]
+    fn an_explicit_integrity_label_is_not_lost_on_replacement() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("label");
+        std::fs::write(&path, b"original").unwrap();
+        if !icacls(&path, &["/setintegritylevel", "L"]) {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "integrity label fixture required in CI");
+            return;
+        }
+        let before = FileVersion::capture(&path, false).unwrap().unwrap();
+        let rights = access::Descriptor::of(&File::open(&path).unwrap()).unwrap();
+        assert!(!rights.labels().unwrap().is_empty());
+        let outcome = save(&snap(b"edit".to_vec()), &path, Some(before), false);
+        assert!(matches!(outcome, Err(SaveError::NoTemp(e)) if e.to_string().contains("完整性標籤")));
+        assert_eq!(Stamp::of_path(&path).unwrap(), before.stamp);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        rights.require(&File::open(&path).unwrap()).unwrap();
+        assert_eq!(files_in(&area.0), [path]);
     }
 
     #[test]
@@ -2414,8 +2706,9 @@ pub(crate) mod tests {
         }
         let was = Stamp::of_path(&path).unwrap();
         KEEP_OWNER.set(true);
-        for accept in [false, true] {
-            let result = save_checked(&snap(b"new".to_vec()), &path, Some(was.into()), None, &Protection::new(false), false, accept);
+        let sid = access::Descriptor::of(&File::open(&path).unwrap()).unwrap().owner_sid().unwrap();
+        for accept in [None, Some(&sid)] {
+            let result = save_checked(&snap(b"new".to_vec()), &path, was.into(), None, &Protection::new(false), SaveOptions { owner: accept, ..Default::default() });
             assert!(matches!(result, Err(SaveError::NoTemp(e)) if e.to_string().contains("另存新檔")));
         }
         KEEP_OWNER.set(false);
@@ -2555,11 +2848,11 @@ pub(crate) mod tests {
             longer.push(b'y');
             std::fs::write(&path, &longer).unwrap();
             assert!(!compare(None, None));
-            assert!(!before.matches(&handle, None).unwrap());
+            assert!(!before.matches(&handle, None, None).unwrap());
             if !saved.is_empty() {
                 std::fs::write(&path, b"short").unwrap();
                 assert!(!compare(None, None));
-                assert!(!before.matches(&handle, None).unwrap());
+                assert!(!before.matches(&handle, None, None).unwrap());
             }
         }
     }
@@ -2609,7 +2902,7 @@ pub(crate) mod tests {
         pending.file.write_all(b"mine").unwrap();
         let staged = real_path(&pending.file).unwrap();
         assert!(pending
-            .publish(&staged, &name, None, None, &Protection::new(false), |_| {
+            .publish(&staged, &name, None, None, &Protection::new(false), |_, _| {
                 std::fs::write(&name, b"theirs")?;
                 Ok(())
             })
@@ -2800,6 +3093,7 @@ pub(crate) mod tests {
     #[test]
     fn a_mapped_drive_and_its_share_are_one_file() {
         let (Ok(share), Ok(drive)) = (std::env::var("FASTEDIT_TEST_SHARE"), std::env::var("FASTEDIT_TEST_DRIVE")) else {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "loopback SMB fixture required in CI");
             // Written past the harness, which keeps what `println!` says to itself.
             let _ = writeln!(io::stderr(), "SKIPPED a_mapped_drive_and_its_share_are_one_file: no FASTEDIT_TEST_SHARE and FASTEDIT_TEST_DRIVE");
             return;

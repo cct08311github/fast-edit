@@ -150,8 +150,42 @@ fn headless_switches_reject_extra_arguments_without_a_reply() {
 }
 
 #[test]
+fn a_failed_endpoint_test_does_not_poison_the_next_one() {
+    let failure = std::panic::catch_unwind(|| {
+        let _serial = support::endpoint::acquire();
+        panic!("synthetic test failure");
+    });
+    assert_eq!(failure.unwrap_err().downcast_ref::<&str>(), Some(&"synthetic test failure"));
+    let _cold = support::cold();
+}
+
+#[test]
+fn endpoint_access_is_exclusive_across_test_processes() {
+    const ARGS: [&str; 4] = [
+        "--exact", "endpoint_access_is_exclusive_across_test_processes", "--test-threads=1", "--nocapture",
+    ];
+    const PROBE: &str = "FASTEDIT_TEST_MUTEX_PROBE";
+    const OK: &str = "another test owns the endpoint";
+    if std::env::var_os(PROBE).is_some() {
+        assert!(std::env::args_os().skip(1).eq(ARGS));
+        assert!(support::endpoint::acquire_for(0).is_none());
+        println!("{OK}");
+        return;
+    }
+    let _guard = support::endpoint::acquire();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(ARGS).env(PROBE, "1").stdout(Stdio::piped()).spawn().unwrap();
+    let guard = support::ChildGuard(&mut child);
+    let output = read_output(guard.0);
+    let status = wait_for_exit(guard.0);
+    drop(guard);
+    assert_eq!(exit_code(status), 0);
+    assert!(String::from_utf8_lossy(&output.join().unwrap()).contains(OK));
+}
+
+#[test]
 fn an_existing_listener_prevents_a_cold_request_test() {
-    let _serial = support::SERIAL.lock().unwrap();
+    let _serial = support::endpoint::acquire();
     let _running = support::reserve_endpoint().unwrap();
     assert!(support::reserve_endpoint().is_err());
 }
@@ -225,6 +259,7 @@ fn a_cold_move_without_a_session_answers_without_creating_one() {
 
 #[test]
 fn the_editor_rejects_actions_reserved_for_notes() {
+    let _cold = support::cold();
     // These have no required fields. Becoming known to the shared
     // reader must not make either action available through FastEdit.
     for (action, id) in [("hide_results", "note-1"), ("quick_note", "note-2")] {
@@ -235,6 +270,7 @@ fn the_editor_rejects_actions_reserved_for_notes() {
 
 #[test]
 fn the_real_program_rejects_malformed_oversize_and_unavailable_requests() {
+    let _cold = support::cold();
     let (exit, output) = invoke("--request", None);
     assert_eq!(exit, 2);
     assert!(output.is_empty());

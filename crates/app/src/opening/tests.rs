@@ -256,6 +256,27 @@ fn moving_the_open_to_a_new_tab_keeps_newer_messages_and_composition() {
 }
 
 #[test]
+fn a_reload_uses_the_position_chosen_while_the_file_was_opening() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let path = area.0.join("latest.txt");
+    std::fs::write(&path, b"first\r\nsecond").unwrap();
+    let mut a = app();
+    a.open_file(path.clone());
+    run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.digest.is_some());
+    for (top, caret) in [(7, 9), (0, 0)] {
+        let token = a.tab().buf.token;
+        a.open(a.id(), path.clone(), true);
+        assert!(a.tab().buf.wanted.is_some());
+        let v = &mut a.tab_mut().view;
+        (v.top, v.caret, v.anchor) = (top, caret, caret);
+        run_posted(&mut a, |a| a.tab().buf.token != token && a.tab().buf.state == State::Ready);
+        assert_eq!((a.tab().view.top, a.tab().view.caret), (top, caret));
+    }
+    watch::unwatch(a.id());
+}
+
+#[test]
 fn a_reload_restores_the_row_and_an_editable_character_boundary() {
     let _one = posted_alone();
     let area = Area::new();

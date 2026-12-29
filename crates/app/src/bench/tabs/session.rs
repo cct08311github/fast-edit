@@ -1,7 +1,7 @@
 //! Restore through the real disk store and the window's normal startup path.
 use super::{
     call, files, remote, retry_cleanup, stall, timed, App, Enc, File, OpenOptions, Path, PathBuf, Report, State, COUNT,
-    FILES,
+    SampleDir, FILES,
 };
 use crate::files::{store, Stamp};
 use crate::memory::Parked;
@@ -11,9 +11,10 @@ use fastedit_core::Access;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
 };
 
 // Far enough along to require revealing the tab. Neither end is the right answer.
@@ -27,13 +28,13 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
     r.head(&format!("從磁碟還原 {COUNT} 個頁籤"));
     let dir = files::disk_path(dir).map_err(|e| e.to_string())?;
     let base = dir.join(format!("fe-session-{}", files::unique()));
-    fs::create_dir(&base).map_err(|e| e.to_string())?;
-    let mut owned = vec![];
+    let mut owned = Owned::default();
+    owned.dirs.push(SampleDir::create(&base).map_err(|e| e.to_string())?);
     let result = prepare(&base, &mut owned)
         .map_err(|e| e.to_string())
         .and_then(|(_handles, paths)| measure(r, dir.join(FILES[7]), base.clone(), paths));
     // Even on failure, only touch our own store files and empty directories.
-    if let Err(e) = cleanup(&base, owned) {
+    if let Err(e) = cleanup(owned) {
         r.fact(&format!("工作階段量測暫存清理失敗（{e}）"), false);
     }
     result
@@ -43,7 +44,39 @@ fn content(n: usize) -> String {
     format!("file {n:03}  工作階段還原\r\n第二行\r\n")
 }
 
-fn prepare(base: &Path, owned: &mut Vec<(PathBuf, Stamp)>) -> io::Result<(Vec<File>, Vec<PathBuf>)> {
+#[derive(Default)]
+struct Owned {
+    dirs: Vec<SampleDir>,
+    files: Vec<(PathBuf, Stamp)>,
+}
+
+/// Record identity from the exclusive creating handle. If identification or
+/// writing fails, only that handle may delete the incomplete fixture.
+fn write_record(owned: &mut Owned, path: &Path, bytes: &[u8], identify: impl FnOnce(&File) -> io::Result<Stamp>) -> io::Result<()> {
+    let mut f = OpenOptions::new().write(true).create_new(true).share_mode(0)
+        .access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0).open(path)?;
+    let made = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| identify(&f))
+        .and_then(|stamp| super::identifiable(stamp).then_some(stamp).ok_or_else(|| io::Error::other("無法辨識量測紀錄")));
+    let stamp = match made {
+        Ok(stamp) => stamp,
+        Err(e) => {
+            files::delete(&f)?;
+            return Err(e);
+        }
+    };
+    owned.files.push((path.to_owned(), stamp));
+    drop(f);
+    // Last-write time can settle when the writer closes. Never adopt a
+    // different file at the same name when taking the final timestamp.
+    let finished = Stamp::peek(path)?;
+    if !super::same_file(stamp, finished) || finished.len != bytes.len() as u64 {
+        return Err(io::Error::other("量測紀錄身分不符，已保留"));
+    }
+    owned.files.last_mut().unwrap().1 = finished;
+    Ok(())
+}
+
+fn prepare(base: &Path, owned: &mut Owned) -> io::Result<(Vec<File>, Vec<PathBuf>)> {
     let mut session = Session { active: ACTIVE, ..Default::default() };
     let (mut handles, mut paths) = (vec![], vec![]);
     for n in 0..COUNT {
@@ -78,18 +111,9 @@ fn prepare(base: &Path, owned: &mut Vec<(PathBuf, Stamp)>) -> io::Result<(Vec<Fi
     // Create the lock exclusively before the store opens it for reuse.
     let app = base.join("FastEdit");
     let state = app.join(store::FOLDER);
-    fs::create_dir(app)?;
-    fs::create_dir(&state)?;
-    let lock_path = state.join(store::LOCK);
-    let lock = File::create_new(&lock_path)?;
-    owned.push((lock_path, Stamp::of(&lock)?));
-    drop(lock);
-    let mut remember = |name: &str| -> io::Result<()> {
-        let path = state.join(name);
-        let stamp = Stamp::peek(&path)?;
-        owned.push((path, stamp));
-        Ok(())
-    };
+    owned.dirs.push(SampleDir::create(&app)?);
+    owned.dirs.push(SampleDir::create(&state)?);
+    write_record(owned, &state.join(store::LOCK), &[], Stamp::of)?;
     let mut store = store::Store::at(base.to_owned())?;
     let initial = store.load();
     // There must be exactly our own lease, not even an unreadable older file.
@@ -97,10 +121,17 @@ fn prepare(base: &Path, owned: &mut Vec<(PathBuf, Stamp)>) -> io::Result<(Vec<Fi
     if !initial.warning.is_empty() || !store.needs_settings() || names.len() != 1 || names[0] != store::LOCK {
         return Err(io::Error::other("量測資料夾已有工作階段或設定，已保留"));
     }
-    store.write_session(&session)?;
-    remember(store::SLOTS[0])?;
-    store.write_settings(&Settings { recent: false, ..Default::default() })?;
-    remember(store::SETTINGS)?;
+    // Same initial generation and encoders as Store. Keep its lease and
+    // directory pins while seeding, then read back through the real store.
+    let settings = Settings { recent: false, ..Default::default() };
+    write_record(owned, &state.join(store::SLOTS[0]), &session.encode_generation(1)?, Stamp::of)?;
+    write_record(owned, &state.join(store::SETTINGS), &settings.try_encode()?, Stamp::of)?;
+    let check = store.load();
+    if !check.warning.is_empty() || !check.notice.is_empty() || check.settings_unavailable
+        || store.needs_settings() || check.session != session || check.settings != settings
+    {
+        return Err(io::Error::other("工作階段量測初始資料核對失敗"));
+    }
     drop(store);
     Ok((handles, paths))
 }
@@ -150,7 +181,9 @@ fn measure_with(
             return None;
         }
         a.new_file(a.id());
-        Some((std::mem::take(&mut a.recent_files), a.strip.single, a.gfx.font_size))
+        let recent = std::mem::take(&mut a.recent_files);
+        a.recent_files.set_on(true);
+        Some((recent, a.strip.single, a.gfx.font_size))
     })?;
     let Some((recent, single, font_size)) = saved else {
         r.fact("此視窗另有內容，未量測還原。請用 --bench 在獨立視窗執行", false);
@@ -182,7 +215,8 @@ fn measure_with(
             && snap.len() == expected.len() as u64
             && snap.read(0, snap.len(), Access::Cached).as_deref() == Some(expected.as_bytes());
 
-        let settings = !a.recent_files.on;
+        // Unreadable preferences also disable recent files, with a warning.
+        let settings = !a.recent_files.on && a.kept.is_none();
         a.stats.want = None;
         a.end_session_measurement();
         let ids: Vec<_> = a
@@ -227,16 +261,18 @@ fn measure_with(
     Ok(())
 }
 
-fn cleanup(base: &Path, owned: Vec<(PathBuf, Stamp)>) -> io::Result<()> {
+fn cleanup(owned: Owned) -> io::Result<()> {
     let mut result = Ok(());
-    for (path, stamp) in owned.into_iter().rev() {
+    for (path, stamp) in owned.files.into_iter().rev() {
         let removed = retry_cleanup(|| {
             let file = OpenOptions::new()
                 .access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
                 .share_mode(0)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(&path)?;
-            if !super::identifiable(stamp) || Stamp::of(&file)? != stamp {
+            if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                || !super::identifiable(stamp) || Stamp::of(&file)? != stamp
+            {
                 return Err(io::Error::other("量測檔案身分不符，已保留"));
             }
             files::delete(&file)
@@ -244,10 +280,10 @@ fn cleanup(base: &Path, owned: Vec<(PathBuf, Stamp)>) -> io::Result<()> {
         result = result.and(removed);
     }
     result?;
-    let app = base.join("FastEdit");
-    retry_cleanup(|| fs::remove_dir(app.join(store::FOLDER)))?;
-    retry_cleanup(|| fs::remove_dir(&app))?;
-    retry_cleanup(|| fs::remove_dir(base))
+    for dir in owned.dirs.into_iter().rev() {
+        dir.remove()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -255,6 +291,110 @@ mod tests {
     use super::*;
     use crate::window::{posted_alone, run_posted};
     use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn early_session_cleanup_only_removes_directories_it_created() {
+        for levels in 1..=3 {
+            let dir = crate::session::tests::Area::new();
+            let base = dir.0.join("base");
+            let app = base.join("FastEdit");
+            let state = app.join(store::FOLDER);
+            let mut owned = Owned::default();
+            for path in [&base, &app, &state].into_iter().take(levels) {
+                owned.dirs.push(SampleDir::create(path).unwrap());
+            }
+            cleanup(owned).unwrap();
+            assert!(!base.exists());
+        }
+        let dir = crate::session::tests::Area::new();
+        let foreign = dir.0.join("existing");
+        fs::create_dir(&foreign).unwrap();
+        assert!(SampleDir::create(&foreign).is_err());
+        assert!(foreign.is_dir());
+    }
+
+    #[test]
+    fn a_missing_record_stamp_is_cleaned_using_the_creating_handle() {
+        let dir = crate::session::tests::Area::new();
+        let path = dir.0.join("record");
+        let mut owned = Owned::default();
+        assert!(write_record(&mut owned, &path, b"sample", |_| Err(io::Error::other("stamp"))).is_err());
+        assert!(!path.exists() && owned.files.is_empty());
+        fs::write(&path, b"not ours").unwrap();
+        assert!(write_record(&mut owned, &path, b"sample", Stamp::of).is_err());
+        cleanup(owned).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn session_samples_match_real_store_bytes_and_a_second_generation_still_rotates() {
+        let dir = crate::session::tests::Area::new();
+        let base = dir.0.join("base");
+        let mut owned = Owned::default();
+        owned.dirs.push(SampleDir::create(&base).unwrap());
+        let (held, paths) = prepare(&base, &mut owned).unwrap();
+        assert_eq!((held.len(), paths.len()), (COUNT, COUNT));
+        let seeded = base.join("FastEdit").join(store::FOLDER);
+        let mut reader = store::Store::at(base.clone()).unwrap();
+        let loaded = reader.load();
+        assert!(loaded.warning.is_empty() && !loaded.settings_unavailable);
+        assert_eq!(loaded.session.active, ACTIVE);
+        assert_eq!(loaded.session.tabs.len(), COUNT);
+        assert!(!loaded.settings.recent);
+        drop(reader);
+
+        let real = crate::session::tests::Area::new();
+        let state = real.0.join("FastEdit").join(store::FOLDER);
+        let mut writer = store::Store::at(real.0.clone()).unwrap();
+        writer.load();
+        writer.write_session(&loaded.session).unwrap();
+        writer.write_settings(&loaded.settings).unwrap();
+        for name in [store::SLOTS[0], store::SETTINGS] {
+            assert_eq!(fs::read(seeded.join(name)).unwrap(), fs::read(state.join(name)).unwrap());
+        }
+        let mut second = loaded.session;
+        second.active = ACTIVE + 1;
+        writer.write_session(&second).unwrap();
+        assert_eq!(writer.load().session, second);
+        assert_eq!(fs::read(state.join(store::SLOTS[0])).unwrap(), fs::read(seeded.join(store::SLOTS[0])).unwrap());
+        assert_eq!(Session::decode_generation(&fs::read(state.join(store::SLOTS[1])).unwrap()).unwrap(), (2, second));
+        drop(writer);
+        drop(held);
+        cleanup(owned).unwrap();
+        assert!(!base.exists());
+    }
+
+    #[test]
+    fn recent_must_change_without_a_session_warning_and_the_original_state_is_restored() {
+        let _one = posted_alone();
+        for (applied, warning) in [(false, false), (true, true), (true, false)] {
+            let mut a = App::new(HWND::default(), 96.0).unwrap();
+            a.recent_files.set_on(false);
+            let worker = std::thread::spawn(move || {
+                let mut r = Report::default();
+                measure_with(&mut r, "previous.txt".into(), vec![], || {
+                    let enabled = call(move |a| {
+                        let enabled = a.recent_files.on;
+                        if applied {
+                            a.recent_files.set_on(false);
+                        }
+                        if warning {
+                            a.kept = Some("settings unavailable".into());
+                        }
+                        enabled
+                    })?;
+                    assert!(enabled);
+                    Ok((Ok(1.0), (1.0, String::new())))
+                }).unwrap();
+                r.text
+            });
+            run_posted(&mut a, |_| worker.is_finished());
+            let text = worker.join().unwrap();
+            let status = if applied && !warning { "達標" } else { "未達" };
+            assert!(text.contains(&format!("{status}  已依設定檔關閉最近開啟紀錄")));
+            assert!(!a.recent_files.on);
+        }
+    }
 
     #[test]
     fn failed_stall_samples_still_restore_the_window() {
@@ -291,10 +431,10 @@ mod tests {
         let stamp = Stamp::of_path(&path).unwrap();
         let unknown = Stamp { id: (0, 0), identity: None, ..stamp };
         assert!(!super::super::identifiable(unknown));
-        assert!(cleanup(&dir.0, vec![(path.clone(), unknown)]).is_err());
+        assert!(cleanup(Owned { files: vec![(path.clone(), unknown)], ..Default::default() }).is_err());
         fs::rename(&path, dir.0.join("held.txt")).unwrap();
         fs::write(&path, b"replacement").unwrap();
-        assert!(cleanup(&dir.0, vec![(path.clone(), stamp)]).is_err());
+        assert!(cleanup(Owned { files: vec![(path.clone(), stamp)], ..Default::default() }).is_err());
         assert_eq!(fs::read(path).unwrap(), b"replacement");
     }
 }

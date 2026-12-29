@@ -106,14 +106,17 @@ pub fn finish() {
     while start.elapsed() < budget {
         match tx.try_send(task) {
             Ok(()) => {
-                let _ = rx.recv_timeout(budget.saturating_sub(start.elapsed()));
+                if rx.recv_timeout(budget.saturating_sub(start.elapsed())).is_err() {
+                    MISSED.store(true, Ordering::Relaxed);
+                }
                 return;
             }
-            Err(TrySendError::Disconnected(_)) => return,
+            Err(TrySendError::Disconnected(_)) => break,
             Err(TrySendError::Full(t)) => task = t,
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    MISSED.store(true, Ordering::Relaxed);
 }
 
 /// A release panic aborts without draining queues. Write this one directly,
@@ -174,7 +177,9 @@ mod tests {
 
         // No room even for the flush request. Keep the whole original queue.
         let budget = Duration::from_secs(1);
+        MISSED.store(false, Ordering::Relaxed);
         assert!(bounded_call(finish) >= budget);
+        assert!(missed());
         for code in 0..32 {
             let Ok(Task::Write(record)) = tasks.try_recv() else { panic!("lost queued diagnostic") };
             assert_eq!((record.stage, record.error), (Stage::Read, Some(code)));
@@ -182,9 +187,14 @@ mod tests {
         assert!(matches!(tasks.try_recv(), Err(TryRecvError::Empty)));
 
         // The next flush fits, but no acknowledgement arrives before its deadline.
+        MISSED.store(false, Ordering::Relaxed);
         assert!(bounded_call(finish) >= budget);
         let Ok(Task::Flush(ack)) = tasks.try_recv() else { panic!("missing flush") };
         assert!(matches!(ack.try_send(()), Err(TrySendError::Disconnected(()))));
+        assert!(missed());
+        drop(tasks);
+        MISSED.store(false, Ordering::Relaxed);
+        bounded_call(finish);
         assert!(missed());
         assert_eq!(std::fs::read_dir(&area.0).unwrap().count(), 0);
         println!("{DONE}");

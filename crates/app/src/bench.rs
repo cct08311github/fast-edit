@@ -176,6 +176,11 @@ pub fn ask(h: HWND) {
     }
 }
 
+// Both entry points must compare the exact disk spelling used by open_scoped.
+fn measurement_folder(path: &Path) -> Result<PathBuf, &'static str> {
+    files::disk_path(path).map_err(|_| "無法辨識量測資料夾")
+}
+
 /// Menu-driven run inside a fresh, isolated benchmark process.
 pub fn choose(h: HWND) {
     if CONTROL.state.load(Ordering::Acquire) != IDLE {
@@ -193,6 +198,13 @@ pub fn choose(h: HWND) {
         return;
     }
     let Some(dir) = pick_folder(h) else { return };
+    let dir = match measurement_folder(&dir) {
+        Ok(dir) => dir,
+        Err(e) => {
+            message(h, e, MB_ICONWARNING);
+            return;
+        }
+    };
     let far = remote(&dir);
     let scale = if far { 0.1 } else { 1.0 };
     if !enough_space(free_space(&dir), scale, far) {
@@ -227,7 +239,10 @@ pub fn from_args(args: &[std::ffi::OsString]) {
     let Some((dir, rest)) = args.split_first().filter(|(d, _)| !d.is_empty()) else {
         return stop("請指定量測資料夾");
     };
-    let Ok(dir) = files::disk_path(Path::new(dir)) else { return stop("無法辨識量測資料夾") };
+    let dir = match measurement_folder(Path::new(dir)) {
+        Ok(dir) => dir,
+        Err(e) => return stop(e),
+    };
     let far = remote(&dir);
     let scale = match scale_for(far, rest) {
         Ok(scale) => scale,
@@ -268,11 +283,10 @@ fn start(p: Plan) {
         let dir = p.dir.join(FOLDER);
         let mut r = Report::default();
         // An existing folder is left alone: only files made here are ever deleted.
-        let made = std::fs::create_dir(&dir).map_err(|e| e.to_string());
-        let ours = made.is_ok();
+        let made = SampleDir::create(&dir);
         let mut samples = Samples::default();
         let recent = call(|a| (a.recent_files.files.clone(), a.closed.generation())).ok();
-        if let Err(e) = made.and_then(|_| run(&p, &dir, &mut r, &mut samples)) {
+        if let Err(e) = made.as_ref().map_err(|e| e.to_string()).and_then(|_| run(&p, &dir, &mut r, &mut samples)) {
             if quit {
                 automation_error(&e);
             }
@@ -290,9 +304,9 @@ fn start(p: Plan) {
             r.fact("量測結束時仍有輸入或其他頁籤內容，已保留", false);
         }
         std::thread::sleep(Duration::from_millis(300));
-        if ours {
+        if let Ok(ours) = made {
             let cleaned = samples.cleanup();
-            let removed = retry_cleanup(|| std::fs::remove_dir(&dir));
+            let removed = ours.remove();
             if let Err(e) = cleaned.and(removed) {
                 r.fact(&format!("量測暫存未能清理（{e}）"), false);
             }
@@ -497,15 +511,24 @@ fn measure_action(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App, b
 fn measure_checked(
     act: impl FnOnce(&mut App) -> Result<(), String> + Send + 'static, ready: fn(&App, bool) -> bool,
 ) -> Result<(f64, f64), String> {
+    measure_with_limit(act, ready, LIMIT)
+}
+
+fn measure_with_limit(
+    act: impl FnOnce(&mut App) -> Result<(), String> + Send + 'static, ready: fn(&App, bool) -> bool, limit: Duration,
+) -> Result<(f64, f64), String> {
     continuing()?;
     let sent = Instant::now();
     let t = call(move |a| {
         let t = Instant::now();
         a.stats.shown = None;
         a.stats.want = Some(ready);
-        act(a).map(|_| t)
+        act(a).inspect_err(|_| a.stats.want = None).map(|_| t)
     })??;
-    let s = wait_for("畫面", LIMIT, |a| a.stats.shown)?;
+    let s = wait_for("畫面", limit, |a| a.stats.shown).inspect_err(|_| {
+        // The worker is the sole issuer of actions. Clear before its next action.
+        let _ = call(|a| a.stats.want = None);
+    })?;
     crate::key_timing::action_ms(sent, t, s).ok_or("指令與畫面時間不符".into())
 }
 #[derive(Clone, Copy)]
@@ -603,6 +626,44 @@ fn same_file(a: files::Stamp, b: files::Stamp) -> bool {
         (Some(x), Some(y)) => x == y,
         (None, None) => a.id == b.id && !matches!(a.id.0, 0 | u32::MAX) && !matches!(a.id.1, 0 | u64::MAX),
         _ => false,
+    }
+}
+
+/// Keep a directory pinned during use. Recheck its identity after dropping
+/// the pin and remove through the checked handle, never recursively by name.
+struct SampleDir {
+    path: PathBuf,
+    pin: File,
+    stamp: files::Stamp,
+}
+
+impl SampleDir {
+    fn create(path: &Path) -> io::Result<Self> {
+        std::fs::create_dir(path)?;
+        let pin = OpenOptions::new().access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0).open(path)?;
+        let m = pin.metadata()?;
+        let stamp = files::Stamp::of(&pin)?;
+        if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || !identifiable(stamp) {
+            return Err(io::Error::other("無法辨識量測資料夾，已保留"));
+        }
+        Ok(Self { path: path.to_owned(), pin, stamp })
+    }
+
+    fn remove(self) -> io::Result<()> {
+        drop(self.pin);
+        retry_cleanup(|| {
+            let dir = OpenOptions::new().access_mode((DELETE | FILE_READ_ATTRIBUTES).0).share_mode(0)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0).open(&self.path)?;
+            let m = dir.metadata()?;
+            if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                || !same_file(self.stamp, files::Stamp::of(&dir)?)
+            {
+                return Err(io::Error::other("量測資料夾身分不符，已保留"));
+            }
+            files::delete(&dir)
+        })
     }
 }
 
@@ -890,32 +951,81 @@ fn fresh_output(base: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Mark the very end of a child's output. A failed exclusive create or
-/// incomplete write cannot turn an unrelated or partial file into a result.
-pub(super) fn write_child(path: &Path, text: &str) -> io::Result<()> {
-    write_new(path, format!("{text}\r\nFastEdit\t{}\r\n", std::process::id()).as_bytes())
+// Internal runs pass an exclusive file handle as stdout. Only the original
+// file is deleted, including when the child fails after writing its report.
+// Standalone --bench-start still requires an exclusively created disk file.
+const REPORT_STREAM: &str = ":FastEdit-benchmark-output:";
+const REPORT_ID: &str = "FASTEDIT_BENCH_OUTPUT_ID";
+
+fn new_output(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create_new(true).share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(files::disk_path(path)?)
 }
 
-fn child_report(path: &Path, pid: u32) -> io::Result<String> {
-    use std::io::Read;
-    let mut f = OpenOptions::new().read(true).access_mode((FILE_GENERIC_READ | DELETE).0)
-        .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+fn output_id(f: &File) -> io::Result<String> {
+    let stamp = files::Stamp::of(f)?;
+    if !identifiable(stamp) || f.metadata()?.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY).0 != 0 {
+        return Err(io::Error::other("無法辨識子行程量測結果檔"));
+    }
+    Ok(format!("{:?}-{:?}", stamp.id, stamp.identity))
+}
+
+fn write_report_stream(f: &mut File, expected: &str, bytes: &[u8]) -> io::Result<()> {
+    if output_id(f)? != expected || f.metadata()?.len() != 0 {
+        return Err(io::Error::other("子行程量測結果檔身分或大小不符"));
+    }
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+pub(super) fn write_child(path: &Path, text: &str) -> io::Result<()> {
+    use std::os::windows::io::AsHandle;
+    let report = format!("{text}\r\nFastEdit\t{}\r\n", std::process::id());
+    if path != Path::new(REPORT_STREAM) {
+        return write_new(path, report.as_bytes());
+    }
+    let expected = std::env::var(REPORT_ID).map_err(io::Error::other)?;
+    let stream = io::stdout();
+    if HANDLE(stream.as_raw_handle()).is_invalid() {
+        return Err(io::Error::other("未取得子行程量測結果檔"));
+    }
+    let mut f = File::from(stream.as_handle().try_clone_to_owned()?);
+    write_report_stream(&mut f, &expected, report.as_bytes())
+}
+
+fn measure_child(file: &Path, base: &Path, how: Option<&str>) -> Result<(Spawned, File), String> {
+    let path = fresh_output(base)?;
+    let io = |e: io::Error| e.to_string();
+    let out = new_output(&path).map_err(io)?;
+    let mut cmd = Command::new(std::env::current_exe().map_err(io)?);
+    cmd.arg("--bench-start").arg(REPORT_STREAM).arg(file).args(how)
+        .env(REPORT_ID, output_id(&out).map_err(io)?).stdout(out.try_clone().map_err(io)?);
+    Ok((spawn(&mut cmd).map_err(io)?, out))
+}
+
+fn finish_output(mut out: File, pid: u32, ended: Result<(), String>) -> Result<String, String> {
+    ended?;
+    read_child_report(&mut out, pid).map_err(|e| format!("未取得本次子行程的結果（{e}）"))
+}
+
+fn read_child_report(f: &mut File, pid: u32) -> io::Result<String> {
+    use std::io::{Read, Seek};
+    f.rewind()?;
     let attrs = f.metadata()?.file_attributes();
     if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY).0 != 0 {
         return Err(io::Error::other("量測結果檔不是一般檔案"));
     }
     let mut text = String::new();
     const MAX_REPORT: u64 = 1 << 20;
-    (&mut f).take(MAX_REPORT + 1).read_to_string(&mut text)?;
+    f.take(MAX_REPORT + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_REPORT {
-        return Err(io::Error::other("量測結果檔過大，已保留"));
+        return Err(io::Error::other("量測結果檔過大"));
     }
     let trailer = format!("\r\nFastEdit\t{pid}\r\n");
     if !text.ends_with(&trailer) {
         return Err(io::Error::other("量測結果不完整或行程不符"));
     }
     text.truncate(text.len() - trailer.len());
-    files::delete(&f)?;
     Ok(text)
 }
 
@@ -923,12 +1033,10 @@ fn child_report(path: &Path, pid: u32) -> io::Result<String> {
 /// graphics driver is loaded from cold, or not at all.
 fn child(r: &mut Report, how: &str, file: &Path, out: &Path) -> Result<(), String> {
     continuing()?;
-    let out = fresh_output(out)?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut s = spawn(Command::new(exe).arg("--bench-start").arg(&out).arg(file).arg(how)).map_err(|e| e.to_string())?;
+    let (mut s, out) = measure_child(file, out, Some(how))?;
     // Leave time for the driven child to write its own timeout diagnostic and exit.
-    reap(&mut s.child, LIMIT + Duration::from_secs(15))?;
-    let text = child_report(&out, s.child.id()).map_err(|e| format!("未取得本次子行程的結果（{e}）"))?;
+    let ended = reap_with(&mut s.child, LIMIT + Duration::from_secs(15), ChildKind::Window(file), &CONTROL);
+    let text = finish_output(out, s.child.id(), ended)?;
     let (head, lines) = text.split_once('\n').ok_or("結果不完整")?;
     let (bad, unmeasured) = crate::key_timing::read_child_head(head).ok_or("結果不完整")?;
     r.bad += bad;
@@ -964,12 +1072,15 @@ fn cards(r: &mut Report, files: &[(&str, &Path)], out: &Path) {
 pub fn drive(args: &[std::ffi::OsString]) {
     let Some(how) = boot::how(args).filter(|h| boot::driven(h)).map(str::to_string) else { return };
     let out = PathBuf::from(&args[1]);
+    // how() accepted exactly four arguments, including the requested document.
+    let target = files::disk_path(Path::new(&args[2]));
     let Some(active) = CONTROL.begin() else { return };
     let worker = std::thread::Builder::new().spawn(move || {
         let mut r = Report::default();
-        let done = match how.as_str() {
-            "switch" => switch_run(&mut r),
-            _ => draw_run(&mut r, how == "draw-hardware"),
+        let done = match &target {
+            Err(e) => Err(format!("無法辨識量測檔案（{e}）")),
+            Ok(file) if how == "switch" => switch_run(&mut r, file.clone()),
+            Ok(file) => draw_run(&mut r, how == "draw-hardware", file.clone()),
         };
         if let Err(e) = done {
             r.line(&format!("    未能量測：{e}"));
@@ -982,8 +1093,11 @@ pub fn drive(args: &[std::ffi::OsString]) {
         }
         post(move |a| {
             drop(active);
-            // A report failure must still end a driven run with its synthetic input.
-            a.quit = !opening_failed || !a.unsaved();
+            // Even after a report failure, discard only a verified synthetic edit.
+            match target {
+                Ok(path) => finish_driven(a, &path, opening_failed),
+                Err(_) => a.quit = !a.unsaved(),
+            }
         });
     });
     if let Err(e) = worker {
@@ -992,15 +1106,36 @@ pub fn drive(args: &[std::ffi::OsString]) {
     }
 }
 
-/// A key press or a wheel step, taking turns.
-fn input(h: HWND, i: u32) {
-    let (message, w) = match i % 4 {
-        0 => (WM_CHAR, 'a' as usize),
-        1 => (WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16),
-        2 => (WM_CHAR, '中' as usize),
-        _ => (WM_MOUSEWHEEL, 120 << 16),
+fn driven_target(a: &App, path: &Path) -> bool {
+    let t = a.tab();
+    a.tabs.len() == 1 && t.buf.path.as_deref() == Some(path) && t.buf.wanted.is_none()
+        && !a.unsaved() && t.buf.changing.is_none() && t.buf.doc.snapshot().enc == Enc::Utf8
+        && t.view.selection() == (t.view.caret, t.view.caret)
+}
+
+fn finish_driven(a: &mut App, path: &Path, opening_failed: bool) {
+    let measured = a.stats.measured.take();
+    if !opening_failed && measured.is_some() && a.tab().buf.path.as_deref() == Some(path) && a.tab().buf.doc.dirty() {
+        let _ = clear_sample(a, measured);
+    }
+    a.quit = !a.unsaved();
+    if !a.quit {
+        a.tab_mut().buf.message = "量測期間另有內容，已保留並取消結束程式".into();
+    }
+}
+
+/// A key press or a wheel step, taking turns. Count only successfully posted keys.
+fn input(h: HWND, i: u32) -> Result<Option<char>, String> {
+    let (message, w, key) = match i % 4 {
+        0 => (WM_CHAR, 'a' as usize, Some('a')),
+        1 => (WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, None),
+        2 => (WM_CHAR, '中' as usize, Some('中')),
+        _ => (WM_MOUSEWHEEL, 120 << 16, None),
     };
-    let _ = unsafe { PostMessageW(Some(h), message, WPARAM(w), LPARAM(0)) };
+    // SAFETY: a single character or wheel delta sent to our window, no pointer.
+    unsafe { PostMessageW(Some(h), message, WPARAM(w), LPARAM(0)) }
+        .map_err(|e| format!("無法送出測試輸入（{e}）"))?;
+    Ok(key)
 }
 
 /// The longest stall since the last call, and its details.
@@ -1015,17 +1150,41 @@ fn take_stall(a: &mut App) -> (f64, String) {
 const AFTER_SWITCH: &str = "換的那一刻到之後 1 秒，畫面最長停頓";
 const SWITCHED: &str = "已換成顯示卡繪圖";
 
-fn switch_run(r: &mut Report) -> Result<(), String> {
+fn switch_run(r: &mut Report, file: PathBuf) -> Result<(), String> {
     wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.frame_complete)?;
-    let hwnd = HWND(call(|a| a.hwnd.0 as isize)? as _);
+    let (hwnd, before, start, len) = call(move |a| {
+        let t = a.tab();
+        driven_target(a, &file).then(|| (a.hwnd.0 as isize, MeasuredEdit::of(t), t.view.caret, t.buf.doc.snapshot().len()))
+    })?.ok_or("切換量測前檔案或游標位置不符")?;
+    let mut i = 0;
+    let mut expected = String::new();
+    let result = switching_input(r, || {
+        if let Some(key) = input(HWND(hwnd as _), i)? {
+            expected.push(key);
+        }
+        i += 1;
+        Ok(())
+    });
+    if !expected.is_empty() {
+        // Even a complete first frame can precede the scan. Give queued test
+        // input time to drain before deciding which revision may be cleared.
+        if result.is_ok() {
+            wait("切換量測輸入", Duration::from_secs(5), |a| !a.tab().view.pending_edits())?;
+        }
+        let (after, snap) = call(|a| (MeasuredEdit::of(a.tab()), a.tab().buf.doc.snapshot().clone()))?;
+        let verified = checked_keys(before, after, expected.chars().count(), &snap, start, len, expected.as_bytes())?;
+        call(move |a| a.stats.measured = Some(verified))?;
+    }
+    result
+}
+
+fn switching_input(r: &mut Report, mut send: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     let software = own_usage()?;
     stall()?;
     let t = Instant::now();
-    let mut i = 0;
     while call(|a| a.gfx.card.under_way())? && t.elapsed() < Duration::from_secs(60) {
         continuing()?;
-        input(hwnd, i);
-        i += 1;
+        send()?;
         std::thread::sleep(Duration::from_millis(15));
     }
     let (during, during_at) = stall()?;
@@ -1051,8 +1210,7 @@ fn switch_run(r: &mut Report) -> Result<(), String> {
     wait("切換", Duration::from_secs(10), |a| a.gfx.on_card)?;
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(1) {
-        input(hwnd, i);
-        i += 1;
+        send()?;
         std::thread::sleep(Duration::from_millis(15));
     }
     let (after, after_at) = stall()?;
@@ -1087,7 +1245,7 @@ fn hardware_draw(r: &mut Report, on: bool, error: Option<i32>) -> Result<(), Str
     Err(format!("顯示卡不可用（未切換{why}），沒有數字"))
 }
 
-fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
+fn draw_run(r: &mut Report, card: bool, file: PathBuf) -> Result<(), String> {
     wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.tab().buf.state != State::Loading)?;
     call(|a| a.make_copy(a.id()))?;
     wait("本機副本", LIMIT, |a| a.tab().buf.state == State::Ready)?;
@@ -1111,12 +1269,11 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             }
         };
         timed(click, located)?;
-        let (id, token, revision, start, len, before, rows, paints) = call(|a| {
+        let (id, token, revision, start, len, before, rows, paints) = call(move |a| {
             let t = a.tab();
             let doc = &t.buf.doc;
             let at = t.view.caret;
-            if t.buf.state != State::Ready || doc.dirty() || doc.snapshot().enc != Enc::Utf8
-                || t.view.selection() != (at, at) || at == 0 || at >= doc.snapshot().len()
+            if t.buf.state != State::Ready || !driven_target(a, &file) || at == 0 || at >= doc.snapshot().len()
             {
                 return None;
             }
@@ -1154,6 +1311,9 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
             ))
         })?.ok_or("大視窗逐鍵輸入未完成")?;
         verify_typed(&snap, start, len, expected.as_bytes())?;
+        // The checked revision delta above also proves the sum fits.
+        let verified = MeasuredEdit { tab: id, token, revision: revision + keys };
+        call(move |a| a.stats.measured = Some(verified))?;
         if detail.is_empty() || pause <= 0.0 {
             return Err("大視窗打字期間畫面訊息計時不完整".into());
         }
@@ -1196,27 +1356,60 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
 /// How long a process started here may take to end.
 const CHILD_LIMIT: Duration = Duration::from_secs(30);
 
-/// Wait on the process itself. Never wait indefinitely after a failed kill,
-/// and never accept a report from a child that did not exit successfully.
-fn reap(c: &mut Child, limit: Duration) -> Result<(), String> {
+enum ChildKind<'a> {
+    // Only cmd /c exit and --bench-exit cannot own a document.
+    Probe,
+    Window(&'a Path),
+    Editor,
+}
+
+const POLL: Duration = Duration::from_millis(50);
+
+/// Wait only up to the original deadline. An editor can acquire real input
+/// even in a measurement, so forcibly reap only the noninteractive probes.
+fn reap_with(c: &mut Child, limit: Duration, kind: ChildKind<'_>, control: &Control) -> Result<(), String> {
     let handle = HANDLE(c.as_raw_handle());
-    let status = unsafe { WaitForSingleObject(handle, limit.as_millis() as u32) };
-    if status != WAIT_OBJECT_0 {
-        let _ = c.kill();
-        if unsafe { WaitForSingleObject(handle, 5000) } != WAIT_OBJECT_0 {
-            return Err("子行程未能結束".into());
+    let start = Instant::now();
+    let why = loop {
+        if control.cancelled() {
+            break "已要求關閉量測視窗".to_string();
         }
-        return Err(if status == WAIT_TIMEOUT {
-            format!("超過 {} 秒沒有結束", limit.as_secs())
-        } else {
-            "無法等候子行程".into()
-        });
+        let remaining = limit.saturating_sub(start.elapsed());
+        let next = remaining.min(POLL).as_millis() as u32;
+        // SAFETY: c owns the process handle throughout both bounded waits.
+        match unsafe { WaitForSingleObject(handle, next) } {
+            WAIT_OBJECT_0 => {
+                let status = c.wait().map_err(|e| e.to_string())?;
+                return if status.success() { Ok(()) } else { Err(format!("子行程未正常結束（{status}）")) };
+            }
+            WAIT_TIMEOUT if start.elapsed() < limit => continue,
+            WAIT_TIMEOUT => break format!("超過 {} 秒沒有結束", limit.as_secs()),
+            _ => break "無法等候子行程".into(),
+        }
+    };
+    if matches!(c.try_wait(), Ok(Some(_))) {
+        return Err(why);
     }
-    let status = c.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("子行程未正常結束（{status}）"));
+    match kind {
+        ChildKind::Probe => {
+            let _ = c.kill();
+            if unsafe { WaitForSingleObject(handle, 5000) } != WAIT_OBJECT_0 {
+                return Err(format!("{why}，子行程未能結束"));
+            }
+        }
+        ChildKind::Window(file) => {
+            let name = file.file_name().ok_or("沒有量測檔名")?.to_string_lossy();
+            if let Some(h) = window_of(c.id(), &name) {
+                let _ = close_editor(c, h, &name);
+            }
+            // Never force a window with unexpected input to disappear.
+            if unsafe { WaitForSingleObject(handle, 1000) } != WAIT_OBJECT_0 {
+                return Err(format!("{why}，量測子視窗未結束，已保留"));
+            }
+        }
+        ChildKind::Editor => return Err(format!("{why}，編輯器未結束，已保留")),
     }
-    Ok(())
+    Err(why)
 }
 
 struct Spawned {
@@ -1237,8 +1430,9 @@ fn spawn(c: &mut Command) -> std::io::Result<Spawned> {
 
 /// For a program that only starts and ends: when the call returned and when the process ended.
 fn start_and_end(c: &mut Command) -> Result<(f64, f64), String> {
+    continuing()?;
     let mut s = spawn(c).map_err(|e| e.to_string())?;
-    reap(&mut s.child, CHILD_LIMIT)?;
+    reap_with(&mut s.child, CHILD_LIMIT, ChildKind::Probe, &CONTROL)?;
     let ended = boot::times(HANDLE(s.child.as_raw_handle())).1;
     let elapsed = ended.and_then(|t| boot::since(s.before, t)).ok_or("未記錄行程結束時間")?;
     Ok((s.returned.ok_or("未記錄建立行程的呼叫返回時間")?, elapsed))
@@ -1266,14 +1460,9 @@ impl Start {
 
 fn start_once(file: &Path, out: &Path, how: Option<&str>) -> Result<Start, String> {
     continuing()?;
-    let out = fresh_output(out)?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut c = Command::new(exe);
-    c.arg("--bench-start").arg(&out).arg(file);
-    c.args(how);
-    let mut s = spawn(&mut c).map_err(|e| e.to_string())?;
-    reap(&mut s.child, CHILD_LIMIT)?;
-    let text = child_report(&out, s.child.id()).map_err(|e| format!("未取得本次子行程的結果（{e}）"))?;
+    let (mut s, out) = measure_child(file, out, how)?;
+    let ended = reap_with(&mut s.child, CHILD_LIMIT, ChildKind::Window(file), &CONTROL);
+    let text = finish_output(out, s.child.id(), ended)?;
     let value = |name: &str| text.lines().find_map(|l| l.split_once('\t').filter(|p| p.0 == name).map(|p| p.1));
     let created = s.created.ok_or("未記錄行程建立時間")?;
     let returned = s.returned.ok_or("未記錄建立行程的呼叫返回時間")?;
@@ -1651,6 +1840,11 @@ fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), S
 
 // ---- Other editors ---------------------------------------------------------------------
 
+fn title_matches(buffer: &[u16], count: i32, name: &str) -> bool {
+    usize::try_from(count).ok().and_then(|n| buffer.get(..n))
+        .is_some_and(|text| !text.is_empty() && String::from_utf16_lossy(text).contains(name))
+}
+
 /// Finds a visible window of process `pid` whose title contains `name`.
 fn window_of(pid: u32, name: &str) -> Option<HWND> {
     struct Want<'a>(u32, &'a str, Option<HWND>);
@@ -1660,9 +1854,10 @@ fn window_of(pid: u32, name: &str) -> Option<HWND> {
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         if pid == w.0 && unsafe { IsWindowVisible(h) }.as_bool() {
             let mut b = [0u16; 512];
-            let n = unsafe { InternalGetWindowText(h, &mut b) } as usize;
-            if String::from_utf16_lossy(&b[..n]).contains(w.1) {
+            let n = unsafe { InternalGetWindowText(h, &mut b) };
+            if title_matches(&b, n, w.1) {
                 w.2 = Some(h);
+                return false.into();
             }
         }
         true.into()
@@ -1678,60 +1873,89 @@ struct Launch {
     created: f64,
     returned: f64,
 }
+fn close_editor(c: &mut Child, hwnd: HWND, name: &str) -> Result<(), String> {
+    if c.try_wait().map_err(|e| e.to_string())?.is_some() || window_of(c.id(), name) != Some(hwnd) {
+        return Err("編輯器的視窗已變動，未要求關閉".into());
+    }
+    // SAFETY: the visible window still belongs to our child and shows the
+    // requested document. WM_CLOSE lets the editor prompt for any changes.
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|e| e.to_string())
+}
+
 /// Starts an editor with a file and waits until its window names the file and answers messages.
 fn launch(exe: &Path, args: &[&str], file: &Path) -> Result<Launch, String> {
     continuing()?;
+    let name = file.file_name().ok_or("沒有量測檔名")?.to_string_lossy();
     let t = Instant::now();
     let mut command = Command::new(exe);
     command.args(args).arg(file);
     let Spawned { child: mut c, created, returned, .. } = spawn(&mut command).map_err(|e| e.to_string())?;
-    let name = file.file_name().unwrap().to_string_lossy().into_owned();
-    let result = loop {
-        if t.elapsed() > LIMIT {
-            break Err("超過 180 秒".to_string());
+    loop {
+        continuing()?;
+        let remaining = LIMIT.saturating_sub(t.elapsed());
+        if remaining.is_zero() {
+            return Err("超過 180 秒，編輯器已保留".into());
         }
-        if let Ok(Some(_)) = c.try_wait() {
+        if c.try_wait().map_err(|e| e.to_string())?.is_some() {
             return Err("程式交給另一個已開啟的視窗，請先關閉後重測".into());
         }
         if let Some(h) = window_of(c.id(), &name) {
-            let ok = unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 1000, None) };
-            if ok.0 != 0 {
+            let timeout = remaining.min(POLL).as_millis() as u32;
+            let ok = unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, timeout, None) };
+            if ok.0 != 0 && t.elapsed() <= LIMIT {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
-                std::thread::sleep(Duration::from_millis(1500));
+                let settling = Instant::now();
+                while settling.elapsed() < Duration::from_millis(1500) {
+                    continuing()?;
+                    std::thread::sleep(POLL.min(Duration::from_millis(1500).saturating_sub(settling.elapsed())));
+                }
+                continuing()?;
                 let used = usage(HANDLE(c.as_raw_handle()));
-                let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                break used.and_then(|u| Ok(Launch {
+                close_editor(&mut c, h, &name)?;
+                reap_with(&mut c, Duration::from_secs(10), ChildKind::Editor, &CONTROL)?;
+                return Ok(Launch {
                     ms,
-                    mb: u.working,
+                    mb: used?.working,
                     created: created.ok_or("未記錄行程建立時間")?,
                     returned: returned.ok_or("未記錄建立行程的呼叫返回時間")?,
-                }));
+                });
             }
         }
         std::thread::sleep(Duration::from_millis(1));
-    };
-    let ended = reap(&mut c, Duration::from_secs(10));
-    let stats = result?;
-    ended?;
-    Ok(stats)
-}
-fn version(p: &Path) -> String {
-    unsafe {
-        let w = wide(p);
-        let n = GetFileVersionInfoSizeW(PCWSTR(w.as_ptr()), None);
-        let mut b = vec![0u8; n as usize];
-        let (mut v, mut len) = (std::ptr::null_mut(), 0);
-        if n == 0
-            || GetFileVersionInfoW(PCWSTR(w.as_ptr()), None, n, b.as_mut_ptr() as _).is_err()
-            || !VerQueryValueW(b.as_ptr() as _, windows::core::w!("\\"), &mut v, &mut len).as_bool()
-            || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
-        {
-            return "版本不明".into();
-        }
-        let i = &*(v as *const VS_FIXEDFILEINFO);
-        let (m, l) = (i.dwFileVersionMS, i.dwFileVersionLS);
-        format!("{}.{}.{}.{}", m >> 16, m & 0xFFFF, l >> 16, l & 0xFFFF)
     }
+}
+/// VerQueryValueW returns an address inside the caller's byte buffer.
+/// Use only its offset, never a reference to a possibly unaligned struct.
+fn fixed_version(bytes: &[u8], value: *const std::ffi::c_void, len: u32) -> Option<String> {
+    use std::mem::offset_of;
+    if value.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    let start = value.addr().checked_sub(bytes.as_ptr().addr())?;
+    let info = bytes.get(start..)?.get(..len as usize)?;
+    let field = |at: usize| Some(u32::from_le_bytes(info.get(at..)?.get(..4)?.try_into().ok()?));
+    if field(offset_of!(VS_FIXEDFILEINFO, dwSignature))? != VS_FFI_SIGNATURE as u32 {
+        return None;
+    }
+    let m = field(offset_of!(VS_FIXEDFILEINFO, dwFileVersionMS))?;
+    let l = field(offset_of!(VS_FIXEDFILEINFO, dwFileVersionLS))?;
+    Some(format!("{}.{}.{}.{}", m >> 16, m & 0xFFFF, l >> 16, l & 0xFFFF))
+}
+
+fn version(p: &Path) -> String {
+    let w = wide(p);
+    // SAFETY: w stays terminated and live. The APIs write at most n bytes
+    // into b and return a pointer and length, validated separately below.
+    let n = unsafe { GetFileVersionInfoSizeW(PCWSTR(w.as_ptr()), None) };
+    let mut b = vec![0u8; n as usize];
+    let (mut v, mut len) = (std::ptr::null_mut(), 0);
+    if n == 0
+        || unsafe { GetFileVersionInfoW(PCWSTR(w.as_ptr()), None, n, b.as_mut_ptr() as _) }.is_err()
+        || !unsafe { VerQueryValueW(b.as_ptr() as _, windows::core::w!("\\"), &mut v, &mut len) }.as_bool()
+    {
+        return "版本不明".into();
+    }
+    fixed_version(&b, v, len).unwrap_or_else(|| "版本不明".into())
 }
 fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) {
     r.head("與其他編輯器比較");
@@ -1798,6 +2022,109 @@ fn machine(r: &mut Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_info_uses_only_complete_fields_inside_the_returned_buffer() {
+        const SIZE: usize = size_of::<VS_FIXEDFILEINFO>();
+        #[repr(align(4))]
+        struct Aligned([u8; SIZE + 1]);
+        for start in [0, 1] {
+            let mut buffer = Aligned([0; SIZE + 1]);
+            let info = &mut buffer.0[start..start + SIZE];
+            info[..4].copy_from_slice(&(VS_FFI_SIGNATURE as u32).to_le_bytes());
+            info[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            info[12..16].copy_from_slice(&0xFFFF_0001u32.to_le_bytes());
+            let p = info.as_ptr().cast();
+            let n = SIZE as u32;
+            assert_eq!(fixed_version(info, p, n).as_deref(), Some("4660.22136.65535.1"));
+            assert_eq!(fixed_version(info, std::ptr::null(), n), None);
+            assert_eq!(fixed_version(&info[1..], p, n), None);
+            assert_eq!(fixed_version(info, info[SIZE..].as_ptr().cast(), n), None);
+            assert_eq!(fixed_version(info, p, n - 1), None);
+            assert_eq!(fixed_version(info, p, n + 1), None);
+            assert_eq!(fixed_version(info, p, u32::MAX), None);
+            assert_eq!(fixed_version(&info[..SIZE - 1], p, n), None);
+            info[0] ^= 1;
+            assert_eq!(fixed_version(info, p, n), None);
+        }
+    }
+
+    #[test]
+    fn editor_version_handles_missing_and_present_resources() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(version(&exe.join("missing.exe")), "版本不明");
+        let numeric = |v: &str| v.split('.').count() == 4 && v.split('.').all(|s| s.parse::<u16>().is_ok());
+        let own = version(&exe);
+        assert!(own == "版本不明" || numeric(&own));
+        assert!(numeric(&version(&system().unwrap().join("kernel32.dll"))));
+    }
+
+    #[test]
+    fn failed_actions_and_timeouts_release_the_pending_frame() {
+        let _one = crate::window::posted_alone();
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        for rejected in [true, false] {
+            a.stats.shown = Some(Instant::now());
+            let worker = std::thread::spawn(move || {
+                measure_with_limit(move |_| if rejected { Err("rejected".into()) } else { Ok(()) }, |_, _| false, Duration::ZERO)
+            });
+            crate::window::run_posted(&mut a, |_| worker.is_finished());
+            let error = worker.join().unwrap().unwrap_err();
+            assert_eq!(error, if rejected { "rejected" } else { "等候「畫面」逾時" });
+            assert!(a.stats.want.is_none() && a.stats.shown.is_none());
+        }
+    }
+
+    #[test]
+    fn a_window_title_requires_an_in_bounds_length() {
+        let text: Vec<_> = "file.txt - editor".encode_utf16().collect();
+        for len in [-1, 0, 7, text.len() as i32 + 1, i32::MAX] {
+            assert!(!title_matches(&text, len, "file.txt"));
+        }
+        assert!(title_matches(&text, 8, "file.txt"));
+        assert!(title_matches(&text, text.len() as i32, "editor"));
+    }
+
+    #[test]
+    fn driven_exit_only_clears_the_verified_sample_and_preserves_late_input() {
+        let path = Path::new("driven.txt");
+        for change in ["verified", "other bytes", "unverified", "extra", "saving", "token", "path", "tab", "opening failed"] {
+            let mut a = App::new(HWND::default(), 96.0).unwrap();
+            a.tab_mut().buf.path = Some(path.to_owned());
+            assert!(driven_target(&a, path));
+            let before = MeasuredEdit::of(a.tab());
+            a.tab_mut().buf.doc.edit(0, 0, b"a", 0, fastedit_core::EditKind::Typing);
+            a.tab_mut().buf.doc.edit(1, 1, "中".as_bytes(), 1, fastedit_core::EditKind::Typing);
+            assert!(!driven_target(&a, path));
+            let expected = if change == "other bytes" { "a文" } else { "a中" };
+            let verified = checked_keys(before, MeasuredEdit::of(a.tab()), 2, a.tab().buf.doc.snapshot(), 0, 0, expected.as_bytes());
+            assert_eq!(verified.is_ok(), change != "other bytes");
+            if change != "unverified" {
+                a.stats.measured = verified.ok();
+            }
+            match change {
+                "extra" => { a.tab_mut().buf.doc.edit(4, 4, b"!", 4, fastedit_core::EditKind::Single); }
+                "saving" => a.tab_mut().buf.saving = true,
+                "token" => a.tab_mut().buf.token += 1,
+                "path" => a.tab_mut().buf.path = Some("changed.txt".into()),
+                "tab" => a.new_tab(),
+                _ => {}
+            }
+            finish_driven(&mut a, path, change == "opening failed");
+            assert_eq!(a.quit, change == "verified", "{change}");
+            assert!(a.stats.measured.is_none());
+            if change == "verified" {
+                assert!(a.tab().buf.is_blank() && !a.unsaved());
+            } else {
+                let snap = a.tabs[0].buf.doc.snapshot();
+                let text = if change == "extra" { "a中!" } else { "a中" };
+                assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Cached).as_deref(), Some(text.as_bytes()), "{change}");
+            }
+        }
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        finish_driven(&mut a, path, true);
+        assert!(a.quit);
+    }
 
     #[test]
     fn interrupted_typing_releases_only_an_exact_synthetic_edit() {
@@ -1946,8 +2273,105 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    fn waiting_probe() -> Child {
+        use std::process::Stdio;
+        // Isolated console fixture blocked on its own pipe, never a real editor.
+        Command::new(system().unwrap().join("cmd.exe"))
+            .args(["/d", "/q", "/c", "set /p reply="]).creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    }
+
+    #[test]
+    fn cancelled_wait_reaps_only_a_noninteractive_child() {
+        for probe in [true, false] {
+            let control = Control::new();
+            let _run = control.begin().unwrap();
+            let mut c = waiting_probe();
+            let start = Instant::now();
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(75));
+                    control.defer_close();
+                });
+                let kind = if probe { ChildKind::Probe } else { ChildKind::Editor };
+                reap_with(&mut c, Duration::from_secs(15), kind, &control)
+            });
+            let elapsed = start.elapsed();
+            let exited = c.try_wait().unwrap().is_some();
+            drop(c.stdin.take());
+            if !exited {
+                // Always release the test fixture, even on a failed assertion.
+                let _ = reap_with(&mut c, Duration::from_secs(2), ChildKind::Probe, &Control::new());
+            }
+            assert_eq!(exited, probe);
+            assert!(result.unwrap_err().contains("已要求關閉"));
+            assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn child_wait_reports_early_exit_and_timeout() {
+        for code in [0, 7] {
+            let mut c = Command::new(system().unwrap().join("cmd.exe"))
+                .args(["/d", "/c", &format!("exit {code}")]).creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap();
+            let result = reap_with(&mut c, CHILD_LIMIT, ChildKind::Probe, &Control::new());
+            assert_eq!(result.is_ok(), code == 0);
+        }
+        let mut c = waiting_probe();
+        let result = reap_with(&mut c, Duration::ZERO, ChildKind::Probe, &Control::new());
+        assert!(result.unwrap_err().contains("超過"));
+        assert!(c.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_child_that_wrote_to_the_inherited_handle_leaves_no_output() {
+        let dir = crate::session::tests::Area::new();
+        let path = dir.0.join("inherited.txt");
+        let out = new_output(&path).unwrap();
+        let mut c = Command::new(system().unwrap().join("cmd.exe"))
+            .args(["/d", "/c", "echo result & exit 7"]).creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(out.try_clone().unwrap()).spawn().unwrap();
+        let ended = reap_with(&mut c, CHILD_LIMIT, ChildKind::Probe, &Control::new());
+        assert!(ended.is_err() && out.metadata().unwrap().len() > 0);
+        assert_eq!(finish_output(out, c.id(), ended.clone()).unwrap_err(), ended.unwrap_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn owned_child_output_is_released_on_error_without_accepting_the_result() {
+        let dir = crate::session::tests::Area::new();
+        let path = dir.0.join("output.txt");
+        let other = dir.0.join("other.txt");
+        let pid = std::process::id();
+        write_child(&other, "0\nunrelated").unwrap();
+        let before = std::fs::read(&other).unwrap();
+        assert!(new_output(&other).is_err());
+        for (written, outcome) in [(true, Err("nonzero".to_string())), (false, Err("timeout".into())), (true, Ok(()))] {
+            let mut f = new_output(&path).unwrap();
+            if written {
+                assert!(write_report_stream(&mut f, "wrong", b"unrelated").is_err());
+                let token = output_id(&f).unwrap();
+                write_report_stream(&mut f, &token, format!("0\nmeasured\r\nFastEdit\t{pid}\r\n").as_bytes()).unwrap();
+            }
+            assert!(std::fs::rename(&path, dir.0.join("moved")).is_err());
+            assert!(write_new(&path, b"replacement").is_err());
+            let result = finish_output(f, pid, outcome.clone());
+            assert_eq!(result, outcome.map(|_| "0\nmeasured".to_string()));
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(&other).unwrap(), before);
+        }
+    }
+
     #[test]
     fn a_child_must_have_finished_its_own_report_before_we_consume_it() {
+        // A standalone result is retained unless it passes the same parser.
+        let child_report = |path: &Path, pid: u32| -> io::Result<String> {
+            let mut f = OpenOptions::new().read(true).access_mode((FILE_GENERIC_READ | DELETE).0)
+                .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+            let text = read_child_report(&mut f, pid)?;
+            files::delete(&f)?;
+            Ok(text)
+        };
         let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work");
         std::fs::create_dir_all(&work).unwrap();
         let path = fresh_output(&work.join("child.txt")).unwrap();

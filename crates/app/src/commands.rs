@@ -217,7 +217,14 @@ pub const COMMANDS: &[Command] = commands! { [
     command(66, "file.close_unpinned", Group::File, "關閉釘選以外的頁籤", |h| close(h, Which::Unpinned)),
     first(when(|a| !a.closed.is_empty(), command(7, "file.reopen", Group::File, "復原關閉的頁籤", |h| act(h, |a| a.reopen())))),
     when(|a| !a.recent_files.files.is_empty(), command(120, "recent.open_all", Group::Recent, "全部開啟", |h| act(h, |a| a.open_all_recent()))),
-    when(|a| !a.recent_files.files.is_empty() || !a.closed.is_empty(), command(121, "recent.clear", Group::Recent, "清除最近開啟與復原紀錄（含未存檔內容）", |h| act(h, |a| a.forget()))),
+    when(|a| !a.recent_files.files.is_empty() || !a.closed.is_empty(), command(121, "recent.clear", Group::Recent, "清除最近開啟與復原紀錄（含未存檔內容）", |h| {
+        let Some(kept) = with(|a| a.closed.has_content()) else { return };
+        if kept && message(h, "已關閉的頁籤還有未存檔的內容。清除後就無法復原這些內容。要清除最近開啟與復原紀錄嗎？",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+            return;
+        }
+        act(h, |a| { a.forget_if_safe(kept); });
+    })),
     checked(|a| !a.recent_files.on, command(122, "recent.toggle", Group::Recent, "停用最近開啟清單", |h| act(h, |a| {
         a.toggle_recent();
     }))),
@@ -385,11 +392,15 @@ pub fn invoke_on(h: HWND, c: &Command, on: Option<u64>) {
     }
 }
 
+fn ansi_label(c: &Command, cp: u32, enc: Option<Enc>) -> String {
+    let name = enc.map_or_else(|| format!("{cp}，未支援"), |e| e.name().to_string());
+    c.text.replace("ANSI", &format!("ANSI（{name}）"))
+}
+
 pub fn label(c: &Command) -> String {
     if matches!(c.name, "encoding.read_ansi" | "encoding.convert_ansi") {
         let (cp, enc) = ansi();
-        let name = enc.map_or_else(|| format!("{cp}，未支援"), |e| e.name().to_string());
-        return c.text.replace("ANSI", &format!("ANSI（{name}）"));
+        return ansi_label(c, cp, enc);
     }
     match c.shown.or_else(|| keys::shown(c.name)) {
         Some(k) if !k.is_empty() => format!("{}\t{k}", c.text),
@@ -404,9 +415,11 @@ pub fn about_to_show(menu: HMENU) {
         fill_recent(menu);
     }
     for c in COMMANDS {
-        let on = with(|a| (c.checked)(a)) == Some(true);
-        // The main menu lives across tab switches. Recheck availability as well.
-        let _ = unsafe { EnableMenuItem(menu, c.id as u32, MF_BYCOMMAND | greyed(c)) };
+        // Reentrant notifications may arrive while the app is borrowed.
+        // Keep both previous flags if there is no current value to display.
+        let Some((on, enabled)) = with(|a| ((c.checked)(a), (c.enabled)(a))) else { return };
+        let flag = if enabled { MF_ENABLED } else { MF_GRAYED };
+        let _ = unsafe { EnableMenuItem(menu, c.id as u32, MF_BYCOMMAND | flag) };
         // Does nothing for a command that is not in this menu.
         let _ = unsafe { CheckMenuItem(menu, c.id as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0) };
     }
@@ -476,8 +489,15 @@ impl Menu {
         Ok(())
     }
 
-    pub fn into_window(self, create: impl FnOnce(HMENU) -> windows::core::Result<HWND>) -> windows::core::Result<HWND> {
-        let h = create(self.0)?;
+    /// Create an unshown window with no menu. Even a failure during
+    /// WM_CREATE can then only destroy the window, never this tree.
+    pub fn into_window(self, create: impl FnOnce() -> windows::core::Result<HWND>) -> windows::core::Result<HWND> {
+        let h = create()?;
+        // SAFETY: the new window and this menu both belong to this thread.
+        if let Err(e) = unsafe { SetMenu(h, Some(self.0)) } {
+            let _ = unsafe { DestroyWindow(h) };
+            return Err(e);
+        }
         std::mem::forget(self); // DestroyWindow now destroys the tree.
         Ok(h)
     }

@@ -74,16 +74,16 @@ impl Ask {
         matches!(self, Ask::Dirty(_) | Ask::SaveChanged(_) | Ask::Replace(_) | Ask::Owner(_) | Ask::SaveAs | Ask::Unrestorable { .. })
     }
 }
-fn list(failed: &[(String, String)]) -> String {
+fn list(failed: &[(String, String)], total: usize) -> String {
     if let [(file, why)] = failed {
         return format!("無法開啟 {file}\n\n{why}");
     }
-    let mut t = format!("有 {} 個檔案無法開啟：\n", failed.len());
-    for (file, why) in failed.iter().take(LISTED) {
+    let mut t = format!("有 {total} 個檔案無法開啟：\n");
+    for (file, why) in failed {
         t += &format!("\n{file}\n　{why}\n");
     }
-    if failed.len() > LISTED {
-        t += &format!("\n另有 {} 個沒有列出。", failed.len() - LISTED);
+    if total > failed.len() {
+        t += &format!("\n另有 {} 個沒有列出。", total - failed.len());
     }
     t
 }
@@ -135,7 +135,9 @@ fn many_failed_opens_list_ten_names_and_start_again_after_the_notice() {
         }
     });
     assert_eq!(a.modals.len(), 1);
+    assert_eq!(a.failed.len(), LISTED);
     let m = a.next_question(None).ok().unwrap();
+    assert!(a.failed.is_empty());
     assert!(m.background);
     let Ask::Error(why) = m.ask else { panic!() };
     assert!(why.contains("另有 3 個沒有列出"));
@@ -144,6 +146,38 @@ fn many_failed_opens_list_ten_names_and_start_again_after_the_notice() {
     }
     a.open_failed("later.txt".into(), "test".into(), None);
     assert!(matches!(a.next_question(None), Ok(Modal { ask: Ask::Error(s), .. }) if s.contains("later.txt") && !s.contains("sample-")));
+}
+
+#[test]
+fn a_manual_failure_in_either_order_takes_priority_but_waits_for_composition() {
+    for manual_first in [false, true] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let manual = |a: &mut App| a.open_failed("one".into(), "test".into(), None);
+        if manual_first { manual(&mut a) }
+        a.in_background(|a| a.open_failed("two".into(), "test".into(), None));
+        if !manual_first { manual(&mut a) }
+        let just = Some(Duration::ZERO);
+        a.tab_mut().view.comp = Some((vec![0x4e2d], 1));
+        assert!(matches!(a.next_question(just), Err(Some(timing::LOOK_AGAIN))));
+        a.tab_mut().view.comp = None;
+        let Ok(Modal { ask: Ask::Error(s), background: false, .. }) = a.next_question(just) else { panic!() };
+        assert!(s.contains("one") && s.contains("two"));
+        assert!(a.modals.is_empty());
+    }
+}
+
+#[test]
+fn another_modal_cannot_overwrite_an_open_save_question() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let id = a.id();
+    a.ask(id, Ask::SaveAs);
+    assert!(a.next_question(None).is_ok());
+    a.ask(id, Ask::Error("later".into()));
+    assert!(matches!(a.next_question(None), Err(None)));
+    assert!(a.being_asked(id));
+    a.answer(|_| {});
+    assert!(!a.being_asked(id));
+    assert!(matches!(a.next_question(None), Ok(Modal { ask: Ask::Error(s), .. }) if s == "later"));
 }
 
 pub struct App {
@@ -185,6 +219,7 @@ pub struct App {
     asking: Option<u64>,
     /// What the list of failures waiting to be shown is made of, and since when.
     failed: Vec<(String, String)>,
+    failed_total: usize,
     failed_since: Instant,
     pub quit: bool,
     /// The round that decided to quit, to be checked again right before doing so.
@@ -251,6 +286,7 @@ impl App {
             front_requested: false,
             asking: None,
             failed: vec![],
+            failed_total: 0,
             failed_since: Instant::now(),
             quit: false,
             leaving: None,
@@ -368,6 +404,7 @@ impl App {
         }
         let b = &mut self.tab_mut().buf;
         b.location_ticket += 1;
+        b.location_origin = None;
         b.location_pending = None;
         if b.path.is_some() {
             b.destination.at = None;
@@ -403,14 +440,19 @@ impl App {
         let waiting = self.modals.iter().position(|m| m.tab == GATHERED);
         if waiting.is_none() {
             self.failed.clear();
+            self.failed_total = 0;
             self.failed_since = Instant::now();
         }
-        self.failed.push((file, why));
-        let ask = Ask::Error(list(&self.failed));
+        self.failed_total = self.failed_total.saturating_add(1);
+        if self.failed.len() < LISTED {
+            self.failed.push((file, why));
+        }
+        let ask = Ask::Error(list(&self.failed, self.failed_total));
         match waiting {
             Some(i) => {
                 self.modals[i].ask = ask;
-                self.modals[i].background |= self.background;
+                // Only an entirely background batch waits for a pause.
+                self.modals[i].background &= self.background;
             }
             None => self.ask(GATHERED, ask),
         }
@@ -419,9 +461,13 @@ impl App {
     pub fn being_asked(&self, tab: u64) -> bool {
         self.asking == Some(tab) || self.modals.iter().any(|m| m.tab == tab && m.ask.about_changes())
     }
-    /// Takes the first question that may be put now, and remembers it until `answered`.
+    /// Takes the first question that may be put now. A decision about
+    /// unsaved changes remains outstanding until `answer`.
     /// Otherwise says how soon to look again, if any is waiting.
     pub fn next_question(&mut self, since_key: Option<Duration>) -> Result<Modal, Option<Duration>> {
+        if self.asking.is_some() {
+            return Err(None);
+        }
         // A prompt can move to another tab or take the IME's focus.
         // Leave it queued until the result or cancellation arrives.
         let composing = self.tab().view.comp.is_some();
@@ -434,6 +480,10 @@ impl App {
             let wait = if self.quit && !composing { Duration::ZERO } else { timing::hold(waiting) };
             if wait.is_zero() {
                 let Some(m) = self.modals.remove(i) else { break };
+                if m.tab == GATHERED {
+                    self.failed.clear();
+                    self.failed_total = 0;
+                }
                 self.asking = m.ask.about_changes().then_some(m.tab);
                 return Ok(m);
             }

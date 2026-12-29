@@ -39,6 +39,10 @@ fn read(name: &Path) -> Result<Link, SaveError> {
 }
 
 pub(super) fn resolve(path: &mut PathBuf) -> Result<Vec<Link>, SaveError> {
+    walk(path, None)
+}
+
+fn walk(path: &mut PathBuf, expected: Option<&[Link]>) -> Result<Vec<Link>, SaveError> {
     let mut links = Vec::new();
     // Check each leaf's substitute name before asking Windows to follow
     // it. An absent original may be created, a dangling link may not.
@@ -53,14 +57,23 @@ pub(super) fn resolve(path: &mut PathBuf) -> Result<Vec<Link>, SaveError> {
             return Err(invalid().into());
         }
         let link = read(path)?;
+        if expected.is_some_and(|chain| chain.get(links.len()) != Some(&link)) {
+            return Err(SaveError::Changed);
+        }
         // link_target already checked the relative flag and rejected
         // absolute names outside the NT prefix and rooted relative names.
         let next = match link.target.strip_prefix(r"\??\") {
             Some(name) => PathBuf::from(format!(r"\\?\{name}")),
-            None => path.with_file_name(&link.target),
+            // A relative substitute starts in the directory containing
+            // the link, which may be behind a junction. In particular,
+            // ".." climbs out of that directory, not its visible alias.
+            None => std::fs::canonicalize(path.parent().ok_or_else(invalid)?)?.join(&link.target),
         };
         *path = disk_path(&next)?;
         links.push(link);
+    }
+    if expected.is_some_and(|chain| chain.len() != links.len()) {
+        return Err(SaveError::Changed);
     }
     if let Some(first) = links.first() {
         *path = disk_path(&std::fs::canonicalize(&first.name)?)?;
@@ -72,15 +85,13 @@ pub(super) fn verify(links: &[Link], path: &Path) -> Result<(), SaveError> {
     let Some(first) = links.first() else {
         return Ok(());
     };
-    for link in links {
-        if read(&link.name)? != *link {
-            return Err(SaveError::Changed);
-        }
+    let mut current = first.name.clone();
+    match walk(&mut current, Some(links)) {
+        Err(SaveError::Io(e)) if is_missing(&e) => Err(SaveError::Changed),
+        Err(e) => Err(e),
+        Ok(_) if current.as_os_str() != path.as_os_str() => Err(SaveError::Changed),
+        Ok(_) => Ok(()),
     }
-    if disk_path(&std::fs::canonicalize(&first.name)?)?.as_os_str() != path.as_os_str() {
-        return Err(SaveError::Changed);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -109,6 +120,57 @@ mod tests {
         fs::remove_file(&inner).unwrap();
         assert!(matches!(verify(&links, &path), Err(SaveError::Changed)));
         assert_eq!(fs::read(target).unwrap(), b"data");
+    }
+
+    #[test]
+    fn a_relative_file_link_uses_the_directory_behind_the_junction() {
+        let area = Area::new();
+        let left = area.0.join("left");
+        let right = area.0.join("right");
+        let real = right.join("real");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        let junction = left.join("via");
+        crate::files::tests::junction(&junction, &real);
+        let leaf = junction.join("entry");
+        let next = right.join("next");
+        let data = right.join("data");
+        let decoy = left.join("next");
+        fs::write(&data, b"real").unwrap();
+        symlink_file(r"..\next", real.join("entry")).unwrap();
+        symlink_file("data", &next).unwrap();
+        for has_decoy in [false, true] {
+            if has_decoy {
+                fs::write(&decoy, b"unrelated").unwrap();
+            }
+            let mut path = leaf.clone();
+            let links = resolve(&mut path).ok().unwrap();
+            assert_eq!(links.len(), 2);
+            assert_eq!(path, fs::canonicalize(&data).unwrap());
+            assert!(verify(&links, &path).is_ok());
+            // Same destination, different intervening link.
+            let former = right.join(if has_decoy { "second" } else { "first" });
+            fs::rename(&next, former).unwrap();
+            symlink_file("data", &next).unwrap();
+            assert!(matches!(verify(&links, &path), Err(SaveError::Changed)));
+        }
+        assert_eq!(fs::read(&data).unwrap(), b"real");
+        assert_eq!(fs::read(&decoy).unwrap(), b"unrelated");
+        fs::remove_dir(junction).unwrap();
+    }
+
+    #[test]
+    fn a_link_whose_file_disappears_during_save_reports_a_change() {
+        let area = Area::new();
+        let data = area.0.join("data");
+        let mut path = area.0.join("alias");
+        fs::write(&data, b"original").unwrap();
+        symlink_file("data", &path).unwrap();
+        let links = resolve(&mut path).ok().unwrap();
+        let moved = area.0.join("moved");
+        fs::rename(data, &moved).unwrap();
+        assert!(matches!(verify(&links, &path), Err(SaveError::Changed)));
+        assert_eq!(fs::read(moved).unwrap(), b"original");
     }
 
     #[test]

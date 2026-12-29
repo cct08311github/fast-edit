@@ -26,6 +26,8 @@ struct File {
     told: Option<&'static str>,
     /// A previous watch may have left a warning on the tab.
     refresh: bool,
+    /// A peer could not reach the volume. Its own check is postponed.
+    delayed: bool,
 }
 #[derive(Default)]
 struct Watched {
@@ -62,7 +64,13 @@ impl Watched {
     fn register(&mut self, tab: u64, probe: Arc<Probe>, now: Instant) {
         let due = now + if self.front == tab { FRONT } else { self.behind(&probe.group) };
         let refresh = self.files.contains_key(&tab);
-        self.files.insert(tab, File { probe, due, told: None, refresh });
+        self.files.insert(tab, File { probe, due, told: None, refresh, delayed: false });
+    }
+
+    fn unavailable(&self, tab: u64, token: u64) -> bool {
+        self.files.get(&tab).is_some_and(|f| {
+            f.probe.token == token && (f.delayed || !self.threads.contains(&f.probe.group))
+        })
     }
 
     fn current(&self, tab: u64, probe: &Arc<Probe>) -> bool {
@@ -98,6 +106,9 @@ impl Watched {
             // One attempt speaks for the whole group, both ways.
             for f in self.files.values_mut().filter(|f| f.probe.group == probe.group) {
                 f.due = if away { now + *wait } else { now };
+                // Keep the specific last result for each file. Only the
+                // status bar reports that its next check has been delayed.
+                f.delayed |= away;
             }
         }
         let delay = if self.front == tab { FRONT } else { self.behind(&probe.group) };
@@ -105,7 +116,8 @@ impl Watched {
         if !away {
             f.due = now + delay;
         }
-        let refresh = std::mem::take(&mut f.refresh);
+        let delayed = std::mem::replace(&mut f.delayed, false);
+        let refresh = std::mem::take(&mut f.refresh) || (delayed && !away);
         (watchplan::news(&mut f.told, note) || refresh).then_some(note)
     }
 }
@@ -129,11 +141,7 @@ pub fn watch(tab: u64, token: u64, path: PathBuf, was: Stamp, local_only: bool) 
 /// Keep the warning separate from transient notices and content changes.
 /// A retry for any file in the same group may have restored the watch.
 pub fn unavailable(tab: u64, token: u64) -> bool {
-    with(|w| {
-        w.files
-            .get(&tab)
-            .is_some_and(|f| f.probe.token == token && !w.threads.contains(&f.probe.group))
-    })
+    with(|w| w.unavailable(tab, token))
 }
 
 pub fn unwatch(tab: u64) {
@@ -265,6 +273,10 @@ mod tests {
         files.register(2, Arc::new(sample()), now);
         files.register(3, Arc::new(Probe { group: "z:".into(), ..sample() }), now);
         let other = files.files[&3].due;
+        for n in [1, 3] { files.threads.insert(files.files[&n].probe.group.clone()); }
+        let peer = files.files[&2].probe.clone();
+        files.files.get_mut(&2).unwrap().told = Some(CHANGED);
+        assert!(!files.unavailable(2, peer.token));
         let offline = Err(std::io::Error::from_raw_os_error(53));
         for (i, secs) in [2, 4, 8, 16, 30, 30].into_iter().enumerate() {
             let reply = files.report(1, &probe, &offline, &mut wait, now);
@@ -273,12 +285,20 @@ mod tests {
             assert_eq!(files.files[&1].due, now + wait);
             assert_eq!(files.files[&2].due, now + wait);
             assert_eq!(files.files[&3].due, other);
+            assert!(files.unavailable(2, peer.token));
+            assert!(!files.unavailable(2, peer.token.wrapping_add(1)));
+            assert!(!files.unavailable(3, files.files[&3].probe.token));
+            assert_eq!(files.files[&2].told, Some(CHANGED));
         }
         assert_eq!(files.report(1, &probe, &Ok(probe.was), &mut wait, now), Some(None));
         assert_eq!(wait, FRONT);
         assert_eq!(files.files[&1].due, now + FRONT);
         assert_eq!(files.files[&2].due, now);
         assert_eq!(files.files[&3].due, other);
+        // A different file succeeding cannot certify this one.
+        assert!(files.unavailable(2, peer.token));
+        assert_eq!(files.report(2, &peer, &Ok(peer.was), &mut wait, now), Some(None));
+        assert!(!files.unavailable(2, peer.token));
     }
 
     #[test]

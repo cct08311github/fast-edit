@@ -67,6 +67,49 @@ fn a_failed_resize_rejects_the_prepared_target_or_retires_the_active_one() {
 }
 
 #[test]
+fn a_failed_layout_still_hits_whole_surrogate_pairs_at_the_nearest_edge() {
+    let g = Gfx::new(HWND::default(), 15.0).unwrap();
+    let _fail = fail_layout_on(0xd83d);
+    let l = g.line("a😀b".encode_utf16().collect());
+    assert!(l.layout_failed());
+    assert_eq!((l.cluster(1), l.cluster(2)), ((1, 2), (1, 2)));
+    assert_eq!(l.x_of(1), l.x_of(2));
+    for (a, b) in [(0, 1), (1, 3), (3, 4)] {
+        let x = l.x_of(a);
+        let width = l.x_of(b) - x;
+        assert!(width > 0.0);
+        assert_eq!(l.unit_at(x + width * 0.49), a);
+        assert_eq!(l.unit_at(x + width * 0.51), b);
+    }
+    assert_eq!(l.unit_at(f32::NAN), 0);
+    assert_eq!(l.unit_at(f32::INFINITY), 4);
+    assert_eq!(l.cluster(usize::MAX), (4, 1));
+    for units in [vec![0xd83d], vec![0xde00, 0xd83d]] {
+        let l = g.line(units);
+        assert!(l.layout_failed());
+        assert_eq!(l.cluster(0), (0, 1));
+    }
+}
+
+#[test]
+fn a_failed_mark_brush_invalidates_the_frame_until_the_next_success() {
+    let (hwnd, _window) = owned_test_window(280, 60);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    let mut line = g.line(vec![b'x' as u16, 0xa0]);
+    line.marks.spaces.push(1);
+    for fail in [false, true, false] {
+        assert_eq!(g.frame((280, 60), 96.0, |c| {
+            c.clear(rgb(0xFFFFFF));
+            if fail {
+                assert!(c.faint.set(None).is_ok());
+            }
+            c.line(0.0, 0.0, &line, rgb(0), (0.0, 280.0));
+        }), !fail);
+        assert_eq!(g.has_frame(96.0), !fail);
+    }
+}
+
+#[test]
 fn failed_layout_hit_testing_keeps_the_estimated_geometry_of_a_long_piece() {
     let g = Gfx::new(HWND::default(), 15.0).unwrap();
     let _fail = fail_layout_on(0x05d0);
@@ -994,7 +1037,12 @@ fn reusing_a_marked_piece_on_a_new_target_keeps_no_brush_or_old_marks() {
     assert!(paint(&mut g, &old) == marked);
     {
         let _fail = fail_layout_on(b'W' as u16);
-        assert!(paint(&mut g, &old) == normal);
+        assert!(!g.frame(size, 96.0, |c| {
+            c.clear(rgb(0xFFFFFF));
+            c.line(0.0, 0.0, &old, rgb(0), (0.0, size.0 as f32));
+        }));
+        assert!(!g.has_frame(96.0));
+        assert!(read_pixels(&g) == normal);
     }
     old.marks.stand_ins.clear();
     assert!(paint(&mut g, &old) == normal);

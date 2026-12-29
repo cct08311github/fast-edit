@@ -283,6 +283,39 @@ fn a_question_being_shown_or_answered_is_not_asked_again() {
 }
 
 #[test]
+fn the_warning_is_on_the_actual_survivor_even_with_two_saves() {
+    let (mut a, ids) = five(&[]);
+    a.activate(ids[2]);
+    a.tabs[0].buf.saving = true;
+    a.tabs[4].buf.saving = true;
+    a.close(Which::All);
+    assert_eq!(open_ids(&a), [ids[0], ids[4]]);
+    assert_eq!(a.id(), ids[4]);
+    assert!(a.tab().buf.message.contains("正在存檔"));
+    assert!(!a.tabs[0].buf.message.contains("正在存檔"));
+}
+
+#[test]
+fn automatic_exit_cannot_discard_changes_or_cut_short_a_save() {
+    let (mut a, ids) = five(&[]);
+    a.quit = true;
+    a.carry_on();
+    assert!(!a.quit && !a.may_quit());
+    a.quit = true;
+    a.tabs[2].buf.saving = true;
+    assert!(!a.may_quit() && !a.quit);
+    a.tabs[2].buf.saving = false;
+    a.quit = true;
+    a.tabs[3].buf.doc.edit(0, 0, b"late", 0, EditKind::Single);
+    assert!(!a.may_quit() && !a.quit);
+    assert_eq!(text(&a, ids[3]), b"late");
+    a.quit_asked();
+    assert_eq!(put(&mut a), ids[3]);
+    a.discard_then(ids[3], After::Close);
+    assert!(a.may_quit());
+}
+
+#[test]
 fn what_comes_after_the_decision_to_quit_can_still_stop_it() {
     let (mut a, ids) = five(&[]);
     a.quit_asked();

@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 // The protocol reserves one name per user, session and integrity level.
-// When testing the window queue as well, take PIPE before posted_alone().
-pub(super) static PIPE: Mutex<()> = Mutex::new(());
+// When testing the window queue as well, take pipe() before posted_alone().
+#[path = "../../../tests/support/endpoint.rs"]
+mod endpoint;
+pub(super) use endpoint::acquire as pipe;
 const COUNT: usize = 50;
 const CONTENDER: &str = "FASTEDIT_TEST_CONTENDER";
 const ARGS: [&str; 3] = ["--exact", "instance::launch::race::fifty_cold_starts", "--test-threads=1"];
@@ -105,7 +107,7 @@ fn fifty_cold_starts() {
     if let Some(index) = std::env::var_os(CONTENDER) {
         return contender(index.to_str().unwrap().parse().unwrap());
     }
-    let _pipe = PIPE.lock().unwrap();
+    let _pipe = pipe();
     let exe = std::env::current_exe().unwrap();
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
@@ -159,7 +161,7 @@ fn fifty_cold_starts() {
 
 #[test]
 fn another_program_image_gets_no_request() {
-    let _pipe = PIPE.lock().unwrap();
+    let _pipe = pipe();
     let inbox = Inbox::new();
     let server = Server::start(EDITOR, inbox.clone()).unwrap();
     let request = direct(&[name(0).into()]).unwrap();
@@ -212,7 +214,7 @@ impl Receiver for Slow {
 
 #[test]
 fn status_times_out_after_one_second_without_resending() {
-    let _pipe = PIPE.lock().unwrap();
+    let _pipe = pipe();
     let (server, release, slow) = Slow::start(Duration::from_secs(4));
     let exe = std::env::current_exe().unwrap();
     let request = Request { id: "slow".into(), action: Action::Status(Files { files: vec![FileRef::new(name(0))] }) };
@@ -240,7 +242,7 @@ fn a_forwarded_input_without_an_answer_says_so_once() {
         io::stdout().flush().unwrap();
         std::process::exit(if matches!(super::input(), Err(0)) { 0 } else { 1 });
     }
-    let _pipe = PIPE.lock().unwrap();
+    let _pipe = pipe();
     let status = Action::Status(Files { files: vec![FileRef::new(name(0))] });
     for (id, action) in [("status-wait", status), ("show-wait", Action::Show {})] {
         let request = Request { id: id.into(), action };
@@ -310,7 +312,7 @@ fn unforwardable_batches_stay_together_in_an_independent_window() {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
-    let _pipe = PIPE.lock().unwrap();
+    let _pipe = pipe();
     let before = crate::files::APP_DATA_LOOKUPS.get();
     let wide: Vec<_> = name(1).encode_utf16().chain([0xd800]).collect();
     let check = || {
@@ -339,7 +341,7 @@ fn unforwardable_batches_stay_together_in_an_independent_window() {
 
 #[test]
 fn ordinary_open_becomes_primary_or_forwards_a_valid_request_once() {
-    let _pipe = PIPE.lock().unwrap();
+    let _pipe = pipe();
     let files = vec![PathBuf::from(name(0))];
     let owner = super::ordinary(files.clone()).unwrap();
     assert!(owner.primary());
@@ -366,7 +368,7 @@ mod bench {
 
     #[test]
     fn measurements_neither_own_nor_contact_the_editor() {
-        let _pipe = PIPE.lock().unwrap();
+        let _pipe = pipe();
         let check = || {
             let start = super::super::launch().unwrap();
             assert!(!start.primary() && start.files.is_empty() && start.window_request.is_none());
@@ -381,7 +383,7 @@ mod bench {
 
 #[test]
 fn an_answer_of_no_answer_is_not_a_refusal_and_is_not_sent_again() {
-    let _pipe = PIPE.lock().unwrap();
+    let _pipe = pipe();
     let says = Arc::new(Says(Code::NO_ANSWER, 0.into()));
     let server = Server::start(EDITOR, says.clone()).unwrap();
     let request = direct(&[name(0).into()]).unwrap();
@@ -393,7 +395,7 @@ fn an_answer_of_no_answer_is_not_a_refusal_and_is_not_sent_again() {
 
 #[test]
 fn actions_of_other_tools_are_not_offered_through_the_pipe() {
-    let _pipe = PIPE.lock().unwrap();
+    let _pipe = pipe();
     let server = Server::start(EDITOR, Arc::new(crate::instance::Listener)).unwrap();
     let exe = std::env::current_exe().unwrap();
     for (id, action) in [("hide", Action::HideResults {}), ("note", Action::QuickNote {})] {

@@ -449,14 +449,20 @@ impl Pane<'_> {
 
     /// None waits for a page. A rejected edit leaves the reason in the tab.
     fn edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<bool> {
-        if a > b || b > self.snap().len() {
-            self.buf.message = "修改範圍錯誤或超出文件，已保留原文".into();
+        if let Err(e) = self.buf.doc.check_edit(a, b, text) {
+            self.buf.message = e.to_string();
             return Some(false);
         }
         if !self.snap().can_splice(a, b, text, UI)? {
             self.buf.message = "此修改會切斷或合併相鄰字元或換行，已保留原文".into();
             return Some(false);
         }
+        self.apply_edit(a, b, text, kind)
+    }
+
+    /// The splice has already been checked against this revision. In
+    /// particular a cut must not need the page cache again after publishing.
+    fn apply_edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<bool> {
         self.shift_clicks((a, b, a + text.len() as u64), kind)?;
         if let Err(e) = self.buf.doc.try_edit(a, b, text, self.view.caret, kind) {
             self.buf.message = e.to_string();
@@ -606,9 +612,12 @@ impl Pane<'_> {
             }
             Cmd::GotoLine(n) => {
                 let Some(total) = self.snap().newlines() else {
-                    self.buf.message = "行號計算中…".into();
-                    // Stays queued while the count is on its way.
-                    return if self.buf.state == State::Loading || self.buf.lines_pending() { None } else { Some(Input::Normal) };
+                    if self.buf.state == State::Loading || self.buf.lines_pending() {
+                        self.buf.message = "行號計算中…".into();
+                        return None;
+                    }
+                    self.buf.message = "目前無法取得行號，未跳轉".into();
+                    return Some(Input::Normal);
                 };
                 let to = self.snap().line_start(n.saturating_sub(1).min(total), UI)?;
                 self.buf.message.clear();
@@ -654,7 +663,13 @@ impl Pane<'_> {
                 }
                 let (snap, enc) = (self.snap().clone(), self.enc());
                 let cut = *cut;
-                let put = move |bytes: Vec<u8>| clipboard_text(enc, &bytes, cut);
+                let put = move |bytes: Vec<u8>, checked: bool| {
+                    if checked {
+                        clipboard_text(enc, &bytes, cut)
+                    } else {
+                        Err("無法安全刪除選取範圍，沒有複製，未剪下")
+                    }
+                };
                 let tab = self.tab;
                 let ticket = LAST_COPY.get().0.wrapping_add(1);
                 LAST_COPY.set((ticket, tab));
@@ -664,13 +679,22 @@ impl Pane<'_> {
                     crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
                     self.buf.message = "無法確認剪貼簿狀態，沒有複製或剪下".into();
                 } else if sequence.is_none() {
-                    let t = put(snap.read(a, b, UI)?);
-                    self.copied(t, request);
+                    let bytes = snap.read(a, b, UI)?;
+                    let checked = !cut || snap.can_splice(a, b, b"", UI)?;
+                    if cut && checked {
+                        self.resolve_clicks()?;
+                    }
+                    self.copied(put(bytes, checked), request);
                 } else {
                     self.buf.message = if cut { CUTTING } else { COPYING }.into();
                     let started = background::spawn(move || {
                         let mut v = vec![];
-                        let t = snap.read_into(a, b, &mut v).map(|_| put(v));
+                        // Check both edges on the same immutable snapshot,
+                        // off the UI thread. Even a fully evicted page can be read.
+                        let t = snap.read_into(a, b, &mut v).map(|_| {
+                            let checked = !cut || snap.can_splice(a, b, b"", fastedit_core::Access::Block) == Some(true);
+                            put(v, checked)
+                        });
                         deliver(tab, Version::Any, move |app, i| {
                             #[cfg(test)]
                             copying::FINISHED.set(copying::FINISHED.get() + 1);
@@ -785,10 +809,12 @@ impl Pane<'_> {
             && !self.buf.read_only
             && !self.buf.locked
             && self.buf.fixed.is_none()
-            && !self.buf.changing_attribute();
+            && !self.buf.changing_attribute()
+            && self.view.comp.is_none()
+            && (sequence.is_none() || self.view.queue.is_empty());
         if !same {
             self.buf.message = "已複製，但文件、選取範圍或編輯狀態已變更，未剪下".into();
-        } else if self.edit(a, b, b"", EditKind::Single) != Some(true) {
+        } else if self.apply_edit(a, b, b"", EditKind::Single) != Some(true) {
             crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
             self.buf.message = "已複製，但無法安全刪除選取範圍，已保留原文，未剪下".into();
         }

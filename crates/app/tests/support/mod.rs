@@ -2,9 +2,10 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use fast_protocol::{Answer, Code, Program, Receiver, Request, Server};
 
+pub mod endpoint;
 mod process;
 pub use process::ChildGuard;
 
@@ -22,12 +23,10 @@ pub fn reserve_endpoint() -> std::io::Result<Server> {
     Server::start(Program::FastEdit, Arc::new(Nobody))
 }
 
-pub static SERIAL: Mutex<()> = Mutex::new(());
-
 /// The protocol uses a fixed name, even when state storage is private.
 /// Serialize these tests and decline to run against an existing listener.
-pub fn cold() -> MutexGuard<'static, ()> {
-    let guard = SERIAL.lock().unwrap();
+pub fn cold() -> endpoint::Guard {
+    let guard = endpoint::acquire();
     drop(reserve_endpoint().expect("close FastEdit before running this test"));
     guard
 }

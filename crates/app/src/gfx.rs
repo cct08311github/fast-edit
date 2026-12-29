@@ -200,13 +200,14 @@ impl Gfx {
                 crate::window::trace::mark(if self.on_card { "顯示卡起繪" } else { "軟體起繪" });
                 let canvas = Canvas {
                     rt: t.cast().unwrap(), brush, dw: &self.shaper.dw, ui: &self.ui,
-                    retained: buffer.ready(dpi),
+                    retained: buffer.ready(dpi), marks_complete: Cell::new(true),
                     labels: RefCell::new(&mut self.labels), used: Cell::new(0), faint: OnceCell::new(),
                 };
                 draw(&canvas);
                 #[cfg(feature = "bench")]
                 let start = Instant::now();
                 let used = canvas.used.get();
+                let marks_complete = canvas.marks_complete.get();
                 drop(canvas);
                 #[cfg(feature = "bench")]
                 let released = Instant::now();
@@ -232,6 +233,10 @@ impl Gfx {
                     }.record();
                 }
                 if end.is_ok() {
+                    if !marks_complete {
+                        buffer.invalidate();
+                        return false;
+                    }
                     if !matches!(buffer, BackBuffer::Discard) {
                         *buffer = BackBuffer::Ready(dpi);
                     }
@@ -497,6 +502,14 @@ struct PieceCache {
     advance: Cell<Option<f32>>,
 }
 
+/// Even without a layout there is never a caret inside a surrogate pair.
+fn fallback_cluster(text: &[u16], unit: usize) -> (usize, usize) {
+    let at = unit.min(text.len());
+    let pair = |i: usize| matches!(text.get(i), Some(0xd800..=0xdbff))
+        && matches!(text.get(i + 1), Some(0xdc00..=0xdfff));
+    if at > 0 && pair(at - 1) { (at - 1, 2) } else if pair(at) { (at, 2) } else { (at, 1) }
+}
+
 /// The shown text of a row. A long one is laid out piece by piece, only where needed.
 pub struct Line {
     shaper: Rc<Shaper>,
@@ -625,14 +638,18 @@ impl Line {
         if self.pieces.len() > 1 && unit == from {
             return x;
         }
-        x + self.layout(k).map_or_else(|| self.shaper.estimate(&self.text[from..unit]), |l| x_of(l, unit - from))
+        x + self.layout(k).map_or_else(|| {
+            let edge = fallback_cluster(&self.text, unit).0.max(from);
+            self.shaper.estimate(&self.text[from..edge])
+        }, |l| x_of(l, unit - from))
     }
 
     /// The cluster (start, length) at a text position.
     pub fn cluster(&self, unit: usize) -> (usize, usize) {
+        let unit = unit.min(self.text.len());
         let k = self.piece(unit);
         let from = self.pieces[k].start;
-        self.layout(k).map_or((unit, 1), |l| {
+        self.layout(k).map_or_else(|| fallback_cluster(&self.text, unit), |l| {
             let (s, n) = cluster(l, unit - from);
             (from + s, n)
         })
@@ -651,10 +668,19 @@ impl Line {
                 // Estimate each advance once, in the same order as x_of.
                 let widths = self.shaper.widths.borrow();
                 let mut end = 0.0;
-                p.start + self.text[p.start..p.end].iter().take_while(|u| {
-                    end += widths.get(*u).copied().unwrap_or(self.shaper.char_width);
-                    end <= x
-                }).count()
+                let mut unit = p.start;
+                while unit < p.end {
+                    let next = unit + fallback_cluster(&self.text, unit).1;
+                    let start = end;
+                    for u in &self.text[unit..next] {
+                        end += widths.get(u).copied().unwrap_or(self.shaper.char_width);
+                    }
+                    if x.is_nan() || x < start + (end - start) * 0.5 {
+                        break;
+                    }
+                    unit = next;
+                }
+                unit
             }
         }
     }
@@ -696,6 +722,7 @@ struct Label {
 pub struct Canvas<'a> {
     rt: ID2D1RenderTarget,
     pub retained: bool,
+    marks_complete: Cell<bool>,
     brush: &'a ID2D1SolidColorBrush,
     dw: &'a IDWriteFactory,
     ui: &'a IDWriteTextFormat,
@@ -769,6 +796,9 @@ impl Canvas<'_> {
                 }
                 Some(local)
             });
+            if (marked && decorated.is_none()) || (spaces.peek().is_some() && faint.is_none()) {
+                self.marks_complete.set(false);
+            }
             self.draw_layout(x + at, y, decorated.as_ref().unwrap_or(piece));
             if let Some(brush) = faint {
                 for &i in spaces {

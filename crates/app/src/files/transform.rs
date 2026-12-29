@@ -1,5 +1,9 @@
 //! Background copies and conversions. Only a complete, indexed source escapes.
-use super::{copy_name, create_private, index_threads, local_app_data};
+use super::{copy_name, create_private, index_threads};
+#[cfg(not(test))]
+use super::local_app_data;
+#[cfg(test)]
+use tests::copy_base as local_app_data;
 use fastedit_core::convert::{convert, Report, Target};
 use fastedit_core::{Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
@@ -205,6 +209,14 @@ mod tests {
     const TARGET: Target = Target::Encoding { enc: Enc::Utf16Be, bom: true };
     const POS: [u64; 3] = [0, 1, 5];
 
+    thread_local! {
+        static COPY_BASE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn copy_base() -> io::Result<PathBuf> {
+        COPY_BASE.with_borrow(Clone::clone).map_or_else(crate::files::local_app_data, Ok)
+    }
+
     struct Sandbox(PathBuf);
 
     impl Sandbox {
@@ -215,6 +227,17 @@ mod tests {
             let base = work.join(format!("transform-{}", unique()));
             fs::create_dir(&base).unwrap();
             Self(base)
+        }
+
+        fn with_copy_base<T>(&self, run: impl FnOnce() -> T) -> T {
+            struct Restore(Option<PathBuf>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    COPY_BASE.set(self.0.take());
+                }
+            }
+            let _restore = Restore(COPY_BASE.replace(Some(self.0.clone())));
+            run()
         }
 
         fn copies(&self) -> Vec<PathBuf> {
@@ -243,6 +266,86 @@ mod tests {
 
     fn inspect(s: &Snapshot, target: Target) -> Report {
         convert(s, target, POS, &mut io::sink(), &AtomicBool::new(false)).unwrap()
+    }
+
+    #[test]
+    fn local_copy_keeps_empty_and_nonempty_files_until_the_last_handle_closes() {
+        let b = Sandbox::new();
+        b.with_copy_base(|| {
+            let cancelled = AtomicBool::new(true);
+            let empty = Source::from_bytes(Vec::new(), Enc::Utf8);
+            let stopped = local_copy(&empty, Enc::Utf8, &cancelled, &|_| panic!(), Arc::new(|| {}), false);
+            assert!(stopped.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+            assert!(!b.0.join("FastEdit").exists());
+            for bytes in [b"".as_slice(), b"first\nsecond"] {
+                let source = Source::from_bytes(bytes.to_vec(), Enc::Utf8);
+                let done = std::cell::Cell::new(0);
+                let progress = |n| done.set(n);
+                let copy = local_copy(&source, Enc::Utf8, &AtomicBool::new(false), &progress, Arc::new(|| {}), false).unwrap();
+                assert!(!copy.in_memory());
+                assert_eq!(copy.len(), source.len());
+                assert_eq!(done.get(), source.len());
+                assert_eq!(copy.index().unwrap().total, if bytes.is_empty() { 0 } else { 1 });
+                let mut got = vec![0; bytes.len()];
+                copy.read_at(0, &mut got).unwrap();
+                assert_eq!(got, bytes);
+                let held = copy.clone();
+                drop(copy);
+                assert_eq!(b.copies().len(), 1);
+                drop(held);
+                assert!(b.copies().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn converted_uses_disk_if_either_length_exceeds_the_limit() {
+        use fastedit_core::{Document, EditKind};
+        use std::io::{Seek, SeekFrom};
+        let b = Sandbox::new();
+        let cancel = AtomicBool::new(false);
+        // Reuse a single file-backed input. Only the result at the limit needs a large buffer.
+        let path = b.0.join("input");
+        let mut file = OpenOptions::new().read(true).write(true).create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(&path).unwrap();
+        file.write_all(b"a\nb").unwrap();
+        file.seek(SeekFrom::Start(SMALL_FILE - 1)).unwrap();
+        file.write_all(b"z").unwrap();
+        let input = Source::from_pinned(&path, file, SMALL_FILE, Arc::new(|| {}));
+        assert!(input.build_index(Enc::Utf8, 1, &cancel, &|_| {}));
+        let mut doc = Document::new(Snapshot::from_source(input, Enc::Utf8));
+        let check = |s: &Snapshot, eol, prefix: &[u8], len, disk: bool| {
+            let target = Target::Newlines(eol);
+            let report = inspect(s, target);
+            assert!(report.changed && report.errors == 0);
+            assert_eq!(report.bytes, len);
+            let copy = b.with_copy_base(|| converted(s, target, POS, &report, &cancel, Arc::new(|| {}), false)).unwrap();
+            assert_eq!(copy.in_memory(), !disk);
+            assert_eq!(copy.len(), len);
+            let mut got = vec![0; prefix.len()];
+            copy.read_at(0, &mut got).unwrap();
+            assert_eq!(got, prefix);
+            let mut last = [0];
+            copy.read_at(len - 1, &mut last).unwrap();
+            assert_eq!(&last, b"z");
+            let index = copy.index().unwrap();
+            assert_eq!((index.total, index.cr_only, index.first_crlf), (1, eol == Eol::Cr, Some(eol == Eol::CrLf)));
+            if disk {
+                assert_eq!(b.copies().len(), 1);
+                drop(copy);
+                assert!(b.copies().is_empty());
+            } else {
+                assert!(!b.0.join("FastEdit").exists());
+            }
+        };
+        assert_eq!(doc.snapshot().len(), SMALL_FILE);
+        check(doc.snapshot(), Eol::Cr, b"a\rb", SMALL_FILE, false);
+        check(doc.snapshot(), Eol::CrLf, b"a\r\nb", SMALL_FILE + 1, true);
+        doc.try_edit(1, 1, b"\r", 1, EditKind::Single).unwrap();
+        assert_eq!(doc.snapshot().len(), SMALL_FILE + 1);
+        check(doc.snapshot(), Eol::Lf, b"a\nb", SMALL_FILE, true);
+        drop(doc);
+        assert!(!path.exists());
     }
 
     #[test]

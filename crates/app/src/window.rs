@@ -41,6 +41,7 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static FIND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static FIND_FONT: RefCell<Option<FindFont>> = const { RefCell::new(None) };
     // The native control is also used for line numbers.
     static LAST_FIND: RefCell<String> = const { RefCell::new(String::new()) };
     // Replacing this invalidates queued work, even if App is already borrowed.
@@ -118,11 +119,23 @@ fn is_work(m: u32, w: WPARAM) -> bool {
     match m {
         // A modifier alone does nothing yet.
         WM_KEYDOWN | WM_SYSKEYDOWN => !matches!(VIRTUAL_KEY(w.0 as u16), VK_CONTROL | VK_SHIFT | VK_MENU),
-        WM_CHAR | WM_IME_COMPOSITION | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN => true,
+        WM_CHAR => accepts_character(w),
+        WM_IME_COMPOSITION | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN => true,
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_VSCROLL | WM_CONTEXTMENU | WM_DROPFILES | WM_ENTERMENULOOP => true,
         _ => false,
     }
 }
+
+fn accepts_character(w: WPARAM) -> bool {
+    // Ctrl+H, Ctrl+I, Ctrl+M and Ctrl+Tab also arrive as these codes.
+    // AltGr is Ctrl+Alt and can type. Other control codes are ignored.
+    match w.0 {
+        8 | 9 | 13 => unsafe { GetKeyState(VK_CONTROL.0 as i32) >= 0 || GetKeyState(VK_MENU.0 as i32) < 0 },
+        32..=0xffff => w.0 != 127,
+        _ => false,
+    }
+}
+
 fn carry_on() {
     MENU_ON.set(None);
     with(|a| a.carry_on());
@@ -779,6 +792,13 @@ pub(crate) fn set_clipboard_if(h: HWND, text: &[u16], expected: Option<u32>) -> 
 
 /// The receiver owns the memory only after accepting it.
 fn offer_text(text: &[u16], offer: impl FnOnce(HGLOBAL) -> bool) -> bool {
+    offer_text_with(text, offer, |m| {
+        // SAFETY: only rejected, unlocked blocks are returned to the sender.
+        let _ = unsafe { GlobalFree(Some(m)) };
+    })
+}
+
+fn offer_text_with(text: &[u16], offer: impl FnOnce(HGLOBAL) -> bool, release: impl FnOnce(HGLOBAL)) -> bool {
     let Some(bytes) = std::mem::size_of_val(text).checked_add(size_of::<u16>()) else { return false };
     // SAFETY: GHND is movable, zeroed storage. The allocation includes a terminating
     // NUL and is kept locked for the copy, never through the receiving call.
@@ -792,7 +812,7 @@ fn offer_text(text: &[u16], offer: impl FnOnce(HGLOBAL) -> bool) -> bool {
                 return true;
             }
         }
-        let _ = GlobalFree(Some(m));
+        release(m);
         false
     }
 }
@@ -806,7 +826,11 @@ fn paste_capacity(bytes: usize) -> Option<usize> {
         return None;
     }
     let units = bytes / size_of::<u16>();
-    (units > 0).then_some(units)
+    if units == 0 {
+        with(|a| a.tab_mut().buf.message = "剪貼簿文字不完整，未貼上".into());
+        return None;
+    }
+    Some(units)
 }
 
 /// SAFETY: m is a live CF_UNICODETEXT block, held by the caller throughout the read.
@@ -815,6 +839,7 @@ unsafe fn paste_block(m: HGLOBAL) -> Option<Vec<u16>> {
     let p = unsafe { GlobalLock(m) } as *const u16;
     if p.is_null() {
         crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+        with(|a| a.tab_mut().buf.message = "無法讀取剪貼簿文字，未貼上".into());
         return None;
     }
     // SAFETY: inspect complete UTF-16 units only, while locked. Do not form
@@ -839,18 +864,45 @@ unsafe fn paste_block(m: HGLOBAL) -> Option<Vec<u16>> {
     Some(units)
 }
 
+fn open_for_paste(
+    h: HWND, mut open: impl FnMut() -> windows::core::Result<()>, mut pause: impl FnMut(Duration),
+) -> bool {
+    let mut retries = 2;
+    while let Err(e) = open() {
+        let busy = e.code() == ERROR_ACCESS_DENIED.to_hresult() || e.code() == ERROR_BUSY.to_hresult();
+        if retries == 0 || !busy {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
+            with(|a| a.tab_mut().buf.message = "無法開啟剪貼簿，請稍後再貼上".into());
+            invalidate(h);
+            return false;
+        }
+        retries -= 1;
+        pause(Duration::from_millis(1));
+    }
+    true
+}
+
 /// The clipboard's UTF-16 units as they are; only copied here, on the screen's thread.
 pub fn clipboard(h: HWND) -> Option<Vec<u16>> {
-    unsafe {
-        if let Err(e) = OpenClipboard(Some(h)) {
-            crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
-            return None;
-        }
-        // SAFETY: the clipboard owns this block until closed.
-        let s = GetClipboardData(UNICODE_TEXT).ok().and_then(|d| paste_block(HGLOBAL(d.0)));
-        let _ = CloseClipboard();
-        s
+    if !open_for_paste(h, || unsafe { OpenClipboard(Some(h)) }, std::thread::sleep) {
+        return None;
     }
+    // SAFETY: the clipboard owns this block until closed.
+    let text = unsafe {
+        let text = match GetClipboardData(UNICODE_TEXT) {
+            Ok(d) => paste_block(HGLOBAL(d.0)),
+            Err(_) => {
+                with(|a| a.tab_mut().buf.message = "剪貼簿中沒有可貼上的文字".into());
+                None
+            }
+        };
+        let _ = CloseClipboard();
+        text
+    };
+    if text.is_none() {
+        invalidate(h);
+    }
+    text
 }
 
 fn decode_find(expected: i32, read: i32, buf: &[u16]) -> Option<String> {
@@ -897,7 +949,16 @@ fn find_problem(h: HWND) {
 
 pub fn show_find(h: HWND, goto: Option<bool>) {
     let Some(previous) = with(|a| a.find_open) else { return };
-    if previous == Some(false) && goto != Some(false) {
+    if previous == Some(false) && goto == previous {
+        let edit = FIND.get();
+        // SAFETY: refocus our native control without replacing the query.
+        unsafe {
+            let _ = SetFocus(Some(edit));
+            SendMessageW(edit, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+        return;
+    }
+    if previous == Some(false) {
         let text = find_text();
         if text.is_none() {
             find_problem(h);
@@ -930,10 +991,53 @@ fn display_find(h: HWND, goto: Option<bool>, text: &str) -> bool {
     invalidate(h);
     true
 }
+
+struct FindFont(HFONT);
+impl Drop for FindFont {
+    fn drop(&mut self) {
+        // SAFETY: only fonts created here are owned, never the stock fallback.
+        let _ = unsafe { DeleteObject(self.0.into()) };
+    }
+}
+
+fn update_find_font(dpi: u32) {
+    // SAFETY: the face name is a constant, terminated string.
+    let font = unsafe {
+        CreateFontW(-(14 * dpi.clamp(48, 960) as i32 / 96), 0, 0, 0, 400, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft JhengHei UI"))
+    };
+    set_find_font(font);
+}
+
+fn set_find_font(font: HFONT) {
+    let next = (!font.is_invalid()).then(|| FindFont(font));
+    let edit = FIND.get();
+    if edit.is_invalid() || (next.is_none() && FIND_FONT.with_borrow(Option::is_some)) {
+        return;
+    }
+    // SAFETY: the old font remains valid until the EDIT has switched.
+    unsafe {
+        let handle = next.as_ref().map_or_else(|| GetStockObject(DEFAULT_GUI_FONT).0, |font| font.0.0);
+        SendMessageW(edit, WM_SETFONT, Some(WPARAM(handle as usize)), Some(LPARAM(1)));
+    }
+    FIND_FONT.set(next);
+}
+
+fn release_find_font() {
+    if let Some(_owned) = FIND_FONT.take() {
+        let edit = FIND.get();
+        if !edit.is_invalid() {
+            // SAFETY: detach before dropping the last owned font.
+            unsafe { SendMessageW(edit, WM_SETFONT, Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)), None) };
+        }
+    }
+}
+
 /// The find box lies below the tabs, however many rows they take.
 fn place_find(h: HWND) {
-    let below = with(|a| a.strip.height() as i32).unwrap_or(0);
-    let s = |v: i32| v * unsafe { GetDpiForWindow(h) } as i32 / 96;
+    let (below, dpi) = with(|a| (a.strip.height() as i32, a.dpi as i32))
+        .unwrap_or_else(|| (0, unsafe { GetDpiForWindow(h) } as i32));
+    let s = |v: i32| v * dpi / 96;
     FIND_BELOW.set(below);
     let _ = unsafe { MoveWindow(FIND.get(), s(8), s(below + 7), s(310), s(24), true) };
 }
@@ -957,6 +1061,7 @@ pub fn find(h: HWND, back: bool) {
 
 fn find_key(h: HWND, vk: VIRTUAL_KEY, system: bool, shift: bool, ctrl: bool) -> bool {
     match vk {
+        VK_F if ctrl && !system && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0 => show_find(h, Some(false)),
         VK_RETURN if with(|a| a.find_open) == Some(Some(true)) => {
             let Some(t) = find_text() else {
                 find_problem(h);
@@ -1000,10 +1105,25 @@ fn shortcut(vk: VIRTUAL_KEY, mods: Mods, right_alt: bool) -> Option<KeyAction> {
     commands::for_keys(Chord { mods, key: vk.0 }).map(KeyAction::Command)
 }
 
-fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
+fn key_action(vk: VIRTUAL_KEY) -> Option<KeyAction> {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
     let mods = Mods { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) };
-    match shortcut(vk, mods, down(VK_RMENU)) {
+    shortcut(vk, mods, down(VK_RMENU))
+}
+
+// TranslateMessage can enqueue a character even for Ctrl+Alt. A modal
+// opened by the command could consume it before DispatchMessage returns.
+fn route_message(h: HWND, m: &MSG, translate: impl FnOnce(&MSG), dispatch: impl FnOnce(&MSG)) {
+    let command = m.hwnd == h && matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+        && matches!(key_action(VIRTUAL_KEY(m.wParam.0 as u16)), Some(KeyAction::Command(_)));
+    if !command {
+        translate(m);
+    }
+    dispatch(m);
+}
+
+fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
+    match key_action(vk) {
         Some(KeyAction::Editing(c)) => {
             if with(|a| a.tab().view.comp.is_some()) == Some(true) {
                 return false;
@@ -1061,12 +1181,57 @@ fn ime_place(h: HWND, (x, y, lh): (i32, i32, i32)) {
 enum Completion {
     Idle,
     Waiting,
+    WaitingEmpty,
+    EndedEmpty,
     Inserted,
     Failed,
 }
 
 thread_local! {
     static COMPLETION: Cell<Completion> = const { Cell::new(Completion::Idle) };
+    // A failed read may leave the same empty placeholder as a fresh START.
+    // Even a late END cannot establish what was in that composition.
+    static UNRESOLVED: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    // Reject stale consent even if a new input looks identical or a read fails.
+    static INPUT_CHANGE: Cell<u64> = const { Cell::new(0) };
+}
+
+fn ime_target(a: &App) -> (u64, u64) {
+    (a.id(), a.tab().buf.token)
+}
+
+fn unresolved(a: &App) -> bool {
+    UNRESOLVED.get() == Some(ime_target(a))
+}
+
+fn start_composition(a: &mut App) {
+    INPUT_CHANGE.set(INPUT_CHANGE.get().wrapping_add(1));
+    if COMPLETION.get() != Completion::Idle {
+        // This is a different composition from the one we asked to finish.
+        COMPLETION.set(Completion::Failed);
+    } else if a.tab().view.comp.is_none() {
+        UNRESOLVED.set(None);
+    }
+    a.tab_mut().view.comp.get_or_insert_with(Default::default);
+}
+
+fn end_composition(a: &mut App) {
+    let Some((text, _)) = &a.tab().view.comp else { return };
+    match COMPLETION.get() {
+        Completion::Idle if !unresolved(a) => {} // ordinary IME cancellation
+        Completion::WaitingEmpty if text.is_empty() && !unresolved(a) => {
+            COMPLETION.set(Completion::EndedEmpty);
+        }
+        _ => {
+            // An END during forced completion is not a discard decision.
+            if COMPLETION.get() != Completion::Idle {
+                COMPLETION.set(Completion::Failed);
+            }
+            UNRESOLVED.set(Some(ime_target(a)));
+            return;
+        }
+    }
+    a.tab_mut().view.comp = None;
 }
 
 fn composition(h: HWND, flags: u32) {
@@ -1099,9 +1264,19 @@ fn composition(h: HWND, flags: u32) {
 fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Option<(Vec<u16>, usize)>) {
     let missing_result = flags & GCS_RESULTSTR.0 != 0 && result.is_none();
     let missing_next = flags & GCS_COMPSTR.0 != 0 && next.is_none();
-    if flags == 0 || result.is_some() {
-        a.tab_mut().view.comp = None;
+    let target = ime_target(a);
+    let protected = COMPLETION.get() != Completion::Idle || unresolved(a);
+    if flags & (GCS_COMPSTR.0 | GCS_RESULTSTR.0) != 0 {
+        INPUT_CHANGE.set(INPUT_CHANGE.get().wrapping_add(1));
     }
+    let previous = if result.is_some() { a.tab_mut().view.comp.take() } else { None };
+    // A single notification may commit several results, with no START
+    // or composition text for the second one. Keep it if insertion fails.
+    let fallback = if protected && previous.is_none() {
+        result.as_ref().map(|s| (s.encode_utf16().collect(), 0))
+    } else {
+        None
+    };
     let inserted = result.map(|text| {
         if text.is_empty() {
             return false;
@@ -1115,22 +1290,42 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
         let t = a.tab();
         alone && t.id == tab && t.buf.token == token && t.buf.doc.revision() != revision
     });
+    if protected && inserted.is_some() && ime_target(a) == target
+        && (inserted == Some(false) || COMPLETION.get() == Completion::Failed)
+    {
+        a.tab_mut().view.comp = previous.or(fallback);
+        UNRESOLVED.set(Some(target));
+    } else if inserted == Some(true) {
+        UNRESOLVED.set(None);
+    }
     if let Some((text, cur)) = next {
-        a.tab_mut().view.comp = (!text.is_empty()).then_some((text, cur));
-    } else if missing_next {
+        if !text.is_empty() {
+            a.tab_mut().view.comp = Some((text, cur));
+        } else if !protected && !missing_result {
+            a.tab_mut().view.comp = None;
+        }
+    } else if flags == 0 && !protected {
+        a.tab_mut().view.comp = None;
+    }
+    if missing_next || missing_result {
         a.tab_mut().view.comp.get_or_insert_with(Default::default);
+        UNRESOLVED.set(Some(ime_target(a)));
+        // A queued question cannot appear while the IME still has focus.
+        a.tab_mut().buf.message = "未能完整讀取組字，請確認輸入後再試".into();
     }
     if missing_result {
         a.carry_on();
         a.call_off();
         a.ask(a.id(), Ask::error(crate::diagnostics::Stage::Input, None, "無法完整讀取輸入法送出的文字，請重新輸入".into()));
     }
-    if matches!(COMPLETION.get(), Completion::Waiting | Completion::Inserted) {
+    if !matches!(COMPLETION.get(), Completion::Idle | Completion::Failed) {
         if missing_result || missing_next || inserted == Some(false) || flags == 0 {
             // A subsequent success or END must not mask a lost result.
             COMPLETION.set(Completion::Failed);
         } else if a.tab().view.comp.is_some() {
-            COMPLETION.set(Completion::Waiting);
+            if COMPLETION.get() != Completion::WaitingEmpty || a.tab().view.comp.as_ref().is_some_and(|(t, _)| !t.is_empty()) {
+                COMPLETION.set(Completion::Waiting);
+            }
         } else if inserted == Some(true) {
             COMPLETION.set(Completion::Inserted);
         }
@@ -1167,36 +1362,96 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
         return false;
     }
     let seen = |a: &App| (a.tab().buf.doc.revision(), a.tab().buf.message.clone(), a.modals.len());
-    let (target, before) = match with(|a| ((a.id(), a.tab().buf.token), a.tab().view.comp.is_some(), seen(a))) {
-        Some((_, false, _)) => return true,
-        None => return false,
-        Some((target, true, before)) => (target, before),
-    };
+    let Some(pending) = with(|a| {
+        let (text, _) = a.tab().view.comp.as_ref()?;
+        let empty = text.is_empty() && !unresolved(a);
+        Some((ime_target(a), seen(a), empty))
+    }) else { return false };
+    let Some((target, before, empty)) = pending else { return true };
     // A dialog must not take focus from inside the IME callback. An
     // invalidation schedules any queued questions after the call.
     let guard = DialogGuard::enter();
-    COMPLETION.set(Completion::Waiting);
+    COMPLETION.set(if empty { Completion::WaitingEmpty } else { Completion::Waiting });
     notify();
     let outcome = COMPLETION.replace(Completion::Idle);
     drop(guard);
     let done = with(|a| {
-        if (a.id(), a.tab().buf.token) != target {
+        if ime_target(a) != target {
             return false;
         }
         if a.tab().view.comp.is_some() {
-            a.tab_mut().buf.message = "輸入法仍在組字，請完成選字或取消後再試".into();
+            UNRESOLVED.set(Some(target));
+            if seen(a) == before {
+                a.tab_mut().buf.message = if outcome == Completion::Failed {
+                    NOT_SENT
+                } else {
+                    "輸入法仍在組字，請完成選字或取消後再試"
+                }.into();
+            }
             return false;
         }
+        let done = outcome == Completion::Inserted || (outcome == Completion::EndedEmpty && seen(a) == before);
         // Say why nothing happened, unless something else already does.
-        if outcome != Completion::Inserted && seen(a) == before {
+        if !done && seen(a) == before {
             a.tab_mut().buf.message = NOT_SENT.into();
         }
-        outcome == Completion::Inserted && !a.tab().view.pending_edits()
+        done && !a.tab().view.pending_edits()
     }) == Some(true);
     if !done {
         invalidate(h);
     }
     done
+}
+
+#[cfg(test)]
+type DiscardPrompt = fn(HWND) -> bool;
+#[cfg(test)]
+thread_local!(static TEST_DISCARD: Cell<Option<DiscardPrompt>> = const { Cell::new(None) });
+
+fn confirm_discard(h: HWND, _dialog: &DialogGuard) -> bool {
+    #[cfg(test)]
+    { TEST_DISCARD.get().is_some_and(|ask| ask(h)) }
+    #[cfg(not(test))]
+    {
+        _dialog.message(h, "輸入法未能完成組字。要放棄尚未送出的組字並繼續關閉嗎？", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+    }
+}
+
+// Closing is the one action that may offer a way out when the input
+// method stops responding. No borrow spans either nested message loop.
+fn finish_before_close(h: HWND) -> bool {
+    if dialog_open() || COMPLETION.get() != Completion::Idle {
+        return false;
+    }
+    let snapshot = |a: &App| {
+        let t = a.tab();
+        let comp = t.view.comp.as_ref()?;
+        if !t.view.queue.is_empty() || HIGH.get().is_some() {
+            return None;
+        }
+        Some((ime_target(a), t.buf.doc.revision(), t.view.anchor, t.view.caret, comp.clone()))
+    };
+    let before = with(|a| snapshot(a)).flatten();
+    if finish_composition(h) {
+        return true;
+    }
+    let Some(before) = before else { return false };
+    if with(|a| snapshot(a).as_ref() == Some(&before)) != Some(true) {
+        return false;
+    }
+    let Some(dialog) = DialogGuard::enter() else { return false };
+    let change = INPUT_CHANGE.get();
+    if !confirm_discard(h, &dialog) {
+        return false;
+    }
+    with(|a| {
+        if change != INPUT_CHANGE.get() || snapshot(a).as_ref() != Some(&before) {
+            return false;
+        }
+        a.tab_mut().view.comp = None;
+        UNRESOLVED.set(None);
+        true
+    }) == Some(true)
 }
 
 // ---- Messages --------------------------------------------------------------------------
@@ -1250,7 +1505,8 @@ fn paint(h: HWND) {
         };
         unsafe { windows::Win32::UI::Controls::SetScrollInfo(h, SB_VERT, &s, true) };
     }
-    if let Some(c) = caret {
+    // SetCaretPos acts on the focused control, including the native EDIT.
+    if let Some(c) = caret.filter(|_| unsafe { GetFocus() } == h) {
         ime_place(h, c);
     }
     card(h);
@@ -1372,7 +1628,9 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
             // SAFETY: copy the suggested rectangle before SetWindowPos can reenter.
             let r = unsafe { *(l.0 as *const RECT) };
-            with(|a| a.dpi = (w.0 & 0xFFFF).clamp(48, 960) as f32);
+            let dpi = (w.0 & 0xFFFF).clamp(48, 960) as u32;
+            with(|a| a.dpi = dpi as f32);
+            update_find_font(dpi);
             let f = SWP_NOZORDER | SWP_NOACTIVATE;
             let _ = unsafe { SetWindowPos(h, None, r.left, r.top, r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top), f) };
             place_find(h);
@@ -1476,12 +1734,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_CHAR => {
             let high = HIGH.take();
             let c = w.0 as u16;
-            // Ctrl+H, Ctrl+I, Ctrl+M and Ctrl+Tab arrive as these too, and are not
-            // typing. AltGr is Ctrl+Alt and is.
-            let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-            if matches!(c, 8 | 9 | 13) && down(VK_CONTROL) && !down(VK_MENU) {
+            if !accepts_character(w) {
                 return Some(0);
             }
+            INPUT_CHANGE.set(INPUT_CHANGE.get().wrapping_add(1));
             match c {
                 8 => act(h, |a| a.push(Cmd::Backspace)),
                 13 => act(h, |a| a.push(Cmd::Insert("\n".into(), EditKind::Single))),
@@ -1497,12 +1753,11 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                         }
                     }
                 }
-                9 | 32.. if c != 127 => {
+                _ => {
                     if let Ok(s) = String::from_utf16(&[c]) {
                         act(h, |a| a.push(Cmd::Insert(s, EditKind::Typing)));
                     }
                 }
-                _ => {}
             }
         }
         WM_MOUSEWHEEL if mouse::wheel(h, w.0 & 0xFFFF, (w.0 >> 16) as i16, l) => {}
@@ -1521,6 +1776,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_MOUSEHWHEEL => act(h, |a| a.tab_mut().view.pan((w.0 >> 16) as i16 as f32 / 2.0)),
         WM_VSCROLL => {
             let c = match SCROLLBAR_COMMAND((w.0 & 0xFFFF) as i32) {
+                SB_TOP => Some(Cmd::ScrollTo(0.0)),
+                SB_BOTTOM => Some(Cmd::ScrollTo(1.0)),
                 SB_LINEUP => Some(Cmd::Scroll(-1)),
                 SB_LINEDOWN => Some(Cmd::Scroll(1)),
                 SB_PAGEUP => Some(Cmd::Scroll(-30)),
@@ -1617,14 +1874,9 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let l = LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as i32 as isize & 0xFFFF_FFFF));
             return Some(unsafe { DefWindowProcW(h, m, w, l) }.0);
         }
-        WM_IME_STARTCOMPOSITION => act(h, |a| {
-            if COMPLETION.get() == Completion::Inserted {
-                COMPLETION.set(Completion::Waiting);
-            }
-            a.tab_mut().view.comp = Some((Vec::new(), 0));
-        }),
+        WM_IME_STARTCOMPOSITION => act(h, start_composition),
         WM_IME_COMPOSITION => composition(h, l.0 as u32),
-        WM_IME_ENDCOMPOSITION => act(h, |a| a.tab_mut().view.comp = None),
+        WM_IME_ENDCOMPOSITION => act(h, end_composition),
         WM_DROPFILES => {
             let d = HDROP(w.0 as _);
             if d.is_invalid() {
@@ -1640,7 +1892,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
         }
         WM_CLOSE => {
-            if finish_composition(h) {
+            if finish_before_close(h) {
                 act(h, |a| a.quit_asked());
             }
         }
@@ -1670,6 +1922,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let _ = unsafe { ShutdownBlockReasonDestroy(h) };
         }
         WM_DESTROY => {
+            release_find_font();
+            FIND.set(HWND::default());
             // A forced close can skip the normal preparation above.
             with(|a| a.gfx.card.ready_to_close());
             detach();
@@ -1922,16 +2176,21 @@ pub fn tidy_once() {
     });
 }
 
+fn terminate_after_panic(report: impl FnOnce()) -> ! {
+    // A worker's dialog holds off only that worker. Refuse input before
+    // showing it and exit even in builds where a panic would unwind.
+    ENDING.store(true, Ordering::Relaxed);
+    report();
+    std::process::abort()
+}
+
 pub fn install_panic_report() {
-    std::panic::set_hook(Box::new(|i| {
-        // First, and without waiting for the thread of the window: the dialog
-        // below holds off only the thread that shows it.
-        ENDING.store(true, Ordering::Relaxed);
+    std::panic::set_hook(Box::new(|i| terminate_after_panic(|| {
         let (at, logged) = crate::diagnostics::panic_report(i.location());
         let t = wide(panic_text(&at.to_string(), logged));
         // SAFETY: the strings are terminated and live until the dialog closes.
         unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("FastEdit"), PANIC_BOX) };
-    }));
+    })));
 }
 /// Over everything else: what is typed into a program about to end is lost.
 const PANIC_BOX: MESSAGEBOX_STYLE = MESSAGEBOX_STYLE(MB_ICONERROR.0 | MB_TASKMODAL.0 | MB_SETFOREGROUND.0 | MB_TOPMOST.0);
@@ -1948,6 +2207,7 @@ pub fn run(mut startup: crate::instance::Start) {
     crate::boot::mark(crate::boot::At::Ready);
     let result = start(&mut startup);
     // Also cover failed startup and a loop ending without WM_DESTROY.
+    release_find_font();
     detach();
     // Release private copies and the session before allowing another
     // process to win the pipe, even if the driver is still starting.
@@ -2002,15 +2262,16 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
         let style = WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN;
         let (d, menu) = (CW_USEDEFAULT, commands::menus()?);
         // Takes dropped files without DragAcceptFiles, which would load shell32 now.
-        let h = menu.into_window(|bar| {
-            CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("FastEdit"), style, d, d, d, d, None, Some(bar), Some(inst), None)
+        let h = menu.into_window(|| {
+            CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("FastEdit"), style, d, d, d, d, None, None, Some(inst), None)
         })?;
         #[cfg(feature = "bench")]
         crate::boot::mark(crate::boot::At::Window);
         let edit = CreateWindowExW(WS_EX_CLIENTEDGE, w!("EDIT"), None, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(h), None, Some(inst), None)?;
-        SendMessageW(edit, WM_SETFONT, Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)), None);
         FIND.set(edit);
-        let mut app = App::new(h, GetDpiForWindow(h) as f32)?;
+        let dpi = GetDpiForWindow(h);
+        update_find_font(dpi);
+        let mut app = App::new(h, dpi as f32)?;
         let mut r = RECT::default();
         GetClientRect(h, &mut r)?;
         app.size = (r.right as u32, r.bottom as u32);
@@ -2083,8 +2344,7 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
                     continue;
                 }
             }
-            let _ = TranslateMessage(&m);
-            DispatchMessageW(&m);
+            route_message(h, &m, |m| { let _ = TranslateMessage(m); }, |m| { DispatchMessageW(m); });
         }
     }
     Ok(())
@@ -2164,7 +2424,6 @@ mod tests {
             let contents = paste_block(block);
             let locks = GlobalFlags(block) & 0xff;
             let _ = GlobalFree(Some(block));
-            assert_eq!(GlobalFlags(block), 0x8000);
             assert_eq!(locks, 0);
             assert!(contents.is_none());
         }
@@ -2173,10 +2432,11 @@ mod tests {
     #[test]
     fn clipboard_failure_frees_the_block_and_paste_stops_at_nul() {
         // Synthetic HGLOBAL only. Never open or replace the real clipboard.
-        let mut block = HGLOBAL::default();
+        let mut offered = HGLOBAL::default();
+        let mut released = HGLOBAL::default();
         let text: Vec<u16> = "甲😀\0tail".encode_utf16().collect();
-        let accepted = offer_text(&text, |m| {
-            block = m;
+        let accepted = offer_text_with(&text, |m| {
+            offered = m;
             // SAFETY: the callback receives the live, unlocked block to inspect.
             unsafe {
                 assert_eq!(GlobalFlags(m) & 0xff, 0);
@@ -2185,10 +2445,16 @@ mod tests {
                 assert_eq!(GlobalFlags(m) & 0xff, 0);
             }
             false
+        }, |m| {
+            released = m;
+            // SAFETY: the rejected block is still ours and must not be locked.
+            unsafe {
+                assert_eq!(GlobalFlags(m) & 0xff, 0);
+                let _ = GlobalFree(Some(m));
+            }
         });
-        assert!(!accepted && !block.is_invalid());
-        // SAFETY: GlobalFlags reports GMEM_INVALID_HANDLE for a freed handle.
-        assert_eq!(unsafe { GlobalFlags(block) }, 0x8000);
+        assert!(!accepted && !offered.is_invalid());
+        assert_eq!(released, offered);
     }
 
     #[test]

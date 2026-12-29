@@ -45,6 +45,30 @@ type Completion = Box<dyn FnOnce(&mut App) + Send>;
 struct Writer {
     ticket: Arc<()>,
     reply: mpsc::Receiver<Completion>,
+    purge: bool,
+    recent: bool,
+}
+
+/// Drop the last sender before waking the UI, including when a worker
+/// unwinds. A disconnected channel must not look like a pending write.
+struct Reply {
+    ticket: Arc<()>,
+    send: Option<mpsc::Sender<Completion>>,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        drop(self.send.take());
+        let ticket = self.ticket.clone();
+        post(move |a| {
+            if a.journal.schedule.writer.as_ref().is_some_and(|w| Arc::ptr_eq(&w.ticket, &ticket))
+                && a.receive_checkpoint(Duration::ZERO)
+            {
+                a.writing_ended();
+                a.advance();
+            }
+        });
+    }
 }
 
 #[derive(Default)]
@@ -116,6 +140,7 @@ struct Report {
     encrypted: Vec<(u64, u64, Option<Stamp>)>,
     failed: Vec<(u64, u64, String)>,
     cleanup: Option<String>,
+    recent_warning: Option<String>,
     unsure: bool,
     left: Option<(usize, PathBuf)>,
 }
@@ -189,9 +214,12 @@ impl Batch {
         let mut plain = Vec::new();
         let mut omit = Vec::new();
         for w in &work {
+            let mut blocked = None;
             if !w.encrypted {
-                if let Some(guard) = w.protection.checkpoint()? {
-                    plain.push(guard);
+                match w.protection.checkpoint() {
+                    Ok(Some(guard)) => plain.push(guard),
+                    Ok(None) => {}
+                    Err(e) => blocked = Some(e),
                 }
             }
             let required = w.protection.required();
@@ -201,10 +229,12 @@ impl Batch {
                 entry.confirm_original |= entry.path.is_some() && !w.stamp.is_some_and(|s| s.encrypted);
             }
             let encrypted = w.encrypted || required;
-            if w.current && (!encrypted || w.previous.is_some_and(|r| r.saved.encrypted)) {
+            if blocked.is_none() && w.current && (!encrypted || w.previous.is_some_and(|r| r.saved.encrypted)) {
                 continue;
             }
-            let mut saved = if let Some(previous) = w.previous.filter(|r| r.revision == w.revision).map(|r| r.saved) {
+            let mut saved = if let Some(e) = blocked {
+                Err(e)
+            } else if let Some(previous) = w.previous.filter(|r| r.revision == w.revision).map(|r| r.saved) {
                 // A receipt alone cannot prove that the file still exists.
                 match store.check_backup(previous, w.snap.enc, encrypted) {
                     Ok(()) => Ok(previous),
@@ -225,9 +255,13 @@ impl Batch {
             // Only a guess asked for encryption, and this computer or disk
             // cannot provide it: a plain draft is better than none.
             if w.unknown && w.opened_plain && !required && saved.as_ref().is_err_and(|e| store.cannot_encrypt(e)) {
-                if let Some(guard) = w.protection.checkpoint()? {
-                    plain.push(guard);
-                    saved = store.stage_backup(&w.snap, &w.source, false, None, files);
+                match w.protection.checkpoint() {
+                    Ok(Some(guard)) => {
+                        plain.push(guard);
+                        saved = store.stage_backup(&w.snap, &w.source, false, None, files);
+                    }
+                    Ok(None) => {}
+                    Err(e) => saved = Err(e),
                 }
             }
             match saved {
@@ -334,7 +368,30 @@ impl App {
                 Some(Parked::Draft(id)) => Some(id),
                 _ => b.receipt.map(|r| r.saved.id),
             }.and_then(|id| published.get(&id).copied());
-            if draft && b.parked.is_some() && !b.dormant_draft() {
+            // An interrupted switch-off can leave a recoverable draft even
+            // though settings already say "off". Retain only that published
+            // revision, never back up new input or give it a fresh receipt.
+            let retained = old.filter(|_| {
+                self.journal.backup_off && !self.journal.purge_backups && b.needs_backup()
+                    && !given_up && !b.dormant_draft()
+            });
+            if let Some(kept) = retained {
+                let mut previous = Entry { mark: tab.mark, ..kept.clone() };
+                unverified.extend(previous.backup);
+                if previous.path.as_deref().map(Path::new) != b.path.as_deref() {
+                    previous.path = None;
+                    previous.untitled = b.untitled;
+                    previous.stamp = detached_stamp(previous.stamp.map(Into::into)).map(Into::into);
+                    previous.digest = None;
+                    previous.confirm_original = false;
+                    previous.local_only = false;
+                }
+                if b.backup_stamp().is_some_and(|s| s.encrypted) && !previous.stamp.is_some_and(|s| s.encrypted) {
+                    previous.encrypt_next = true;
+                    previous.confirm_original |= previous.path.is_some();
+                }
+                entry = Some(previous);
+            } else if draft && b.parked.is_some() && !b.dormant_draft() {
                 // Nothing has been read, so there is nothing to draft. Keep
                 // what was published last for this tab.
                 let path = b.path.as_ref().and_then(|p| p.to_str());
@@ -518,10 +575,11 @@ impl App {
         let (send, reply) = mpsc::channel::<Completion>();
         let ticket = Arc::new(());
         self.journal.schedule = Schedule {
-            writer: Some(Writer { ticket: ticket.clone(), reply }),
+            writer: Some(Writer { ticket: ticket.clone(), reply, purge, recent }),
             ..Default::default()
         };
         let started = files::write_job(move || {
+            let reply = Reply { ticket, send: Some(send) };
             let (mut recorded, mut configured) = (!session, !prefs);
             let mut config_error = None;
             let mut report = Report::default();
@@ -556,7 +614,7 @@ impl App {
                     return Err(e);
                 }
                 if recent {
-                    s.forget_old_recent()?;
+                    report.recent_warning = s.forget_old_recent()?;
                 }
                 if purge {
                     s.forget_old_drafts()?;
@@ -601,6 +659,8 @@ impl App {
                         a.journal.prefs_retry.succeeded();
                     }
                 }
+                let result_failed = result.is_err();
+                let other_notice = purge || config_error.is_some() || result_failed || report.cleanup.is_some();
                 if let Some(why) = report.cleanup {
                     a.kept = Some(why);
                 }
@@ -642,18 +702,21 @@ impl App {
                     }
                 }
                 if let Some(e) = config_error {
+                    if recent && result_failed && report.recent_warning.is_none() {
+                        report.recent_warning = a.kept.take();
+                    }
                     a.settings_error(e, held);
                 }
-            });
-            if send.send(finish).is_ok() {
-                post(move |a| {
-                    if a.journal.schedule.writer.as_ref().is_some_and(|w| Arc::ptr_eq(&w.ticket, &ticket))
-                        && a.receive_checkpoint(Duration::ZERO)
-                    {
-                        a.writing_ended();
-                        a.advance();
+                if let Some(mut notice) = report.recent_warning {
+                    if let Some(why) = a.kept.take().filter(|_| other_notice) {
+                        notice.push(' ');
+                        notice.push_str(&why);
                     }
-                });
+                    a.kept = Some(notice);
+                }
+            });
+            if let Some(send) = &reply.send {
+                let _ = send.send(finish);
             }
         });
         if let Err(e) = started {
@@ -669,14 +732,20 @@ impl App {
 
     fn receive_checkpoint(&mut self, wait: Duration) -> bool {
         let Some(writer) = self.journal.schedule.writer.as_ref() else { return false };
-        let finish = if wait.is_zero() {
-            writer.reply.try_recv().ok()
-        } else {
-            writer.reply.recv_timeout(wait).ok()
-        };
-        let Some(finish) = finish else { return false };
-        self.journal.schedule.writer = None;
-        finish(self);
+        match writer.reply.recv_timeout(wait) {
+            Ok(finish) => {
+                self.journal.schedule.writer = None;
+                finish(self);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.journal.purge_recent |= writer.recent;
+                self.journal.purge_backups |= writer.purge;
+                self.journal.schedule.writer = None;
+                self.journal.writing = false;
+                self.session_error(io::Error::other("工作階段寫入中斷，無法確認結果"));
+            }
+        }
         !self.journal.writing
     }
 
@@ -707,7 +776,8 @@ impl App {
             && self.journal.unrecorded.is_empty()
             && !self.journal.manual_writing()
             && self.tabs.iter().all(|t| {
-                !t.buf.saving && !t.view.pending_edits() && (!t.buf.doc.dirty() || t.buf.protected())
+                !t.buf.saving && !t.view.pending_edits()
+                    && (!t.buf.doc.dirty() || t.buf.dormant_draft() || (self.backup_enabled() && t.buf.protected()))
             })
     }
 
@@ -896,6 +966,89 @@ mod tests {
         assert!(a.modals.is_empty());
         assert!(a.finish_sign_out(Duration::from_secs(20)));
         assert!(a.tab().buf.protected());
+    }
+
+    #[test]
+    fn a_disconnected_writer_wakes_the_window_and_keeps_both_clear_requests_pending() {
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = start(&d);
+        a.push(Cmd::Insert("unchanged".into(), EditKind::Typing));
+        a.checkpoint(true);
+        run_posted(&mut a, |a| !a.journal.writing);
+        let before = a.journal.last.clone();
+        a.push(Cmd::Insert(" more".into(), EditKind::Typing));
+        let store = a.journal.store.as_ref().unwrap().clone();
+        let ticket = Arc::new(());
+        let (send, reply) = mpsc::channel::<Completion>();
+        a.journal.schedule.writer = Some(Writer { ticket: ticket.clone(), reply, purge: true, recent: true });
+        a.journal.writing = true;
+        assert!(!a.receive_checkpoint(Duration::ZERO));
+        assert!(a.journal.writing && a.journal.schedule.writer.is_some());
+        let stopped = std::thread::spawn(move || {
+            let _reply = Reply { ticket, send: Some(send) };
+            let _held = store.lock().unwrap();
+            panic!("interrupted session writer");
+        });
+        assert!(stopped.join().is_err());
+        run_posted(&mut a, |a| !a.journal.writing);
+        assert!(a.journal.failed && a.journal.schedule.writer.is_none());
+        assert!(a.journal.purge_backups && a.journal.purge_recent);
+        assert_eq!(a.journal.last, before);
+        assert!(a.kept.as_deref().is_some_and(|s| s.contains("中斷")));
+        a.checkpoint(true);
+        run_posted(&mut a, |a| !a.journal.writing);
+        assert!(a.journal.failed && a.journal.purge_backups && a.journal.purge_recent);
+        assert!(a.kept.as_deref().is_some_and(|s| s.contains("中斷")));
+        a.quit_asked();
+        run_posted(&mut a, |a| !a.journal.writing);
+        assert!(!a.quit && matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Dirty(_))));
+    }
+
+    #[test]
+    fn sign_out_waits_for_pending_input_saves_and_manual_writes_and_reports_missing_records() {
+        use std::os::windows::ffi::OsStringExt;
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = start(&d);
+        for n in 0..3 {
+            a.tab_mut().view.comp = (n == 0).then_some((vec![0x4e2d], 0));
+            a.tab_mut().buf.saving = n == 1;
+            a.journal.manual = if n == 2 { manual::Transfer::Writing } else { manual::Transfer::Idle };
+            assert!(a.unsaved());
+            assert!(!a.finish_sign_out(Duration::from_secs(20)));
+            assert!(!a.quit && a.round.is_none());
+        }
+        a.journal.manual = manual::Transfer::Idle;
+        a.tab_mut().buf.path = Some(std::ffi::OsString::from_wide(&[0x61, 0xd800]).into());
+        assert!(!a.finish_sign_out(Duration::from_secs(20)));
+        assert!(!a.journal.unrecorded.is_empty());
+        assert!(a.kept.as_deref().is_some_and(|s| s.contains("不會列入")));
+    }
+
+    #[test]
+    fn a_missing_old_receipt_does_not_block_another_tabs_timer_checkpoint() {
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = start(&d);
+        a.push(Cmd::Insert("first".into(), EditKind::Typing));
+        a.checkpoint(true);
+        run_posted(&mut a, |a| !a.journal.writing);
+        let folder = d.0.join("FastEdit").join(files::store::FOLDER).join("backups");
+        let path = std::fs::read_dir(folder).unwrap().next().unwrap().unwrap().path();
+        std::fs::remove_file(path).unwrap();
+        a.new_tab();
+        a.push(Cmd::Insert("second".into(), EditKind::Typing));
+        assert!(!a.backup_due(Instant::now()));
+        a.journal.schedule.first = Some(Instant::now() - Duration::from_secs(6));
+        assert!(!a.checkpoint(false) && a.journal.writing);
+        run_posted(&mut a, |a| !a.journal.writing);
+        assert!(a.tab().buf.protected());
+        assert!(a.kept.as_deref().is_some_and(|s| s.contains("暫停清理")));
+        drop(a);
+        let a = start(&d);
+        let snap = a.tab().buf.doc.snapshot();
+        assert_eq!(snap.read(0, snap.len(), Access::Block).unwrap(), b"second");
     }
 
     #[test]

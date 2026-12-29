@@ -1007,10 +1007,132 @@ fn only_a_machine_or_disk_without_efs_counts_as_unable_to_encrypt() {
     for code in [6004, 6014, 6015] {
         assert!(s.cannot_encrypt(&io::Error::from_raw_os_error(code)));
     }
-    // The test volume supports EFS in CI; nothing else is taken as proof.
-    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+    // CI and explicit local EFS runs require a supporting test volume.
+    if cfg!(feature = "efs-ci") || std::env::var_os("GITHUB_ACTIONS").is_some() {
         for code in [5, 32, 112, 6000, 6006] {
             assert!(!s.cannot_encrypt(&io::Error::from_raw_os_error(code)));
         }
     }
+}
+
+#[test]
+fn clearing_recent_preserves_the_recoverable_archive_and_its_draft_after_a_failed_rotation() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let mut store = b.store();
+    let earlier = save(&store, b"recoverable", false).unwrap();
+    let later = save(&store, b"latest", false).unwrap();
+    let mut prior = session(earlier);
+    prior.recent.push(r"C:\samples\earlier.txt".into());
+    let mut current = session(later);
+    current.recent.push(r"C:\samples\current.txt".into());
+    store.write_session(&prior).unwrap();
+    store.write_session(&current).unwrap();
+    let path = path(&store, Key::Draft(later.id));
+    let mut damaged = fs::read(&path).unwrap();
+    let at = damaged.len() - 5;
+    damaged[at] ^= 1;
+    fs::write(&path, &damaged).unwrap();
+    let next = session(later);
+    let unchecked = HashSet::from([later.id]);
+    let failed = fail_at(Point::BeforeRename, 112, || store.write_checked(&next, &unchecked));
+    assert!(failed.is_err() && !store.unsure());
+    assert!(store.clean_backups().is_err());
+    let archived = store.set_aside().unwrap();
+    assert_eq!(archived.len(), 1);
+    let archive = store.folder.path.join(&archived[0]);
+    assert_eq!(fs::read(&archive).unwrap(), prior.encode_generation(1).unwrap());
+    drop(store);
+
+    let mut store = b.store();
+    assert_eq!(store.load().session, current);
+    assert!(store.clean_backups().is_err());
+    store.check_backup(earlier, Enc::Utf8, false).unwrap();
+    store.write_checked(&next, &unchecked).unwrap();
+    assert!(store.forget_old_recent().unwrap().is_none());
+    prior.recent.clear();
+    assert_eq!(fs::read(&archive).unwrap(), prior.encode_generation(1).unwrap());
+    assert_eq!(store.generations().unwrap(), [next.clone(), next]);
+    store.clean_backups().unwrap();
+    store.check_backup(earlier, Enc::Utf8, false).unwrap();
+    assert_eq!(fs::read(path).unwrap(), damaged);
+}
+
+#[test]
+fn unreadable_archives_explain_why_older_backups_can_accumulate_across_restarts() {
+    let b = Sandbox::new();
+    let mut store = b.store();
+    set_aside(&store, "session.0.bad.bad", b"unreadable");
+    let notice = store.load().notice;
+    assert!(notice.contains("清理") && notice.contains("備份"), "{notice}");
+    let folder = store.folder.path.join(FOLDER);
+    assert!(!folder.exists());
+    fs::write(&folder, b"unrelated").unwrap();
+    assert!(store.load().notice.contains("無法統計"));
+    assert_eq!(fs::read(&folder).unwrap(), b"unrelated");
+    fs::remove_file(&folder).unwrap();
+    let mut kept = Vec::new();
+    for _ in 0..3 {
+        let saved = save(&store, b"keep across restart", false).unwrap();
+        kept.push(path(&store, Key::Draft(saved.id)));
+        store.write_session(&session(saved)).unwrap();
+        store.clean_backups().unwrap();
+        drop(store);
+        store = b.store();
+        let notice = store.load().notice;
+        let total: u64 = kept.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+        assert!(notice.contains(&format!("{total} 位元組")), "{notice}");
+        assert!(kept.iter().all(|p| p.exists()));
+    }
+}
+
+thread_local! {
+    pub(super) static STOP_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn exiting_while_verifying_a_dormant_draft_leaves_no_session_temporary() {
+    const ARGS: [&str; 3] = [
+        "--exact",
+        "files::store::backup::tests::exiting_while_verifying_a_dormant_draft_leaves_no_session_temporary",
+        "--test-threads=1",
+    ];
+    const CHILD: &str = "FASTEDIT_TEST_DRAFT_CHECK";
+    if let Some(name) = std::env::var_os(CHILD).filter(|_| std::env::args_os().skip(1).eq(ARGS)) {
+        let nonce = name.to_str().unwrap().strip_prefix("backup-").unwrap();
+        assert!(crate::files::is_copy_name(&format!("{nonce}.tmp")));
+        let root = crate::session::tests::test_root().join(name);
+        let held = options()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&root).unwrap();
+        let meta = held.metadata().unwrap();
+        assert!(meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0);
+        let base = root.join("writer");
+        fs::create_dir(&base).unwrap();
+        let mut store = Store::at(base).unwrap();
+        for n in [1, 2] {
+            let saved = save(&store, &[n], false).unwrap();
+            let mut record = session(saved);
+            record.recent.push(format!(r"C:\sample\{n}.txt"));
+            store.write_session(&record).unwrap();
+        }
+        let mut next = store.load().session;
+        next.recent = vec![r"C:\sample\new.txt".into()];
+        let unchecked = HashSet::from([next.tabs[0].backup.unwrap()]);
+        STOP_CHECK.set(true);
+        store.write_checked(&next, &unchecked).unwrap();
+        panic!("the retiring draft was not checked");
+    }
+    let b = Sandbox::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(ARGS).env(CHILD, b.0.file_name().unwrap()).status().unwrap();
+    assert_eq!(status.code(), Some(77));
+    let mut store = Store::at(b.0.join("writer")).unwrap();
+    assert!(store.load().warning.is_empty());
+    let records = store.generations().unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|r| r.tabs[0].backup.is_some() && !r.recent.is_empty()));
+    assert!(fs::read_dir(&store.folder.path).unwrap().all(|p| p.unwrap().path().extension().is_none_or(|x| x != "tmp")));
 }

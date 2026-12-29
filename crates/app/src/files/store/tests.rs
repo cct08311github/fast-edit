@@ -969,3 +969,112 @@ fn only_the_unanswered_publication_itself_is_adopted() {
     assert!(fail_at(Point::BeforeRename, 112, || s.write_session(&session(5))).is_err());
     assert!(!s.unsure());
 }
+
+#[test]
+fn a_lost_settings_reply_never_permits_an_implicit_retry_or_replaces_an_external_edit() {
+    use crate::files::interruption::{fail_at, Point};
+    for existing in [false, true] {
+        let b = Sandbox::new();
+        let mut store = b.store();
+        store.load();
+        if existing {
+            store.write_settings(&Settings::default()).unwrap();
+        }
+        let sent = Settings { backup: false, font_size: 21, ..Default::default() };
+        let changed = Settings { recent: false, ..sent };
+        let path = b.dir().join(SETTINGS);
+        assert!(fail_at(Point::AfterRename, 64, || store.write_settings(&sent)).is_err());
+        assert!(!store.needs_settings());
+        for retry in [sent, changed] {
+            assert!(store.write_settings(&retry).is_err());
+            assert_eq!(fs::read(&path).unwrap(), sent.encode());
+        }
+        // A rollback is not a reply from the lost publisher either.
+        if existing {
+            fs::write(&path, Settings::default().encode()).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        assert!(store.write_settings(&sent).is_err());
+        assert_eq!(path.exists(), existing);
+        fs::write(&path, changed.encode()).unwrap();
+        assert!(store.write_settings(&sent).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed.encode());
+        assert_eq!(store.load().settings, changed);
+        assert!(!store.needs_settings());
+        store.write_settings(&sent).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), sent.encode());
+    }
+}
+
+#[test]
+fn clearing_a_mixed_archive_only_rewrites_identifiable_records() {
+    let b = Sandbox::new();
+    let mut store = b.store();
+    let old = session(71);
+    let bytes = old.encode_generation(19).unwrap();
+    let archive = || b.dir().join(format!("session.1.{}.bad", unique()));
+    let (broken, valid) = (archive(), archive());
+    let unknown = b.dir().join("unrelated.bad");
+    fs::write(&broken, b"broken").unwrap();
+    fs::write(&unknown, &bytes).unwrap();
+    fs::write(&valid, &bytes).unwrap();
+    store.write_session(&session(3)).unwrap();
+    let after_clear = session(4);
+    store.write_session(&after_clear).unwrap();
+    let notice = store.forget_old_recent().unwrap().unwrap();
+    assert!(notice.contains("最近檔案") && notice.contains("2 份"), "{notice}");
+    assert_eq!(fs::read(&broken).unwrap(), b"broken");
+    assert_eq!(fs::read(&unknown).unwrap(), bytes);
+    let mut cleared = old;
+    cleared.recent.clear();
+    assert_eq!(fs::read(&valid).unwrap(), cleared.encode_generation(19).unwrap());
+    let mut fallback = session(3);
+    fallback.recent.clear();
+    assert_eq!(store.generations().unwrap(), [fallback, after_clear]);
+}
+
+#[test]
+fn a_busy_linked_or_interrupted_archive_keeps_its_original_and_can_be_retried() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let mut store = b.store();
+    store.write_session(&Session::default()).unwrap();
+    let path = b.dir().join(format!("session.0.{}.bad", unique()));
+    let alias = b.0.join("other");
+    let mut saved = session(8);
+    let bytes = saved.encode_generation(4).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(store.forget_old_recent().is_err());
+    assert_eq!(fs::read(&alias).unwrap(), bytes);
+    fs::remove_file(&alias).unwrap();
+    let held = OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    assert!(store.forget_old_recent().is_err());
+    drop(held);
+    for point in [Point::Sync, Point::Recheck, Point::BeforeRename] {
+        assert!(fail_at(point, 112, || store.forget_old_recent()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(b.archived().len(), 1);
+    }
+    assert!(fail_at(Point::AfterRename, 64, || store.forget_old_recent()).is_err());
+    assert!(store.forget_old_recent().unwrap().is_none());
+    saved.recent.clear();
+    assert_eq!(fs::read(&path).unwrap(), saved.encode_generation(4).unwrap());
+}
+
+#[test]
+fn a_private_archive_with_extra_streams_is_never_silently_replaced() {
+    let b = Sandbox::new();
+    let mut store = b.store();
+    store.write_session(&Session::default()).unwrap();
+    let path = b.dir().join(format!("session.0.{}.bad", unique()));
+    let bytes = session(1).encode_generation(8).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":evidence");
+    fs::write(&stream, b"kept").unwrap();
+    assert!(store.forget_old_recent().is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(&stream).unwrap(), b"kept");
+}

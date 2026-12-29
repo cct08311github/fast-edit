@@ -58,17 +58,18 @@ impl App {
 
     fn close_these(&mut self, mut ids: Vec<u64>) {
         // A tab is never closed while its file is being written.
-        let mut skipped = None;
+        let mut skipped = false;
         ids.retain(|&t| {
             let Some(i) = self.at(t) else { return false };
             if self.tabs[i].buf.saving {
-                skipped.get_or_insert(i);
+                skipped = true;
                 return false;
             }
             true
         });
-        if let Some(i) = skipped {
-            let visible = if ids.contains(&self.id()) { i } else { self.active };
+        if skipped {
+            let order: Vec<_> = self.tabs.iter().map(|t| t.id).collect();
+            let visible = survivor(&order, self.id(), &ids).and_then(|t| self.at(t)).unwrap_or(self.active);
             self.tabs[visible].buf.message = "正在存檔的頁籤沒有關閉，存完後請再關一次".into();
         }
         if ids.is_empty() {
@@ -162,7 +163,11 @@ impl App {
             return false;
         }
         let tabs = self.tabs.iter().map(|t| (t.id, self.close_facts(t, true)));
-        let settled = self.leaving.as_ref().is_none_or(|p| p.step(tabs) == Step::Done);
+        let settled = match &self.leaving {
+            Some(plan) => plan.step(tabs) == Step::Done,
+            // An automatic exit has no permission to discard changes.
+            None => !self.unsaved(),
+        };
         if settled && !self.tabs.iter().any(|t| t.view.pending_edits()) && self.modals.iter().all(|m| m.ask.is_notice()) {
             return self.checkpoint(true);
         }
@@ -183,9 +188,8 @@ impl App {
             self.call_off();
         }
         self.journal.allow_failed_exit = false;
-        if self.leaving.take().is_some() {
-            self.quit = false;
-        }
+        self.leaving = None;
+        self.quit = false;
     }
 
     /// Windows wants to end the session and was told to wait. The person, if they stay,

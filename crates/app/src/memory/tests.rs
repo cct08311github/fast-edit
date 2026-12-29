@@ -42,6 +42,7 @@ fn reload_keeps_bytes_selection_encoding_and_pending_input() {
     a.tab_mut().view.x = 42.;
     a.trim_to(0);
     assert!(a.tab().buf.parked.is_none());
+    a.tab_mut().buf.open_notice("無法確認別名");
     a.new_tab();
     a.trim_to(0);
     assert!(matches!(a.tabs[0].buf.parked, Some(Parked::Verified(_))));
@@ -56,6 +57,8 @@ fn reload_keeps_bytes_selection_encoding_and_pending_input() {
     let t = a.tab();
     assert_eq!((t.view.caret, t.view.anchor, t.view.x), (5, 4, 42.));
     assert_eq!(t.buf.doc.snapshot().enc, enc);
+    assert_eq!(t.buf.message.matches("無法確認別名").count(), 1);
+    assert!(!t.buf.message.contains("正在重讀"));
     assert_eq!(t.buf.doc.snapshot().read(0, bytes.len() as u64, Access::Cached).unwrap(), bytes);
     a.pump();
     assert!(a.tab().buf.doc.dirty());
@@ -230,12 +233,14 @@ fn a_deferred_first_scan_rechecks_the_header_and_detects_the_final_encoding() {
         busy.stamp = Some(Stamp { len: RESIDENT_LIMIT, ..o.stamp });
         a.open_ended(0, Ok(o), f.0.clone(), 0, (0, 0), crate::opening::Load::Asked { made: false });
         assert_eq!(a.tabs[0].buf.parked, (!temporary).then_some(Parked::First(head)));
+        a.tabs[0].buf.open_notice("無法確認是否為同一個檔案");
         a.tab_mut().buf.wanted = None;
         a.activate(first);
         run_posted(&mut a, |a| a.tab().buf.state == State::Ready);
         let b = &a.tab().buf;
         assert!(b.wanted.is_none() && b.parked.is_none());
         assert_eq!(b.temporary, temporary);
+        assert_eq!(b.message.matches("無法確認是否為同一個檔案").count(), 1);
         assert_eq!(b.doc.snapshot().enc, Enc::Big5);
         assert_eq!(b.digest, Some(sha256(&bytes).unwrap()));
         assert_eq!(b.doc.snapshot().read(0, bytes.len() as u64, Access::Cached).unwrap(), bytes);
@@ -348,6 +353,48 @@ fn incomplete_open_without_a_scan_worker_rescues_later_typing() {
     assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"kept");
     assert_eq!(std::fs::read(&f.0).unwrap(), b"text");
     watch::unwatch(first);
+}
+
+#[test]
+fn an_explicit_move_or_edit_during_counting_retires_the_original_destination() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"one\ntwo\nthree");
+    for change in 0..4 {
+        let mut a = f.open();
+        assert_eq!(a.tab().buf.doc.snapshot().newlines(), None);
+        a.request_position(0, Some((3, 2)));
+        match change {
+            0 => a.push(Cmd::Select(1, 2)),
+            1 => a.push(Cmd::Insert("X".into(), EditKind::Single)),
+            // A view change that did not go through App::push.
+            2 => a.tab_mut().view.top = 4,
+            _ => a.tab_mut().buf.doc.edit(0, 0, b"Y", 0, EditKind::Single),
+        }
+        let v = &a.tab().view;
+        let here = (v.top, v.caret, v.anchor);
+        a.position_if_ready(0);
+        assert!(a.tab().buf.destination.at.is_none());
+        run_posted(&mut a, |a| a.tab().buf.doc.snapshot().newlines().is_some());
+        let v = &a.tab().view;
+        assert_eq!((v.top, v.caret, v.anchor), here);
+        assert!(a.tab().buf.location_pending.is_none());
+        watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn a_revision_change_after_dispatch_cannot_leave_a_jump_for_later() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"one\ntwo\nthree");
+    let mut a = f.open();
+    run_posted(&mut a, |a| a.tab().buf.doc.snapshot().newlines().is_some());
+    a.request_position(0, Some((3, 2)));
+    assert!(a.tab().buf.location_pending.is_some());
+    a.tab_mut().buf.doc.edit(0, 0, b"Y", 0, EditKind::Single);
+    run_posted(&mut a, |a| a.tab().buf.location_pending.is_none());
+    assert_eq!(a.tab().view.caret, 0);
+    assert!(a.tab().buf.destination.at.is_none());
+    watch::unwatch(a.id());
 }
 
 #[test]

@@ -250,6 +250,22 @@ fn open_as(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, flags
 
 /// Whether this is a link, junction or mount point: a name for something else.
 pub(crate) fn names_another(file: &File) -> io::Result<bool> {
+    classify_name(file.metadata()?.file_attributes(), || tag(file))
+}
+
+fn classify_name(attributes: u32, query: impl FnOnce() -> io::Result<(u32, u32)>) -> io::Result<bool> {
+    // A volume without reparse points need not implement the tag query.
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        return Ok(false);
+    }
+    let (current, tag) = query()?;
+    if current & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 || tag == 0 {
+        return Err(denied("無法確認重新導向點的種類"));
+    }
+    Ok(tag & SURROGATE != 0)
+}
+
+fn tag(file: &File) -> io::Result<(u32, u32)> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: the handle is open and the buffer is of the size passed.
     unsafe {
@@ -260,7 +276,7 @@ pub(crate) fn names_another(file: &File) -> io::Result<bool> {
             size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         )
     }?;
-    Ok(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && info.ReparseTag & SURROGATE != 0)
+    Ok((info.FileAttributes, info.ReparseTag))
 }
 
 // A device root or a name under pinned directories may be
@@ -326,7 +342,7 @@ fn inspect(file: &File, directory: bool, links: Links) -> io::Result<bool> {
     if links == Links::Refused && (reparse || attributes & recall.0 != 0) {
         return Err(denied("路徑上有重新導向點或需要下載的檔案"));
     }
-    if reparse && names_another(file)? {
+    if classify_name(attributes, || tag(file))? {
         return Err(denied("路徑上有連接點或符號連結"));
     }
     Ok(reparse)
@@ -530,6 +546,20 @@ mod tests {
             assert_eq!(bytes, b"ok");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_plain_file_needs_no_tag_but_an_unreadable_reparse_point_stays_unknown() {
+        let reparse = FILE_ATTRIBUTE_REPARSE_POINT.0;
+        let unsupported = || Err(io::Error::from_raw_os_error(87));
+        for attributes in [FILE_ATTRIBUTE_NORMAL.0, FILE_ATTRIBUTE_DIRECTORY.0] {
+            assert!(!classify_name(attributes, unsupported).unwrap());
+            assert_eq!(classify_name(attributes | reparse, unsupported).unwrap_err().raw_os_error(), Some(87));
+        }
+        assert!(classify_name(reparse, || Ok((0, SURROGATE))).is_err());
+        assert!(classify_name(reparse, || Ok((reparse, 0))).is_err());
+        assert!(classify_name(reparse, || Ok((reparse, 0xa000_000c))).unwrap());
+        assert!(!classify_name(reparse, || Ok((reparse, 0x9000_001a))).unwrap());
     }
 
     #[test]

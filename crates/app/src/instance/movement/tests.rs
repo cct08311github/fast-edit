@@ -46,8 +46,11 @@ fn run(a: &mut App, req: Moved) -> Answer {
 #[test]
 fn a_late_answer_from_the_window_is_not_reported_as_nothing_done() {
     use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
-    assert_eq!(unanswered(Timeout, true).code, Code::NO_ANSWER);
-    for (why, reached) in [(Timeout, false), (Disconnected, false), (Disconnected, true)] {
+    for why in [Timeout, Disconnected] {
+        assert_eq!(unanswered(why, APPLYING).code, Code::NO_ANSWER);
+    }
+    assert_eq!(unanswered(Timeout, REACHED).code, Code::NO_ANSWER);
+    for (why, reached) in [(Timeout, QUEUED), (Disconnected, QUEUED), (Disconnected, REACHED)] {
         assert_eq!(unanswered(why, reached).code, Code::BUSY);
     }
 }
@@ -571,6 +574,115 @@ fn only_a_certain_failure_counts_as_kept_after_a_cold_move() {
             assert_eq!(store.load().session, session);
         }
     }
+}
+
+#[test]
+fn a_move_cannot_escape_the_shared_queue_or_leave_a_stranded_callback() {
+    let _one = posted_alone();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    let req = || request(Path::new(r"C:\before"), Path::new(r"C:\after"));
+    let pending = queue(req(), Instant::now() + Duration::from_millis(60)).unwrap();
+    let bytes = req().from.path.len() + req().to.path.len();
+    assert_eq!(Listener::queue_usage(), (1, 2, bytes, 0));
+    assert_eq!(pending.wait().code, Code::BUSY);
+    for _ in 0..65 {
+        assert_eq!(live(req(), Instant::now() + WAIT).code, Code::BUSY);
+    }
+    assert_eq!(Listener::queue_usage(), (1, 2, bytes, 0));
+    run_posted(&mut a, |_| !ACTIVE.load(Ordering::Acquire));
+    assert_eq!(Listener::queue_usage(), (0, 0, 0, 0));
+    counts(run(&mut a, req()), 0, 0);
+}
+
+#[test]
+fn the_second_callback_still_owns_the_move_after_the_worker_has_withdrawn() {
+    let _one = posted_alone();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    let req = || request(Path::new(r"C:\before"), Path::new(r"C:\after"));
+    let pending = queue(req(), Instant::now() + Duration::from_secs(1)).unwrap();
+    // The marker is queued before the first callback can start the
+    // worker. Run just that callback and let the worker withdraw.
+    let (sent, seen) = mpsc::channel();
+    window::post(move |_| sent.send(()).unwrap());
+    run_posted(&mut a, |_| seen.try_recv().is_ok());
+    assert_eq!(pending.rx.recv_timeout(WAIT), Err(mpsc::RecvTimeoutError::Disconnected));
+    let bytes = req().from.path.len() + req().to.path.len();
+    assert_eq!(Listener::queue_usage(), (1, 2, bytes, 0));
+    assert_eq!(live(req(), Instant::now() + WAIT).code, Code::BUSY);
+    run_posted(&mut a, |_| !ACTIVE.load(Ordering::Acquire));
+    assert_eq!(Listener::queue_usage(), (0, 0, 0, 0));
+    counts(run(&mut a, req()), 0, 0);
+}
+
+#[test]
+fn a_move_releases_its_slot_on_early_exit_and_checks_the_window_again_at_commit() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let (old, new) = (dir.0.join("before"), dir.0.join("after"));
+    fs::write(&old, b"before").unwrap();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    opened(&mut a, &old);
+    fs::rename(&old, &new).unwrap();
+    let req = || request(&old, &new);
+    let start = || queue(req(), Instant::now() + WAIT).unwrap();
+    let gone = |_: &App| !ACTIVE.load(Ordering::Acquire);
+    let freed = || assert_eq!(Listener::queue_usage(), (0, 0, 0, 0));
+
+    let pending = start();
+    crate::resources::starved(|| run_posted(&mut a, gone));
+    assert_eq!(pending.wait().code, Code::BUSY);
+    freed();
+    a.tab_mut().buf.path = Some(PathBuf::from("x".repeat(MAX_BYTES + 1)));
+    let pending = start();
+    run_posted(&mut a, gone);
+    assert_eq!(pending.wait().code, Code::BUSY);
+    freed();
+    a.tab_mut().buf.path = Some(old.clone());
+
+    // The queue marker is already ahead of the second callback. Make
+    // the window unavailable after the inventory but before the commit.
+    let pending = start();
+    let (sent, seen) = mpsc::channel();
+    window::post(move |_| sent.send(()).unwrap());
+    run_posted(&mut a, |_| seen.try_recv().is_ok());
+    a.quit = true;
+    run_posted(&mut a, gone);
+    assert_eq!(pending.wait().code, Code::BUSY);
+    freed();
+    assert_eq!(a.tab().buf.path.as_deref(), Some(old.as_path()));
+    assert!(fs::OpenOptions::new().write(true).open(&new).is_ok());
+    a.quit = false;
+    counts(run(&mut a, req()), 1, 0);
+    assert_eq!(a.tab().buf.path.as_deref(), Some(new.as_path()));
+    watch::unwatch(a.id());
+    freed();
+}
+
+#[test]
+fn replacing_the_document_retires_its_comparison_and_waiting_save() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let path = dir.0.join("text");
+    fs::write(&path, b"saved").unwrap();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    opened(&mut a, &path);
+    a.push(Cmd::Insert("x".into(), EditKind::Single));
+    let stamp = Stamp::of_path(&path).unwrap();
+    let token = a.tab().buf.token;
+    compare::begin(a.tab_mut(), path.clone(), stamp);
+    assert!(a.tab().buf.comparing);
+    a.save(a.id(), None, false);
+    assert!(a.tab().buf.saving && a.tab().buf.saving_to.is_some());
+    let source = Source::from_bytes(b"other".to_vec(), Enc::Utf8);
+    let document = fastedit_core::Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
+    a.tab_mut().reset(document, source);
+    let b = &a.tab().buf;
+    assert_ne!(b.token, token);
+    assert!(!b.comparing && !b.saving && b.saving_to.is_none());
+    a.receive(a.id(), crate::tab::Version::Content(token), |_, _| panic!("a replaced document received a stale result"));
+    assert!(a.modals.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+    watch::unwatch(a.id());
 }
 
 #[test]

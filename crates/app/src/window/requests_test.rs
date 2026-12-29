@@ -257,6 +257,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert!(finish_composition(h));
         exercise_completion(h);
         exercise_no_text(h);
+        exercise_close_composition(h);
         let _ = ImmAssociateContext(h, old);
 
         APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
@@ -342,6 +343,7 @@ fn exercise_completion(h: HWND) {
     let mut expected = bytes();
     start();
     assert!(!request_completion(h, end));
+    assert_eq!(with(|a| a.tab().view.comp.clone()), Some(Some((vec![0x3105], 1))));
     start();
     assert!(!request_completion(h, || {
         assert!(!finish_composition(h));
@@ -370,7 +372,7 @@ fn exercise_completion(h: HWND) {
             }
         });
         assert_eq!(done, completed);
-        assert_eq!(with(|a| a.tab().view.comp.is_some()), Some(again));
+        assert_eq!(with(|a| a.tab().view.comp.is_some()), Some(flags & GCS_COMPSTR.0 != 0));
         expected.extend("八".as_bytes());
         assert_eq!(bytes(), expected);
         if again {
@@ -401,6 +403,7 @@ fn exercise_completion(h: HWND) {
             end();
         });
         assert_eq!(done, accepted);
+        assert_eq!(with(|a| a.tab().view.comp.is_some()), Some(!accepted));
         assert_eq!(bytes(), Enc::Big5.encode(committed).unwrap());
     }
     start();
@@ -410,7 +413,8 @@ fn exercise_completion(h: HWND) {
         end();
     }));
     assert_eq!(bytes(), Enc::Big5.encode("八九十一二三").unwrap());
-    assert_eq!(with(|a| a.tab().view.pending_edits()), Some(false));
+    assert_eq!(with(|a| a.tab().view.queue.is_empty()), Some(true));
+    assert_eq!(with(|a| a.tab().view.comp.clone()), Some(Some((vec![0x3105], 1))));
 
     start();
     assert!(!request_completion(h, || {
@@ -435,7 +439,8 @@ fn exercise_no_text(h: HWND) {
     }).unwrap();
     let told = || with(|a| {
         assert_eq!(a.tab().buf.message, NOT_SENT);
-        assert!(a.tab().view.comp.is_none() && a.modals.is_empty() && !a.quit && a.round.is_none());
+        assert_eq!(a.tab().view.comp, Some((vec![0x3105], 1)));
+        assert!(a.modals.is_empty() && !a.quit && a.round.is_none());
         assert_eq!((a.tabs.len(), a.tab().buf.wanted.is_none()), (1, true));
     }).unwrap();
     start();
@@ -538,6 +543,68 @@ fn exercise_control_characters(h: HWND) {
     with(App::new_tab).unwrap();
     send(low);
     assert!(text().is_empty());
+
+    // A translated control code must not undo the quit just requested
+    // by a shortcut. Genuine typing must still cancel the pending quit.
+    // Start fresh so no earlier dirty tab can precede the saving tab.
+    APP.set(Some(App::new(h, 96.0).unwrap()));
+    with(|a| {
+        a.tab_mut().buf.saving = true;
+        a.quit_asked();
+        assert!(a.closing_after_save());
+    }).unwrap();
+    hold(&[VK_CONTROL]);
+    for c in [8, 9, 13, 17, 23, 127] {
+        send(c);
+        assert_eq!(with(|a| a.closing_after_save()), Some(true));
+    }
+    hold(&[]);
+    send(b'x' as u16);
+    assert_eq!(with(|a| a.round.is_none()), Some(true));
+    with(|a| a.tab_mut().buf.saving = false).unwrap();
+    assert_eq!(text(), "x");
+
+    // Model the translation of Ctrl+Alt+S on a keyboard with an AltGr
+    // mapping. Dispatch the key through the real window procedure, but
+    // defer questions so no Save As dialog opens.
+    let _guard = DialogGuard::enter().unwrap();
+    let mut expected = text();
+    for alt in [VK_LMENU, VK_RMENU] {
+        for (shift, c) in [(false, 'ś'), (true, 'Ś')] {
+            let mut held = vec![VK_CONTROL, VK_MENU, alt];
+            if shift {
+                held.push(VK_SHIFT);
+            }
+            hold(&held);
+            let mut translated = false;
+            let mut dispatched = false;
+            let m = MSG { hwnd: h, message: WM_KEYDOWN, wParam: WPARAM(VK_S.0 as usize), ..Default::default() };
+            route_message(h, &m, |_| translated = true, |m| {
+                dispatched = true;
+                wndproc(h, m.message, m.wParam, m.lParam);
+            });
+            assert!(dispatched);
+            assert_eq!(translated, alt == VK_RMENU);
+            if translated {
+                send(c as u16);
+                expected.push(c);
+            }
+            with(|a| {
+                if alt == VK_LMENU {
+                    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::SaveAs));
+                }
+                assert!(a.modals.is_empty());
+            }).unwrap();
+            assert_eq!(text(), expected);
+            // Other windows and unbound keys must still translate.
+            for msg in [MSG { hwnd: HWND::default(), ..m }, MSG { wParam: WPARAM(VK_F24.0 as usize), ..m }] {
+                let mut used = false;
+                route_message(h, &msg, |_| used = true, |_| {});
+                assert!(used);
+            }
+        }
+    }
+    hold(&[]);
 }
 
 // There is no periodic blink timer on this test window: the continuation
@@ -717,4 +784,144 @@ fn exercise_conversion_commands(h: HWND) {
         a.confirm_conversion(tab, *warning, false);
         assert!(a.tab().buf.changing.is_none() && !a.tab().buf.doc.dirty());
     }).unwrap();
+}
+
+#[test]
+fn a_worker_panic_ends_the_process_after_reporting() {
+    const NAME: &str = "window::requests_test::a_worker_panic_ends_the_process_after_reporting";
+    const MARKER: &str = "reported while refusing input";
+    let args = ["--exact", NAME, "--test-threads=1", "--nocapture"];
+    if std::env::args_os().skip(1).eq(args) && std::env::var_os("FASTEDIT_WORKER_PANIC_TEST").is_some_and(|value| value == NAME) {
+        use std::io::Write;
+        use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_NOGPFAULTERRORBOX};
+        // SAFETY: suppress crash UI in this dedicated child only.
+        unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
+        std::panic::set_hook(Box::new(|_| terminate_after_panic(|| {
+            if ENDING.load(Ordering::Relaxed) {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{MARKER}");
+                let _ = out.flush();
+            }
+        })));
+        let _ = std::thread::spawn(|| panic!("isolated worker")).join();
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(args)
+        .env("FASTEDIT_WORKER_PANIC_TEST", NAME)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn().unwrap();
+    let (status, output) = window_result(&mut child, Duration::from_secs(10)).unwrap();
+    assert!(!status.success() && String::from_utf8_lossy(&output).contains(MARKER));
+}
+
+// Use a save-in-progress to observe a successful quit request without
+// destroying the isolated window or showing any real dialogs.
+fn exercise_close_composition(h: HWND) {
+    fn end(h: HWND) {
+        assert_eq!(handle(h, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+    }
+    let start = || {
+        APP.set(Some(App::new(h, 96.0).unwrap()));
+        with(|a| a.tab_mut().buf.saving = true).unwrap();
+        assert_eq!(handle(h, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+    };
+    let close = || assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
+    let waiting = || with(|a| a.closing_after_save()).unwrap();
+    let comp = || with(|a| a.tab().view.comp.clone()).unwrap();
+
+    start();
+    TEST_IME.set(Some(end));
+    TEST_DISCARD.set(Some(|_| panic!("known empty END needs no prompt")));
+    close();
+    assert!(waiting() && comp().is_none());
+
+    start();
+    // A failed read looks empty but does not prove an empty composition.
+    with(|a| apply_composition(a, GCS_COMPSTR.0, None, None)).unwrap();
+    TEST_DISCARD.set(Some(|_| false));
+    close();
+    assert!(!waiting() && comp().is_some());
+    end(h);
+    assert!(comp().is_some());
+    TEST_DISCARD.set(Some(|_| true));
+    close();
+    assert!(waiting() && comp().is_none());
+
+    start();
+    // No answer is not a normal END, even for a placeholder.
+    TEST_IME.set(Some(|_| {}));
+    TEST_DISCARD.set(Some(|_| false));
+    close();
+    end(h);
+    assert!(!waiting() && comp().is_some());
+    TEST_DISCARD.set(Some(|_| true));
+    close();
+    assert!(waiting() && comp().is_none());
+
+    start();
+    let pending = (vec![0x3105], 1);
+    with(|a| a.tab_mut().view.comp = Some(pending.clone())).unwrap();
+    TEST_IME.set(Some(|_| {}));
+    TEST_DISCARD.set(Some(|_| false));
+    close();
+    end(h);
+    assert!(!waiting() && comp() == Some(pending.clone()));
+
+    // No implicit cancellation even if the IME sends a zero-flag message.
+    TEST_IME.set(Some(|h| {
+        with(|a| apply_composition(a, 0, None, None)).unwrap();
+        end(h);
+    }));
+    close();
+    assert!(!waiting() && comp() == Some(pending.clone()));
+
+    TEST_IME.set(Some(|_| {}));
+    TEST_DISCARD.set(Some(|h| {
+        // Even a matching "yes" is stale if input changed during the dialog.
+        assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
+        assert_eq!(handle(h, WM_CHAR, WPARAM(b'z' as usize), LPARAM(0)), Some(0));
+        true
+    }));
+    close();
+    assert!(!waiting() && comp() == Some(pending.clone()));
+    assert_eq!(with(|a| a.tab().buf.doc.snapshot().len()), Some(1));
+
+    TEST_DISCARD.set(Some(|_| {
+        with(|a| apply_composition(a, GCS_COMPSTR.0, None, Some((vec![0x3105], 1)))).unwrap();
+        true
+    }));
+    close();
+    assert!(!waiting() && comp() == Some(pending.clone()));
+
+    // Even a failed read during the question invalidates its answer.
+    TEST_DISCARD.set(Some(|_| {
+        with(|a| apply_composition(a, GCS_COMPSTR.0, None, None)).unwrap();
+        true
+    }));
+    close();
+    assert!(!waiting() && comp() == Some(pending.clone()));
+
+    TEST_DISCARD.set(Some(|_| {
+        with(|a| a.tab_mut().buf.token += 1).unwrap();
+        true
+    }));
+    close();
+    assert!(!waiting() && comp() == Some(pending.clone()));
+
+    TEST_DISCARD.set(Some(|_| {
+        with(|a| a.tab_mut().view.queue.push_back(Cmd::Insert("z".into(), EditKind::Typing))).unwrap();
+        true
+    }));
+    close();
+    assert!(!waiting() && comp() == Some(pending));
+    with(|a| a.pump()).unwrap();
+    assert_eq!(with(|a| a.tab().buf.doc.snapshot().len()), Some(2));
+
+    TEST_DISCARD.set(Some(|_| true));
+    close();
+    assert!(waiting() && comp().is_none());
+    TEST_DISCARD.set(None);
+    TEST_IME.set(None);
 }

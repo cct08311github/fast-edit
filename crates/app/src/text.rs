@@ -289,6 +289,21 @@ mod tests {
     }
 
     #[test]
+    fn a_long_otherwise_plain_row_keeps_every_special_space() {
+        for space in [0xa0, 0x1680, 0x2000, 0x200a, 0x202f, 0x205f] {
+            let mut text = vec![0x4e00; 65_538];
+            text[0] = space;
+            text[32_768] = space;
+            text[65_537] = space;
+            let displayed = shown(&text);
+            assert_eq!(text, displayed);
+            let found = marks(&text, &displayed);
+            assert_eq!(found.spaces, [0, 32_768, 65_537]);
+            assert!(found.stand_ins.is_empty());
+        }
+    }
+
+    #[test]
     fn stand_ins_and_look_alike_spaces_are_told_apart_without_changing_widths() {
         // A real symbol for NUL, then a NUL, a tag, and every look-alike space.
         let text: Vec<u16> = "\u{2400}\0\u{e0001}a\t\u{a0}\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}\u{3000} ".encode_utf16().collect();

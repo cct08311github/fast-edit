@@ -118,6 +118,9 @@ impl Tab {
         let enc = self.buf.doc.snapshot().enc;
         let source = Source::from_bytes(vec![], enc);
         self.replace_bytes(Document::new(Snapshot::from_source(source.clone(), enc)), source);
+        if !self.buf.message.contains(&self.buf.resume_notice) {
+            self.buf.resume_notice.clear();
+        }
         self.buf.parked = Some(why);
         self.buf.state = State::Loading;
         self.view.drop_layouts();
@@ -187,7 +190,7 @@ impl App {
     /// the same background job. No unverified bytes reach the display.
     pub fn resume_file(&mut self) {
         if let Some(Parked::Draft(id)) = self.tab().buf.parked {
-            return self.resume_draft(id);
+            return self.resume_draft_at(self.active, id);
         }
         if let Some(Parked::Session(enc)) = self.tab().buf.parked {
             return self.resume_session_entry(enc);
@@ -202,6 +205,7 @@ impl App {
         b.wanted = Some(path.clone());
         b.reloading = false;
         b.message = "正在重讀並核對檔案…".into();
+        crate::opening::append_notice(&mut b.message, &b.resume_notice);
         let queued = background::scan_job(&path.clone(), tab, false, move || {
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -221,17 +225,18 @@ impl App {
             Err(e) => {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Read, e.raw_os_error());
                 t.buf.message = format!("無法確認與原檔相同，沒有套用。按 F5 重新載入（{e}）");
+                crate::opening::append_notice(&mut t.buf.message, &t.buf.resume_notice);
                 self.rescue_typing(i);
             }
             Ok((o, scan, digest)) => {
                 t.replace_bytes(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source);
                 t.buf.parked = None;
                 t.buf.locked = o.readonly;
-                t.buf.message.clear();
+                t.buf.message.clone_from(&t.buf.resume_notice);
                 t.buf.external = None;
                 t.buf.stale = false;
                 if !watch::watch(t.id, t.buf.token, o.path, o.stamp, t.buf.local_only) {
-                    t.buf.message = "系統資源不足，暫時無法監看這個檔案的外部變更".into();
+                    crate::opening::append_notice(&mut t.buf.message, "系統資源不足，暫時無法監看這個檔案的外部變更");
                 }
                 self.scanned(i, scan, digest);
             }

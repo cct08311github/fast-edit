@@ -70,6 +70,8 @@ impl Drop for ShortLockWait {
 
 #[test]
 fn a_shortened_lock_wait_is_put_back_when_a_test_fails() {
+    // The delay is thread-local and copied before the worker starts.
+    // This test neither starts a worker nor touches the posted queue.
     let before = TEST_LOCK_WAIT.get();
     let failed = std::panic::catch_unwind(|| {
         let _wait = ShortLockWait::new();
@@ -199,6 +201,7 @@ fn a_local_request_does_not_follow_a_redirect_through_an_older_session_tab() {
     a.merge_tabs(&Session { tabs: vec![entry], ..Default::default() });
     a.open_requested(path, crate::instance::Destination { local_only: true, ..Default::default() });
     run_posted(&mut a, |a| !a.modals.is_empty());
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Error(s)) if s.contains("無法確認本機位置")));
     assert_eq!(a.id(), first);
     assert_eq!(a.tabs.len(), 2);
     assert!(a.tabs[1].buf.parked.is_some() && a.tabs[1].buf.wanted.is_none());
@@ -269,9 +272,7 @@ fn an_exit_failure_requires_explicit_consent_each_time() {
     run_posted(&mut a, |a| a.journal.loading.is_none());
     for proceed in [false, true] {
         a.quit_asked();
-        background::FAIL.set(true);
-        assert!(!a.may_quit());
-        background::FAIL.set(false);
+        crate::resources::starved(|| assert!(!a.may_quit()));
         let m = a.next_question(None).ok().unwrap();
         assert!(matches!(m.ask, Ask::SessionError(_)) && a.present(m.tab, &m.ask));
         a.journal.checked = None;
@@ -338,7 +339,10 @@ fn a_briefly_held_session_is_waited_for_and_merged_with_what_was_typed() {
     let files = || {
         let mut all: Vec<_> = fs::read_dir(&state).unwrap().map(|f| f.unwrap().file_name()).collect();
         all.sort();
-        all.into_iter().map(|n| (n.clone(), fs::read(state.join(n)).unwrap_or_default())).collect::<Vec<_>>()
+        all.into_iter().map(|n| {
+            let data = (n != files::store::LOCK).then(|| fs::read(state.join(&n)).unwrap());
+            (n, data)
+        }).collect::<Vec<_>>()
     };
     let before = files();
     let held = Store::at(d.0.clone()).unwrap();
@@ -349,10 +353,8 @@ fn a_briefly_held_session_is_waited_for_and_merged_with_what_was_typed() {
     a.push(Cmd::Insert("typed".into(), EditKind::Typing));
     let typed = a.id();
     assert!(!a.checkpoint(false) && a.journal.store.is_none());
-    // The lock file is ours and cannot be read, so compare the rest.
-    let after = files();
-    assert_eq!(after.len(), before.len());
-    assert!(after.iter().zip(&before).filter(|(x, _)| x.0 != "session.lock").all(|(x, y)| x == y));
+    // Compare every name, and the bytes of all but our exclusive lock.
+    assert_eq!(files(), before);
     drop(held);
     run_posted(&mut a, |a| a.journal.loading.is_none());
     assert_eq!((a.tabs.len(), a.id()), (3, typed));
@@ -419,10 +421,15 @@ fn launch_files_do_not_wait_for_a_held_session_and_are_not_opened_twice() {
     run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.path.is_some() && a.tab().buf.state == State::Ready);
     assert!(a.journal.loading.is_some() && a.journal.store.is_none());
     let opened = a.id();
+    let token = a.tab().buf.token;
+    assert!(watch::registered(opened, token, &path));
+    a.tab_mut().buf.read_only = true;
     drop(held);
     run_posted(&mut a, |a| a.journal.loading.is_none() && a.tab().buf.state == State::Ready);
     assert_eq!(a.tabs.len(), 2);
     assert!(a.id() != opened && a.at(opened).is_none());
+    assert!(!watch::registered(opened, token, &path));
+    assert!(a.tab().buf.read_only);
     assert_eq!(a.tab().file(), Some(&path));
     assert_eq!(a.tabs.iter().filter(|t| t.file() == Some(&path)).count(), 1);
     assert_eq!(a.tab().mark.color, 3);
@@ -474,7 +481,7 @@ fn many_launch_files_are_still_asked_about_during_the_wait() {
     a.begin_session(Some(d.0.clone()));
     run_posted(&mut a, |a| !a.modals.is_empty());
     assert!(a.journal.loading.is_some() && a.tabs.len() == 1);
-    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::ManyFiles(f)) if f.len() == 101));
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::ManyFiles(f)) if f.len() == fastedit_core::tabs::ASK_ABOVE + 1));
     a.quit_asked();
     run_posted(&mut a, |a| a.journal.loading.is_none());
 }
@@ -533,9 +540,7 @@ fn losing_the_writer_lock_or_thread_does_not_touch_the_session() {
     assert_eq!(held.load().session, s);
     drop(held);
     let mut b = app();
-    background::FAIL.set(true);
-    b.begin_session(Some(d.0.clone()));
-    background::FAIL.set(false);
+    crate::resources::starved(|| b.begin_session(Some(d.0.clone())));
     assert!(b.journal.loading.is_none() && b.journal.store.is_none() && b.kept.is_some());
     assert_eq!(Store::at(d.0.clone()).unwrap().load().session, s);
 }
@@ -577,4 +582,94 @@ fn files_opened_before_a_full_session_was_read_give_way_to_it() {
     assert_eq!(a.tabs.len(), full);
     assert!(a.at(edited).is_some() && a.at(late).is_none() && a.at(first).is_none());
     assert_eq!(a.modals.len(), 1);
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Error(s)) if s.contains("最多同時開啟")));
+}
+
+#[test]
+fn a_background_failure_is_scoped_to_the_call_even_when_it_panics() {
+    let before = background::FAIL.get();
+    let observed = std::sync::atomic::AtomicBool::new(false);
+    let failed = std::panic::catch_unwind(|| {
+        crate::resources::starved(|| {
+            observed.store(background::FAIL.get(), Ordering::Relaxed);
+            panic!("a failed test");
+        });
+    });
+    assert!(failed.is_err());
+    assert!(observed.load(Ordering::Relaxed));
+    assert_eq!(background::FAIL.get(), before);
+}
+
+#[test]
+fn a_read_only_early_tab_retains_its_choice_and_a_composing_tab_cannot_be_replaced() {
+    let _one = posted_alone();
+    let d = Area::new();
+    for draft in [false, true] {
+        for composing in [false, true] {
+            let mut entry = d.entry(3);
+            let path = PathBuf::from(entry.path.as_ref().unwrap());
+            entry.backup = draft.then_some([3; 16]);
+            let mut a = app();
+            let first = a.id();
+            a.journal.early.push(path.clone());
+            a.tab_mut().buf.path = Some(path.clone());
+            a.tab_mut().buf.read_only = true;
+            if composing {
+                a.tab_mut().view.comp = Some((vec![0x4e2d], 0));
+            }
+            a.merge_tabs(&Session { tabs: vec![entry], ..Default::default() });
+            assert!(a.tab().buf.read_only);
+            assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
+            assert_eq!(a.tab().view.comp.is_some(), composing);
+            if composing {
+                assert_eq!(a.id(), first);
+                assert_eq!(a.tabs.len(), if draft { 2 } else { 1 });
+                if draft {
+                    assert!(a.tabs[1].buf.dormant_draft() && a.tabs[1].buf.path.is_none());
+                }
+            } else {
+                assert_eq!(a.tabs.len(), 1);
+                assert_eq!(a.tab().buf.dormant_draft(), draft);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_read_only_early_tab_is_not_discarded_to_make_room_for_other_files() {
+    use fastedit_core::session::{MAX_TABS, SPARE_TABS};
+    let mut a = app();
+    let first = a.id();
+    a.tab_mut().buf.path = Some(r"C:\early\kept.txt".into());
+    a.tab_mut().buf.read_only = true;
+    let other = a.add_tab();
+    let i = a.at(other).unwrap();
+    a.tabs[i].buf.path = Some(r"C:\early\other.txt".into());
+    let tabs = (0..MAX_TABS - SPARE_TABS - 1)
+        .map(|n| Entry { path: Some(format!(r"C:\saved\{n}.txt")), ..Default::default() }).collect();
+    a.active = i;
+    a.merge_tabs(&Session { tabs, ..Default::default() });
+    assert!(a.at(other).is_none() && a.at(first).is_some());
+    assert_eq!(a.tabs.len(), MAX_TABS - SPARE_TABS);
+}
+
+#[test]
+fn no_backup_setting_can_be_changed_before_the_session_has_been_installed() {
+    let _one = posted_alone();
+    let d = Area::new();
+    for backup in [true, false] {
+        let mut held = Store::at(d.0.clone()).unwrap();
+        held.load();
+        held.write_settings(&Settings { backup, ..Default::default() }).unwrap();
+        let mut a = app();
+        a.begin_session(Some(d.0.clone()));
+        run_posted(&mut a, |a| a.journal.waiting);
+        assert!(!a.can_change_backup());
+        a.set_backup(!backup);
+        assert!(!a.journal.writing && !a.journal.purge_backups);
+        drop(held);
+        run_posted(&mut a, |a| !a.journal.starting());
+        assert!(a.can_change_backup());
+        assert_eq!(a.backup_enabled(), backup);
+    }
 }

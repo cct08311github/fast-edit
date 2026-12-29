@@ -79,12 +79,39 @@ fn readonly_flags(attributes: u32, readonly: bool) -> u32 {
     }
 }
 
-pub fn attribute(path: &Path, expected: Stamp, readonly: bool) -> io::Result<Stamp> {
+#[derive(Debug)]
+pub enum ChangeError {
+    Rejected(io::Error),
+    /// FileBasicInfo succeeded. The new state could not be verified.
+    Unconfirmed(io::Error),
+}
+
+impl From<io::Error> for ChangeError {
+    fn from(e: io::Error) -> Self {
+        Self::Rejected(e)
+    }
+}
+
+fn attribute_flags(attributes: u32, readonly: bool) -> io::Result<u32> {
+    if attributes & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED).0 != 0 {
+        return Err(io::Error::other("檔案有雲端保留設定，未變更唯讀屬性"));
+    }
+    Ok(readonly_flags(attributes, readonly))
+}
+
+fn verify_attribute(observed: io::Result<bool>, readonly: bool) -> Result<(), ChangeError> {
+    if observed.map_err(ChangeError::Unconfirmed)? != readonly {
+        return Err(ChangeError::Unconfirmed(io::Error::other("讀回的唯讀屬性與要求不符")));
+    }
+    Ok(())
+}
+
+pub fn attribute(path: &Path, expected: Stamp, readonly: bool) -> Result<Stamp, ChangeError> {
     let (pin, attributes) = checked(path, expected, FILE_WRITE_ATTRIBUTES)?;
     if (attributes & FILE_ATTRIBUTE_READONLY.0 != 0) == readonly {
         return Ok(expected);
     }
-    let flags = readonly_flags(attributes, readonly);
+    let flags = attribute_flags(attributes, readonly)?;
     // Zero time fields preserve the existing times. Change this handle only,
     // never a path that could identify a different file by now.
     let info = FILE_BASIC_INFO { FileAttributes: flags, ..Default::default() };
@@ -92,10 +119,9 @@ pub fn attribute(path: &Path, expected: Stamp, readonly: bool) -> io::Result<Sta
     let file = pin.file();
     // SAFETY: FileBasicInfo accepts exactly this structure. The input and
     // the handle both remain alive through the synchronous call.
-    unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileBasicInfo, (&info as *const FILE_BASIC_INFO).cast(), size) }?;
-    if file.metadata()?.permissions().readonly() != readonly {
-        return Err(io::Error::other("無法確認唯讀屬性已變更，請重新檢查檔案屬性"));
-    }
+    unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileBasicInfo, (&info as *const FILE_BASIC_INFO).cast(), size) }
+        .map_err(io::Error::from)?;
+    verify_attribute(file.metadata().map(|m| m.permissions().readonly()), readonly)?;
     Ok(expected)
 }
 

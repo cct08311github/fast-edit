@@ -158,6 +158,72 @@ fn a_large_cut_reports_copy_only_if_its_range_is_no_longer_editable() {
 }
 
 #[test]
+fn a_cut_at_an_evicted_page_boundary_writes_the_clipboard_only_once() {
+    use fastedit_core::source::PAGE;
+    let _one = posted_alone();
+    let area = Area::new();
+    for n in [3, LARGE] {
+        let path = area.0.join(format!("cut-{n}"));
+        let bytes = vec![b'x'; PAGE + n + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        let src = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+        assert!(src.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
+        let mut a = document(src.clone());
+        a.push(Cmd::Select(PAGE as u64, (PAGE + n) as u64));
+        src.drop_pages();
+        src.chunk(PAGE as u64, Access::Block).unwrap();
+        CONTENTS.replace(vec![88]);
+        a.push(Cmd::Copy { cut: true });
+        assert_eq!(SEQUENCE.get(), 1);
+        assert!(!a.tab().buf.doc.dirty());
+        CONTENTS.with_borrow(|t| assert_eq!(t, &[88]));
+        if n < LARGE {
+            assert!(a.tab().view.pending_edits());
+            src.chunk(0, Access::Block).unwrap();
+            a.pump();
+        } else {
+            finish(&mut a, 1);
+        }
+        a.pump();
+        assert_eq!(SEQUENCE.get(), 2);
+        assert_eq!(CONTENTS.take(), vec![120; n]);
+        assert_eq!(a.tab().buf.doc.snapshot().len(), (PAGE + 1) as u64);
+        a.push(Cmd::Undo);
+        assert_eq!(a.tab().buf.doc.snapshot().len(), bytes.len() as u64);
+    }
+}
+
+#[test]
+fn a_cut_never_changes_the_clipboard_if_the_join_would_form_a_crlf() {
+    let mut a = document(Source::from_bytes(b"x\rabc\ny".to_vec(), Enc::Utf8));
+    a.push(Cmd::Select(2, 5));
+    CONTENTS.replace(vec![88]);
+    a.push(Cmd::Copy { cut: true });
+    assert_eq!(SEQUENCE.get(), 1);
+    assert_eq!(CONTENTS.take(), [88]);
+    assert!(!a.tab().buf.doc.dirty());
+    assert!(a.tab().buf.message.contains("未剪下"));
+}
+
+#[test]
+fn a_pending_input_keeps_its_position_after_a_late_cut() {
+    let _one = posted_alone();
+    for composing in [false, true] {
+        let mut a = large();
+        copy(&mut a, true);
+        if composing {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        } else {
+            a.tab_mut().view.queue.push_back(Cmd::Move(super::Move::Home, false));
+        }
+        finish(&mut a, 1);
+        assert!(!a.tab().buf.doc.dirty());
+        assert_eq!(CONTENTS.take().len(), LARGE);
+        assert!(a.tab().buf.message.contains("未剪下"));
+    }
+}
+
+#[test]
 fn only_a_successful_current_large_cut_removes_the_selection() {
     let _one = posted_alone();
     let mut a = large();

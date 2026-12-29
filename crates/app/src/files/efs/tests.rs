@@ -191,10 +191,14 @@ fn second_account_saves_after_consent() {
     assert_eq!(grants.users.len(), 2);
     let expected = FileVersion::capture(&path, false).unwrap().unwrap();
     let snap = Snapshot::from_source(Source::from_bytes(b"second".to_vec(), Enc::Utf8), Enc::Utf8);
-    let save = |accept| save_checked(&snap, &path, Some(expected), None, &Protection::new(true), false, accept);
-    assert!(matches!(save(false), Err(SaveError::Owner(_))));
+    let save = |owner| {
+        let options = crate::files::SaveOptions { owner, ..Default::default() };
+        save_checked(&snap, &path, expected, None, &Protection::new(true), options)
+    };
+    let Err(SaveError::Owner(Some(target), sid)) = save(None) else { panic!("expected owner consent") };
+    assert_eq!(target.stamp, expected.stamp);
     assert!(Stamp::of_path(&path).unwrap() == expected.stamp);
-    assert!(save(true).is_ok(), "the second account could not save");
+    assert!(save(Some(&sid)).is_ok(), "the second account could not save");
     assert_eq!(std::fs::read(&path).unwrap(), b"second");
     assert!(Grants::read(&path).unwrap() == grants);
 }

@@ -29,7 +29,8 @@ impl Outcome {
 struct Entry {
     id: String,
     digest: [u8; 32],
-    outcome: Arc<Outcome>,
+    // No payload after unwinding or an answer too large to keep.
+    outcome: Option<Arc<Outcome>>,
     // When it was answered and how long the answer is. None while being done.
     done: Option<(Instant, usize)>,
 }
@@ -62,7 +63,7 @@ impl Replay {
                 if first.digest != digest {
                     return Code::MALFORMED.into();
                 }
-                let outcome = first.outcome.clone();
+                let Some(outcome) = first.outcome.clone() else { return Code::NO_ANSWER.into() };
                 drop(entries);
                 return outcome.wait(until);
             }
@@ -71,12 +72,22 @@ impl Replay {
                 entries.remove(oldest);
             }
             let outcome = Arc::new(Outcome::default());
-            entries.push_back(Entry { id: id.to_owned(), digest, outcome: outcome.clone(), done: None });
+            entries.push_back(Entry { id: id.to_owned(), digest, outcome: Some(outcome.clone()), done: None });
             outcome
         };
         let mut running = Running { replay: self, outcome, answer: None };
-        let answer = act();
-        running.answer = Some(answer.clone());
+        let mut answer = act();
+        let mut size = 0;
+        if matches!(answer.code, Code::TAKEN | Code::NO_ANSWER) {
+            size = answer.to_text(id).len();
+            if size > self.bytes {
+                // Retain just the id and digest under the existing entry
+                // limit. No payload may evict the other kept answers.
+                answer = Code::NO_ANSWER.into();
+                size = 0;
+            }
+        }
+        running.answer = Some((answer.clone(), size));
         answer
     }
 
@@ -90,16 +101,23 @@ impl Replay {
 struct Running<'a> {
     replay: &'a Replay,
     outcome: Arc<Outcome>,
-    answer: Option<Answer>,
+    answer: Option<(Answer, usize)>,
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
+        // A panic can leave work done. Waiters and later callers must
+        // receive the same uncertain outcome, without retrying the action.
+        let (answer, size) = self.answer.take().unwrap_or_else(|| (Code::NO_ANSWER.into(), 0));
         let mut entries = self.replay.lock();
-        if let Some(mut entry) = entries.iter().position(|e| Arc::ptr_eq(&e.outcome, &self.outcome)).and_then(|i| entries.remove(i)) {
+        let ours = entries.iter().position(|e| e.outcome.as_ref().is_some_and(|o| Arc::ptr_eq(o, &self.outcome)));
+        if let Some(mut entry) = ours.and_then(|i| entries.remove(i)) {
             // A refusal did nothing, so the same request may be tried again.
-            if let Some(answer) = self.answer.as_ref().filter(|a| matches!(a.code, Code::TAKEN | Code::NO_ANSWER)) {
-                entry.done = Some((Instant::now(), answer.to_text(&entry.id).len()));
+            if matches!(answer.code, Code::TAKEN | Code::NO_ANSWER) {
+                if size == 0 {
+                    entry.outcome = None;
+                }
+                entry.done = Some((Instant::now(), size));
                 entries.push_back(entry);
                 let mut total: usize = entries.iter().filter_map(|e| e.done).map(|(_, len)| len).sum();
                 while total > self.replay.bytes {
@@ -108,8 +126,6 @@ impl Drop for Running<'_> {
                 }
             }
         }
-        // Without an answer the action did not return: what it did is unknown.
-        let answer = self.answer.take().unwrap_or_else(|| Code::NO_ANSWER.into());
         *self.outcome.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
         self.outcome.ready.notify_all();
     }
@@ -189,7 +205,7 @@ mod tests {
             running.recv().unwrap();
             let repeats: Vec<_> = (0..n).map(|_| s.spawn(move || r.run("a", A, soon(), || panic!("done twice")))).collect();
             // Each waiter holds the outcome, besides the entry and the runner.
-            while Arc::strong_count(&r.lock()[0].outcome) < n + 2 {
+            while Arc::strong_count(r.lock()[0].outcome.as_ref().unwrap()) < n + 2 {
                 std::thread::yield_now();
             }
             release.send(()).unwrap();
@@ -219,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_leaves_no_entry_and_wakes_the_waiting() {
+    fn a_panic_remembers_the_uncertainty_and_wakes_the_waiting() {
         let r = replay();
         let (started, running) = mpsc::channel();
         let (release, held) = mpsc::channel::<()>();
@@ -234,14 +250,35 @@ mod tests {
             });
             running.recv().unwrap();
             let repeat = s.spawn(move || r.run("a", A, soon(), || panic!("done twice")));
-            while Arc::strong_count(&r.lock()[0].outcome) < 3 {
+            while Arc::strong_count(r.lock()[0].outcome.as_ref().unwrap()) < 3 {
                 std::thread::yield_now();
             }
             release.send(()).unwrap();
             assert!(first.join().is_err());
             assert_eq!(repeat.join().unwrap().code, Code::NO_ANSWER);
         });
-        assert_eq!(ask(&r, "a", A, Code::TAKEN), (Code::TAKEN, true));
+        assert_eq!(ask(&r, "a", A, Code::TAKEN), (Code::NO_ANSWER, false));
+        assert_eq!(ask(&r, "a", B, Code::TAKEN), (Code::MALFORMED, false));
+    }
+
+    #[test]
+    fn a_single_oversized_answer_cannot_clear_prior_results_or_run_again() {
+        let size = Answer::from(Code::TAKEN).to_text("a").len();
+        for capacity in [2 * size, BYTES] {
+            let r = Replay::new(KEEP, capacity);
+            for id in ["a", "b"] {
+                assert_eq!(ask(&r, id, A, Code::TAKEN), (Code::TAKEN, true));
+            }
+            let answer = Answer { message: "x".repeat(capacity), ..Code::TAKEN.into() };
+            assert!(answer.to_text("c").len() > capacity);
+            assert_eq!(r.run("c", A, soon(), || answer).code, Code::NO_ANSWER);
+            for id in ["a", "b"] {
+                assert_eq!(ask(&r, id, A, Code::TAKEN), (Code::TAKEN, false));
+            }
+            assert_eq!(ask(&r, "c", A, Code::TAKEN), (Code::NO_ANSWER, false));
+            assert_eq!(ask(&r, "c", B, Code::TAKEN), (Code::MALFORMED, false));
+            assert!(r.lock().iter().filter_map(|e| e.done).map(|(_, n)| n).sum::<usize>() <= capacity);
+        }
     }
 
     #[test]

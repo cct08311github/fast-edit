@@ -92,6 +92,15 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 #[test]
+fn a_probe_without_a_listener_does_not_launch_a_window_or_read_a_session() {
+    let _cold = support::cold();
+    let area = support::Workspace::new("no-window");
+    assert!(!ready(&area.0.join("probe.txt")));
+    assert!(!area.0.join("FastEdit").try_exists().unwrap());
+    drop(support::reserve_endpoint().unwrap());
+}
+
+#[test]
 fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
     let _cold = support::cold();
     // A relative target dir leaves `/` in this path, which the protocol refuses.

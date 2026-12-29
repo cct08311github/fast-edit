@@ -29,6 +29,11 @@ const BYTES: usize = 8 << 20;
 static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, files: 0, bytes: 0, posted: 0, closed: false });
 
 impl Listener {
+    /// A definite refusal, distinct from a full queue or a missing reply.
+    pub(super) fn closing(answer: &Answer) -> bool {
+        answer.code == Code::BUSY && answer.result.get("closing").is_some_and(|v| v == true)
+    }
+
     #[cfg(test)]
     pub(crate) fn queue_usage() -> (usize, usize, usize, usize) {
         Permit::counts()
@@ -67,6 +72,10 @@ impl Permit {
     #[cfg(test)]
     pub(super) fn assert_empty() {
         assert_eq!(Self::counts(), (0, 0, 0, 0));
+    }
+
+    pub(super) fn for_move(request: &fast_protocol::Moved) -> Option<Self> {
+        Self::take(2, request.from.path.len().checked_add(request.to.path.len())?)
     }
 
     fn take(files: usize, bytes: usize) -> Option<Self> {
@@ -188,13 +197,14 @@ impl Receiver for Listener {
             Action::Show {} | Action::Open(_) | Action::Moved(_) => {
                 let until = Instant::now() + CHECK;
                 once(request, until, |action| match action {
-                    // Unlike open/show, this requires the UI's answer. If it
-                    // closes after this check, live() returns BUSY on disconnect.
-                    Action::Moved(moved) if USED.lock().is_ok_and(|used| !used.closed) => {
-                        super::movement::live(moved, until)
+                    Action::Moved(moved) => super::movement::live(moved, until),
+                    action => {
+                        let mut answer = Pending::checked(action, until).map_or_else(Answer::from, Pending::enqueue);
+                        if answer.code == Code::BUSY && USED.lock().is_ok_and(|used| used.closed) {
+                            answer.result.insert("closing".into(), true.into());
+                        }
+                        answer
                     }
-                    Action::Moved(_) => Code::BUSY.into(),
-                    action => Pending::checked(action, until).map_or_else(Answer::from, Pending::enqueue),
                 })
             }
             Action::Status(query) => {
@@ -688,6 +698,8 @@ mod tests {
         use std::env::{var, VarError};
         let (drive, share) = (var("FASTEDIT_TEST_DRIVE"), var("FASTEDIT_TEST_SHARE"));
         if matches!((&drive, &share), (Err(VarError::NotPresent), Err(VarError::NotPresent))) {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "loopback SMB fixture required in CI");
+            eprintln!("SMB fixture not configured. Run tools/test-with-share.ps1 on Windows.");
             return;
         }
         let _one = posted_alone();
@@ -707,17 +719,35 @@ mod tests {
 
         // Create the synthetic file only after the consent question.
         use std::io::Write;
-        std::fs::File::create_new(&direct).unwrap().write_all(b"sample").unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
+        // Clean up by the original handle, even on a failed assertion.
+        // Never remove the path a second file might have taken over.
+        struct Sample(std::fs::File, u64);
+        impl Drop for Sample {
+            fn drop(&mut self) {
+                crate::watch::unwatch(self.1);
+                let removed = crate::files::delete(&self.0);
+                if !std::thread::panicking() {
+                    removed.unwrap();
+                }
+            }
+        }
+        let created = std::fs::OpenOptions::new().write(true).create_new(true)
+            .access_mode((FILE_GENERIC_WRITE | DELETE).0).open(&direct).unwrap();
+        let mut sample = Sample(created, app.id());
+        sample.0.write_all(b"sample").unwrap();
+        sample.0.sync_all().unwrap();
         app.requests.push_front(batch);
         assert!(!app.open_requests(None));
+        sample.1 = app.id();
         let request = app.tab().session_entry().unwrap().unwrap();
         assert!(request.path.unwrap().eq_ignore_ascii_case(&direct));
         run_posted(&mut app, |a| a.tab().buf.state == crate::tab::State::Ready && a.tab().buf.path.is_some());
         let loaded = app.tab().session_entry().unwrap().unwrap();
         assert!(loaded.path.unwrap().eq_ignore_ascii_case(&direct));
         assert_eq!(app.tab().buf.doc.snapshot().read(0, 6, fastedit_core::Access::Cached).unwrap(), b"sample");
-        crate::watch::unwatch(app.id());
-        std::fs::remove_file(&direct).unwrap();
+        drop(sample);
     }
 
     #[test]
@@ -736,8 +766,20 @@ mod tests {
         assert!(Permit::take(0, 1).is_none());
         drop(full);
         let slots: Vec<_> = (0..64).map(|_| Permit::take(0, 0).unwrap()).collect();
-        assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
+        let saturated = Listener.take(request(Action::Show {}));
+        assert_eq!(saturated.code, Code::BUSY);
+        assert!(!Listener::closing(&saturated));
+        let moved = || fast_protocol::Moved {
+            from: FileRef::new(r"C:\before"),
+            to: FileRef::new(r"C:\after"),
+        };
+        assert_eq!(Listener.take(request(Action::Moved(moved()))).code, Code::BUSY);
+        assert_eq!(Permit::counts(), (64, 0, 0, 0));
         drop(slots);
+        let names = Permit::take(0, BYTES - 1).unwrap();
+        assert_eq!(Listener.take(request(Action::Moved(moved()))).code, Code::BUSY);
+        drop(names);
+        Permit::assert_empty();
         assert!(Permit::take(1, 1).is_some());
     }
 }

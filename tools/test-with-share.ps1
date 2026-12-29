@@ -39,15 +39,11 @@ try {
     if ($code -eq 0) {
         # Run the measurement-only regressions in a separate build. No full
         # benchmark here: the measure jobs still use one shared executable.
-        $filters = @(
-            'bench::', 'boot::', 'modules::', 'gfx::tests::failing_to_create_the_card_target_records_the_error_before_fallback',
-            'window::tests::a_benchmark_picker_does_not_nest_inside_a_dialog', 'window::tests::missing_window_message_arguments_are_ignored'
-        )
         $benchTest = @('test', '--locked', '--release', '-p', 'fastedit', '--features', 'bench', '--bin', 'fastedit', '--')
         $listed = @(cargo @benchTest --list --color never)
         if ($LASTEXITCODE -ne 0) { throw 'cannot list the benchmark tests' }
-        $required = @(Get-BenchTests $filters $listed)
-        cargo @benchTest @filters --test-threads=1 --format pretty --color never | Tee-Object -Variable completed
+        $required = @(Get-BenchSelection $listed)
+        cargo @benchTest --exact @required --test-threads=1 --format pretty --color never | Tee-Object -Variable completed
         $code = $LASTEXITCODE
         if ($code -eq 0) { Assert-BenchRun $required $completed }
     }

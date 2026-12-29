@@ -70,6 +70,7 @@ function Get-SuiteTests([string[]]$Required, [string[]]$Listed) {
 # Match a module prefix or an exact test, never an accidental substring.
 function Get-BenchTests([string[]]$Filters, [string[]]$Listed) {
     if (-not $Filters.Count) { throw 'no benchmark filters' }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $names = @(foreach ($line in $Listed) {
         if ($line -cmatch '^(\S+): test$') { $Matches[1] }
     })
@@ -79,8 +80,21 @@ function Get-BenchTests([string[]]$Filters, [string[]]$Listed) {
             else { $_ -ceq $filter }
         })
         if (-not $selected.Count) { throw "no test matches $filter" }
-        $selected
+        foreach ($name in $selected) {
+            if (-not $seen.Add($name)) { throw "duplicate test: $name" }
+            $name
+        }
     }
+}
+
+function Get-BenchSelection([string[]]$Listed) {
+    $filters = @(
+        'bench::', 'boot::', 'modules::', 'instance::launch::race::bench::',
+        'gfx::tests::failing_to_create_the_card_target_records_the_error_before_fallback',
+        'window::tests::a_benchmark_picker_does_not_nest_inside_a_dialog',
+        'window::tests::missing_window_message_arguments_are_ignored'
+    )
+    Get-BenchTests $filters $Listed
 }
 
 function Assert-BenchRun([string[]]$Expected, [string[]]$Lines) {

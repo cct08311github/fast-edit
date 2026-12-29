@@ -121,6 +121,27 @@ Expect-Rejection { Get-BenchTests @('absent::') $listed } 'no test matches'
 Expect-Rejection { Get-BenchTests @('window::tests::nam') $listed } 'no test matches'
 Expect-Rejection { Get-BenchTests @('boot::') @('other::boot::start: test') } 'no test matches'
 Expect-Rejection { Get-BenchTests $filters @() } 'no test matches'
+Expect-Rejection { Get-BenchTests @('bench::', 'bench::tests::one') $listed } 'duplicate test'
+Expect-Rejection { Get-BenchTests $filters ($listed + $listed[0]) } 'duplicate test'
+# Cargo's substring filters used to run the nested bench module by accident.
+# It is required, but similarly named tests outside the chosen modules are not.
+$nested = 'instance::launch::race::bench::measurements_neither_own_nor_contact_the_editor'
+$chosen = @(
+    'bench::tests::one', 'boot::tests::start', 'modules::tests::version', $nested,
+    'gfx::tests::failing_to_create_the_card_target_records_the_error_before_fallback',
+    'window::tests::a_benchmark_picker_does_not_nest_inside_a_dialog',
+    'window::tests::missing_window_message_arguments_are_ignored'
+)
+$manifest = @(($chosen + 'other::bench::one' + ($chosen[-1] + '_extra')) | ForEach-Object { "$($_): test" })
+$selected = @(Get-BenchSelection $manifest)
+if ($selected.Count -ne $chosen.Count -or @($chosen | Where-Object { $selected -cnotcontains $_ }).Count) {
+    throw 'wrong benchmark selection'
+}
+Expect-Rejection { Get-BenchSelection ($manifest -cne "$($nested): test") } 'no test matches'
+$done = @($selected | ForEach-Object { "test $_ ... ok" })
+Assert-BenchRun $selected $done
+Expect-Rejection { Assert-BenchRun $selected ($done -cne "test $nested ... ok") } 'did not pass'
+Expect-Rejection { Assert-BenchRun $selected ($done + 'test other::bench::one ... ok') } 'unexpected or duplicate'
 $passed = @($required | ForEach-Object { "test $_ ... ok" })
 Assert-BenchRun $required $passed
 Expect-Rejection { Assert-BenchRun $required @() } 'did not pass'

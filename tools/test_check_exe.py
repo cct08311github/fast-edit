@@ -1,10 +1,10 @@
 """python3 -m unittest discover -s tools"""
-import contextlib, io, struct, subprocess, sys, unittest
+import contextlib, io, re, struct, subprocess, sys, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_exe import check, network
+from check_exe import ALLOWED, check, network
 
 
 def program(cet=1, extra=b""):
@@ -15,15 +15,24 @@ def program(cet=1, extra=b""):
     b[:2] = b"MZ"
     put("I", 0x3C, pe)
     b[pe:pe + 4] = b"PE\0\0"
+    put("H", pe + 4, 0x8664)
     put("H", pe + 6, 1)  # sections
     put("H", pe + 20, 240)  # size of the optional header
+    put("H", pe + 22, 0x22)  # executable, large-address aware
     put("HBB", opt, 0x20B, 14, 44)  # magic, linker version
+    base = 0x140000000
+    put("Q", opt + 24, base)
     put("H", opt + 70, 0x4160)
     put("I", opt + 108, 16)
     put("8sIIII", opt + 240, b".all", 0x600, 0x200, 0x600, 0x200)
+    put("I", opt + 240 + 36, 0x60000020)  # readable executable code
+    put("II", opt + 112 + 8 * 5, 0x580, 12)
+    put("IIHH", 0x580, 0, 12, 0xA480, 0)  # DIR64 at the guard table pointer
     put("II", opt + 112 + 8 * 10, 0x400, 0x100)  # load configuration
     put("I", 0x400, 0x100)
     put("H", 0x400 + 0x4E, 0x800)
+    put("QQI", 0x480, base + 0x500, 2, 0x10000500)
+    put("IBIB", 0x500, 0x240, 0, 0x260, 0)  # sorted RVAs, one flag byte per entry
     put("II", opt + 112 + 8 * 6, 0x600, 28)  # debug directory
     put("I", 0x600 + 12, 20)  # extended DLL characteristics
     put("I", 0x600 + 16, 4)  # size of the data
@@ -39,14 +48,19 @@ def problems(b, **options):
 
 
 def network_features(tree):
-    prefixes = ("Win32_Networking", "Win32_NetworkManagement", "Networking", "Web_Http")
+    prefixes = ("Win32_Networking", "Win32_NetworkManagement", "Win32_System_Com_Urlmon", "Networking", "Web_")
+    winapi = {"winhttp", "wininet", "winsock", "winsock2", "ws2def", "ws2ipdef", "ws2tcpip",
+              "mswsock", "urlmon", "iphlpapi", "windns", "winnetwk", "lmuse", "lmaccess"}
     blocked = set()
     found = False
     for line in tree.splitlines():
-        if line.startswith(("windows v", "windows-sys v")):
+        if line.startswith(("windows v", "windows-sys v", "winapi v")):
             _, features, _ = line.rsplit("@", 2)
             found |= line.startswith("windows v")
-            blocked.update(f for f in features.split(",") if f.startswith(prefixes))
+            if line.startswith("winapi v"):
+                blocked.update(winapi.intersection(features.split(",")))
+            else:
+                blocked.update(f for f in features.split(",") if f.startswith(prefixes))
     if not found:
         raise ValueError("missing windows features in cargo tree")
     return blocked
@@ -64,12 +78,44 @@ class Program(unittest.TestCase):
             struct.pack_into("<H", b, 0x98 + 70, 0x4160 ^ bit)
             self.assertEqual(problems(bytes(b))[0], [name])
 
+    def test_machine_and_base_relocations_are_required(self):
+        for offset, fmt, value, why in [
+            (0x84, "H", 0, "x64"), (0x84, "H", 0xAA64, "x64"),
+            (0x96, "H", 0x23, "relocations"), (0x98 + 112 + 8 * 5, "Q", 0, "relocations"),
+            (0x584, "I", 8, "relocations"), (0x588, "H", 0, "relocations"),
+            (0x584, "I", 16, "relocations"), (0x588, "H", 0xA7FF, "relocations"),
+            (0x588, "H", 0x3480, "relocations"),
+        ]:
+            with self.subTest(offset=offset, value=value):
+                b = bytearray(program())
+                struct.pack_into("<" + fmt, b, offset, value)
+                self.assertIn(why, str(problems(bytes(b))[0]))
+
+    def test_cfg_requires_instrumentation_and_a_complete_function_table(self):
+        for offset, fmt, value in [
+            (0x490, "I", 0), (0x490, "I", 0x10000100), (0x490, "I", 0x10000400),
+            (0x480, "Q", 0), (0x480, "Q", 0x1400007F7), (0x488, "Q", 0),
+            (0x488, "Q", 2**64 - 1), (0x400, "I", 0x90),
+            (0x500, "I", 0), (0x505, "I", 0x220), (0x505, "I", 0x800),
+            (0x98 + 240 + 36, "I", 0x40000020),
+        ]:
+            with self.subTest(offset=offset, value=value):
+                b = bytearray(program())
+                struct.pack_into("<" + fmt, b, offset, value)
+                self.assertIn("Control Flow Guard", str(problems(bytes(b))[0]))
+
+    def test_pe_signatures_are_checked(self):
+        for offset, replacement in [(0, b"NZ"), (0x80, b"EXE"), (0x98, b"\x0b\x01")]:
+            b = bytearray(program())
+            b[offset:offset + len(replacement)] = replacement
+            self.assertIn("invalid PE", str(problems(bytes(b))[0]))
+
     def test_load_configuration_requires_both_sizes_and_system_only(self):
         for offset, value in [(0x98 + 112 + 8 * 10 + 4, 0x4F), (0x400, 0x4F), (0x400, 0x101), (0x44E, 0x400)]:
             with self.subTest(offset=offset, value=value):
                 b = bytearray(program())
                 struct.pack_into("<I", b, offset, value)
-                self.assertTrue(problems(bytes(b))[0])
+                self.assertIn("DependentLoadFlags", problems(bytes(b))[0])
 
     def test_malformed_headers_and_directories_fail_closed(self):
         opt = 0x98
@@ -101,7 +147,8 @@ class Program(unittest.TestCase):
                 return bytes(b)
             for dll in [b"Kernel32.dll", b"api-ms-win-core-file-l1-1-0.dll", b"api-ms-win-crt-string-l1-1-0.dll"]:
                 self.assertEqual(problems(image(dll))[0], [])
-            self.assertEqual(bool(problems(image(b"SHELL32.dll"))[0]), index == 1)
+            expected = ["shell32.dll is in the static import table"] if index == 1 else []
+            self.assertEqual(problems(image(b"SHELL32.dll"))[0], expected)
             for dll in [b"other.dll", b"api-ms-win-unknown.dll", b"\xff.dll", b""]:
                 self.assertTrue(problems(image(dll))[0])
             for length in [0, size - 1, size, 0x1000]:
@@ -164,12 +211,25 @@ class Program(unittest.TestCase):
             self.assertEqual(network_features(tree), set())
             packages.append({line.rsplit("@", 2)[0] for line in tree.splitlines()})
         self.assertEqual(*packages, "the two builds must ship the same dependency licences")
-        for api in ["Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Networking_Sockets", "Web_Http"]:
+        for api in ["Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Networking_Sockets", "Web_Http",
+                    "Win32_System_Com_Urlmon", "Web_Syndication"]:
             with self.subTest(api=api):
                 sample = f"windows v1.0.0@Win32_UI@\nwindows-sys v2.0.0@Win32,{api}@ (*)"
                 self.assertEqual(network_features(sample), {api})
+        for feature in ("winhttp", "winsock2", "wininet", "ws2tcpip", "urlmon"):
+            sample = f"windows v1.0.0@Win32_UI@\nwinapi v0.3.9@winbase,{feature}@"
+            self.assertEqual(network_features(sample), {feature})
+        self.assertEqual(network_features("windows v1.0.0@Win32_UI@\nwinapi v0.3.9@winbase,shellapi@"), set())
         with self.assertRaises(ValueError):
             network_features("sample v1.0.0@Win32_UI@")
+
+    def test_the_windows_library_fixture_covers_non_bootstrap_imports(self):
+        script = Path(__file__).with_name("bench-ci.ps1").read_text(encoding="utf-8-sig")
+        block = script.split("$names = ", 1)[1].split("foreach ($n in $names)", 1)[0]
+        fixtures = {name.lower() + ".dll" for name in re.findall(r"'([^']+)'", block)}
+        # Core Windows dependencies already in the process at UI startup.
+        bootstrap = {"ntdll.dll", "kernel32.dll", "user32.dll", "gdi32.dll"}
+        self.assertEqual(ALLOWED - bootstrap - fixtures, set())
 
     def test_network_libraries_are_found_with_or_without_extension(self):
         for name in ["ws2_32", "WinHTTP.dll", "dnsapi", "IPHLPAPI", "netapi32", "mpr.dll"]:

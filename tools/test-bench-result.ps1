@@ -126,6 +126,34 @@ Assert-BenchRun $required $passed
 Expect-Rejection { Assert-BenchRun $required @() } 'did not pass'
 Expect-Rejection { Assert-BenchRun @() $passed } 'no benchmark tests selected'
 Expect-Rejection { Assert-BenchRun $required ($passed -replace 'one \.\.\. ok$', 'one ... ignored') } 'did not pass'
+Expect-Rejection { Assert-BenchRun $required ($passed + $passed[0]) } 'unexpected or duplicate'
+Expect-Rejection { Assert-BenchRun $required ($passed + 'test unlisted ... ok') } 'unexpected or duplicate'
+
+# The complete suites run without filters. One sentinel per executable must
+# be present, and even tests added since then must run exactly once.
+$sentinels = @('first', 'second')
+$suite = @('first: test', '1 test, 0 benchmarks', '', 'second: test', 'another: test', '2 tests, 0 benchmarks')
+$all = @(Get-SuiteTests $sentinels $suite)
+if (($all -join ',') -cne 'first,second,another') { throw 'wrong full suite' }
+Expect-Rejection { Get-SuiteTests $sentinels @() } 'missing test'
+Expect-Rejection { Get-SuiteTests $sentinels ($suite -replace '^first:', 'First:') } 'missing test'
+Expect-Rejection { Get-SuiteTests $sentinels ($suite + 'first: test') } 'duplicate test'
+Expect-Rejection { Get-SuiteTests @() $suite } 'no required tests'
+$complete = @($all | ForEach-Object { "test $_ ... ok" })
+Assert-BenchRun $all $complete
+Expect-Rejection { Assert-BenchRun $all $complete[0..1] } 'did not pass'
+Expect-Rejection { Assert-BenchRun $all ($complete -replace 'second \.\.\. ok$', 'second ... ignored') } 'did not pass'
+
+$timer = [PSCustomObject]@{ ElapsedMilliseconds = 91L }
+if ((Get-TestTimeLeft $timer 100) -ne 9) { throw 'unexpected remaining time' }
+Wait-TestStream ([Threading.Tasks.Task]::CompletedTask) $timer 100
+$timer.ElapsedMilliseconds = 99L
+$blocked = [Threading.Tasks.TaskCompletionSource[bool]]::new()
+Expect-Rejection { Wait-TestStream $blocked.Task $timer 100 } 'timeout'
+$timer.ElapsedMilliseconds = 100L
+Expect-Rejection { Wait-TestStream ([Threading.Tasks.Task]::CompletedTask) $timer 100 } 'timeout'
+$timer.ElapsedMilliseconds = 101L
+Expect-Rejection { Get-TestTimeLeft $timer 100 } 'timeout'
 
 $demo = @(Get-DemoTabNames 'fixture')
 if ($demo.Count -ne 20 -or ($demo | Select-Object -Unique).Count -ne 20) { throw 'expected 20 demo names' }

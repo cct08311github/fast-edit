@@ -46,10 +46,13 @@ def check(b, *, bench=False):
 def inspect_pe(b, *, bench=False):
     u16 = lambda o: struct.unpack_from("<H", b, o)[0]
     u32 = lambda o: struct.unpack_from("<I", b, o)[0]
+    u64 = lambda o: struct.unpack_from("<Q", b, o)[0]
     pe = u32(0x3C)
     opt = pe + 24
     if b[:2] != b"MZ" or pe < 64 or b[pe:pe + 4] != b"PE\0\0" or u16(opt) != 0x20B:
         raise ValueError("not a 64-bit program")
+    if u16(pe + 4) != 0x8664:
+        raise ValueError("expected x64 machine")
     header = u16(pe + 20)
     if header < 112 or not 14 <= u32(opt + 108) <= (header - 112) // 8:
         raise ValueError("incomplete data directory table")
@@ -62,12 +65,14 @@ def inspect_pe(b, *, bench=False):
         if size and (raw < table + count * 40 or raw + size > len(b)):
             raise ValueError("invalid section data")
 
-    def at(rva, length):
+    def at(rva, length, *, executable=False):
         # Both the whole record and anything pointed at by it must be
         # present in the file. Virtual zero-filled tails are not data.
-        for _, vsize, va, size, raw in sections:
+        for i, (_, vsize, va, size, raw) in enumerate(sections):
             end = va + min(vsize or size, size)
             if va <= rva and rva + length <= end:
+                if executable and not u32(table + 40 * i + 36) & 0x20000000:
+                    raise ValueError("function outside executable section")
                 return raw + rva - va, raw + end - va
         raise ValueError(f"bad address {rva:x} or length {length}")
 
@@ -95,14 +100,68 @@ def inspect_pe(b, *, bench=False):
             yield b[s:name_end].decode("ascii").lower()
         raise ValueError("unterminated import table")
 
+    def relocated():
+        # In the x64 images we ship, a non-padding entry fixes a 64-bit address.
+        if u16(pe + 22) & 1:  # IMAGE_FILE_RELOCS_STRIPPED
+            return False
+        offset, length = directory(5)
+        limit = offset + length
+        found = False
+        while offset < limit:
+            if limit - offset < 8:
+                return False
+            page, size = struct.unpack_from("<II", b, offset)
+            if page % 4096 or size < 8 or size % 4 or size > limit - offset:
+                return False
+            for entry in range(offset + 8, offset + size, 2):
+                item = u16(entry)
+                if item >> 12 == 0:
+                    continue
+                if item >> 12 != 10:
+                    return False
+                at(page + (item & 0xFFF), 8)
+                found = True
+            offset += size
+        return found
+
+    def guarded(load, size):
+        # PE32+ stores a VA for the table, but sorted RVAs in its entries.
+        if size < 0x94 or not 0x94 <= u32(load) <= size:
+            return False
+        flags = u32(load + 0x90)
+        entries = u64(load + 0x88)
+        rva = u64(load + 0x80) - u64(opt + 24)
+        if flags & 0x500 != 0x500 or not entries or not 0 < rva <= 0xFFFFFFFF:
+            return False
+        stride = 4 + (flags >> 28)
+        start, _ = at(rva, entries * stride)
+        previous = 0
+        for offset in range(start, start + entries * stride, stride):
+            target = u32(offset)
+            if target <= previous:
+                return False
+            at(target, 1, executable=True)
+            previous = target
+        return True
+
     bad = []
+    try:
+        if not relocated():
+            bad.append("missing or invalid base relocations")
+    except ValueError as e:
+        bad.append(f"base relocations: {e}")
+    load, length = directory(10)
     flags = u16(opt + 70)
     for bit, what in [(0x20, "64-bit ASLR"), (0x40, "ASLR"), (0x100, "DEP"), (0x4000, "Control Flow Guard")]:
         ok = bool(flags & bit)
+        if ok and bit == 0x4000:
+            try:
+                ok = guarded(load, length)
+            except ValueError:
+                ok = False
         print("ok     " if ok else "MISSING", what)
         bad += [] if ok else [what]
     # Load configuration: where linked libraries may come from (0x800 = Windows system folder only).
-    load, length = directory(10)
     depends = u16(load + 0x4E) if length >= 0x50 and 0x50 <= u32(load) <= length else 0
     print("ok     " if depends == 0x800 else "MISSING", "system-folder-only libraries")
     bad += [] if depends == 0x800 else ["DependentLoadFlags"]

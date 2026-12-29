@@ -7,7 +7,7 @@ Needs the crates fetched (`cargo fetch --locked`). Covers what ends up in fasted
   * the Rust standard library, from the notices that come with the toolchain.
   * top-level data licences in licenses/ (except README.md); reject hidden or nested entries.
 """
-import html, json, re, subprocess, sys, tomllib
+import argparse, html, json, os, re, subprocess, sys, tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -180,9 +180,28 @@ def read_notice(path, label):
 
 def data_notices(package, folder):
     """Extra terms attached to data shipped inside a dependency."""
-    if package != "regex-syntax":
+    relative = "src/unicode_tables/LICENSE-UNICODE" if package == "regex-syntax" else None
+
+    def unreadable(error):
+        raise Problem(f"{package}: cannot inspect package ({type(error).__name__})") from error
+
+    # Top-level licence choices are checked separately. Require an explicit
+    # decision for new terms in e.g. generated tables and vendored sources.
+    for root, dirs, files in os.walk(folder, onerror=unreadable):
+        for name in dirs + files:
+            path = Path(root) / name
+            if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+                raise Problem(f"{package}: unexpected link {path.relative_to(folder).as_posix()}")
+        if Path(root) == folder:
+            continue
+        for name in files:
+            if not re.search(r"(?:^|[._ -])(?:unlicen[cs]e|licen[cs]e|copying|notices?|copyright)", name, re.I):
+                continue
+            entry = (Path(root) / name).relative_to(folder).as_posix()
+            if entry != relative:
+                raise Problem(f"{package}: review additional notice {entry}")
+    if relative is None:
         return []
-    relative = "src/unicode_tables/LICENSE-UNICODE"
     path = folder / relative
     if not path.is_file() or not (text := clean(read_notice(path, f"{package}: {relative}"))):
         raise Problem(f"{package}: missing or empty {relative}")
@@ -209,14 +228,16 @@ def crates(allowed):
     entries = []
     for p in packages:
         folder = Path(p["manifest_path"]).parent
+        extra = data_notices(p["name"], folder)
         files = {
             f.name: read_notice(f, f"{p['name']} {p['version']}: {f.name}")
             for f in licence_dir(p, folder).iterdir()
-            if f.is_file() and f.name.lower().startswith(("licen", "unlicen", "unicode") + NOTICE_PREFIXES)
+            if f.name.lower().startswith(("licen", "unlicen", "unicode") + NOTICE_PREFIXES)
+            and not f.is_symlink() and f.is_file()
         }
         name = f"{p['name']} {p['version']}"
         adopted, texts = notices(name, p["license"], files, allowed)
-        texts.extend(data_notices(p["name"], folder))
+        texts.extend(extra)
         macro = "（程序巨集）" if any("proc-macro" in t["kind"] for t in p["targets"]) else ""
         entries.append((name, f"授權標示 {p['license']}，採用 {' 與 '.join(adopted)}{macro}", texts))
     return entries
@@ -318,6 +339,11 @@ def generate():
 
 
 def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+    if argv and not args.check:
+        parser.error("omit all arguments to write the licence file")
     try:
         text = generate()
     except Problem as e:
@@ -326,7 +352,7 @@ def main(argv):
         sys.exit(f"licences: invalid or unreadable input ({type(e).__name__})")
     except subprocess.CalledProcessError as e:
         sys.exit(f"licences: {' '.join(e.cmd)} failed\n{e.stderr}")
-    if "--check" in argv:
+    if args.check:
         if not OUTPUT.is_file() or OUTPUT.read_bytes() != text:
             sys.exit(f"licences: {OUTPUT.name} is out of date; run python3 tools/licences.py and commit it")
         print("ok     ", OUTPUT.name, len(text), "bytes")

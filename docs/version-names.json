@@ -463,12 +463,38 @@
    "why": "檔案總管的複本字樣加編號"
   }
  ],
+ "supplementary": [
+  {"id": "fe01", "a": "對帳程序_8.sql", "b": "對帳程序_13.sql", "expect": "same", "why": "相差 5"},
+  {"id": "fe02", "a": "對帳程序_8.sql", "b": "對帳程序_14.sql", "expect": "possible", "why": "相差 6"},
+  {"id": "fe03", "a": "對帳程序.sql", "b": "對帳程序_80.sql", "expect": "same", "why": "程式碼只有一邊帶編號"},
+  {"id": "fe04", "a": "對帳程序_001.sql", "b": "對帳程序_01.sql", "expect": "different", "why": "`_001` 留在主名，`_01` 是編號"},
+  {"id": "fe05", "a": "對帳程序_1_8.sql", "b": "對帳程序_01_9.sql", "expect": "possible", "why": "前一組編號的原始數字不同"},
+  {"id": "fe06", "a": "明細_8.csv", "b": "明細_9.csv", "expect": "possible", "why": "資料檔的編號不同"},
+  {"id": "fe07", "a": "報表_v2_20260105.csv", "b": "報表_v3_20260212.csv", "expect": "possible", "why": "資料檔日期不同，即使都有版本號"},
+  {"id": "fe08", "a": "報表_v1.sql", "b": "報表_v2.sql.bak", "expect": "possible", "why": "去掉備份尾碼後仍有版本差異"},
+  {"id": "fe09", "a": "報表_v1.sql", "b": "報表_v1.sql.bak", "expect": "same", "why": "去掉備份尾碼後完整檔名相同"},
+  {"id": "fe10", "a": "part_1.sql", "b": "part_2.sql", "expect": "different", "why": "分段計數"},
+  {"id": "fe11", "a": "notepart_1.sql", "b": "notepart_2.sql", "expect": "same", "why": "`part` 是較長單字的一部分"},
+  {"id": "fe12", "a": "風景_1.jpg", "b": "風景_2.jpg", "expect": "different", "why": "媒體編號保留在主名"},
+  {"id": "fe13", "a": "對帳程序_8.sql", "b": "對帳程序_19.sql", "expect": "possible", "why": "相差 11"},
+  {"id": "fe14", "a": "對帳程序_13.sql", "b": "對帳程序_19.sql", "expect": "possible", "why": "相差 6"},
+  {"id": "fe15", "a": "對帳程序_8.sql", "b": "對帳程序_18.sql", "expect": "possible", "why": "相差 10"},
+  {"id": "fe16", "a": "對帳程序_13.sql", "b": "對帳程序_18.sql", "expect": "same", "why": "相差 5"},
+  {"id": "fe17", "a": "對帳程序【初稿】【核對】.sql", "b": "對帳程序【核對】【初稿】.sql", "expect": "possible", "why": "括號註記次序不同"},
+  {"id": "fe18", "a": "記錄.log.1", "b": "記錄.log.2", "expect": "different", "why": "輪替編號保留在主名"},
+  {"id": "fe19", "a": "~$報表.docx", "b": "報表.docx", "expect": "different", "why": "暫存檔不合資格"}
+ ],
+ "groups": [
+  {"files": ["對帳程序_8.sql", "對帳程序_13.sql", "對帳程序_19.sql"], "components": [[0, 1], [2]]},
+  {"files": ["對帳程序_8.sql", "對帳程序_13.sql", "對帳程序_18.sql"], "components": [[0, 1, 2]]},
+  {"files": ["對帳程序_8.sql", "對帳程序.sql", "對帳程序_80.sql"], "components": [[0, 1, 2]]}
+ ],
  "rules": [
-  "以下是 FastFiles 第 3 版規格摘要。依 docs/工作情境驗收.md 的「版本檔名」判定順序、型別清單及雙向補充案例檢查。先看資格與完整備份檔名，再辨識主名，最後看差異條件。各項 same 都要通過其他條件。",
+  "以下是 FastFiles 第 3 版規格摘要。cases 保留共用 65 例，supplementary 是本庫補充的雙向案例。groups 的 components 列出同組檔名在 files 的位置，從 0 起算。依 docs/工作情境驗收.md 的「版本檔名」判定順序、型別清單及雙向補充案例檢查。先看資格與完整備份檔名，再辨識主名，最後看差異條件。各項 same 都要通過其他條件。",
   "底線後限一或兩位數字，_001 留在主名。排除媒體與主名結尾的計數字詞（step part page chapter ch vol no img dsc photo scan、步驟 附件 附表 附圖 章 節 頁 冊 卷 期 第 照片 掃描 發票），英文字詞前緊接 ASCII 字母就不算。排除後編號留在主名。",
   "主名不同時，只在去掉中間的版本記號後主名相同才判 possible，其餘 different。環境名稱是主名的一部分，不能把 (PROD) 與 (TEST) 當成版本尾碼。",
   "多組底線編號的末組以前，組數或原始數字不同判 possible。文件與程式碼須兩邊都有末組編號且差距超過 5 才因差距判 possible。其他條件相同時，對帳程序_8.sql 配 _13 是 same，配 _14 是 possible，無編號配 _80 是 same。其他類型末組不同或僅一邊有編號均為 possible。",
-  "expect 只看 a、b 兩個檔名，不代表整組的歸類。整組歸類只用 same 連接；possible 只列為建議，不可連接。即使中間的檔案把 8、9、10 到 80 連成同一組，組內要比對哪兩份仍由使用者選。",
+  "expect 只看 a、b 兩個檔名，不代表整組的歸類。整組歸類只用 same 連接。possible 只列為建議，不直接連接。透過其他檔名間接成組時，仍保留原本的兩兩判定。即使中間的檔案把 8、9、10 到 80 連成同一組，組內要比對哪兩份仍由使用者選。",
   "日期尾碼依副檔名判斷：sql、程式碼、docx、pptx 為 same；csv、txt、log、xlsx 等資料與報表，以及不認得的副檔名，為 possible。其中一份沒有日期時，規則相同。只有年份或年月時，一律為 possible。",
   "副檔名不同時最多為 possible，即使帶有版本尾碼。例外：在完整檔名後面加上 .bak 等備份副檔名，為 same。",
   "單獨的 (n) 不足以判斷，最多為 possible。檔名帶有「複製」「副本」「Copy」等明確的複本字樣時，後面的 (n) 才視為複本編號，為 same。"

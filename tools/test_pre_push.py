@@ -7,10 +7,16 @@ CHECK = b'import sys\nprint(sys.argv[1], sys.stdin.read().strip())\n'
 # Source the hook with functions taking the place of git and curl. The real
 # checker, repository metadata and network are never needed by these tests.
 SHELL = r'''
-git() { printf '%s\n' "$CACHE"; }
+git() {
+    [ "$#" = 2 ] && [ "$1" = rev-parse ] && [ "$2" = --git-common-dir ] || exit 2
+    printf '%s\n' "$CACHE"
+}
 curl() {
-    while [ "$#" -ge 2 ] && [ "$1" != "-o" ]; do shift; done
-    [ "$#" -ge 2 ] || return 2
+    printf 'called\n' > "$MARK"
+    [ "$#" = 8 ] && [ "$1" = -fsSL ] && [ "$2" = --retry ] && [ "$3" = 2 ] &&
+        [ "$4" = --max-time ] && [ "$5" = 60 ] && [ "$6" = -o ] && [ "$8" = "$URL" ] || return 2
+    shift 5
+    case "$2" in "$CACHE"/public-check-*.py.????????) ;; *) return 2 ;; esac
     printf '%s\n' "$2" > "$MARK"
     printf 'partial' > "$2"
     case "$MODE" in
@@ -46,6 +52,7 @@ class Cache(unittest.TestCase):
         self.check = cache / f"public-check-{commit}.py"
         self.mark = root / "called"
         self.env = dict(os.environ, CACHE=str(cache), PAYLOAD=str(payload), HOOK=str(hook), MARK=str(self.mark))
+        self.env["URL"] = f"https://raw.githubusercontent.com/cct08311github/fast-common/{commit}/public-check/check.py"
         self.env.pop("FAST_PRIVATE_TERMS", None)
         self.env.pop("FAST_PRIVATE_TERMS_FILE", None)
 
@@ -109,6 +116,7 @@ class Cache(unittest.TestCase):
         p = subprocess.run(["sh", "-c", SHELL], env=dict(self.env, MODE="hit"), input=b"refs\n",
                            capture_output=True, timeout=15, check=True)
         self.assertEqual(p.stdout, b"github refs\n")
+        self.assertFalse(self.mark.exists())
 
     def test_concurrent_downloads_do_not_expose_a_partial_file(self):
         workers = []

@@ -1,5 +1,5 @@
 """python3 -m unittest discover -s tools"""
-import sys, tempfile, unittest
+import contextlib, io, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -95,6 +95,25 @@ class Licences(unittest.TestCase):
                 else:
                     self.assertEqual(data_notices("regex-syntax", folder), ["tables"])
 
+    def test_unknown_nested_crate_notices_require_review(self):
+        for name in ("LICENSE-UNICODE", "notice.txt", "copyright", "COPYING.md", "Unicode-License.txt",
+                     ".LICENSE", "data.licence", "THIRD-PARTY-NOTICES"):
+            with self.subTest(name=name), scratch() as d:
+                folder = Path(d)
+                nested = folder / "src" / "data"
+                nested.mkdir(parents=True)
+                (nested / name).write_text("terms", encoding="utf-8")
+                with self.assertRaisesRegex(Problem, "sample:.*src/data/"):
+                    data_notices("sample", folder)
+
+    def test_nested_licence_check_does_not_follow_links(self):
+        with scratch() as d:
+            folder = Path(d)
+            (folder / "src").mkdir()
+            (folder / "src/alias").symlink_to(folder, target_is_directory=True)
+            with self.assertRaisesRegex(Problem, "sample:.*alias"):
+                data_notices("sample", folder)
+
     def test_only_a_pinned_protocol_can_inherit_the_repository_licence(self):
         folder = Path("common/protocol/rust")
         rev = "a" * 40
@@ -149,6 +168,18 @@ class Licences(unittest.TestCase):
                     licences.main(["--check"])
                     log.assert_called_once()
 
+    def test_unknown_option_cannot_write_or_run_cargo(self):
+        with scratch() as d, patch.object(licences, "generate", return_value=b"new") as generate:
+            out = Path(d) / "out"
+            out.write_bytes(b"old")
+            for args in (["--chek"], ["--ch"], ["--check", "unexpected"], ["--"], ["extra"]):
+                with self.subTest(args=args), patch.object(licences, "OUTPUT", out), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        licences.main(args)
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertEqual(out.read_bytes(), b"old")
+                    generate.assert_not_called()
+
     def test_standard_library_rejects_changed_markup_and_empty_licences(self):
         inside = "<b>File/Directory:</b><code>.</code><b>License:</b> MIT</p><b>Copyright:</b> A</p>"
         divider = '<h2 id="out-of-tree-dependencies">'
@@ -189,6 +220,10 @@ class Licences(unittest.TestCase):
 
     def test_unreadable_notices_identify_the_input_and_keep_existing_output(self):
         with scratch() as d:
+            (Path(d) / "notice.txt").write_bytes(b"\xff")
+            with self.assertRaisesRegex(Problem, r"licenses/notice\.txt: cannot read UTF-8"):
+                data(Path(d))
+        with scratch() as d:
             folder = Path(d)
             package = dict(id="a", name="sample", version="1", license="MIT", targets=[], manifest_path=str(folder / "Cargo.toml"))
             (folder / "LICENSE").write_bytes(b"\xff")
@@ -210,9 +245,15 @@ class Licences(unittest.TestCase):
         ):
             with self.assertRaisesRegex(Problem, "bench"):
                 licences.crates(ALLOWED)
-            self.assertIn("fastedit/bench", run.call_args.args)
-            self.assertIn("--locked", run.call_args.args)
-            self.assertIn("--offline", run.call_args.args)
+            calls = [call.args for call in run.call_args_list]
+            self.assertEqual(len(calls), 2)
+            for args in calls:
+                self.assertEqual(args[:2], ("cargo", "metadata"))
+                self.assertIn("--locked", args)
+                self.assertIn("--offline", args)
+                self.assertEqual(args[args.index("--filter-platform") + 1], "x86_64-pc-windows-msvc")
+            self.assertCountEqual([args[args.index("--features") + 1] if "--features" in args else None
+                                   for args in calls], [None, "fastedit/bench"])
 
     def test_nested_or_hidden_licences_cannot_silently_disappear(self):
         for name, nested in [("tables", True), (".terms", False), ("README.md", True)]:

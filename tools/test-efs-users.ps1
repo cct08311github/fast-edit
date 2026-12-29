@@ -11,6 +11,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7 -or -not $IsWindows -or -not [Environm
     exit 1
 }
 
+. "$PSScriptRoot/bench-result.ps1"
+
 function Assert-LocalDirectory([string] $Path) {
     if ($Path -notmatch '^[A-Za-z]:\\') { throw 'drive' }
     for ($dir = [IO.DirectoryInfo]::new($Path); $null -ne $dir; $dir = $dir.Parent) {
@@ -44,6 +46,7 @@ function New-SubjectProcess([string] $Program) {
 }
 
 function Read-PrivateResult([Diagnostics.ProcessStartInfo] $Info, [int] $Limit) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $process = [Diagnostics.Process]::Start($Info)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -51,15 +54,20 @@ function Read-PrivateResult([Diagnostics.ProcessStartInfo] $Info, [int] $Limit) 
         if ($Info.RedirectStandardInput) {
             # CreateProcessWithLogonW limits the command line to 1024 characters.
             # Send only our fixed program, never the sample or any variable data.
-            $process.StandardInput.WriteLine($probe)
-            $process.StandardInput.WriteLine()
+            $sent = $process.StandardInput.WriteLineAsync($probe + [Environment]::NewLine)
+            Wait-TestStream $sent $clock $Limit
             $process.StandardInput.Close()
         }
-        if (-not $process.WaitForExit($Limit) -or -not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw 'timeout' }
+        if (-not $process.WaitForExit((Get-TestTimeLeft $clock $Limit))) { throw 'timeout' }
+        Wait-TestStream $stdout $clock $Limit
+        Wait-TestStream $stderr $clock $Limit
         return [pscustomobject]@{ Code = $process.ExitCode; Text = $stdout.Result; Errors = $stderr.Result.Length }
     } finally {
         try {
-            if (-not $process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+            if (-not $process.HasExited) {
+                $process.Kill($true)
+                if (-not $process.WaitForExit(5000)) { throw 'cleanup timeout' }
+            }
         } finally { $process.Dispose() }
     }
 }

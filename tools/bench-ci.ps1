@@ -216,7 +216,7 @@ $planted = (New-Item -ItemType Directory -Path "$fixtures/planted").FullName
 Copy-Item $exe "$planted/fastedit.exe"
 $names = 'version', 'dwrite', 'd2d1', 'psapi', 'imm32', 'comdlg32', 'uxtheme', 'dwmapi', 'textinputframework', 'cryptbase', 'propsys', 'profapi', 'd3d11', 'dxgi', 'd3d10warp', 'windowscodecs', 'vcruntime140', 'comctl32',
     'shell32', 'ole32', 'oleaut32', 'combase', 'advapi32', 'crypt32', 'shlwapi', 'shcore', 'sechost', 'rpcrt4', 'msctf', 'clbcatq', 'cfgmgr32', 'windows.storage',
-    'feclient', 'ntmarta', 'mpr', 'netapi32', 'srvcli', 'netutils', 'edputil', 'bcrypt', 'userenv', 'wintypes', 'textshaping', 'coremessaging', 'd3d10_1', 'd3d10_1core', 'apphelp', 'cscapi'
+    'feclient', 'ntmarta', 'mpr', 'netapi32', 'srvcli', 'netutils', 'edputil', 'bcrypt', 'bcryptprimitives', 'userenv', 'wintypes', 'textshaping', 'coremessaging', 'd3d10_1', 'd3d10_1core', 'apphelp', 'cscapi'
 foreach ($n in $names) {
     Set-Content "$planted/$n.dll" 'not a library'
 }

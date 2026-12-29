@@ -41,6 +41,32 @@ function Close-BenchWindow($Process, [string]$Name, [IntPtr]$Handle) {
     Assert-BenchExit $Process $Name 5000
 }
 
+function Get-TestTimeLeft($Clock, [int]$Limit) {
+    $left = $Limit - $Clock.ElapsedMilliseconds
+    if ($left -le 0) { throw 'timeout' }
+    return [int]$left
+}
+
+function Wait-TestStream([Threading.Tasks.Task]$Task, $Clock, [int]$Limit) {
+    if (-not $Task.Wait((Get-TestTimeLeft $Clock $Limit)) -or $Clock.ElapsedMilliseconds -ge $Limit) {
+        throw 'timeout'
+    }
+}
+
+function Get-SuiteTests([string[]]$Required, [string[]]$Listed) {
+    if (-not $Required.Count) { throw 'no required tests' }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($line in $Listed) {
+        if ($line -cmatch '^(\S+): test$') {
+            if (-not $seen.Add($Matches[1])) { throw "duplicate test: $($Matches[1])" }
+            $Matches[1]
+        }
+    }
+    foreach ($name in $Required) {
+        if (-not $seen.Contains($name)) { throw "missing test: $name" }
+    }
+}
+
 # Match a module prefix or an exact test, never an accidental substring.
 function Get-BenchTests([string[]]$Filters, [string[]]$Listed) {
     if (-not $Filters.Count) { throw 'no benchmark filters' }
@@ -65,6 +91,7 @@ function Assert-BenchRun([string[]]$Expected, [string[]]$Lines) {
     foreach ($name in $Expected) {
         if ($passed -cnotcontains $name) { throw "benchmark test did not pass: $name" }
     }
+    if ($passed.Count -ne $Expected.Count) { throw 'unexpected or duplicate test result' }
 }
 
 function Get-DemoTabNames([string]$Folder) {

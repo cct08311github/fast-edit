@@ -5,6 +5,16 @@
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/bench-result.ps1"
 & "$PSScriptRoot/test-bench-result.ps1"
+
+function Invoke-FullSuite([string[]]$Command, [string[]]$Required) {
+    $listed = @(cargo @Command --list --color never)
+    if ($LASTEXITCODE -ne 0) { throw 'cannot list tests' }
+    $expected = @(Get-SuiteTests $Required $listed)
+    cargo @Command --test-threads=1 --format pretty --color never | Tee-Object -Variable completed
+    if ($LASTEXITCODE -ne 0) { throw "test run failed: $LASTEXITCODE" }
+    Assert-BenchRun $expected $completed
+}
+
 $letter = 'Z', 'Y', 'X', 'W', 'V' | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
 if (-not $letter) { throw 'no free drive letter' }
 $drive = "${letter}:"
@@ -45,8 +55,14 @@ try {
         # Real windows racing for the session, and requests answered over a state
         # folder of their own. A build of its own: the hook they need is never in
         # the program that is released.
-        cargo test --locked --release -p fastedit --features test-hooks --target-dir target/hook-tests --test session_race --test requests --test window_transfer -- --test-threads=1
-        $code = $LASTEXITCODE
+        Invoke-FullSuite @(
+            'test', '--locked', '--release', '-p', 'fastedit', '--features', 'test-hooks', '--target-dir', 'target/hook-tests',
+            '--test', 'session_race', '--test', 'requests', '--test', 'window_transfer', '--'
+        ) @(
+            'cold_status_is_independent_of_any_saved_session',
+            'only_one_window_takes_the_session_and_it_waits_for_a_busy_one',
+            'an_independent_window_acknowledges_only_a_current_saved_file'
+        )
     }
     if ($code -eq 0) {
         # Run the pipe's own tests at exactly the shared revision Cargo
@@ -58,8 +74,10 @@ try {
             throw 'expected the pinned shared protocol'
         }
         $manifest = $protocol[0].manifest_path
-        cargo test --locked --release --manifest-path $manifest --target-dir target/protocol-tests -p fast-protocol --lib -- --test-threads=1
-        $code = $LASTEXITCODE
+        Invoke-FullSuite @(
+            'test', '--locked', '--release', '--manifest-path', $manifest, '--target-dir', 'target/protocol-tests',
+            '-p', 'fast-protocol', '--lib', '--'
+        ) @('windows::tests::nobody_from_the_network_or_with_fewer_rights_gets_in')
     }
 }
 finally {

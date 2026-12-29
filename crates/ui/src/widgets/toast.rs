@@ -20,7 +20,7 @@ pub struct Toast {
     until: Option<Instant>,
     rect: Rect,
     words: Rect,
-    hover: bool,
+    pointer: Option<(f32, f32)>,
 }
 
 impl Toast {
@@ -28,7 +28,6 @@ impl Toast {
     pub fn show(&mut self, message: &str, action: Option<&str>, now: Instant) {
         self.message = message.into();
         self.action = action.map(|a| Button::new(a, ButtonKind::Normal));
-        self.hover = false;
         self.until = Some(now + self.stay());
     }
 
@@ -47,7 +46,7 @@ impl Toast {
 
     /// Takes it away.
     pub fn hide(&mut self) {
-        (self.until, self.action, self.hover) = (None, None, false);
+        (self.until, self.action) = (None, None);
     }
 
     /// Puts it at the bottom middle of `bounds`.
@@ -73,20 +72,26 @@ impl Toast {
         self.rect
     }
 
+    fn hovered(&self) -> bool {
+        self.pointer.is_some_and(|(x, y)| self.rect.contains(x, y))
+    }
+
     /// Follows the mouse. Returns true when the action is clicked, which also closes
     /// the message. Keys are not taken: offer the action's shortcut yourself.
     pub fn event(&mut self, event: &Event, now: Instant) -> bool {
+        let was = self.hovered();
+        match *event {
+            Event::Move(x, y) | Event::Down(x, y) | Event::Up(x, y) | Event::DoubleClick(x, y) => {
+                self.pointer = Some((x, y));
+            }
+            Event::Leave => self.pointer = None,
+            _ => {}
+        }
         if !self.is_open() || matches!(event, Event::Key(_)) {
             return false;
         }
-        let was = self.hover;
-        match *event {
-            Event::Move(x, y) | Event::Down(x, y) | Event::Up(x, y) => self.hover = self.rect.contains(x, y),
-            Event::Leave => self.hover = false,
-            _ => {}
-        }
         // Time starts again once the pointer has gone.
-        if was && !self.hover {
+        if was && !self.hovered() {
             self.until = Some(now + self.stay());
         }
         let picked = self.action.as_mut().is_some_and(|b| b.event(event));
@@ -98,7 +103,7 @@ impl Toast {
 
     /// Closes it if its time is up; true if it did.
     pub fn tick(&mut self, now: Instant) -> bool {
-        let due = !self.hover && self.until.is_some_and(|at| now >= at);
+        let due = !self.hovered() && self.until.is_some_and(|at| now >= at);
         if due {
             self.hide();
         }
@@ -107,7 +112,7 @@ impl Toast {
 
     /// When to call [`Toast::tick`] next.
     pub fn wake(&self) -> Option<Instant> {
-        self.until.filter(|_| !self.hover)
+        self.until.filter(|_| !self.hovered())
     }
 
     /// Draws it.
@@ -153,6 +158,25 @@ mod tests {
         assert!(!t.tick(at(100)) && t.wake().is_none());
         t.event(&Event::Leave, at(100));
         assert!(!t.tick(at(107)) && t.tick(at(108)));
+    }
+
+    #[test]
+    fn a_replacement_and_a_resize_follow_the_stationary_pointer() {
+        let now = Instant::now();
+        let mut t = Toast::default();
+        t.show("已儲存", None, now);
+        t.place(BOUNDS, &Fixed);
+        t.event(&Event::Move(400.0, t.rect().y + 1.0), now);
+        t.show("已刪除", Some("復原"), now);
+        t.place(BOUNDS, &Fixed);
+        assert!(!t.tick(now + LONG) && t.wake().is_none());
+        t.place(Rect { w: 300.0, ..BOUNDS }, &Fixed);
+        assert!(t.wake().is_some());
+        t.place(BOUNDS, &Fixed);
+        assert!(t.wake().is_none());
+        t.event(&Event::Leave, now + LONG);
+        t.place(BOUNDS, &Fixed);
+        assert!(t.tick(now + LONG + LONG));
     }
 
     #[test]

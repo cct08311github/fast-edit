@@ -13,6 +13,7 @@ const WIDEST: f32 = 320.0;
 pub struct Tooltip {
     /// Anchor, words and when to show.
     target: Option<(Rect, String, Instant)>,
+    suppressed: bool,
 }
 
 impl Tooltip {
@@ -25,23 +26,24 @@ impl Tooltip {
             _ => false,
         };
         if !same {
+            self.suppressed = false;
             self.target = target.filter(|t| !t.1.is_empty()).map(|(r, s)| (r, s.into(), now + DELAY));
         }
     }
 
-    /// Takes it away, as on a click or a key.
+    /// Takes it away, as on a click or a key, until the pointer changes targets.
     pub fn hide(&mut self) {
-        self.target = None;
+        self.suppressed = true;
     }
 
     /// Whether it shows at this time.
     pub fn visible(&self, now: Instant) -> bool {
-        self.target.as_ref().is_some_and(|t| now >= t.2)
+        !self.suppressed && self.target.as_ref().is_some_and(|t| now >= t.2)
     }
 
     /// When to draw again for it to appear.
     pub fn wake(&self, now: Instant) -> Option<Instant> {
-        self.target.as_ref().map(|t| t.2).filter(|&at| at > now)
+        self.target.as_ref().map(|t| t.2).filter(|&at| !self.suppressed && at > now)
     }
 
     /// Draws it below the target, or above if there is no room, always inside `bounds`.
@@ -140,6 +142,14 @@ mod tests {
         assert!(!t.visible(at(700)));
         t.hide();
         assert!(!t.visible(at(5000)) && t.wake(at(0)).is_none());
+        t.over(Some((b, "關閉")), at(800));
+        assert!(t.wake(at(800)).is_none() && !t.visible(at(5000)));
+        t.over(None, at(900));
+        t.over(Some((b, "關閉")), at(1000));
+        assert!(!t.visible(at(1499)) && t.visible(at(1500)));
+        t.hide();
+        t.over(Some((a, "新增")), at(1600));
+        assert!(t.visible(at(2100)));
         t.over(Some((a, "")), at(0));
         assert!(!t.visible(at(5000)));
     }

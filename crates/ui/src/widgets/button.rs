@@ -116,13 +116,14 @@ impl Button {
         match self.icon {
             Some(icon) if self.kind == ButtonKind::Icon => p.icon(r, icon, ink),
             Some(icon) => {
-                let words = p.measure(&self.label, Font::Body, None).0;
-                let all = (icons::SIZE + SPACE + words).min((r.w - 2.0 * SPACE).max(0.0));
+                let room = (r.w - 2.0 * SPACE).max(0.0);
+                let words = p.measure(&self.label, Font::Body, None).0.min((room - icons::SIZE - SPACE).max(0.0));
+                let all = (icons::SIZE + SPACE + words).min(room);
                 let x = r.x + (r.w - all) / 2.0;
                 p.clip(r, |p| {
                     p.icon(Rect::new(x, r.y, icons::SIZE, r.h), icon, ink);
                     let at = x + icons::SIZE + SPACE;
-                    p.text(Text::new(Rect::new(at, r.y, x + all - at, r.h), &self.label, Font::Body, ink));
+                    p.text(Text::new(Rect::new(at, r.y, words, r.h), &self.label, Font::Body, ink));
                 });
             }
             None => {
@@ -168,6 +169,33 @@ mod tests {
             assert_eq!(b.press, Press::default());
             b.disabled = false;
             assert!(!b.event(&Event::Up(1.0, 1.0)));
+        }
+    }
+
+    #[test]
+    fn a_measured_icon_button_keeps_the_label_width_even_at_fractional_positions() {
+        struct Fractional;
+        impl Measure for Fractional {
+            fn measure(&self, _: &str, font: Font, _: Option<f32>) -> (f32, f32) {
+                (51.123, font.line())
+            }
+        }
+        let mut b = Button { icon: Some(Icon::Search), ..Button::new("搜尋", ButtonKind::Primary) };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for x in [24.0, 137.25, 510.5, 999.75] {
+                b.rect = Rect::new(x, 0.0, b.width(&Fractional), HEIGHT);
+                let mut p = Painter::new(LIGHT, scale, &Fractional);
+                b.paint(&mut p);
+                let shapes = p.finish();
+                let text = shapes
+                    .iter()
+                    .find_map(|s| match s {
+                        Shape::Text(t) => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(text.rect.w, 51.123, "scale={scale}, x={x}");
+            }
         }
     }
 

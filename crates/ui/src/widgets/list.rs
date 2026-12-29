@@ -112,9 +112,14 @@ impl List {
 
     /// Places the list.
     pub fn set_rect(&mut self, rect: Rect) {
+        if rect == self.rect {
+            return;
+        }
+        let keep = self.selected().filter(|i| rect.h != self.rect.h && self.visible().contains(i));
+        self.press.hover = None;
         self.rect = rect;
         self.layout();
-        if let Some((i, _)) = self.selected {
+        if let Some(i) = keep {
             self.reveal(i);
         }
     }
@@ -131,10 +136,14 @@ impl List {
         self.bar.content = self.count as f64 * f64::from(self.row_height);
         self.bar.view = f64::from(r.h);
         self.bar.scroll_to(self.bar.offset);
+        if self.bar.thumb().is_none() {
+            self.bar.event(&Event::CaptureLost);
+            self.bar.event(&Event::Leave);
+        }
         if let Some(b) = &mut self.action {
             let width = ACTION.min(r.w);
             let y = r.y + 2.0 * SPACE + HEIGHT;
-            b.rect = Rect::new(r.x + ((r.w - width) / 2.0).floor(), y, width, HEIGHT);
+            b.rect = Rect::new(r.x + ((r.w - width) / 2.0).floor(), y, width, HEIGHT.min(r.bottom() - y));
         }
     }
 
@@ -142,12 +151,19 @@ impl List {
         let h = f64::from(self.row_height);
         let top = index as f64 * h;
         // In a list lower than a row, its top wins.
+        let before = self.bar.offset;
         self.bar.scroll_to(self.bar.offset.max(top + h - self.bar.view).min(top));
+        if self.bar.offset != before {
+            self.press.hover = None;
+        }
     }
 
     /// Forgets selection and scrolling: for a list opened again or given other data.
     pub fn reset(&mut self) {
         (self.count, self.selected, self.press) = (0, None, Press::default());
+        if let Some(b) = &mut self.action {
+            b.press = Press::default();
+        }
         self.bar = Scrollbar::default();
         self.layout();
     }
@@ -156,8 +172,16 @@ impl List {
     /// has gone, the first that can be chosen is.
     pub fn update(&mut self, items: &dyn Items) {
         self.count = items.count();
+        self.press.hover = None;
+        if self.count == 0 {
+            self.press.held = None;
+        } else if let Some(b) = &mut self.action {
+            b.press = Press::default();
+        }
         self.layout();
         match self.selected.and_then(|(_, id)| items.position(id)).filter(|&i| items.enabled(i)) {
+            // Refreshing in place must not undo a wheel scroll away from the selection.
+            Some(i) if self.selected() == Some(i) => {}
             Some(i) => self.select(i, items),
             None => {
                 self.selected = None;
@@ -210,7 +234,7 @@ impl List {
         Rect::new(self.rect.x, self.rect.y + y, w, self.row_height)
     }
 
-    fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+    pub(super) fn row_at(&self, x: f32, y: f32) -> Option<usize> {
         if !self.rect.contains(x, y) || (self.bar.needed() && x >= self.bar.rect.x) {
             return None;
         }

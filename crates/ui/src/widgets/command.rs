@@ -105,7 +105,7 @@ impl CommandList {
             Event::Key(Key::Escape) => return Some(CommandAction::Dismissed),
             Event::Key(Key::Tab) => self.list.event(&Event::Key(Key::Enter), items),
             // The first click has picked already.
-            Event::DoubleClick(x, y) => self.list.event(&Event::Down(x, y), items),
+            Event::DoubleClick(x, y) if self.list.row_at(x, y).is_some() => return None,
             _ => self.list.event(event, items),
         };
         match action? {
@@ -151,6 +151,7 @@ mod tests {
         assert_eq!(l.event(&Event::Down(x, y), &items), None);
         assert_eq!(l.event(&Event::Up(x, y), &items), Some(CommandAction::Picked(2)));
         assert_eq!(l.event(&Event::DoubleClick(x, y), &items), None);
+        assert_eq!(l.event(&Event::Up(x, y), &items), None);
         assert_eq!(l.selected(), Some(2));
     }
 

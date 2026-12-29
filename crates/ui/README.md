@@ -74,7 +74,7 @@ let edit = bar.edit_rect();                        // EDIT 子視窗放這裡
 
 ## 範例與測試
 
-`cargo run -p fast-ui --example gallery`（Windows）開啟可操作的視窗；加 `--png out.png --theme dark --scale 1.5` 輸出全部狀態的圖。`cargo test -p fast-ui` 在任何平台檢查狀態、位置與對比。
+`cargo run -p fast-ui --example gallery`（Windows）開啟可操作的視窗，縮放依螢幕 DPI 決定。加 `-- --png out.png --theme dark --scale 1.5` 輸出全部狀態的圖。`--scale` 只用於 PNG，範圍為 0.5 到 4。`cargo test -p fast-ui` 在任何平台檢查狀態、位置與對比。
 
 ## 限制與不在範圍內
 

@@ -37,6 +37,28 @@ fn the_sheet_draws_and_draws_again_on_a_new_device() {
 }
 
 #[test]
+fn tiny_lists_and_toasts_still_draw() {
+    use fast_ui::widgets::{List, Toast};
+    offscreen::com().unwrap();
+    let renderer = Renderer::new().unwrap();
+    let items = scene::people();
+    for size in [0.0, 1.0, 7.0, 25.0] {
+        let bounds = Rect::new(0.0, 0.0, size, size);
+        let mut p = Painter::new(DARK, 1.25, &renderer);
+        let mut list = List::two_line("空清單").with_action("新增");
+        list.set_rect(bounds);
+        list.paint(&mut p, &items);
+        list.update(&items);
+        list.paint(&mut p, &items);
+        let mut toast = Toast::default();
+        toast.show("已刪除", Some("復原"), std::time::Instant::now());
+        toast.place(bounds, &renderer);
+        toast.paint(&mut p);
+        assert_eq!(draw(&renderer, &p.finish(), (32, 32), 120.0).len(), 32 * 32 * 4);
+    }
+}
+
+#[test]
 fn unbalanced_clips_are_forgiven() {
     offscreen::com().unwrap();
     let renderer = Renderer::new().unwrap();

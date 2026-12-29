@@ -137,6 +137,20 @@ fn tiny_and_overlong_do_not_panic() {
         let mut tip = Tooltip::default();
         tip.over(Some((bounds, &long)), now);
         tip.paint(&mut p, bounds, now + std::time::Duration::from_secs(1));
-        assert!(!p.finish().is_empty());
+        let shapes = p.finish();
+        assert!(!shapes.is_empty());
+        for shape in shapes {
+            let r = match shape {
+                Shape::Fill { rect, .. } | Shape::Frame { rect, .. } | Shape::Clip(rect) => rect,
+                Shape::Text(t) => t.rect,
+                Shape::Icon { x, y, .. } => {
+                    assert!(x.is_finite() && y.is_finite());
+                    continue;
+                }
+                Shape::Unclip => continue,
+            };
+            assert!(r.w >= 0.0 && r.h >= 0.0, "{r:?}");
+            assert!([r.x, r.y, r.right(), r.bottom()].into_iter().all(f32::is_finite), "{r:?}");
+        }
     }
 }

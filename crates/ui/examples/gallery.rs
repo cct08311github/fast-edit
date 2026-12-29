@@ -1,5 +1,8 @@
 //! Every widget on screen, or written to a PNG:
-//! `gallery [--theme light|dark] [--scale 1.5] [--png out.png]`
+//! `gallery [--theme light|dark] [--png out.png [--scale 0.5..4]]`
+#[cfg(any(windows, test))]
+#[path = "gallery/interaction.rs"]
+mod interaction;
 #[cfg(windows)]
 #[path = "gallery/offscreen.rs"]
 mod offscreen;
@@ -17,7 +20,7 @@ fn options(
     use fast_ui::theme::{DARK, LIGHT};
     use std::path::PathBuf;
 
-    let (mut png, mut theme, mut scale) = (None, LIGHT, 1.0f32);
+    let (mut png, mut theme, mut scale) = (None, LIGHT, None);
     while let Some(a) = args.next() {
         let value = args.next()?;
         match (a.to_str(), value.to_str()) {
@@ -26,11 +29,22 @@ fn options(
             }
             (Some("--theme"), Some("dark")) => theme = DARK,
             (Some("--theme"), Some("light")) => theme = LIGHT,
-            (Some("--scale"), Some(s)) => scale = s.parse().ok().filter(|s| (0.5..=4.0).contains(s))?,
+            (Some("--scale"), Some(s)) => scale = Some(s.parse().ok().filter(|s| (0.5..=4.0).contains(s))?),
             _ => return None,
         }
     }
-    Some((png, theme, scale))
+    if png.is_none() && scale.is_some() {
+        return None;
+    }
+    Some((png, theme, scale.unwrap_or(1.0)))
+}
+
+#[cfg(windows)]
+fn prepare_output(path: &std::path::Path) -> windows::core::Result<()> {
+    if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder)?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -38,7 +52,7 @@ fn main() -> windows::core::Result<()> {
     use fast_ui::paint::{Painter, Shape};
 
     let Some((png, theme, scale)) = options(std::env::args_os().skip(1)) else {
-        eprintln!("usage: gallery [--theme light|dark] [--scale 0.5..4] [--png out.png]");
+        eprintln!("usage: gallery [--theme light|dark] [--png out.png [--scale 0.5..4]]");
         std::process::exit(2);
     };
     let Some(path) = png else { return window::run(theme) };
@@ -52,9 +66,7 @@ fn main() -> windows::core::Result<()> {
     let mut drawn = Ok(());
     let image = offscreen::render(size, 96.0 * scale, |t| drawn = renderer.draw(t, &shapes))?;
     drawn?;
-    if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
-        std::fs::create_dir_all(folder).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-    }
+    prepare_output(&path)?;
     offscreen::save(&image, &path)
 }
 
@@ -74,6 +86,30 @@ mod tests {
         ] {
             assert!(options(args.iter().map(std::ffi::OsString::from)).is_none(), "{args:?}");
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_output_parent_that_is_a_file_preserves_the_os_error() {
+        let file = std::env::current_exe().unwrap();
+        let cause = std::fs::create_dir_all(&file).unwrap_err();
+        assert!(cause.raw_os_error().is_some());
+        let error = prepare_output(&file.join("out.png")).unwrap_err();
+        assert_eq!(error.code(), windows::core::Error::from(cause).code());
+    }
+
+    #[test]
+    fn window_scale_comes_from_the_display_only() {
+        for scale in ["1", "1.5"] {
+            let args = ["--theme", "dark", "--scale", scale];
+            assert!(options(args.into_iter().map(Into::into)).is_none());
+        }
+        for scale in ["0", "abc", "5.0", "inf", "NaN"] {
+            let args = ["--png", "out.png", "--scale", scale];
+            assert!(options(args.into_iter().map(Into::into)).is_none());
+        }
+        let args = ["--png", "out.png", "--scale", "1.5"];
+        assert!(matches!(options(args.into_iter().map(Into::into)), Some((Some(_), _, 1.5))));
     }
 
     #[test]

@@ -200,6 +200,81 @@ fn moving_away_or_losing_the_capture_selects_nothing() {
 }
 
 #[test]
+fn disappearing_rows_cancel_drag_and_release_before_the_next_click() {
+    let items = ids(100);
+    for end in [up(row(3)), Event::CaptureLost] {
+        let mut l = list(&items);
+        let thumb = l.bar.thumb().unwrap();
+        l.event(&Event::Down(thumb.x + 1.0, thumb.y + 1.0), &items);
+        assert!(l.bar.dragging());
+        l.update(&ids(0));
+        l.event(&end, &ids(0));
+        l.update(&items);
+        l.event(&Event::Move(thumb.x, thumb.y + 90.0), &items);
+        assert_eq!(l.visible(), 0..10);
+        assert_eq!(click(&mut l, &items, row(2)), Some(ListAction::Selected(2)));
+        l.event(&down(row(3)), &items);
+        l.update(&ids(0));
+        l.event(&end, &ids(0));
+        l.update(&items);
+        assert_eq!(l.event(&up(row(3)), &items), None);
+    }
+}
+
+#[test]
+fn refreshing_and_repositioning_preserve_a_scrolled_view() {
+    let items = ids(100);
+    let mut l = list(&items);
+    l.event(&Event::Wheel(2.0), &items);
+    l.update(&items);
+    assert_eq!((l.selected(), l.visible()), (Some(0), 6..16));
+    l.set_rect(l.rect());
+    assert_eq!(l.visible(), 6..16);
+    l.set_rect(Rect::new(20.0, 40.0, 300.0, 5.0 * HEIGHT));
+    assert_eq!(l.visible(), 6..11);
+    key(&mut l, &items, Key::Down);
+    assert_eq!((l.selected(), l.visible()), (Some(1), 1..6));
+    l.select(5, &items);
+    l.set_rect(Rect::new(20.0, 40.0, 300.0, 3.0 * HEIGHT));
+    assert_eq!(l.visible(), 3..6);
+}
+
+#[test]
+fn a_moved_row_no_longer_looks_hovered() {
+    let mut items = ids(100);
+    let mut l = list(&items);
+    let (x, y) = row(5);
+    l.event(&Event::Move(x, y), &items);
+    assert_eq!(l.press.visual(6, false), Visual::Hover);
+    key(&mut l, &items, Key::PageDown);
+    assert_eq!(l.press.visual(6, false), Visual::Normal);
+    l.event(&Event::Move(x, y), &items);
+    assert_eq!(l.press.visual(7, false), Visual::Hover);
+    items.0.swap(6, 7);
+    l.update(&items);
+    assert_eq!(l.press.visual(7, false), Visual::Normal);
+}
+
+#[test]
+fn a_clipped_or_replaced_empty_action_cannot_be_clicked() {
+    let none = ids(0);
+    let mut l = List::new("還沒有筆記").with_action("新增筆記");
+    l.set_rect(Rect::new(0.0, 0.0, 300.0, 40.0));
+    l.update(&none);
+    let (inside, outside) = ((150.0, 38.0), (150.0, 46.0));
+    assert_eq!(click(&mut l, &none, outside), None);
+    l.event(&Event::DoubleClick(outside.0, outside.1), &none);
+    assert_eq!(l.event(&up(inside), &none), None);
+    l.event(&down(inside), &none);
+    assert_eq!(l.event(&up(outside), &none), None);
+    assert_eq!(click(&mut l, &none, inside), Some(ListAction::EmptyAction));
+    l.event(&down(inside), &none);
+    l.update(&ids(3));
+    l.update(&none);
+    assert_eq!(l.event(&up(inside), &none), None);
+}
+
+#[test]
 fn wheel_low_flat_and_tall_rows() {
     let items = ids(100);
     let mut l = list(&items);

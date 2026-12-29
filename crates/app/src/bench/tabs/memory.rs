@@ -141,7 +141,7 @@ fn open_and_measure(r: &mut Report, paths: Vec<PathBuf>) -> Result<(), String> {
         for (id, path) in tabs.iter() {
             let Some(i) = a.at(*id) else { continue };
             let t = &a.tabs[i];
-            if t.file() == Some(path) && !t.buf.doc.dirty() && !t.buf.saving && t.view.comp.is_none() && !t.view.pending_edits() {
+            if t.file() == Some(path) && !t.buf.doc.dirty() && !t.buf.writing() && t.view.comp.is_none() && !t.view.pending_edits() {
                 ids.push(*id);
             }
         }

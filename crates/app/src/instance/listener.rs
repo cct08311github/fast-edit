@@ -290,7 +290,7 @@ impl App {
             if let Some(path) = &b.wanted {
                 inv.add(known_name(path), None, false);
             }
-            if let Some(path) = &b.saving_to {
+            if let Some(path) = &b.saving_to() {
                 inv.add(known_name(path), None, dirty);
             }
         }
@@ -405,8 +405,7 @@ mod tests {
         assert!(a.tab().buf.doc.dirty() && a.tab().buf.path.is_none());
         assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["open", "open", "unknown", "unknown"]));
         let b = &mut a.tab_mut().buf;
-        b.saving = true;
-        b.saving_to = Some(query[2].path.clone().into());
+        b.pretend_writing(Some(query[2].path.clone().into()));
         assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["open", "open", "dirty", "dirty"]));
         assert!(a.tab().buf.doc.dirty() && a.modals.is_empty());
     }
@@ -440,10 +439,10 @@ mod tests {
         b.wanted = b.path.take();
         assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["open", "open", "unknown", "unknown"]));
         let b = &mut a.tab_mut().buf;
-        b.saving = true;
-        b.saving_to = b.wanted.take();
+        let to = b.wanted.take();
+        b.pretend_writing(to);
         assert_eq!(a.inventory().answer(&query).result["states"], serde_json::json!(["dirty", "dirty", "unknown", "unknown"]));
-        assert_eq!(a.tab().buf.saving_to.as_ref(), Some(&path));
+        assert_eq!(a.tab().buf.saving_to(), Some(&path));
         assert!(a.tab().buf.doc.dirty() && a.modals.is_empty());
     }
 
@@ -465,9 +464,9 @@ mod tests {
         a.tab_mut().view.comp = None;
         a.tab_mut().buf.wanted = None;
         a.push(Cmd::Insert("a".into(), EditKind::Typing));
-        a.tab_mut().buf.saving_to = Some(name.into());
+        a.tab_mut().buf.pretend_writing(Some(name.into()));
         assert_eq!(states(&a), serde_json::json!(["dirty", "dirty", "unknown"]));
-        a.tab_mut().buf.saving_to = None;
+        a.tab_mut().buf.pretend_idle();
         a.tab_mut().buf.confirm_original = true;
         assert_eq!(states(&a), serde_json::json!(["dirty", "dirty", "unknown"]));
         a.tab_mut().buf.confirm_original = false;
@@ -499,7 +498,7 @@ mod tests {
             } else {
                 write();
             }
-            assert!(a.tab().buf.saving);
+            assert!(a.tab().buf.writing());
             if undo {
                 a.push(Cmd::Undo);
                 assert!(!a.tab().buf.doc.dirty() && a.tab().buf.needs_backup());
@@ -515,7 +514,7 @@ mod tests {
             assert_eq!(pending.answer(&query).result["states"], serde_json::json!(["dirty", "unknown"]));
             let names = [FileRef::new(path.to_str().unwrap()), FileRef::new(area.0.to_str().unwrap())];
             assert_eq!(pending.answer(&names).result["states"], serde_json::json!(["dirty", "dirty"]));
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            run_posted(&mut a, |a| !a.tab().buf.writing());
             let current = a.inventory().answer(&query);
             if lost {
                 assert!(a.tab().buf.doc.dirty() && a.tab().buf.confirm_original);

@@ -569,7 +569,7 @@ impl MeasuredEdit {
 }
 
 fn can_clear(t: &crate::tab::Tab, measured: Option<MeasuredEdit>) -> bool {
-    !t.buf.saving && t.buf.changing.is_none() && !t.view.pending_edits()
+    !t.buf.writing() && t.buf.changing.is_none() && !t.view.pending_edits()
         && (!t.buf.doc.dirty() || measured.is_some_and(|m| {
             t.id == m.tab && t.is(crate::tab::Version::Revision(m.token, m.revision))
         }))
@@ -1198,7 +1198,7 @@ impl DrivenInput {
     fn original(a: &App, file: &Path, before: MeasuredEdit) -> bool {
         let t = a.tab();
         a.tabs.len() == 1 && t.buf.path.as_deref() == Some(file) && t.buf.wanted.is_none()
-            && (t.id, t.buf.token) == (before.tab, before.token) && !t.buf.saving && t.buf.changing.is_none()
+            && (t.id, t.buf.token) == (before.tab, before.token) && !t.buf.writing() && t.buf.changing.is_none()
     }
 
     fn check(&self, a: &App) -> Result<Option<MeasuredEdit>, String> {
@@ -1916,7 +1916,7 @@ fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), S
     let expected = p.clone();
     let (id, token) = call(move |a| {
         let b = &a.tab().buf;
-        if CONTROL.cancelled() || b.path.as_ref() != Some(&expected) || b.doc.dirty() || b.saving
+        if CONTROL.cancelled() || b.path.as_ref() != Some(&expected) || b.doc.dirty() || b.writing()
             || !b.stamp.is_some_and(|stamp| same_file(original, stamp))
         {
             return None;
@@ -1942,7 +1942,7 @@ fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), S
             if b.token != token || b.path.as_ref() != Some(&expected) {
                 return Some(None);
             }
-            (!b.saving).then_some(b.stamp.filter(|_| !b.doc.dirty()))
+            (!b.writing()).then_some(b.stamp.filter(|_| !b.doc.dirty()))
         })
     })?.ok_or("未能確認量測存檔結果")?;
     samples.owned(&p).map_err(e)?.1 = stamp;
@@ -2221,7 +2221,7 @@ mod tests {
             }
             match change {
                 "extra" => { a.tab_mut().buf.doc.edit(4, 4, b"!", 4, fastedit_core::EditKind::Single); }
-                "saving" => a.tab_mut().buf.saving = true,
+                "saving" => a.tab_mut().buf.pretend_writing(None),
                 "token" => a.tab_mut().buf.token += 1,
                 "path" => a.tab_mut().buf.path = Some("changed.txt".into()),
                 "tab" => a.new_tab(),
@@ -2477,9 +2477,9 @@ mod tests {
         let verified = Some(MeasuredEdit { tab: t.id, token: t.buf.token, revision: t.buf.doc.revision() });
         assert!(!can_clear(&t, None));
         assert!(can_clear(&t, verified));
-        t.buf.saving = true;
+        t.buf.pretend_writing(None);
         assert!(!can_clear(&t, verified));
-        t.buf.saving = false;
+        t.buf.pretend_idle();
         let mut other = crate::tab::Tab::new();
         other.buf.doc.edit(0, 0, b"draft", 0, fastedit_core::EditKind::Single);
         assert!(!can_clear(&other, verified));

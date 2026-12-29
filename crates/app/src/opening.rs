@@ -357,7 +357,7 @@ impl App {
                 if buf.parked.is_some() {
                     self.rescue_typing(i);
                 }
-            } else if buf.saving {
+            } else if buf.writing() {
                 buf.message = "正在存檔，沒有重新載入".into();
                 discard(o);
             } else {

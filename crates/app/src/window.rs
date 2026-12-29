@@ -273,7 +273,7 @@ pub fn stuck(a: &App) -> ! {
         "nothing arrived: state {:?}, message {:?}, saving {}, restoring {}, comparing {}, wanted {:?}, modals {}, save all {}",
         b.state,
         b.message,
-        b.saving,
+        b.writing(),
         b.restoring,
         b.comparing,
         b.wanted,

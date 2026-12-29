@@ -817,7 +817,7 @@ impl App {
             && self.journal.unrecorded.is_empty()
             && !self.journal.manual_writing()
             && self.tabs.iter().all(|t| {
-                !t.buf.saving && !t.view.pending_edits()
+                !t.buf.writing() && !t.view.pending_edits()
                     && (!t.buf.doc.dirty() || t.buf.dormant_draft() || (self.backup_enabled() && t.buf.protected()))
             })
     }
@@ -1101,7 +1101,11 @@ mod tests {
         let mut a = start(&d);
         for n in 0..3 {
             a.tab_mut().view.comp = (n == 0).then_some((vec![0x4e2d], 0));
-            a.tab_mut().buf.saving = n == 1;
+            if n == 1 {
+                a.tab_mut().buf.pretend_writing(None);
+            } else {
+                a.tab_mut().buf.pretend_idle();
+            }
             a.journal.manual = if n == 2 { manual::Transfer::Writing } else { manual::Transfer::Idle };
             assert!(a.unsaved());
             assert!(!a.finish_sign_out(Duration::from_secs(20)));

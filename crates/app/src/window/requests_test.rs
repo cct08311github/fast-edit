@@ -564,7 +564,7 @@ fn exercise_control_characters(h: HWND) {
     // Start fresh so no earlier dirty tab can precede the saving tab.
     APP.set(Some(App::new(h, 96.0).unwrap()));
     with(|a| {
-        a.tab_mut().buf.saving = true;
+        a.tab_mut().buf.pretend_writing(None);
         a.quit_asked();
         assert!(a.closing_after_save());
     }).unwrap();
@@ -576,7 +576,7 @@ fn exercise_control_characters(h: HWND) {
     hold(&[]);
     send(b'x' as u16);
     assert_eq!(with(|a| a.round.is_none()), Some(true));
-    with(|a| a.tab_mut().buf.saving = false).unwrap();
+    with(|a| a.tab_mut().buf.pretend_idle()).unwrap();
     assert_eq!(text(), "x");
 
     // Model the translation of Ctrl+Alt+S on a keyboard with an AltGr
@@ -983,7 +983,7 @@ fn exercise_close_composition(h: HWND) {
     }
     let start = || {
         APP.set(Some(App::new(h, 96.0).unwrap()));
-        with(|a| a.tab_mut().buf.saving = true).unwrap();
+        with(|a| a.tab_mut().buf.pretend_writing(None)).unwrap();
         assert_eq!(handle(h, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
     };
     let close = || assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));

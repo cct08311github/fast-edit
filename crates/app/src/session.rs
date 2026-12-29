@@ -408,7 +408,7 @@ impl App {
             if t.buf.wanted.is_some() {
                 t.buf.omit_open = Some(t.buf.opening);
             }
-            if t.buf.saving {
+            if t.buf.writing() {
                 t.buf.omit_save = true;
             }
         }
@@ -487,7 +487,7 @@ impl App {
         !b.doc.dirty()
             && !b.doc.has_history()
             && !t.view.pending_edits()
-            && !b.saving
+            && !b.writing()
             && b.changing.is_none()
             && b.after.is_none()
             && b.fixed.is_none()

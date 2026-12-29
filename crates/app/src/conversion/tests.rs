@@ -654,7 +654,7 @@ fn converting_a_paged_original_first_creates_an_independent_undo_source() {
     assert_eq!(std::fs::read(&path).unwrap(), b"outside changed");
     a.push(Cmd::Redo);
     a.save(a.id(), None, false);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::SaveChanged(_)));
     assert_eq!(std::fs::read(&path).unwrap(), b"outside changed");
 }
@@ -688,7 +688,7 @@ fn the_read_only_commands_skip_the_file_being_copied_converted_or_confirmed() {
             assert!(!a.can_manage_file());
             a.change_file(None);
             let b = &a.tab().buf;
-            assert!(!b.locked && !b.saving && !b.changing_attribute());
+            assert!(!b.locked && !b.writing() && !b.changing_attribute());
             assert!(!b.doc.dirty() && b.changing.is_some());
             assert_eq!(bytes(a), data);
         };

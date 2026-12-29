@@ -169,7 +169,7 @@ fn movable(t: &Tab) -> Option<Stamp> {
     let b = &t.buf;
     // An incomplete name can count as kept, never as a move target.
     b.path.as_ref()?.to_str()?;
-    if b.saving
+    if b.writing()
         || b.pending_paths().next().is_some()
         || b.changing.is_some()
         || b.restoring

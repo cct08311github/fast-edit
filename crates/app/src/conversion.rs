@@ -96,7 +96,7 @@ fn ready(t: &Tab) -> bool {
         && b.parked.is_none()
         && b.wanted.is_none()
         && b.after.is_none()
-        && !b.saving
+        && !b.writing()
         && !b.restoring
         && !b.guessing
         && !b.comparing

@@ -1,6 +1,8 @@
 //! One document and what is known of its file, with opening, copying and saving.
 //! Work for it runs on other threads and comes back with the tab's number and the
 //! version it was started for.
+mod doing;
+
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
 use crate::files::{self, Elsewhere, Probe, SaveError, Stamp};

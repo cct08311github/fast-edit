@@ -47,10 +47,10 @@ fn closing_after_undo_waits_for_the_save_reply_and_keeps_the_visible_bytes() {
     before_reply(|| a.save(id, None, false));
     a.push(Cmd::Undo);
     assert_eq!(text(&a), b"before");
-    assert!(a.tab().buf.saving && !a.tab().buf.doc.dirty() && a.tab().buf.needs_backup());
+    assert!(a.tab().buf.writing() && !a.tab().buf.doc.dirty() && a.tab().buf.needs_backup());
     a.close_tab(id);
     assert!(a.at(id).is_some() && a.closed.is_empty());
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(a.tab().buf.doc.dirty());
     discard(&mut a);
     a.reopen();

@@ -27,7 +27,7 @@ fn content(a: &App, tab: u64) -> Vec<u8> {
 fn untouched(a: &App, tab: u64) {
     let t = &a.tabs[a.at(tab).unwrap()];
     assert_eq!(content(a, tab), b"other");
-    assert!(t.buf.doc.dirty() && !t.buf.saving);
+    assert!(t.buf.doc.dirty() && !t.buf.writing());
     assert!(t.buf.after.is_none() && t.buf.path.is_none() && t.buf.message.is_empty());
 }
 fn ran(a: &mut App, tab: u64, of: Version) -> bool {
@@ -69,7 +69,7 @@ fn a_failed_private_copy_cancels_the_save_and_reports_the_original_error_once() 
         a.copy_ended(0, Err(io::Error::other("copy failure")), same);
         assert!(matches!(asked(&mut a).ask, Ask::Error(why) if why.contains("copy failure")));
         let b = &a.tabs[0].buf;
-        assert!(!b.saving && b.saving_to.is_none() && b.save_after_copy.is_none());
+        assert!(!b.writing() && b.saving_to().is_none() && b.save_after_copy.is_none());
         assert!(b.after.is_none() && a.round.is_none() && b.doc.dirty());
         assert_eq!(b.state, State::ReadOnly);
         assert_eq!(content(&a, first), b"first");
@@ -86,7 +86,9 @@ fn a_blocked_answer_cannot_reload_after_the_save_or_cancel_another_operation() {
             let request = After::Open(path.clone());
             a.leave(first, request.clone());
             assert!(matches!(asked(&mut a).ask, Ask::Dirty(After::Open(_))));
-            a.tabs[0].buf.saving = !input;
+            if !input {
+                a.tabs[0].buf.pretend_writing(None);
+            }
             if input {
                 a.tabs[0].view.comp = Some((vec![0x3105], 1));
             }
@@ -158,7 +160,7 @@ fn a_stale_or_blocked_save_answer_cannot_reload_after_a_later_save() {
         assert!(matches!(asked(&mut a).ask, Ask::Dirty(After::Open(_))));
         a.tab_mut().buf.state = state;
         a.save_then(tab, after);
-        assert!(a.tab().buf.after.is_none() && !a.tab().buf.saving);
+        assert!(a.tab().buf.after.is_none() && !a.tab().buf.writing());
         a.continue_saves();
         a.tab_mut().buf.state = State::Ready;
         let b = &a.tab().buf;
@@ -187,7 +189,7 @@ fn cancelling_one_save_does_not_stop_another_tabs_close() {
             a.tabs[0].view.queue.push_back(Cmd::Insert("!".into(), EditKind::Single));
             a.save(first, None, false);
         }
-        assert!(a.tabs[0].buf.after.is_none() && !a.tabs[0].buf.saving);
+        assert!(a.tabs[0].buf.after.is_none() && !a.tabs[0].buf.writing());
         assert!(a.round.as_ref().unwrap().plan.covers(other));
         let m = asked(&mut a);
         assert_eq!(m.tab, other);
@@ -214,14 +216,14 @@ fn an_unverified_paged_original_becomes_editable_before_overwrite_is_offered() {
     t.buf.state = State::ReadOnly;
     t.buf.confirm_original = true;
     a.save(id, None, false);
-    assert!(a.tab().buf.state == State::Copying && a.tab().buf.saving);
-    crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.tab().buf.state == State::Copying && a.tab().buf.writing());
+    crate::window::run_posted(&mut a, |a| !a.tab().buf.writing());
     assert_eq!(a.tab().buf.state, State::Ready);
     let Ask::SaveChanged(request) = asked(&mut a).ask else { panic!("missing confirmation") };
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     std::fs::write(&path, b"unrelated bytes").unwrap();
     a.replace_named_file(id, *request);
-    crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(matches!(asked(&mut a).ask, Ask::Error(_)));
     assert_eq!(std::fs::read(path).unwrap(), b"unrelated bytes");
     assert!(a.tab().buf.confirm_original);
@@ -235,7 +237,7 @@ fn a_copy_never_takes_an_existing_name_and_explains_what_to_do() {
     std::fs::write(&to, b"already here").unwrap();
     let (mut a, first, other) = two();
     a.save(first, Some(to.clone()), true);
-    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     let m = asked(&mut a);
     assert_eq!(m.tab, first);
     assert!(matches!(m.ask, Ask::Error(why) if why.contains("換一個名稱")));
@@ -260,7 +262,7 @@ fn rechecking_a_different_save_as_name_uses_the_scope_of_that_name() {
     assert!(!b.restrict_destination(&new));
     let version = Version::Revision(b.token, b.doc.revision());
     a.changed_target(0, new.clone(), version);
-    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     let Ask::SaveChanged(request) = asked(&mut a).ask else { panic!() };
     assert_eq!(request.original, Some(old));
     assert_eq!(request.path, new);
@@ -274,13 +276,12 @@ fn an_interrupted_writer_releases_waiters_and_leaves_the_selected_revision_unsav
     for copy in [false, true] {
         let (mut a, first, other) = two();
         let b = &mut a.tabs[0].buf;
-        b.saving = true;
-        b.saving_to = Some("selected.txt".into());
+        b.pretend_writing(Some("selected.txt".into()));
         b.after = Some(After::Close);
         let job = SaveAttempt { tab: first, path: "selected.txt".into(), copy, revision: b.doc.revision(), token: b.token };
         job.start(|| panic!("interrupted test writer")).unwrap();
-        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
-        assert!(a.tabs[0].buf.after.is_none() && a.tabs[0].buf.saving_to.is_none());
+        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
+        assert!(a.tabs[0].buf.after.is_none() && a.tabs[0].buf.saving_to().is_none());
         assert!(a.tabs[0].buf.doc.dirty());
         assert_eq!(content(&a, first), b"first");
         assert!(matches!(asked(&mut a).ask, Ask::Error(why) if why.contains("無法確認") && !why.contains("interrupted")));
@@ -304,7 +305,7 @@ fn a_dirty_unready_original_is_never_written_or_replaced_by_a_local_copy() {
         b.after = Some(After::Open("later.txt".into()));
         a.save(first, None, false);
         let b = &a.tabs[0].buf;
-        assert!(!b.saving && b.after.is_none() && b.save_after_copy.is_none());
+        assert!(!b.writing() && b.after.is_none() && b.save_after_copy.is_none());
         assert!(b.message.contains("未寫入") && b.doc.dirty());
         assert_eq!(content(&a, first), b"first");
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
@@ -339,8 +340,8 @@ fn an_interrupted_copy_or_probe_releases_its_reservation_for_retry() {
             a.cannot_confirm(0, err);
         }
         let b = &a.tabs[0].buf;
-        assert!(b.can_save() && b.after.is_none() && b.saving_to.is_none() && b.save_after_copy.is_none());
-        assert!(b.doc.dirty() && !b.saving);
+        assert!(b.can_save() && b.after.is_none() && b.saving_to().is_none() && b.save_after_copy.is_none());
+        assert!(b.doc.dirty() && !b.writing());
         assert!(matches!(asked(&mut a).ask, Ask::Error(s) if s.contains("工作中斷")));
         assert_eq!(content(&a, first), b"first");
         untouched(&a, other);
@@ -367,7 +368,7 @@ fn an_unusable_large_file_destination_never_starts_a_local_copy() {
         crate::resources::starved(|| a.save(first, Some(to), copy));
         let b = &a.tabs[a.at(first).unwrap()].buf;
         assert_eq!(b.state, State::ReadOnly);
-        assert!(!b.saving && b.saving_to.is_none() && b.save_after_copy.is_none());
+        assert!(!b.writing() && b.saving_to().is_none() && b.save_after_copy.is_none());
         if copy || locked || taken {
             let Ask::Error(why) = asked(&mut a).ask else { panic!("missing refusal") };
             assert!(why.contains("複本不能") || why.contains("唯讀") || why.contains("頁籤使用"), "{why}");
@@ -398,19 +399,19 @@ fn waiting_for_a_comparison_preserves_save_and_save_as() {
     b.state = State::ReadOnly;
     assert!(b.source.index().is_some());
     a.save(a.id(), None, false);
-    assert!(a.tab().buf.saving && a.tab().buf.saving_to.as_ref() == Some(&original));
+    assert!(a.tab().buf.writing() && a.tab().buf.saving_to() == Some(&original));
     // Dispatching a copy would be observable as an unnecessary failure.
     crate::resources::starved(|| a.compared(0, true));
-    assert!(a.modals.is_empty() && !a.tab().buf.saving && a.tab().buf.saving_to.is_none());
+    assert!(a.modals.is_empty() && !a.tab().buf.writing() && a.tab().buf.saving_to().is_none());
     assert_eq!(a.tab().buf.state, State::ReadOnly);
     let to = area.0.join("new.txt");
     a.tab_mut().buf.state = State::Ready;
     a.tab_mut().buf.comparing = true;
     a.push(Cmd::Insert("draft".into(), EditKind::Single));
     a.save(a.id(), Some(to.clone()), false);
-    assert_eq!(a.tab().buf.saving_to.as_ref(), Some(&to));
+    assert_eq!(a.tab().buf.saving_to(), Some(&to));
     a.compared(0, true);
-    crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tab().buf.writing());
     assert_eq!(std::fs::read(&to).unwrap(), b"draft");
     assert!(!original.try_exists().unwrap());
     watch::unwatch(a.id());
@@ -424,7 +425,7 @@ fn an_empty_placeholder_is_never_saved_even_with_an_explicit_destination() {
     crate::resources::starved(|| {
         for to in [None, Some(path)] {
             a.save(a.id(), to, false);
-            assert!(!a.tab().buf.saving && a.modals.is_empty());
+            assert!(!a.tab().buf.writing() && a.modals.is_empty());
         }
     });
     a.tab_mut().buf.doc.edit(0, 0, b"draft", 0, EditKind::Single);
@@ -564,7 +565,7 @@ fn a_reload_older_than_a_save_is_not_put_back_over_it() {
     a.open(first, "late.txt".into(), true);
     let of = Version::Opening(a.tabs[0].buf.opening);
     // While the save is still under way the result is refused too.
-    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
     a.open_ended(0, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here);
     assert_eq!(content(&a, first), b"first");
     a.tabs[0].buf.wanted = Some("late.txt".into());
@@ -586,7 +587,7 @@ fn a_save_of_a_document_since_replaced_still_reports_its_failure() {
     let after = After::Open("other.txt".into());
     a.leave(first, after.clone());
     assert!(matches!(asked(&mut a).ask, Ask::Dirty(After::Open(_))));
-    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
     a.discard_then(first, after);
     a.save_ended(0, Err(SaveError::Io(std::io::Error::other("gone"))), "a.txt".into(), false, id, token);
     assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("gone")));
@@ -625,14 +626,14 @@ fn a_tab_is_not_left_while_it_is_being_saved() {
     a.tabs[0].view.queue.push_back(Cmd::Insert("x".into(), EditKind::Single));
     assert!(a.unsaved());
     a.tabs[0].view.queue.clear();
-    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
     assert!(a.unsaved());
-    a.tabs[0].buf.saving = false;
+    a.tabs[0].buf.pretend_idle();
     a.tabs[0].buf.doc.unsaved();
     a.tabs[1].buf.doc.unsaved();
     a.close_tab(first);
     asked(&mut a);
-    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
     a.discard_then(first, After::Close);
     assert_eq!(content(&a, first), b"first");
     a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token);
@@ -646,12 +647,12 @@ fn typing_during_a_save_is_still_unsaved() {
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
     a.close_tab(first);
     asked(&mut a);
-    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
     a.tabs[0].buf.doc.edit(0, 0, b"more ", 0, EditKind::Single);
     a.tabs[0].buf.after = Some(After::Close);
     a.save_ended(0, Ok(STAMP.into()), "a.txt".into(), false, id, token);
     let buf = &a.tabs[0].buf;
-    assert!(buf.doc.dirty() && buf.path == Some("a.txt".into()) && !buf.saving);
+    assert!(buf.doc.dirty() && buf.path == Some("a.txt".into()) && !buf.writing());
     let m = asked(&mut a);
     assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Close)));
     assert_eq!(content(&a, first), b"more first");
@@ -665,7 +666,7 @@ fn a_failed_save_asks_in_that_tab() {
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
     let dir = crate::session::tests::Area::new();
     a.save_ended(0, Err(SaveError::Changed), dir.0.join("a.txt"), false, id, token);
-    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     let m = asked(&mut a);
     assert!(m.tab == first && matches!(m.ask, Ask::SaveChanged(_)));
     a.save_ended(0, Err(SaveError::Io(std::io::Error::other("full"))), "a.txt".into(), false, id, token);
@@ -680,7 +681,7 @@ fn alias_probes_keep_dormant_files_local_even_with_a_pending_open() {
     let b = &mut a.tabs[0].buf;
     b.path = Some("open.txt".into());
     b.wanted = Some("pending.txt".into());
-    b.saving_to = Some("writing.txt".into());
+    b.pretend_writing(Some("writing.txt".into()));
     b.local_only = false;
     b.destination.local_only = false;
     assert!(b.held_paths().map(PathBuf::as_path).eq(["open.txt", "pending.txt", "writing.txt"].map(Path::new)));
@@ -701,7 +702,7 @@ fn saving_over_another_tabs_file_under_another_name_is_refused() {
         a.tabs[0].buf.path = Some(held.clone());
         a.tabs[0].buf.stamp = stamp;
         a.save(other, Some(link.clone()), false);
-        crate::window::run_posted(&mut a, |a| !a.tabs[1].buf.saving);
+        crate::window::run_posted(&mut a, |a| !a.tabs[1].buf.writing());
         let m = asked(&mut a);
         assert!(m.tab == other && matches!(m.ask, Ask::Error(t) if t.contains("另一個頁籤")));
         assert_eq!(std::fs::read(&held).unwrap(), b"theirs");
@@ -721,13 +722,13 @@ fn consent_to_recreate_a_missing_file_never_replaces_a_new_arrival() {
         b.confirm_original = true;
         b.local_only = restricted;
         a.save(first, None, false);
-        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
         let Ask::SaveChanged(request) = asked(&mut a).ask else { panic!("missing original") };
         assert!(request.missing());
         std::fs::write(&path, b"new arrival").unwrap();
         let before = Stamp::of_path(&path).unwrap();
         a.replace_named_file(first, *request);
-        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
         assert!(matches!(asked(&mut a).ask, Ask::Error(_)));
         assert_eq!(Stamp::of_path(&path).unwrap(), before);
         assert_eq!(std::fs::read(&path).unwrap(), b"new arrival");
@@ -757,7 +758,7 @@ fn an_unverifiable_source_allows_only_a_new_name_without_confirmation() {
             b.read_only = read_only;
             b.confirm_original = !read_only;
             a.save(first, Some(to.clone()), copy);
-            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
             assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("無法確認") && !t.contains("唯讀文件的另一個名稱")));
             assert_eq!(std::fs::read(&to).unwrap(), b"untouched");
             std::fs::remove_file(&to).unwrap();
@@ -765,14 +766,14 @@ fn an_unverifiable_source_allows_only_a_new_name_without_confirmation() {
             // The new name is safe, but the source is still a directory.
             // Unknown protection also blocks creation of a new plaintext file.
             a.save(first, Some(to.clone()), copy);
-            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
             assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("無法確認原檔目前的加密狀態")));
             assert!(!to.try_exists().unwrap());
             assert!(a.tabs[0].buf.doc.dirty());
             // A known missing original still permits a new name.
             a.tabs[0].buf.path = Some(area.0.join("missing"));
             a.save(first, Some(to.clone()), copy);
-            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
             assert!(a.modals.is_empty());
             assert!(a.tabs[0].buf.message.contains("無法確認原檔目前的加密狀態"));
             assert_eq!(std::fs::read(&to).unwrap(), b"first");
@@ -797,7 +798,7 @@ fn only_a_missing_or_disconnected_source_can_use_the_previous_protection_with_no
             a.tabs[0].buf.path = Some(old.clone());
             a.tabs[0].buf.stamp = Some(before);
             fail_at(Point::SourceEncryption, code, || before_reply(|| a.save(first, Some(to.clone()), copy)));
-            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
             assert_eq!(std::fs::read(&old).unwrap(), b"original");
             assert_eq!(Stamp::of_path(&old).unwrap(), before);
             assert_eq!(content(&a, first), b"first");
@@ -810,7 +811,7 @@ fn only_a_missing_or_disconnected_source_can_use_the_previous_protection_with_no
                 assert!(a.tabs[0].buf.doc.dirty() && !to.try_exists().unwrap());
                 assert_eq!(std::fs::read_dir(&area.0).unwrap().count(), 1);
                 a.save(first, Some(to.clone()), copy);
-                crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+                crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
                 assert!(a.modals.is_empty());
                 assert!(!a.tabs[0].buf.message.contains("無法確認原檔目前的加密狀態"));
             }
@@ -836,7 +837,7 @@ fn a_missing_target_does_not_let_a_disconnected_destination_probe_pass() {
     a.tabs[0].buf.stamp = Some(Stamp::of_path(&old).unwrap());
     // Save As captures the destination before checking source encryption.
     fail_at(Point::Inspect, 64, || before_reply(|| a.save(first, Some(to.clone()), false)));
-    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     assert!(matches!(asked(&mut a).ask, Ask::Error(t) if !t.contains("無法確認原檔目前的加密狀態")));
     assert!(!to.try_exists().unwrap());
     assert_eq!(std::fs::read(&old).unwrap(), b"old");
@@ -856,7 +857,7 @@ fn a_read_only_documents_own_alias_cannot_be_overwritten() {
         a.tabs[0].buf.path = Some(old.clone());
         a.tabs[0].buf.read_only = true;
         a.save(first, Some(alias.clone()), copy);
-        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
         assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("唯讀文件的另一個名稱")));
         assert_eq!(std::fs::read(&old).unwrap(), b"untouched");
     }
@@ -875,7 +876,7 @@ fn an_independent_copy_inherits_but_cannot_retire_the_documents_efs_requirement(
     b.protection.require();
     let original = b.protection.clone();
     fail_at(Point::Encrypt, 6004, || before_reply(|| a.save(first, Some(to.clone()), true)));
-    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     assert!(matches!(asked(&mut a).ask, Ask::Error(_)));
     assert!(!to.try_exists().unwrap());
     let b = &a.tabs[0].buf;
@@ -913,7 +914,7 @@ fn a_failed_write_retains_new_source_encryption_for_an_offline_retry() {
             }
             fail_at(Point::Encrypt, 6004, || before_reply(|| a.save(first, Some(to.clone()), copy || retry)));
             assert!(a.tabs[0].buf.backup_stamp().is_some_and(|s| s.encrypted));
-            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+            crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
             assert!(matches!(asked(&mut a).ask, Ask::Error(_)));
             assert!(!to.try_exists().unwrap());
             let b = &a.tabs[0].buf;
@@ -971,7 +972,7 @@ fn a_new_save_cannot_retire_an_inherited_requirement_after_a_failed_dispatch() {
     let (mut a, first, _) = two();
     a.tabs[0].buf.protection.require();
     crate::resources::starved(|| a.save(first, Some("another.txt".into()), false));
-    assert!(!a.tabs[0].buf.saving && matches!(asked(&mut a).ask, Ask::Error(_)));
+    assert!(!a.tabs[0].buf.writing() && matches!(asked(&mut a).ask, Ask::Error(_)));
     assert!(a.tabs[0].buf.protection.required());
 }
 
@@ -988,7 +989,7 @@ fn save_as_releases_the_old_file_lock_but_preserves_the_editors_read_only_choice
         a.tab_mut().buf.locked = true;
         a.set_read_only(false, selected);
         a.save(first, Some(new.clone()), false);
-        crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+        crate::window::run_posted(&mut a, |a| !a.tab().buf.writing());
         assert!(!a.tab().buf.locked && a.tab().buf.read_only == selected);
         assert_eq!(a.tab().buf.path.as_ref(), Some(&new));
         if selected {
@@ -998,7 +999,7 @@ fn save_as_releases_the_old_file_lock_but_preserves_the_editors_read_only_choice
         }
         a.push(Cmd::Insert("edited ".into(), EditKind::Single));
         a.save(first, None, false);
-        crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+        crate::window::run_posted(&mut a, |a| !a.tab().buf.writing());
         assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
         assert_eq!(std::fs::read(&old).unwrap(), b"original");
         assert_eq!(std::fs::read(&new).unwrap(), b"edited first");
@@ -1023,8 +1024,7 @@ fn a_second_save_waits_for_the_one_under_way() {
     a.tabs[1].buf.doc.saved(revision);
     let b = &mut a.tabs[0].buf;
     b.path = Some("a.txt".into());
-    b.saving = true;
-    b.saving_to = b.path.clone();
+    b.pretend_writing(b.path.clone());
     // A writer that started anyway would fail and say so.
     crate::resources::starved(|| {
         a.save(first, None, false);
@@ -1032,7 +1032,7 @@ fn a_second_save_waits_for_the_one_under_way() {
         a.save_all();
     });
     let b = &a.tabs[0].buf;
-    assert!(b.saving && b.saving_to == Some("a.txt".into()) && b.doc.dirty());
+    assert!(b.writing() && b.saving_to() == Some(&"a.txt".into()) && b.doc.dirty());
     assert!(a.modals.iter().all(|m| matches!(&m.ask, Ask::Error(t) if t.contains("已儲存 0 份"))));
 }
 
@@ -1075,7 +1075,7 @@ fn taking_over_a_file_is_asked_once_for_its_tab_and_path() {
     assert!(a.being_asked(first) && a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.owner_consent.is_none());
     let request = owner_question(&mut a);
     a.accept_owner(first, request);
-    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     assert!(a.modals.is_empty() && !a.tabs[0].buf.doc.dirty());
     assert_eq!(std::fs::read(&path).unwrap(), b"first");
     assert!(a.tabs[0].buf.owner_approval(&path) == Some(&files::OwnerSid::example()));
@@ -1111,7 +1111,7 @@ fn an_approved_target_found_replaced_has_to_be_agreed_to_again() {
     let version = Version::Revision(a.tabs[0].buf.token, a.tabs[0].buf.doc.revision());
     let request = Replacement { path: path.clone(), target: Some(STAMP.into()), owner: None, original: Some(path), version };
     a.replace_named_file(first, request);
-    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     assert!(a.tabs[0].buf.owner_consent.is_none());
 }
 
@@ -1125,7 +1125,7 @@ fn refusing_or_a_late_answer_takes_over_nothing() {
     assert!(a.tabs[0].buf.after.is_none() && a.tabs[0].buf.owner_consent.is_none());
     a.tabs[0].buf.doc.edit(0, 0, b"more ", 0, EditKind::Single);
     a.accept_owner(first, request);
-    assert!(a.tabs[0].buf.owner_consent.is_none() && !a.tabs[0].buf.saving);
+    assert!(a.tabs[0].buf.owner_consent.is_none() && !a.tabs[0].buf.writing());
     assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("沒有寫入")));
     assert_eq!(std::fs::read(path).unwrap(), b"theirs");
 }
@@ -1162,7 +1162,7 @@ fn pending_input_does_not_authorize_a_later_owner_change() {
             }
             a.answer(|a| a.accept_owner(first, *request));
             let t = &a.tabs[0];
-            assert!(t.buf.owner_consent.is_none() && t.buf.after.is_none() && !t.buf.saving);
+            assert!(t.buf.owner_consent.is_none() && t.buf.after.is_none() && !t.buf.writing());
             assert!(t.view.pending_edits() && t.buf.doc.dirty() && t.buf.path.is_none());
             assert_eq!(content(&a, first), b"first");
             assert_eq!(std::fs::read(path).unwrap(), b"theirs");
@@ -1191,7 +1191,7 @@ fn a_late_owner_question_cannot_authorize_a_revision_that_was_never_submitted() 
     a.save_ended(0, Err(SaveError::Owner(None, files::OwnerSid::example())), path.clone(), false, id, token);
     let request = owner_question(&mut a);
     a.accept_owner(first, request);
-    assert!(a.tabs[0].buf.owner_consent.is_none() && !a.tabs[0].buf.saving);
+    assert!(a.tabs[0].buf.owner_consent.is_none() && !a.tabs[0].buf.writing());
     assert!(matches!(asked(&mut a).ask, Ask::Error(t) if t.contains("沒有寫入")));
     assert_eq!(std::fs::read(path).unwrap(), b"theirs");
     assert_eq!(content(&a, first), b"new first");
@@ -1204,12 +1204,12 @@ fn closing_waits_for_the_answer_about_the_owner() {
     a.close_tab(first);
     asked(&mut a);
     a.tabs[0].buf.after = Some(After::Close);
-    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
     a.receive(first, Version::Any, move |a, i| a.save_ended(i, Err(SaveError::Owner(None, files::OwnerSid::example())), "a.txt".into(), false, id, token));
     // One question: the round does not ask about the changes again beside it.
     assert!(matches!(asked(&mut a).ask, Ask::Owner(_)));
-    assert!(a.round.is_some() && a.tabs[0].buf.after.is_some() && !a.tabs[0].buf.saving);
+    assert!(a.round.is_some() && a.tabs[0].buf.after.is_some() && !a.tabs[0].buf.writing());
     a.stay(first);
     assert!(a.round.is_none() && a.at(first).is_some() && a.tabs[0].buf.doc.dirty());
 }
@@ -1293,10 +1293,10 @@ fn counting_waits_for_a_conversion_and_is_redone_after_an_edit_or_a_failed_read(
     let original = std::fs::read(&path).unwrap();
 
     // While something else holds this snapshot, nothing starts.
-    a.tab_mut().buf.saving = true;
+    a.tab_mut().buf.pretend_writing(None);
     a.count_lines();
     assert!(matches!(a.tab().buf.counting, Counting::Idle));
-    a.tab_mut().buf.saving = false;
+    a.tab_mut().buf.pretend_idle();
 
     // Overtaken by an edit: that answer is dropped and another asked for.
     a.count_lines();

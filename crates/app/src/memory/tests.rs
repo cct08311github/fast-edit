@@ -103,10 +103,10 @@ fn never_reclaim_uncertain_unsaved_or_redoable_bytes() {
     a.trim_to(0);
     assert!(a.tabs[0].buf.parked.is_none());
     a.tabs[0].buf.digest = digest;
-    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
     a.trim_to(0);
     assert!(a.tabs[0].buf.parked.is_none());
-    a.tabs[0].buf.saving = false;
+    a.tabs[0].buf.pretend_idle();
     a.tabs[0].buf.external = Some("已變更");
     a.trim_to(0);
     assert!(a.tabs[0].buf.parked.is_none());
@@ -322,7 +322,7 @@ fn incomplete_scans_keep_queued_typing_private_and_block_writes_until_reload() {
     a.push(Cmd::Delete);
     let t = a.tab();
     assert_eq!(t.buf.state, State::Incomplete);
-    assert!(!t.buf.saving && !t.buf.doc.dirty() && !t.view.pending_edits());
+    assert!(!t.buf.writing() && !t.buf.doc.dirty() && !t.view.pending_edits());
     assert!(!t.buf.copy_asked && a.modals.is_empty());
     assert_eq!(std::fs::read(&f.0).unwrap(), b"original");
     a.leave(first, crate::tab::After::Open(f.0.clone()));

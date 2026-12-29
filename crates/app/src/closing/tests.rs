@@ -82,7 +82,7 @@ fn closing_or_saving_cannot_skip_edits_waiting_for_a_scan() {
     }
     assert!(a.unsaved());
     a.save(ids[0], Some("pending.txt".into()), false);
-    assert!(!a.tabs[0].buf.saving);
+    assert!(!a.tabs[0].buf.writing());
     a.activate(ids[1]);
     a.close(Which::All);
     assert_eq!(open_ids(&a), ids);
@@ -148,7 +148,7 @@ fn cancelling_leaves_every_tab_and_no_trace_of_leaving() {
 fn leaving_waits_for_saves_and_stops_if_one_fails() {
     let (mut a, ids) = five(&[2]);
     let (revision, token) = (a.tabs[2].buf.doc.revision(), a.tabs[2].buf.token);
-    a.tabs[2].buf.saving = true;
+    a.tabs[2].buf.pretend_writing(None);
     a.quit_asked();
     assert!(!a.quit && a.modals.is_empty());
     a.save_ended(2, Err(SaveError::Io(std::io::Error::other("full"))), "x.txt".into(), false, revision, token);
@@ -156,7 +156,7 @@ fn leaving_waits_for_saves_and_stops_if_one_fails() {
     assert!(matches!(a.modals.pop_front(), Some(Modal { ask: Ask::Error(_), .. })));
     assert_eq!(text(&a, ids[2]), b"text 2");
 
-    a.tabs[2].buf.saving = true;
+    a.tabs[2].buf.pretend_writing(None);
     a.quit_asked();
     a.save_ended(2, Ok(STAMP.into()), "x.txt".into(), false, revision, token);
     assert!(a.quit && a.modals.is_empty());
@@ -165,7 +165,7 @@ fn leaving_waits_for_saves_and_stops_if_one_fails() {
 #[test]
 fn a_tab_being_saved_is_not_closed() {
     let (mut a, ids) = five(&[]);
-    a.tabs[0].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
     a.close(Which::One);
     assert!(a.round.is_none() && open_ids(&a) == ids);
     assert!(!a.tabs[0].buf.message.is_empty());
@@ -176,7 +176,7 @@ fn a_tab_being_saved_is_not_closed() {
 #[test]
 fn closing_all_leaves_the_explanation_on_a_surviving_tab() {
     let (mut a, ids) = five(&[]);
-    a.tabs[1].buf.saving = true;
+    a.tabs[1].buf.pretend_writing(None);
     a.close(Which::All);
     assert_eq!(open_ids(&a), [ids[1]]);
     assert_eq!(a.id(), ids[1]);
@@ -278,7 +278,7 @@ fn a_dirty_answer_cannot_discard_or_save_input_arriving_in_the_dialog() {
                 }));
                 assert_eq!(open_ids(&a), ids);
                 assert!(a.round.is_none() && !a.quit && a.modals.is_empty());
-                assert!(a.tab().buf.wanted.is_none() && a.tab().buf.after.is_none() && !a.tab().buf.saving);
+                assert!(a.tab().buf.wanted.is_none() && a.tab().buf.after.is_none() && !a.tab().buf.writing());
                 assert_eq!(a.tab().view.pending_edits(), queued);
                 a.pump();
                 assert_eq!(text(&a, tab), b"late text 1");
@@ -303,7 +303,7 @@ fn a_save_as_dialog_cannot_name_a_changed_document() {
             a.tab_mut().buf.path = Some("moved.txt".into());
         }
         a.answer(|a| a.answer_document(tab, shown, |_| panic!("stale name accepted")));
-        assert!(a.tab().buf.doc.dirty() && !a.tab().buf.saving);
+        assert!(a.tab().buf.doc.dirty() && !a.tab().buf.writing());
         assert_eq!(text(&a, tab), if replaced { &b"replacement"[..] } else { b"text 0" });
     }
 }
@@ -333,7 +333,7 @@ fn save_all_skips_a_question_if_input_is_waiting_before_it_is_shown() {
     assert_eq!(a.id(), ids[0]);
     // The window acknowledges a skipped question with an empty answer.
     a.answer(|_| {});
-    assert!(!a.being_asked(ids[1]) && !a.tabs[1].buf.saving);
+    assert!(!a.being_asked(ids[1]) && !a.tabs[1].buf.writing());
     assert_eq!(a.tabs[1].buf.doc.revision(), version);
     assert!(a.tabs[1].view.pending_edits());
     let next = a.next_question(None).unwrap();
@@ -373,8 +373,8 @@ fn a_question_being_shown_or_answered_is_not_asked_again() {
 fn the_warning_is_on_the_actual_survivor_even_with_two_saves() {
     let (mut a, ids) = five(&[]);
     a.activate(ids[2]);
-    a.tabs[0].buf.saving = true;
-    a.tabs[4].buf.saving = true;
+    a.tabs[0].buf.pretend_writing(None);
+    a.tabs[4].buf.pretend_writing(None);
     a.close(Which::All);
     assert_eq!(open_ids(&a), [ids[0], ids[4]]);
     assert_eq!(a.id(), ids[4]);
@@ -389,9 +389,9 @@ fn automatic_exit_cannot_discard_changes_or_cut_short_a_save() {
     a.carry_on();
     assert!(!a.quit && !a.may_quit());
     a.quit = true;
-    a.tabs[2].buf.saving = true;
+    a.tabs[2].buf.pretend_writing(None);
     assert!(!a.may_quit() && !a.quit);
-    a.tabs[2].buf.saving = false;
+    a.tabs[2].buf.pretend_idle();
     a.quit = true;
     a.tabs[3].buf.doc.edit(0, 0, b"late", 0, EditKind::Single);
     assert!(!a.may_quit() && !a.quit);
@@ -413,9 +413,9 @@ fn what_comes_after_the_decision_to_quit_can_still_stop_it() {
     a.modals.clear();
     // Its answer started a save.
     a.quit_asked();
-    a.tabs[2].buf.saving = true;
+    a.tabs[2].buf.pretend_writing(None);
     assert!(!a.may_quit() && !a.quit);
-    a.tabs[2].buf.saving = false;
+    a.tabs[2].buf.pretend_idle();
     // Or left something unsaved.
     a.quit_asked();
     a.tabs[2].buf.doc.edit(0, 0, b"late", 0, EditKind::Single);
@@ -433,7 +433,7 @@ fn what_comes_after_the_decision_to_quit_can_still_stop_it() {
 fn going_on_working_calls_off_a_quit_that_waits_for_a_save() {
     let (mut a, _) = five(&[2]);
     let (revision, token) = (a.tabs[2].buf.doc.revision(), a.tabs[2].buf.token);
-    a.tabs[2].buf.saving = true;
+    a.tabs[2].buf.pretend_writing(None);
     a.quit_asked();
     assert!(a.closing_after_save() && a.modals.is_empty());
     a.carry_on();
@@ -445,10 +445,10 @@ fn going_on_working_calls_off_a_quit_that_waits_for_a_save() {
 #[test]
 fn the_end_of_the_session_leaves_the_questions_to_be_found() {
     let (mut a, ids) = five(&[]);
-    a.tabs[2].buf.saving = true;
+    a.tabs[2].buf.pretend_writing(None);
     a.session_ending();
     assert!(a.round.is_none() && !a.quit);
-    a.tabs[2].buf.saving = false;
+    a.tabs[2].buf.pretend_idle();
     a.tabs[2].buf.doc.edit(0, 0, b"mine", 0, EditKind::Single);
     a.session_ending();
     assert!(a.modals.len() == 1 && a.modals[0].background && a.modals[0].tab == ids[2]);
@@ -459,7 +459,7 @@ fn the_next_quit_question_after_a_save_reply_waits_for_a_pause() {
     let (mut a, ids) = five(&[1, 3]);
     let b = &mut a.tabs[1].buf;
     let (revision, token) = (b.doc.revision(), b.token);
-    b.saving = true;
+    b.pretend_writing(None);
     a.quit_asked();
     assert!(!a.quit && a.modals.is_empty());
     a.receive(ids[1], crate::tab::Version::Any, move |a, i| {

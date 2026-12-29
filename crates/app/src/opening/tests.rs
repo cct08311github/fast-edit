@@ -138,7 +138,7 @@ fn a_batch_matches_individual_requests_for_loaded_pending_and_new_names() {
         let first = a.id();
         a.open_file("one.txt".into());
         arrive(&mut a, first, file("one.txt", 1), "one.txt", Load::Asked { made: false });
-        a.tab_mut().buf.saving_to = Some(path("save.txt"));
+        a.tab_mut().buf.pretend_writing(Some(path("save.txt")));
         a.open_file("pending.txt".into());
         let pending = a.id();
         let names = ["new.txt", "PENDING.TXT", "ONE.txt", "New.txt", "SAVE.TXT"];
@@ -591,7 +591,7 @@ fn a_built_in_text_is_read_only_and_never_asks_to_be_saved() {
     }
     a.save(blank, None, false);
     a.save(blank, Some(path("copy.txt")), false);
-    assert_eq!((a.tab().buf.doc.snapshot().len(), a.tab().buf.doc.dirty(), a.tab().buf.saving), (8, false, false));
+    assert_eq!((a.tab().buf.doc.snapshot().len(), a.tab().buf.doc.dirty(), a.tab().buf.writing()), (8, false, false));
     assert!(a.tab().buf.path.is_none() && a.modals.is_empty() && !a.unsaved());
     assert!(!crate::commands::by_name("encoding.read_big5").is_some_and(|c| (c.enabled)(&a)));
     // It keeps its tab: a new tab and an opened file go elsewhere, and asking again returns.

@@ -357,7 +357,7 @@ fn only_a_confirmed_move_can_close_and_background_edits_always_win() {
             0 => t.buf.doc.edit(0, 0, b"new", 0, EditKind::Single),
             1 => t.view.comp = Some((vec![0x4e00], 1)),
             2 => t.view.queue.push_back(Cmd::Insert("待輸入".into(), EditKind::Single)),
-            3 => t.buf.saving = true,
+            3 => t.buf.pretend_writing(None),
             4 => t.buf.stamp.as_mut().unwrap().modified ^= 1,
             5 => t.buf.path = Some(t.buf.path.as_ref().unwrap().with_extension("new")),
             6 => t.buf.token += 1,

@@ -43,7 +43,7 @@ fn a_save_that_cannot_start_keeps_the_content_and_ends_the_round() {
     let path = d.0.join("never-written.txt");
     starved(|| a.save_then_to(tab, path.clone()));
     let buf = &a.tabs[0].buf;
-    assert!(!buf.saving && buf.saving_to.is_none() && buf.after.is_none() && buf.doc.dirty());
+    assert!(!buf.writing() && buf.saving_to().is_none() && buf.after.is_none() && buf.doc.dirty());
     assert!(a.round.is_none() && !a.quit);
     assert!(error(&mut a).contains("仍在編輯器中"));
     assert!(!path.exists());
@@ -57,7 +57,7 @@ fn failing_to_dispatch_a_save_does_not_break_typing() {
     let mut a = app();
     a.push(Cmd::Insert("abc".into(), EditKind::Typing));
     starved(|| a.save(a.id(), Some(path.clone()), false));
-    assert!(!a.tab().buf.saving && !path.exists());
+    assert!(!a.tab().buf.writing() && !path.exists());
     assert!(error(&mut a).contains("仍在編輯器中"));
     a.push(Cmd::Insert("def".into(), EditKind::Typing));
     assert_eq!(a.tab().buf.doc.snapshot().len(), 6);
@@ -132,7 +132,7 @@ fn saving_onto_a_file_another_tab_has_is_refused_before_anything_is_written() {
         a.modals.clear();
         a.save_then_to(mine, d.0.join(asked));
         let buf = &a.tabs[0].buf;
-        assert!(!buf.saving && buf.path.is_none() && buf.doc.dirty() && buf.after.is_none());
+        assert!(!buf.writing() && buf.path.is_none() && buf.doc.dirty() && buf.after.is_none());
         assert!(a.round.is_none() && error(&mut a).contains("另一個頁籤"));
     }
 }

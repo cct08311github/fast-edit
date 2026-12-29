@@ -238,7 +238,7 @@ fn measure_with(
             .filter(|t| {
                 t.file().is_some_and(|p| ours.contains(p))
                     && !t.buf.doc.dirty()
-                    && !t.buf.saving
+                    && !t.buf.writing()
                     && t.view.comp.is_none()
                     && !t.view.pending_edits()
             })

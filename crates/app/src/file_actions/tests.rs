@@ -50,11 +50,11 @@ fn background_save_keeps_its_exact_undo_boundary() {
         insert(&mut a, "乙");
         let id = a.tab().buf.doc.revision();
         a.save(a.id(), save_as.then(|| path.clone()), false);
-        assert!(a.tab().buf.saving);
+        assert!(a.tab().buf.writing());
         // No window dispatches the reply before run_posted. The test
         // controls the order even when the actual write is very fast.
         insert(&mut a, "丙");
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         insert(&mut a, "丁");
         assert!(a.modals.is_empty() && a.tab().buf.doc.dirty());
         assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
@@ -87,9 +87,9 @@ fn saving_a_copy_does_not_split_typing_or_mark_a_revision_saved() {
     let path = dir.0.join("copy.txt");
     a.push(Cmd::Insert("one".into(), EditKind::Typing));
     a.save(a.id(), Some(path.clone()), true);
-    assert!(a.tab().buf.saving);
+    assert!(a.tab().buf.writing());
     a.push(Cmd::Insert("two".into(), EditKind::Typing));
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     a.push(Cmd::Insert("three".into(), EditKind::Typing));
     assert_eq!(fs::read(path).unwrap(), b"one");
     assert!(a.modals.is_empty() && a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
@@ -116,18 +116,18 @@ fn undo_during_an_unconfirmed_save_cannot_make_the_document_look_saved() {
         b.reloading = true;
         fail_at(Point::AfterRename, 64, || {
             a.save(a.id(), copy.then(|| target.clone()), copy);
-            assert!(a.tab().buf.saving);
+            assert!(a.tab().buf.writing());
             a.push(Cmd::Undo);
             assert_eq!(bytes(a.tab()), b"initial");
             assert!(!a.tab().buf.doc.dirty());
             assert_eq!(a.tab().buf.needs_backup(), !copy);
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            run_posted(&mut a, |a| !a.tab().buf.writing());
         });
         let Ask::Error(msg) = a.modals.pop_front().unwrap().ask else { panic!() };
         assert!(msg.contains("無法確認是否已存檔"));
         assert_eq!(msg.contains("重新載入已取消"), !copy);
         let b = &a.tab().buf;
-        assert!(!b.saving && b.saving_to.is_none());
+        assert!(!b.writing() && b.saving_to().is_none());
         assert_eq!(b.path.as_ref(), Some(&path));
         assert_eq!(b.stamp, Some(stamp));
         assert_eq!(b.doc.dirty(), !copy);
@@ -147,7 +147,7 @@ fn undo_during_an_unconfirmed_save_cannot_make_the_document_look_saved() {
             assert_eq!(fs::read(&path).unwrap(), b"initial");
         } else {
             a.save(a.id(), None, false);
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            run_posted(&mut a, |a| !a.tab().buf.writing());
             assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(_))));
             assert_eq!(fs::read(&path).unwrap(), b"edited");
         }
@@ -164,16 +164,16 @@ fn an_unreadable_final_identity_preserves_the_original_and_the_edits() {
     let before = a.tab().buf.stamp.unwrap();
     fail_at(Point::Recheck, 5, || {
         a.save(a.id(), None, false);
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
     });
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
-    assert!(a.tab().buf.doc.dirty() && a.tab().buf.saving_to.is_none());
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.saving_to().is_none());
     assert_eq!(bytes(a.tab()), b"edited");
     assert_eq!(fs::read(&path).unwrap(), b"initial");
     assert_eq!(Stamp::of_path(&path).unwrap(), before);
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     a.save(a.id(), None, false);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
     assert_eq!(fs::read(path).unwrap(), b"edited");
 }
@@ -195,10 +195,10 @@ fn a_cancelled_or_failed_write_releases_the_pending_revision() {
         }
         a.push(Cmd::Undo);
         assert!(a.tab().buf.needs_backup() && !a.tab().buf.doc.dirty());
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         // An offer for a previous revision cannot be accepted after Undo.
         assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
-        assert!(!a.tab().buf.needs_backup() && a.tab().buf.saving_to.is_none());
+        assert!(!a.tab().buf.needs_backup() && a.tab().buf.saving_to().is_none());
         assert_eq!(bytes(a.tab()), b"initial");
         assert_eq!(fs::read(path).unwrap(), b"initial");
         assert_eq!(fs::read(to).unwrap(), b"other");
@@ -220,15 +220,15 @@ fn unconfirmed_save_as_binds_neither_a_new_nor_a_named_document() {
         let target = dir.0.join("new.txt");
         fail_at(Point::AfterRename, 64, || {
             a.save(a.id(), Some(target.clone()), false);
-            assert_eq!(a.tab().buf.saving_to.as_ref(), Some(&target));
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            assert_eq!(a.tab().buf.saving_to(), Some(&target));
+            run_posted(&mut a, |a| !a.tab().buf.writing());
         });
         let Ask::Error(msg) = a.modals.pop_front().unwrap().ask else { panic!() };
         assert!(msg.contains("無法確認是否已存檔"));
         let b = &a.tab().buf;
         assert_eq!(b.path, original);
         assert_eq!(b.stamp, stamp);
-        assert!(b.saving_to.is_none() && b.doc.dirty() && b.doc.saved_snapshot().is_none());
+        assert!(b.saving_to().is_none() && b.doc.dirty() && b.doc.saved_snapshot().is_none());
         assert_eq!(b.confirm_original, has_path);
         assert_eq!(bytes(a.tab()), b"edited");
         assert_eq!(fs::read(&target).unwrap(), b"edited");
@@ -248,9 +248,9 @@ fn failed_write_keeps_the_dispatched_boundary_but_not_a_clean_mark() {
     a.push(Cmd::Insert("a".into(), EditKind::Typing));
     assert!(a.modals.is_empty());
     a.save(a.id(), None, false);
-    assert!(a.tab().buf.saving);
+    assert!(a.tab().buf.writing());
     a.push(Cmd::Insert("b".into(), EditKind::Typing));
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     drop(lock);
     let error = a.modals.pop_front().unwrap();
     assert_eq!(error.tab, a.id());
@@ -282,7 +282,7 @@ fn save_all_continues_after_a_blocked_file_and_leaves_only_the_failure_dirty() {
     let focus = a.id();
     a.save_all();
     assert!(a.saves.is_some() && !a.can_save_all());
-    assert_eq!(a.tabs.iter().filter(|t| t.buf.saving).count(), 1);
+    assert_eq!(a.tabs.iter().filter(|t| t.buf.writing()).count(), 1);
     run_posted(&mut a, |a| a.saves.is_none());
     drop(lock);
     assert_eq!(a.id(), focus);
@@ -324,7 +324,7 @@ fn save_all_continues_after_either_answer_to_an_external_change() {
         let Ask::SaveChanged(approval) = question.ask else { panic!("expected a conflict") };
         assert_eq!(approval.path, first);
         a.answer(|a| if replace { a.replace_named_file(tab, *approval) } else { a.stay(tab) });
-        run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving));
+        run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.writing()));
         assert_eq!(fs::read(&first).unwrap(), if replace { &b"edited"[..] } else { b"outside" });
         assert_eq!(fs::read(&second).unwrap(), b"edited");
         assert_eq!(bytes(&a.tabs[0]), b"edited");
@@ -365,7 +365,7 @@ fn save_all_rejects_an_overwrite_answer_if_input_arrives_during_the_question() {
         }
         assert!(!a.save_answer_is_current(tab));
         a.answer(|a| a.replace_named_file(tab, *approval));
-        assert!(!a.tabs[0].buf.saving && a.tabs[1].buf.saving);
+        assert!(!a.tabs[0].buf.writing() && a.tabs[1].buf.writing());
         run_posted(&mut a, |a| a.saves.is_none());
         assert_eq!(fs::read(first).unwrap(), b"outside");
         assert_eq!(fs::read(second).unwrap(), b"edited");
@@ -396,7 +396,7 @@ fn a_second_save_without_a_digest_never_trusts_timestamps_alone() {
             let path = named(&mut a, &dir, "repeat.txt");
             a.tab_mut().buf.local_only = local_only;
             a.save(a.id(), None, false);
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            run_posted(&mut a, |a| !a.tab().buf.writing());
             assert!(!a.tab().buf.doc.dirty() && a.modals.is_empty());
             assert_eq!(a.tab().buf.local_only, local_only);
             assert_eq!(fs::read(&path).unwrap(), b"edited");
@@ -414,7 +414,7 @@ fn a_second_save_without_a_digest_never_trusts_timestamps_alone() {
             } else {
                 a.save(a.id(), None, false);
             }
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            run_posted(&mut a, |a| !a.tab().buf.writing());
             let m = a.modals.front().unwrap();
             assert!(m.tab == a.id() && matches!(&m.ask, Ask::SaveChanged(request) if request.path == path));
             assert_eq!(a.saves.is_some(), all);
@@ -435,7 +435,7 @@ fn save_all_skips_an_undo_back_to_the_saved_revision_without_reporting_a_failure
     let last = named(&mut a, &dir, "three.txt");
     a.activate(a.tabs[1].id);
     a.save_all();
-    assert!(a.tabs[0].buf.saving);
+    assert!(a.tabs[0].buf.writing());
     a.push(Cmd::Undo);
     assert!(!a.tab().buf.doc.dirty());
     run_posted(&mut a, |a| a.saves.is_none());
@@ -460,7 +460,7 @@ fn undo_while_choosing_a_save_as_name_retires_the_question_and_continues() {
     a.push(Cmd::Undo);
     assert!(!a.tab().buf.doc.dirty());
     a.answer(|a| a.answer_document(tab, shown, |_| panic!("stale save accepted")));
-    assert!(a.tabs[1].buf.saving);
+    assert!(a.tabs[1].buf.writing());
     run_posted(&mut a, |a| a.saves.is_none());
     assert_eq!(fs::read(next).unwrap(), b"edited");
     assert!(a.tab().buf.path.is_none() && a.modals.is_empty());
@@ -484,8 +484,8 @@ fn save_all_can_pass_a_draft_or_original_check_without_repeating_other_writes() 
             b.checking_original = true;
         }
         a.save_all();
-        assert!(a.tabs[1].buf.saving && !a.tabs[0].buf.saving);
-        run_posted(&mut a, |a| a.tabs.iter().all(|t| !t.buf.saving));
+        assert!(a.tabs[1].buf.writing() && !a.tabs[0].buf.writing());
+        run_posted(&mut a, |a| a.tabs.iter().all(|t| !t.buf.writing()));
         assert!(a.saves.is_some() && a.modals.is_empty());
         assert_eq!(fs::read(&first).unwrap(), b"initial");
         assert_eq!(fs::read(&second).unwrap(), b"edited");
@@ -572,7 +572,7 @@ fn save_copy_never_rebinds_the_original_or_changes_undo_recent_and_dirty_state()
     let revision = a.tab().buf.doc.revision();
     let stamp = a.tab().buf.stamp;
     a.save(a.id(), Some(copy.clone()), true);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(a.modals.is_empty() && a.recent_files.files.is_empty());
     assert_eq!(fs::read(&copy).unwrap(), b"edited");
     assert_eq!(fs::read(&original).unwrap(), b"initial");
@@ -584,7 +584,7 @@ fn save_copy_never_rebinds_the_original_or_changes_undo_recent_and_dirty_state()
     assert_eq!(bytes(a.tab()), b"initial");
     for (name, why) in [(&copy, "目標已存在"), (&original, "複本不能取代原檔")] {
         a.save(a.id(), Some(name.clone()), true);
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         rejected(&mut a, why);
     }
     assert_eq!(fs::read(copy).unwrap(), b"edited");
@@ -601,7 +601,7 @@ fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
         let dest = dir.0.join("to.txt");
         fs::write(&dest, b"theirs").unwrap();
         a.save(a.id(), Some(dest.clone()), false);
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         let Ask::Replace(request) = a.modals.pop_front().unwrap().ask else { panic!("expected confirmation") };
         assert_eq!(fs::read(&dest).unwrap(), b"theirs");
         match change {
@@ -613,7 +613,7 @@ fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
             _ => {}
         }
         a.answer(|a| a.replace_named_file(a.id(), *request));
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         assert_eq!(fs::read(&original).unwrap(), b"initial");
         assert_eq!(a.tab().buf.doc.dirty(), change != "nothing");
         if change == "nothing" {
@@ -660,7 +660,7 @@ fn permission_to_replace_a_changed_original_is_bound_to_both_revisions() {
                 fs::write(&path, b"theirs").unwrap();
             }
             a.save(a.id(), None, false);
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            run_posted(&mut a, |a| !a.tab().buf.writing());
             let Ask::SaveChanged(request) = a.modals.pop_front().unwrap().ask else { panic!("expected conflict") };
             assert_eq!(request.path, path);
             assert_eq!(request.missing(), missing);
@@ -688,7 +688,7 @@ fn permission_to_replace_a_changed_original_is_bound_to_both_revisions() {
             let before = fs::read(&path).ok();
             let editor = bytes(a.tab());
             a.answer(|a| a.replace_named_file(a.id(), *request));
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            run_posted(&mut a, |a| !a.tab().buf.writing());
             let accepted = matches!(change, "identical" | "create");
             assert_eq!(a.tab().buf.doc.dirty(), !accepted, "{local} {change}");
             assert_eq!(bytes(a.tab()), editor);
@@ -716,11 +716,11 @@ fn a_reload_or_old_discard_during_save_copy_cannot_drop_later_input() {
     let original = named(&mut a, &dir, "before.txt");
     let copy = dir.0.join("another.txt");
     a.save(a.id(), Some(copy.clone()), true);
-    assert!(a.tab().buf.saving);
+    assert!(a.tab().buf.writing());
     a.leave(a.id(), After::Open(original.clone()));
     a.discard_then(a.id(), After::Open(original.clone()));
     a.push(Cmd::Insert("later ".into(), EditKind::Single));
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(a.modals.is_empty());
     assert!(a.tab().buf.after.is_none() && a.tab().buf.wanted.is_none());
     assert_eq!(fs::read(original).unwrap(), b"initial");
@@ -744,8 +744,8 @@ fn a_pending_original_check_blocks_file_changes_even_after_save_as() {
     for path in [&original, &saved] {
         if path == &saved {
             a.save(a.id(), Some(saved.clone()), false);
-            assert!(a.tab().buf.saving);
-            run_posted(&mut a, |a| !a.tab().buf.saving);
+            assert!(a.tab().buf.writing());
+            run_posted(&mut a, |a| !a.tab().buf.writing());
             assert!(!a.tab().buf.confirm_original && !a.tab().buf.doc.dirty());
             assert_eq!(fs::read(&saved).unwrap(), b"edited");
         }
@@ -753,7 +753,7 @@ fn a_pending_original_check_blocks_file_changes_even_after_save_as() {
         for target in [None, Some(renamed.clone())] {
             a.change_file(target);
             let b = &a.tab().buf;
-            assert!(!b.saving && b.saving_to.is_none() && b.file_action.is_none() && !b.locked);
+            assert!(!b.writing() && b.saving_to().is_none() && b.file_action.is_none() && !b.locked);
             assert!(b.message.contains("未變更檔案") && a.modals.is_empty());
             assert_eq!(b.path.as_ref(), Some(path));
             assert!(!fs::metadata(path).unwrap().permissions().readonly() && !renamed.exists());
@@ -779,7 +779,7 @@ fn queued_edits_prevent_a_windows_attribute_change_until_they_finish() {
         a.tab_mut().view.queue.push_back(edit);
         assert!(a.tab().view.pending_edits() && !a.can_manage_file());
         a.change_file(None);
-        assert!(!a.tab().buf.saving && a.tab().buf.file_action.is_none());
+        assert!(!a.tab().buf.writing() && a.tab().buf.file_action.is_none());
         assert!(a.tab_mut().view.queue.pop_front().is_some());
     }
     // The paste is still a pending edit after conversion has been dispatched.
@@ -788,7 +788,7 @@ fn queued_edits_prevent_a_windows_attribute_change_until_they_finish() {
     a.push(Cmd::Paste(units.into()));
     assert!(matches!(a.tab().view.queue.front(), Some(Cmd::Pasting(_))));
     a.change_file(None);
-    assert!(!a.tab().buf.saving && !a.can_manage_file());
+    assert!(!a.tab().buf.writing() && !a.can_manage_file());
     run_posted(&mut a, |a| !a.tab().view.pending_edits());
     assert!(a.can_manage_file() && a.modals.is_empty());
     assert_eq!(bytes(a.tab()), b"!edited");
@@ -810,11 +810,11 @@ fn switching_the_windows_attribute_rejects_edits_before_they_can_wait_for_a_page
         assert!(a.tab().buf.message.contains("暫時不能編輯"));
         assert_eq!(bytes(a.tab()), b"edited");
     }
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(a.tab().buf.locked && !a.tab().buf.changing_attribute());
     a.pump();
     a.change_file(None);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(!a.tab().buf.locked && !a.tab().buf.changing_attribute());
     a.push(Cmd::Insert("ok".into(), EditKind::Single));
     assert_eq!(bytes(a.tab()), b"okedited");
@@ -859,7 +859,7 @@ fn a_reload_of_the_same_document_does_not_block_its_save() {
     let reload = Version::Opening(b.opening);
     assert!(a.tab().is(reload));
     a.save(a.id(), None, false);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(a.modals.is_empty());
     assert!(!a.tab().buf.doc.dirty() && a.tab().buf.wanted.is_none() && !a.tab().buf.reloading);
     assert!(!a.tab().is(reload));
@@ -883,7 +883,7 @@ fn save_as_invalidates_a_reload_but_not_a_separate_unavailable_open() {
         b.opening += 1;
         let first = crate::tab::Version::Opening(b.opening);
         a.save(a.id(), Some(to.clone()), false);
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         assert_eq!(a.tab().is(first), !reload);
         if reload {
             a.receive(a.id(), first, |_, _| panic!("late reload accepted"));
@@ -924,7 +924,7 @@ fn a_draft_cannot_replace_its_own_pending_open_by_name_or_alias() {
         for named in [false, true] {
             if named {
                 a.save(a.id(), Some(draft.clone()), false);
-                run_posted(&mut a, |a| !a.tab().buf.saving);
+                run_posted(&mut a, |a| !a.tab().buf.writing());
                 assert_eq!(fs::read(&draft).unwrap(), b"mine");
                 assert!(!a.tab().buf.doc.dirty());
                 a.push(Cmd::Insert("!".into(), EditKind::Typing));
@@ -933,9 +933,9 @@ fn a_draft_cannot_replace_its_own_pending_open_by_name_or_alias() {
             for destination in [&waiting, &link] {
                 a.save(a.id(), Some(destination.clone()), false);
                 if destination == &waiting {
-                    assert!(!a.tab().buf.saving);
+                    assert!(!a.tab().buf.writing());
                 }
-                run_posted(&mut a, |a| !a.tab().buf.saving);
+                run_posted(&mut a, |a| !a.tab().buf.writing());
                 assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(t) if t.contains("正在開啟")));
                 let b = &a.tab().buf;
                 assert_eq!(b.wanted.as_ref(), Some(&waiting));
@@ -946,7 +946,7 @@ fn a_draft_cannot_replace_its_own_pending_open_by_name_or_alias() {
         }
         assert_eq!(fs::read(&draft).unwrap(), b"mine");
         a.save(a.id(), None, false);
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
         assert_eq!(a.tab().buf.wanted.as_ref(), Some(&waiting));
         assert_eq!(fs::read(&waiting).unwrap(), b"unread");
@@ -957,12 +957,12 @@ fn a_draft_cannot_replace_its_own_pending_open_by_name_or_alias() {
         let replace = dir.0.join("replace.txt");
         fs::write(&replace, b"theirs").unwrap();
         a.save(a.id(), Some(replace.clone()), false);
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         let Ask::Replace(request) = a.modals.pop_front().unwrap().ask else { panic!("expected confirmation") };
-        assert!(a.tab().buf.saving_to.is_none());
+        assert!(a.tab().buf.saving_to().is_none());
         assert_eq!(fs::read(&replace).unwrap(), b"theirs");
         a.answer(|a| a.replace_named_file(a.id(), *request));
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
         assert_eq!(a.tab().buf.path.as_ref(), Some(&replace));
         assert_eq!(a.tab().buf.wanted.as_ref(), Some(&waiting));
@@ -985,8 +985,7 @@ fn another_tabs_pending_open_stays_reserved_after_its_draft_gets_a_name() {
     let original = named(&mut a, &dir, "other.txt");
     let other = a.id();
     assert_ne!(owner, other);
-    a.tabs[0].buf.saving = true;
-    a.tabs[0].buf.saving_to = Some(writing.clone());
+    a.tabs[0].buf.pretend_writing(Some(writing.clone()));
     for local in [true, false] {
         let b = &mut a.tabs[0].buf;
         b.local_only = local;
@@ -1005,12 +1004,12 @@ fn another_tabs_pending_open_stays_reserved_after_its_draft_gets_a_name() {
     assert!(!a.held_elsewhere(other, &dir.0.join("waiting.txt.bak")));
     for copy in [false, true] {
         a.save(other, Some(dest.clone()), copy);
-        assert!(!a.tab().buf.saving);
+        assert!(!a.tab().buf.writing());
         assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
     }
     assert!(a.can_manage_file());
     a.change_file(Some(waiting.clone()));
-    assert!(!a.tab().buf.saving);
+    assert!(!a.tab().buf.writing());
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
     assert_eq!(a.tabs[0].buf.wanted.as_ref(), Some(&waiting));
     assert_eq!(a.tab().buf.path.as_ref(), Some(&original));
@@ -1025,7 +1024,7 @@ fn another_tabs_pending_open_stays_reserved_after_its_draft_gets_a_name() {
     fs::write(&writing, b"published").unwrap();
     fs::hard_link(&writing, &alias).unwrap();
     a.save(other, Some(alias.clone()), false);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(t) if t.contains("另一個頁籤")));
     assert_eq!(fs::read(&writing).unwrap(), b"published");
     assert_eq!(fs::read(alias).unwrap(), b"published");
@@ -1034,7 +1033,7 @@ fn another_tabs_pending_open_stays_reserved_after_its_draft_gets_a_name() {
     a.tabs[0].buf.wanted = None;
     assert!(!a.held_elsewhere(other, &waiting) && a.held_elsewhere(other, &writing));
     a.save(other, Some(waiting.clone()), true);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert_eq!(fs::read(waiting).unwrap(), b"edited");
     assert_eq!(fs::read(original).unwrap(), b"initial");
     assert!(a.modals.is_empty() && a.tab().buf.doc.dirty());
@@ -1055,8 +1054,8 @@ fn replacing_a_document_releases_only_its_own_file_action() {
         let src = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
         t.reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
         assert!(t.buf.file_action.is_none());
-        assert_eq!(t.buf.saving, action.is_none());
-        assert_eq!(t.buf.saving_to.is_some(), action.is_none());
+        assert_eq!(t.buf.writing(), action.is_none());
+        assert_eq!(t.buf.saving_to().is_some(), action.is_none());
     }
 }
 
@@ -1132,11 +1131,11 @@ fn stale_reply(dir: &Area, stale: StaleBy, action: Option<Change>, reply: Change
     let result = error.map_or(Ok(old), Err);
     a.receive(a.id(), Version::Any, move |a, i| a.change_finished(i, token, from, reply, result));
     let b = &a.tab().buf;
-    assert!(b.saving && !b.confirm_original && b.stamp.is_none());
+    assert!(b.writing() && !b.confirm_original && b.stamp.is_none());
     assert!(b.file_action == action);
     assert_eq!(b.changing_attribute(), reserved.is_none());
     assert_eq!(b.locked, locked);
-    assert_eq!(b.saving_to, reserved);
+    assert_eq!(b.saving_to(), reserved.as_ref());
     assert_eq!(b.path, path);
     assert_eq!(b.message, "new work");
     let notice = a.modals.pop_front().expect("missing notice");
@@ -1167,7 +1166,7 @@ fn a_successful_attribute_write_without_confirmation_protects_the_document() {
         let token = b.token;
         b.locked = !target;
         b.file_action = Some(change.clone());
-        b.saving = true;
+        b.pretend_writing(None);
         let e = io::Error::other("test");
         let error = if unconfirmed {
             operations::ChangeError::Unconfirmed(e)
@@ -1176,7 +1175,7 @@ fn a_successful_attribute_write_without_confirmation_protects_the_document() {
         };
         a.change_finished(a.active, token, from.clone(), change, Err(error));
         let b = &a.tab().buf;
-        assert!(!b.saving && b.saving_to.is_none() && b.file_action.is_none());
+        assert!(!b.writing() && b.saving_to().is_none() && b.file_action.is_none());
         assert_eq!(b.path.as_ref(), Some(&from));
         assert_eq!(b.locked, unconfirmed || !target);
         assert_eq!(b.confirm_original, unconfirmed);
@@ -1188,7 +1187,7 @@ fn a_successful_attribute_write_without_confirmation_protects_the_document() {
             assert_eq!(bytes(a.tab()), b"edited");
             assert!(a.tab().buf.doc.dirty());
             a.save(a.id(), None, false);
-            assert!(!a.tab().buf.saving && a.tab().buf.confirm_original);
+            assert!(!a.tab().buf.writing() && a.tab().buf.confirm_original);
             rejected(&mut a, "唯讀");
         }
         assert!(a.modals.is_empty());
@@ -1208,7 +1207,7 @@ fn failing_to_start_a_file_action_clears_progress_and_releases_its_name() {
         assert!(a.can_manage_file());
         crate::resources::starved(|| a.change_file(target));
         let b = &a.tab().buf;
-        assert!(!b.saving && !b.changing_attribute() && b.saving_to.is_none());
+        assert!(!b.writing() && !b.changing_attribute() && b.saving_to().is_none());
         assert!(b.message.is_empty());
         assert_eq!(b.path.as_ref(), Some(&source));
         assert!(a.can_manage_file() && !b.locked && !dest.exists());
@@ -1229,7 +1228,7 @@ fn renaming_removes_only_the_matching_recent_name() {
     assert_eq!(other.to_string_lossy(), from.to_string_lossy());
     a.recent_files.files = vec![from, other.clone()];
     a.change_file(Some(to.clone()));
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(a.modals.is_empty());
     assert_eq!(a.recent_files.files, [to, other]);
 }
@@ -1244,12 +1243,12 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     let taken = dir.0.join("taken.txt");
     fs::write(&taken, "not mine").unwrap();
     a.change_file(Some(taken.clone()));
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     rejected(&mut a, "這個名稱已存在");
     assert_eq!(fs::read(taken).unwrap(), b"not mine");
     assert_eq!(a.tab().buf.path.as_ref(), Some(&original));
     a.change_file(Some(final_name.clone()));
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert_eq!(a.tab().buf.path.as_ref(), Some(&final_name));
     assert!(watch::registered(a.id(), a.tab().buf.token, &final_name));
     assert!(!watch::registered(a.id(), a.tab().buf.token, &original));
@@ -1262,7 +1261,7 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
         // An observation of the new attribute can arrive before the reply.
         assert!(a.tab().buf.changing_attribute());
         a.tab_mut().buf.locked = want;
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         assert_eq!(a.tab().buf.locked, want);
         assert_eq!(fs::metadata(&final_name).unwrap().permissions().readonly(), want);
         assert_eq!(bytes(a.tab()), b"edited");
@@ -1271,7 +1270,7 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     assert_eq!(bytes(a.tab()), b"initial");
     a.push(Cmd::Redo);
     a.save(a.id(), None, false);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert_eq!(fs::read(&final_name).unwrap(), b"edited");
     assert!(!original.exists() && !a.tab().buf.doc.dirty());
     assert!(a.tab().buf.local_only);
@@ -1328,7 +1327,7 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
         assert_eq!(a.id(), focus);
         run_posted(&mut a, |a| {
             assert_eq!(a.id(), focus);
-            a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving)
+            a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.writing())
         });
         assert_eq!(fs::read(&second).unwrap(), b"edit second");
         assert_eq!(fs::read(&first).unwrap(), if damaged { &b"first"[..] } else { b"edit first" });
@@ -1371,7 +1370,7 @@ fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
         assert!(a.tab().buf.doc.dirty());
         if waiting {
             a.save_all();
-            assert!(a.saves.is_some() && !a.tab().buf.saving && a.modals.is_empty());
+            assert!(a.saves.is_some() && !a.tab().buf.writing() && a.modals.is_empty());
         }
         if upgraded {
             let tab = a.id();
@@ -1391,7 +1390,7 @@ fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
             assert_eq!(fs::read(&path).unwrap(), b"first");
             a.save_all();
         }
-        assert!(a.tab().buf.saving && a.saves.is_some());
+        assert!(a.tab().buf.writing() && a.saves.is_some());
         let confirm = changed || upgraded;
         let original = if changed { &b"outside"[..] } else { b"first" };
         if confirm {
@@ -1403,7 +1402,7 @@ fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
             assert!(a.present(question.tab, &question.ask));
             a.answer(|a| a.stay(question.tab));
         }
-        run_posted(&mut a, |a| a.saves.is_none() && !a.tab().buf.saving);
+        run_posted(&mut a, |a| a.saves.is_none() && !a.tab().buf.writing());
         assert_eq!(a.tab().buf.doc.dirty(), confirm);
         assert_eq!(bytes(a.tab()), b"edit first");
         assert_eq!(fs::read(&path).unwrap(), if confirm { original } else { b"edit first" });
@@ -1423,7 +1422,7 @@ fn closing_during_save_all_drops_the_batch_and_asks_again() {
         let first = named(&mut a, &dir, "one.txt");
         let second = named(&mut a, &dir, "two.txt");
         a.save_all();
-        assert!(a.saves.is_some() && a.tabs[0].buf.saving);
+        assert!(a.saves.is_some() && a.tabs[0].buf.writing());
         let waiting = a.tabs[1].id;
         if whole {
             a.quit_asked();
@@ -1431,7 +1430,7 @@ fn closing_during_save_all_drops_the_batch_and_asks_again() {
             a.close_tab(waiting);
         }
         assert!(a.saves.is_none());
-        run_posted(&mut a, |a| a.tabs.iter().all(|t| !t.buf.saving) && !a.modals.is_empty());
+        run_posted(&mut a, |a| a.tabs.iter().all(|t| !t.buf.writing()) && !a.modals.is_empty());
         assert!(a.saves.is_none() && !a.quit);
         let m = a.next_question(None).unwrap();
         assert_eq!(m.tab, waiting);
@@ -1457,18 +1456,18 @@ fn closing_the_tab_being_saved_waits_for_a_second_request_without_asking_again()
     let third = named(&mut a, &dir, "three.txt");
     a.activate(saving);
     a.save_all();
-    assert!(a.tab().buf.saving);
+    assert!(a.tab().buf.writing());
     a.close_tab(saving);
     assert!(a.saves.is_some() && a.round.is_none() && a.modals.is_empty());
     assert!(a.tab().buf.message.contains("存完後請再關一次"));
     assert_eq!(a.id(), saving);
-    run_posted(&mut a, |a| !a.tabs[0].buf.saving);
-    assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[1].buf.saving);
+    run_posted(&mut a, |a| !a.tabs[0].buf.writing());
+    assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[1].buf.writing());
     assert_eq!(fs::read(first).unwrap(), b"edited");
     a.close_tab(saving);
     assert!(a.at(saving).is_none() && a.saves.is_some() && a.round.is_none());
     assert_eq!(a.id(), waiting);
-    run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving));
+    run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.writing()));
     assert!(a.modals.is_empty() && !a.quit && a.tabs.iter().all(|t| !t.buf.doc.dirty()));
     assert_eq!(fs::read(second).unwrap(), b"edited");
     assert_eq!(fs::read(third).unwrap(), b"edited");
@@ -1530,7 +1529,7 @@ fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
     run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.can_manage_file());
     assert!(!a.tab().buf.source.in_memory());
     a.change_file(Some(new.clone()));
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert_eq!(a.tab().buf.path.as_ref(), Some(&new));
     // A page from the middle, which the cache does not keep after counting lines.
     let middle = (blocks / 2) * PAGE_BYTES as u64;
@@ -1544,7 +1543,7 @@ fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
     crate::window::pump_queued(&mut a);
     assert!(a.tab().buf.state == State::Ready && a.tab().buf.doc.dirty());
     a.save(a.id(), None, false);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
     assert!(!old.exists());
     assert_eq!(fs::metadata(&new).unwrap().len(), len + 5);

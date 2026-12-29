@@ -280,8 +280,7 @@ fn every_held_name_counts_but_each_busy_tab_is_kept_only_once() {
     b.stamp = Some(Stamp::of_path(&target).unwrap());
     b.path = Some(owned.clone());
     b.wanted = Some(incoming.clone());
-    b.saving_to = Some(writing.clone());
-    b.saving = true;
+    b.pretend_writing(Some(writing.clone()));
     for path in [owned.as_path(), &incoming, &writing, &from, incoming.parent().unwrap(), writing.parent().unwrap()] {
         let mut pins = Vec::new();
         let checked = check(&request(path, &target), rows(&a).unwrap(), Instant::now() + WAIT, &mut pins).unwrap();
@@ -299,8 +298,7 @@ fn every_held_name_counts_but_each_busy_tab_is_kept_only_once() {
     let late = plan(&a, &request(&writing, &target));
     let saved = plan(&a, &request(&writing, &target));
     let b = &mut a.tab_mut().buf;
-    b.saving = false;
-    b.saving_to = None;
+    b.pretend_idle();
     b.wanted = None;
     b.message = "ready".into();
     counts(apply(&mut a, late), 0, 1);
@@ -344,16 +342,16 @@ fn saves_and_new_owners_are_checked_again_after_the_disk_answer() {
     a.tab_mut().buf.stamp = Some(original);
     let ready = plan(&a, &req);
     assert!(ready[0].target.is_some());
-    a.tab_mut().buf.saving = true;
+    a.tab_mut().buf.pretend_writing(None);
     counts(apply(&mut a, ready), 0, 1);
     let busy = plan(&a, &req);
-    a.tab_mut().buf.saving = false;
+    a.tab_mut().buf.pretend_idle();
     counts(apply(&mut a, busy), 0, 1);
     let ready = plan(&a, &req);
     a.add_tab();
-    a.tabs[1].buf.saving_to = Some(new.clone());
+    a.tabs[1].buf.pretend_writing(Some(new.clone()));
     counts(apply(&mut a, ready), 0, 1);
-    a.tabs[1].buf.saving_to = None;
+    a.tabs[1].buf.pretend_idle();
     a.tabs[1].buf.path = Some(dir.0.join("alias"));
     a.tabs[1].buf.stamp = a.tabs[0].buf.stamp;
     counts(run(&mut a, req), 0, 1);
@@ -415,12 +413,12 @@ fn a_cross_volume_save_waits_for_the_saved_revision_not_the_dirty_text() {
         counts(apply(&mut a, ready), 1, 0);
         assert!(a.tab().buf.comparing && a.tab().buf.confirm_original);
         a.save(a.id(), None, false);
-        assert!(a.tab().buf.saving && a.modals.is_empty());
+        assert!(a.tab().buf.writing() && a.modals.is_empty());
         assert_eq!(fs::read(&new).unwrap(), target);
         if typing {
             a.push(Cmd::Insert("y".into(), EditKind::Single));
         }
-        run_posted(&mut a, |a| !a.tab().buf.saving);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
         assert!(!a.tab().buf.comparing);
         if mismatch {
             assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == new));
@@ -453,7 +451,7 @@ fn a_missing_saved_revision_and_an_alias_cannot_authorize_an_overwrite() {
     counts(run(&mut a, request(&old, &new)), 1, 0);
     assert!(!a.tab().buf.comparing && a.tab().buf.confirm_original);
     a.save(a.id(), Some(alias.clone()), false);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == alias));
     assert!(a.tab().buf.doc.dirty());
     watch::unwatch(a.id());
@@ -496,10 +494,10 @@ fn unread_drafts_are_never_relabelled_and_a_late_efs_change_releases_the_save() 
     target.stamp.encrypted = false;
     counts(apply(&mut a, ready), 1, 0);
     a.save(a.id(), None, false);
-    assert!(a.tab().buf.comparing && a.tab().buf.saving);
+    assert!(a.tab().buf.comparing && a.tab().buf.writing());
     a.tab_mut().buf.stamp.as_mut().unwrap().encrypted = true;
-    run_posted(&mut a, |a| !a.tab().buf.comparing && !a.tab().buf.saving);
-    assert!(a.tab().buf.confirm_original && !a.tab().buf.saving);
+    run_posted(&mut a, |a| !a.tab().buf.comparing && !a.tab().buf.writing());
+    assert!(a.tab().buf.confirm_original && !a.tab().buf.writing());
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == new));
     assert_eq!(fs::read(&new).unwrap(), before);
     watch::unwatch(a.id());
@@ -727,13 +725,13 @@ fn replacing_the_document_retires_its_comparison_and_waiting_save() {
     compare::begin(a.tab_mut(), path.clone(), stamp);
     assert!(a.tab().buf.comparing);
     a.save(a.id(), None, false);
-    assert!(a.tab().buf.saving && a.tab().buf.saving_to.is_some());
+    assert!(a.tab().buf.writing() && a.tab().buf.saving_to().is_some());
     let source = Source::from_bytes(b"other".to_vec(), Enc::Utf8);
     let document = fastedit_core::Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
     a.tab_mut().reset(document, source);
     let b = &a.tab().buf;
     assert_ne!(b.token, token);
-    assert!(!b.comparing && !b.saving && b.saving_to.is_none());
+    assert!(!b.comparing && !b.writing() && b.saving_to().is_none());
     // The comparison holds the retired cancellation flag through its
     // final file check and the posting of the reply. Drain that reply too.
     run_posted(&mut a, |_| retired.upgrade().is_none());

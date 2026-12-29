@@ -32,7 +32,7 @@ pub struct Round {
 impl Tab {
     pub fn facts(&self) -> Facts {
         let buf = &self.buf;
-        Facts { dirty: buf.doc.dirty(), saving: buf.saving, content: (buf.token, buf.doc.revision()) }
+        Facts { dirty: buf.doc.dirty(), saving: buf.writing(), content: (buf.token, buf.doc.revision()) }
     }
 }
 
@@ -77,7 +77,7 @@ impl App {
         let mut skipped = false;
         ids.retain(|&t| {
             let Some(i) = self.at(t) else { return false };
-            if self.tabs[i].buf.saving {
+            if self.tabs[i].buf.writing() {
                 skipped = true;
                 return false;
             }
@@ -239,7 +239,7 @@ impl App {
             after: b.after.clone(),
             closing: self.round.as_ref().is_some_and(|r| r.plan.covers(tab)),
             batch: self.saves.as_ref().is_some_and(|batch| batch.is_current(tab)),
-            pending: b.saving || t.view.pending_edits(),
+            pending: b.writing() || t.view.pending_edits(),
         })
     }
 

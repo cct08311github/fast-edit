@@ -108,7 +108,7 @@ impl App {
         }
         if let Some(wait) = batch.current.take() {
             let t = self.at(wait.tab).map(|i| &self.tabs[i]);
-            if self.being_asked(wait.tab) || t.is_some_and(|t| t.buf.saving) {
+            if self.being_asked(wait.tab) || t.is_some_and(|t| t.buf.writing()) {
                 batch.current = Some(wait);
                 self.saves = Some(batch);
                 return;
@@ -183,7 +183,7 @@ impl App {
             }
             let tab = t.id;
             self.save(tab, None, false);
-            if self.tabs[i].buf.saving || self.being_asked(tab) {
+            if self.tabs[i].buf.writing() || self.being_asked(tab) {
                 batch.current = Some(item);
                 self.saves = Some(batch);
                 return;
@@ -213,7 +213,7 @@ impl App {
             if (!all && t.id != current) || t.buf.fixed.is_some() || t.buf.read_only == value {
                 continue;
             }
-            if t.view.pending_edits() || t.buf.saving || t.buf.changing.is_some() || t.buf.wanted.is_some()
+            if t.view.pending_edits() || t.buf.writing() || t.buf.changing.is_some() || t.buf.wanted.is_some()
             {
                 blocked += 1;
                 continue;
@@ -242,7 +242,7 @@ impl App {
             && !b.confirm_original
             && b.external.is_none()
             && !b.comparing
-            && !b.saving
+            && !b.writing()
             && !b.temporary
             && !b.restoring
             && !b.copy_asked

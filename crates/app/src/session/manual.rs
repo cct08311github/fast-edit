@@ -118,7 +118,7 @@ impl App {
             if b.is_blank() {
                 continue;
             }
-            if b.saving
+            if b.writing()
                 || b.wanted.is_some()
                 || b.restoring
                 || b.changing.is_some()

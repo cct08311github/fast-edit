@@ -195,7 +195,7 @@ fn reading_preserves_new_input_and_all_names_claimed_in_the_meantime() {
         a.add_tab();
         a.tabs[1].buf.path = s.tabs[1].path.as_ref().map(PathBuf::from);
         a.tabs[1].buf.wanted = s.tabs[2].path.as_ref().map(PathBuf::from);
-        a.tabs[1].buf.saving_to = s.tabs[3].path.as_ref().map(PathBuf::from);
+        a.tabs[1].buf.pretend_writing(s.tabs[3].path.as_ref().map(PathBuf::from));
         run_posted(&mut a, idle);
         assert_eq!((a.id(), a.tabs.len()), (first, 3));
         assert!(a.tabs[0].mark.pinned && a.tabs[0].buf.local_only);

@@ -72,6 +72,10 @@ impl UnderWay {
         Self(self.0 | other.0)
     }
 
+    pub(crate) const fn and(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     pub(crate) const fn minus(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
@@ -145,8 +149,7 @@ impl Tab {
 
     /// What closing the tab or leaving has to wait for.
     pub(crate) fn keeps_open(&self) -> UnderWay {
-        let all = self.under_way();
-        all.minus(all.minus(UnderWay::WRITING.union(UnderWay::TYPING)))
+        self.under_way().and(UnderWay::WRITING.union(UnderWay::TYPING))
     }
 }
 

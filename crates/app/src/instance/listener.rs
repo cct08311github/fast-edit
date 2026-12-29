@@ -290,7 +290,7 @@ impl App {
             if let Some(path) = b.wanted() {
                 inv.add(known_name(path), None, false);
             }
-            if let Some(path) = &b.saving_to() {
+            if let Some(path) = b.saving_to() {
                 inv.add(known_name(path), None, dirty);
             }
         }

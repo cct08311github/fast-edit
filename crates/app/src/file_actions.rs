@@ -303,6 +303,8 @@ impl App {
             self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, code, why));
             return;
         };
+        // Replacing the document ends the action, so its own file is still the one here.
+        debug_assert_eq!(b.path.as_ref(), Some(&from));
         b.message.clear();
         let stamp = match result {
             Err(Unconfirmed(e)) => {

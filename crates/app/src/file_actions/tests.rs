@@ -1083,7 +1083,7 @@ fn stale_file_action_replies_do_not_release_the_next_documents_save() {
         };
         for stale in [Content, Path] {
             check(stale, None); // A save now owns the reservation.
-            check(stale, Some(reply.clone())); // Only the token or path differs.
+            check(stale, Some(reply.clone())); // The same action again, under a later number.
         }
         check(Operation, None);
         if matches!(reply, Change::Rename(_)) {
@@ -1155,6 +1155,42 @@ fn stale_reply(dir: &Area, stale: StaleBy, action: Option<Change>, reply: Change
     } else {
         assert_eq!(a.recent_files.files, recent);
         assert_eq!(a.recent_shown, recent);
+    }
+}
+
+#[test]
+fn a_file_actions_own_reply_leaves_the_document_that_replaced_its_own_alone() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    for change in [Change::Rename(dir.0.join("renamed.txt")), Change::ReadOnly(true)] {
+        let mut a = app();
+        let from = named(&mut a, &dir, "old.txt");
+        let stamp = a.tab().buf.stamp.unwrap();
+        let op = a.tab_mut().buf.begin_file_action(change.clone());
+
+        let source = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
+        a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let (other, reserved) = (dir.0.join("other.txt"), dir.0.join("reserved.txt"));
+        let b = &mut a.tab_mut().buf;
+        b.path = Some(other.clone());
+        b.stamp = None;
+        b.pretend_writing(Some(reserved.clone()));
+        b.message = "new work".into();
+
+        let rename = matches!(change, Change::Rename(_));
+        a.receive(a.id(), Version::Any, move |a, i| a.change_finished(i, op, from, change, Ok(stamp)));
+        let b = &a.tab().buf;
+        assert_eq!(b.path.as_ref(), Some(&other));
+        assert!(b.stamp.is_none() && !b.locked && !b.confirm_original);
+        assert_eq!(bytes(a.tab()), b"new");
+        assert!(b.writing() && b.file_action().is_none());
+        assert_eq!(b.saving_to(), Some(&reserved));
+        assert_eq!(b.message, "new work");
+        let notice = a.modals.pop_front().expect("missing notice");
+        assert!(notice.tab == a.id() && a.modals.is_empty());
+        let Ask::Error(why) = notice.ask else { panic!("expected a notice") };
+        assert!(why.contains("頁籤在操作期間已更換"));
+        assert_eq!(why.contains("old.txt") && why.contains("renamed.txt"), rename);
     }
 }
 

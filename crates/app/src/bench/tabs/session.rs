@@ -1,6 +1,6 @@
 //! Restore through the real disk store and the window's normal startup path.
 use super::{
-    call, files, remote, stall, timed, App, Duration, Enc, File, Instant, OpenOptions, Path, PathBuf, Report, State, COUNT,
+    call, files, remote, retry_cleanup, stall, timed, App, Enc, File, OpenOptions, Path, PathBuf, Report, State, COUNT,
     FILES,
 };
 use crate::files::{store, Stamp};
@@ -47,6 +47,7 @@ fn prepare(base: &Path, owned: &mut Vec<(PathBuf, Stamp)>) -> io::Result<(Vec<Fi
     let mut session = Session { active: ACTIVE, ..Default::default() };
     let (mut handles, mut paths) = (vec![], vec![]);
     for n in 0..COUNT {
+        super::continuing().map_err(io::Error::other)?;
         let path = base.join(format!("還原-{n:03}.txt"));
         // Prevent even a successful header read of any background document.
         // Windows deletes exactly the files created here when handles close.
@@ -79,14 +80,16 @@ fn prepare(base: &Path, owned: &mut Vec<(PathBuf, Stamp)>) -> io::Result<(Vec<Fi
     let state = app.join(store::FOLDER);
     fs::create_dir(app)?;
     fs::create_dir(&state)?;
+    let lock_path = state.join(store::LOCK);
+    let lock = File::create_new(&lock_path)?;
+    owned.push((lock_path, Stamp::of(&lock)?));
+    drop(lock);
     let mut remember = |name: &str| -> io::Result<()> {
         let path = state.join(name);
         let stamp = Stamp::peek(&path)?;
         owned.push((path, stamp));
         Ok(())
     };
-    drop(File::create_new(state.join(store::LOCK))?);
-    remember(store::LOCK)?;
     let mut store = store::Store::at(base.to_owned())?;
     let initial = store.load();
     // There must be exactly our own lease, not even an unreadable older file.
@@ -134,16 +137,16 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
         }
         a.new_file(a.id());
         Some((std::mem::take(&mut a.recent_files), a.strip.single, a.gfx.font_size))
-    });
+    })?;
     let Some((recent, single, font_size)) = saved else {
         r.fact("此視窗另有內容，未量測還原。請用 --bench 在獨立視窗執行", false);
         return Ok(());
     };
-    stall();
+    stall()?;
     // timed() starts before opening the store. draw::paint only records
     // stats.shown after a complete frame meeting all the conditions above.
     let elapsed = timed(move |a| a.begin_session(Some(base)), |a, visible| visible && ready(a));
-    let (pause, detail) = stall();
+    let (pause, detail) = stall()?;
     let ours: HashSet<_> = paths.iter().cloned().collect();
     let (order, unread, loaded, settings, cleared) = call(move |a| {
         let order = ready(a) && a.tabs.iter().zip(&paths).all(|(t, p)| t.buf.path.as_ref() == Some(p));
@@ -194,7 +197,7 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
             a.zoom(font_size - a.gfx.font_size);
         }
         (order, unread, loaded, settings, a.tabs.len() == 1 && a.tab().buf.is_blank())
-    });
+    })?;
     r.check("還原期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
     r.fact("已依設定檔關閉最近開啟紀錄", settings);
@@ -212,34 +215,25 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
     Ok(())
 }
 
-// The worker can still be letting go of the lock or the document source.
-fn retry(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    let since = Instant::now();
-    loop {
-        match action() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if since.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(10)),
-            result => return result,
-        }
-    }
-}
-
 fn cleanup(base: &Path, owned: Vec<(PathBuf, Stamp)>) -> io::Result<()> {
+    let mut result = Ok(());
     for (path, stamp) in owned.into_iter().rev() {
-        retry(|| {
+        let removed = retry_cleanup(|| {
             let file = OpenOptions::new()
                 .access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
                 .share_mode(0)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(&path)?;
-            if stamp.id.1 == 0 || Stamp::of(&file)? != stamp {
+            if !super::same_file(stamp, stamp) || Stamp::of(&file)? != stamp {
                 return Err(io::Error::other("量測檔案身分不符，已保留"));
             }
             files::delete(&file)
-        })?;
+        });
+        result = result.and(removed);
     }
+    result?;
     let app = base.join("FastEdit");
-    retry(|| fs::remove_dir(app.join(store::FOLDER)))?;
-    retry(|| fs::remove_dir(&app))?;
-    retry(|| fs::remove_dir(base))
+    retry_cleanup(|| fs::remove_dir(app.join(store::FOLDER)))?;
+    retry_cleanup(|| fs::remove_dir(&app))?;
+    retry_cleanup(|| fs::remove_dir(base))
 }

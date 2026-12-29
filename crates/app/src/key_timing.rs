@@ -24,8 +24,11 @@ pub fn display_value(value: f64, limit: f64) -> String {
 /// Whether an access list written as SDDL holds an entry of the file's own letting
 /// everyone in: one handed down by the folder (flag `ID`) does not count.
 pub fn own_grant(sddl: &str) -> bool {
-    sddl.split('(').skip(1).any(|entry| {
-        let part: Vec<_> = entry.trim_end_matches(')').split(';').collect();
+    // access_list requests only the DACL. Never count an entry from a trailing SACL.
+    let dacl = sddl.split_once("S:").map_or(sddl, |(d, _)| d);
+    dacl.split('(').skip(1).any(|entry| {
+        let Some(ace) = entry.strip_suffix(')') else { return false };
+        let part: Vec<_> = ace.split(';').collect();
         matches!(part[..], ["A", flags, _, _, _, "WD"] if !flags.contains("ID"))
     })
 }
@@ -145,12 +148,16 @@ impl KeyFrames {
         }
     }
 
+    /// A revision is not visible until its own complete frame has been submitted.
+    pub fn complete(&self, document: (u64, u64), revision: u64) -> bool {
+        !self.invalid && self.frames.last().is_some_and(|&(n, _)| n == KEYS)
+            && document == self.document && revision.checked_sub(self.initial) == Some(KEYS as u64)
+    }
+
     /// Keep the original first-key-per-frame check as well as all the keys.
     /// Time starts before PostMessage, including time spent waiting in the queue.
     pub fn elapsed(self, sent: &[Instant], document: (u64, u64), revision: u64) -> Option<(Vec<f64>, Vec<f64>)> {
-        if self.invalid || sent.len() != KEYS || self.frames.last()?.0 != KEYS
-            || document != self.document || revision.checked_sub(self.initial)? != KEYS as u64
-        {
+        if sent.len() != KEYS || !self.complete(document, revision) {
             return None;
         }
         let mut keys = Vec::with_capacity(KEYS);
@@ -221,6 +228,9 @@ mod tests {
     fn only_the_files_own_entry_counts_as_a_permission_to_keep() {
         assert!(own_grant("D:(A;;FR;;;WD)(A;ID;FA;;;BA)"));
         assert!(own_grant("(A;ID;FA;;;SY)(A;;0x120089;;;WD)"));
+        assert!(own_grant("D:(A;;FR;;;WD)S:(AU;FA;FA;;;WD)"));
+        assert!(!own_grant("D:(A;;FR;;;BA)S:(A;;FR;;;WD)"));
+        assert!(!own_grant("D:(A;;FR;;;WD"));
         for none in ["D:(A;ID;FA;;;WD)(A;ID;FA;;;BA)", "D:(D;;FR;;;WD)", "D:(A;;FA;;;BA)", "D:", ""] {
             assert!(!own_grant(none), "{none}");
         }
@@ -293,6 +303,23 @@ mod tests {
     fn times() -> Vec<Instant> {
         let start = Instant::now();
         (0..KEYS).map(|i| start + Duration::from_millis(i as u64)).collect()
+    }
+
+    #[test]
+    fn only_the_last_visible_frame_finishes_the_wait_and_keeps_its_full_delay() {
+        let sent = times();
+        let id = (3, 4);
+        let mut sample = KeyFrames::new(id, 7);
+        let revision = 7 + KEYS as u64;
+        let end = sent[KEYS - 1];
+        sample.shown(id, revision - 1, end, true);
+        sample.shown(id, revision, end, false);
+        assert!(!sample.complete(id, revision));
+        sample.shown(id, revision, end + Duration::from_millis(300), true);
+        assert!(sample.complete(id, revision));
+        assert!(!sample.complete(id, revision - 1));
+        assert!(!sample.complete((3, 5), revision));
+        assert_eq!(sample.elapsed(&sent, id, revision).unwrap().0.last(), Some(&300.0));
     }
 
     #[test]

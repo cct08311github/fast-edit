@@ -44,15 +44,18 @@ fn ticks(t: FILETIME) -> u64 {
 pub fn now() -> u64 {
     ticks(unsafe { GetSystemTimePreciseAsFileTime() })
 }
-/// When a process was created and when it ended; zero if Windows will not say, or not yet.
-pub fn times(process: HANDLE) -> (u64, u64) {
+/// The exit time is unavailable until the process has ended.
+pub fn times(process: HANDLE) -> (Option<u64>, Option<u64>) {
     let [mut c, mut e, mut k, mut u] = [FILETIME::default(); 4];
-    let _ = unsafe { GetProcessTimes(process, &mut c, &mut e, &mut k, &mut u) };
-    (ticks(c), ticks(e))
+    if unsafe { GetProcessTimes(process, &mut c, &mut e, &mut k, &mut u) }.is_err() {
+        return (None, None);
+    }
+    let recorded = |t| Some(ticks(t)).filter(|&v| v != 0);
+    (recorded(c), recorded(e))
 }
 /// Milliseconds. The creation time is coarser than the other marks, so this may be slightly negative.
-pub fn since(from: u64, to: u64) -> f64 {
-    (to as i64 - from as i64) as f64 / 1e4
+pub fn since(from: u64, to: u64) -> Option<f64> {
+    (from != 0 && to != 0).then(|| (to as i128 - from as i128) as f64 / 1e4)
 }
 
 /// Only the first time counts.
@@ -62,7 +65,7 @@ pub fn mark(at: At) {
 /// Each mark in milliseconds after this process was created.
 pub fn own() -> [Option<f64>; NAMES.len()] {
     let born = times(unsafe { GetCurrentProcess() }).0;
-    std::array::from_fn(|i| Some(TIMES[i].load(Ordering::Relaxed)).filter(|&t| t != 0).map(|t| since(born, t)))
+    std::array::from_fn(|i| since(born?, TIMES[i].load(Ordering::Relaxed)))
 }
 
 /// The last word of `--bench-start <result file> <file> [how]`.
@@ -80,18 +83,22 @@ pub fn driven(how: &str) -> bool {
 /// Reads `--bench-start`: an ordinary start that times itself. Returns the file to
 /// open for it.
 pub fn arguments(args: &[OsString]) -> Option<OsString> {
-    let file = match args {
-        [flag, out, file, ..] if flag == "--bench-start" => {
-            if !how(args).is_some_and(driven) {
-                let _ = OUT.set(out.into());
-            }
-            Some(file.clone())
-        }
-        _ => None,
-    };
+    let (file, report) = target(args);
+    if let Some(out) = report {
+        let _ = OUT.set(out);
+    }
     let plain = args.first().is_some_and(|a| a != "--bench" && a != "--bench-start" && a != "--bench-window");
     WANTS_FILE.store(plain || file.is_some(), Ordering::Relaxed);
     file
+}
+
+fn target(args: &[OsString]) -> (Option<OsString>, Option<PathBuf>) {
+    match args {
+        [flag, out, file, ..] if flag == "--bench-start" => {
+            (Some(file.clone()), (!how(args).is_some_and(driven)).then(|| out.into()))
+        }
+        _ => (None, None),
+    }
 }
 
 /// What draws first and whether to look for the graphics card, when a measurement
@@ -128,10 +135,13 @@ pub fn awaiting_frame() -> bool {
     TIMES[At::Frame as usize].load(Ordering::Relaxed) == 0
 }
 
+fn first(wants_file: bool, has_file: bool, pending: usize, awaiting: bool) -> bool {
+    awaiting && pending == 0 && (!wants_file || has_file)
+}
+
 /// Called for every complete frame. True when this run has nothing left to do.
 pub fn frame(has_file: bool, pending: usize) -> bool {
-    let waiting = pending > 0 || (WANTS_FILE.load(Ordering::Relaxed) && !has_file);
-    if waiting || !awaiting_frame() {
+    if !first(WANTS_FILE.load(Ordering::Relaxed), has_file, pending, awaiting_frame()) {
         return false;
     }
     mark(At::Frame);
@@ -140,6 +150,40 @@ pub fn frame(has_file: bool, pending: usize) -> bool {
     let mut text: String = NAMES.iter().zip(own()).filter_map(|(n, ms)| Some(format!("{n}\t{:.3}\r\n", ms?))).collect();
     text += &format!("{DRAWN_BY}\t{}\r\n", renderer());
     text += &crate::modules::lines();
-    let _ = std::fs::File::create_new(out).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    let _ = crate::bench::write_child(out, &text);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_process_times_do_not_become_elapsed_milliseconds() {
+        assert_eq!(since(0, 100), None);
+        assert_eq!(since(100, 0), None);
+        assert_eq!(since(20_000, 15_000), Some(-0.5));
+        assert_eq!(times(HANDLE::default()), (None, None));
+    }
+
+    #[test]
+    fn a_driven_child_never_publishes_its_first_frame_as_the_result() {
+        for (name, driver) in [("switch", true), ("draw-hardware", true), ("draw-software", true),
+                               ("hardware", false), ("software", false)] {
+            let args = ["--bench-start", "out", "file", name].map(OsString::from);
+            assert_eq!(how(&args), Some(name));
+            assert_eq!(driven(name), driver);
+            assert_eq!(how(&args[..3]), None);
+            assert_eq!(how(&args[1..]), None);
+        }
+        let args = ["--bench-start", "out", "file", "switch"].map(OsString::from);
+        assert_eq!(target(&args), (Some(OsString::from("file")), None));
+        assert_eq!(target(&args[..3]), (Some(OsString::from("file")), Some("out".into())));
+        assert_eq!(target(&args[1..]), (None, None));
+        assert!(!first(true, false, 0, true));
+        assert!(!first(true, true, 1, true));
+        assert!(first(true, true, 0, true));
+        assert!(first(false, false, 0, true));
+        assert!(!first(true, true, 0, false));
+    }
 }

@@ -12,6 +12,7 @@ pub struct Wakes<const N: usize> {
 
 impl<const N: usize> Wakes<N> {
     pub const fn new() -> Self {
+        const { assert!(N > 0); }
         Self { times: [const { AtomicU64::new(0) }; N], written: AtomicU64::new(0), stopped: AtomicBool::new(false) }
     }
 
@@ -124,6 +125,32 @@ mod tests {
         assert_eq!(wakes(&[10, 90, 20]).longest_gap(30, 40), Some(10));
         assert_eq!(wakes(&[u64::MAX - 1, 2]).longest_gap(1, 5), None);
         assert_eq!(wakes(&[0, u64::MAX, 3]).longest_gap(1, 5), Some(4));
+    }
+
+    #[test]
+    fn readers_never_treat_overwritten_slots_as_missed_wakes() {
+        let w = Wakes::<16>::new();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..10_000 {
+                        let end = w.written.load(Ordering::Acquire);
+                        if end >= 10 {
+                            if let Some(gap) = w.longest_gap(end - 8, end) {
+                                assert_eq!(gap, 1);
+                            }
+                        }
+                    }
+                });
+            }
+            start.wait();
+            for n in 1..=10_000 {
+                w.record(n);
+            }
+        });
+        assert_eq!(w.longest_gap(9_990, 10_000), Some(1));
     }
 
     #[test]

@@ -11,14 +11,14 @@ use crate::window::{message, pick_file, pick_folder, post};
 use fastedit_core::timing::median;
 use fastedit_core::Enc;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -30,7 +30,49 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod tabs;
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
+const IDLE: u8 = 0;
+const RUNNING: u8 = 1;
+const CLOSING: u8 = 2;
+static CONTROL: Control = Control::new();
+
+/// Leave the window and its job queue alive while the worker clears its files.
+/// The UI thread alone starts a run, requests closure and resumes normal quit.
+struct Control {
+    state: AtomicU8,
+}
+struct Run<'a>(&'a Control);
+
+impl Control {
+    const fn new() -> Self {
+        Self { state: AtomicU8::new(IDLE) }
+    }
+
+    fn begin(&self) -> Option<Run<'_>> {
+        self.state.compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Run(self))
+    }
+
+    fn defer_close(&self) -> bool {
+        self.state.compare_exchange(RUNNING, CLOSING, Ordering::AcqRel, Ordering::Acquire) != Err(IDLE)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CLOSING
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        self.0.state.store(IDLE, Ordering::Release);
+    }
+}
+
+pub(crate) fn defer_close() -> bool {
+    CONTROL.defer_close()
+}
+
+fn continuing() -> Result<(), String> {
+    if CONTROL.cancelled() { Err("已要求關閉量測視窗".into()) } else { Ok(()) }
+}
 const FOLDER: &str = "FastEdit-量測暫存";
 const LIMIT: Duration = Duration::from_secs(180);
 
@@ -42,9 +84,21 @@ struct Plan {
     quit: bool,
 }
 
+fn drive_letter(p: &Path) -> Option<u8> {
+    use std::path::{Component, Prefix};
+    let path = files::disk_path(p).ok()?;
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+        _ => None,
+    }
+}
+
 fn remote(p: &Path) -> bool {
-    let s = p.to_string_lossy();
-    s.starts_with(r"\\") || s.get(..3).is_none_or(|root| unsafe { GetDriveTypeW(PCWSTR(wide(root).as_ptr())) } == 4)
+    let Some(letter) = drive_letter(p) else { return true };
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // A drive we cannot identify gets only the smaller set of measurements.
+    matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 0 | 1 | 4)
 }
 fn free_space(p: &Path) -> u64 {
     let mut n = 0;
@@ -53,7 +107,8 @@ fn free_space(p: &Path) -> u64 {
 }
 fn known() -> Vec<(String, Option<PathBuf>, Vec<&'static str>)> {
     let roots: Vec<PathBuf> =
-        ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
+        ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os)
+            .map(PathBuf::from).filter(|p| p.is_absolute() && drive_letter(p).is_some()).collect();
     let find = |c: &[&str]| roots.iter().flat_map(|r| c.iter().map(move |c| r.join(c))).find(|p| p.is_file());
     vec![
         ("Notepad++".into(), find(&[r"Notepad++\notepad++.exe"]), vec!["-multiInst", "-nosession"]),
@@ -76,7 +131,7 @@ fn with_unsaved() -> bool {
 /// The benchmark takes over a window. Never put it in the process that
 /// owns a person's tabs, even if all of them were saved when they began.
 pub fn ask(h: HWND) {
-    if RUNNING.load(Ordering::Relaxed) {
+    if CONTROL.state.load(Ordering::Acquire) != IDLE {
         return;
     }
     let child = std::env::current_exe().and_then(|exe| Command::new(exe).arg("--bench-window").spawn());
@@ -87,7 +142,7 @@ pub fn ask(h: HWND) {
 
 /// Menu-driven run inside a fresh, isolated benchmark process.
 pub fn choose(h: HWND) {
-    if RUNNING.load(Ordering::Relaxed) {
+    if CONTROL.state.load(Ordering::Acquire) != IDLE {
         return;
     }
     if with_unsaved() {
@@ -133,44 +188,48 @@ pub fn from_args(args: &[std::ffi::OsString]) {
     let scale = args.get(1).and_then(|s| s.to_str()?.parse().ok()).unwrap_or(1.0f64);
     let scale = if scale.is_finite() { scale.clamp(0.01, 1.0) } else { 1.0 };
     let editors = known().into_iter().filter_map(|(n, p, a)| Some((n, p?, a))).collect();
-    start(Plan { dir: dir.into(), scale, editors, quit: true });
+    let Ok(dir) = files::disk_path(Path::new(dir)) else {
+        post(|a| a.quit = true);
+        return;
+    };
+    start(Plan { dir, scale, editors, quit: true });
 }
 
 fn start(p: Plan) {
-    if RUNNING.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    std::thread::spawn(move || {
+    let Some(active) = CONTROL.begin() else { return };
+    let quit = p.quit;
+    let worker = std::thread::Builder::new().spawn(move || {
         let dir = p.dir.join(FOLDER);
         let mut r = Report::default();
-        let out = p.dir.join(format!("FastEdit-量測結果-{}.txt", std::process::id()));
         // An existing folder is left alone: only files made here are ever deleted.
         let made = std::fs::create_dir(&dir).map_err(|e| e.to_string());
         let ours = made.is_ok();
-        if let Err(e) = made.and_then(|_| run(&p, &dir, &mut r)) {
+        let mut samples = Samples::default();
+        if let Err(e) = made.and_then(|_| run(&p, &dir, &mut r, &mut samples)) {
             r.line(&format!("\r\n量測中斷：{e}"));
             r.bad += 1;
         }
-        let folder = dir.clone();
+        let paths: Vec<_> = samples.0.iter().map(|(path, _)| path.clone()).collect();
         let safe = call(move |a| {
             let t = a.tab();
-            let ours = t.file().is_some_and(|path| path.starts_with(&folder));
-            if !a.unsaved() && t.view.comp.is_none() && (t.buf.is_blank() || ours) {
+            let ours = t.file().is_some_and(|path| paths.iter().any(|p| p == path));
+            if !a.unsaved() && can_clear(t, None) && (t.buf.is_blank() || ours) {
                 a.new_file(a.id());
                 true
             } else {
                 false
             }
-        });
+        }).unwrap_or(false);
         if !safe {
             r.fact("量測結束時仍有輸入或其他頁籤內容，已保留", false);
         }
         std::thread::sleep(Duration::from_millis(300));
         if ours {
-            for f in FILES {
-                let _ = std::fs::remove_file(dir.join(f));
+            let cleaned = samples.cleanup();
+            let removed = std::fs::remove_dir(&dir);
+            if let Err(e) = cleaned.and(removed) {
+                r.fact(&format!("量測暫存未能清理（{e}）"), false);
             }
-            let _ = std::fs::remove_dir(&dir);
         }
         // Last, so that it can be left out of a photo of the report.
         r.head("啟動時載入的模組");
@@ -179,17 +238,52 @@ fn start(p: Plan) {
             r.line(&l);
         }
         r.text += &crate::key_timing::ending(&r.unmeasured, r.bad);
-        let _ = File::create_new(&out).and_then(|mut f| f.write_all(format!("\u{FEFF}{}", r.text).as_bytes()));
-        RUNNING.store(false, Ordering::Relaxed);
-        let quit = p.quit;
+        let written = save_report(&p.dir, format!("\u{FEFF}{}", r.text).as_bytes(), quit);
         post(move |a| {
-            if quit && safe && !a.unsaved() {
-                a.quit = true;
+            let closing = CONTROL.cancelled();
+            drop(active);
+            if closing {
+                a.quit_asked();
             } else if !quit {
-                a.open_file(out);
+                match written {
+                    Ok(out) => a.open_file(out),
+                    Err(e) => a.tab_mut().buf.message = format!("無法寫入這次的量測結果（{e}）"),
+                }
+            } else if safe && !a.unsaved() {
+                a.quit = true;
             }
         });
     });
+    if let Err(e) = worker {
+        post(move |a| {
+            a.tab_mut().buf.message = format!("無法啟動量測（{e}）");
+            a.quit = quit && !a.unsaved();
+        });
+    }
+}
+
+fn save_report(dir: &Path, bytes: &[u8], automated: bool) -> io::Result<PathBuf> {
+    let mut path = dir.join(format!("FastEdit-量測結果-{}.txt", std::process::id()));
+    match write_new(&path, bytes) {
+        Err(e) if !automated && e.kind() == io::ErrorKind::AlreadyExists => {
+            path = dir.join(format!("FastEdit-量測結果-{}.txt", files::unique()));
+            write_new(&path, bytes)?;
+        }
+        other => other?,
+    }
+    Ok(path)
+}
+
+/// A reused process ID or an explicitly supplied output name must not
+/// overwrite an existing report, a device or an alternate data stream.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = OpenOptions::new().write(true).create_new(true).share_mode(0)
+        .access_mode((FILE_GENERIC_WRITE | DELETE).0).open(files::disk_path(path)?)?;
+    if let Err(e) = f.write_all(bytes) {
+        let _ = files::delete(&f);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -269,21 +363,38 @@ impl Report {
     }
 }
 
-fn call<R: Send + 'static>(f: impl FnOnce(&mut App) -> R + Send + 'static) -> R {
+fn call<R: Send + 'static>(f: impl FnOnce(&mut App) -> R + Send + 'static) -> Result<R, String> {
     let (tx, rx) = channel();
     post(move |a| {
         let _ = tx.send(f(a));
     });
-    rx.recv().expect("window closed")
+    reply(rx)
 }
+
+fn reply<R>(rx: Receiver<R>) -> Result<R, String> {
+    rx.recv().map_err(|_| "量測視窗已關閉".to_string())
+}
+
 fn wait(what: &str, limit: Duration, mut f: impl FnMut(&mut App) -> bool + Send + Clone + 'static) -> Result<(), String> {
+    wait_for(what, limit, move |a| f(a).then_some(()))
+}
+
+fn wait_for<R: Send + 'static>(
+    what: &str, limit: Duration, f: impl FnMut(&mut App) -> Option<R> + Send + Clone + 'static,
+) -> Result<R, String> {
+    until(what, limit, || {
+        continuing()?;
+        let mut g = f.clone();
+        call(move |a| g(a))
+    })
+}
+
+fn until<R>(what: &str, limit: Duration, mut check: impl FnMut() -> Result<Option<R>, String>) -> Result<R, String> {
     let t = Instant::now();
     loop {
-        let mut g = f.clone();
-        if call(move |a| g(a)) {
-            return Ok(());
+        if let Some(value) = check()? {
+            return Ok(value);
         }
-        let _ = &mut f;
         if t.elapsed() > limit {
             return Err(format!("等候「{what}」逾時"));
         }
@@ -308,22 +419,55 @@ fn timed(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App, bool) -> b
 /// The original action-to-frame measurement, and the same interval
 /// including time in the window queue. Both use the same complete frame.
 fn measure_action(act: impl FnOnce(&mut App) + Send + 'static, ready: fn(&App, bool) -> bool) -> Result<(f64, f64), String> {
+    measure_checked(move |a| { act(a); Ok(()) }, ready)
+}
+
+fn measure_checked(
+    act: impl FnOnce(&mut App) -> Result<(), String> + Send + 'static, ready: fn(&App, bool) -> bool,
+) -> Result<(f64, f64), String> {
+    continuing()?;
     let sent = Instant::now();
     let t = call(move |a| {
         let t = Instant::now();
         a.stats.shown = None;
         a.stats.want = Some(ready);
-        act(a);
-        t
-    });
-    wait("畫面", LIMIT, |a| a.stats.shown.is_some())?;
-    let s = call(|a| a.stats.shown.unwrap());
+        act(a).map(|_| t)
+    })??;
+    let s = wait_for("畫面", LIMIT, |a| a.stats.shown)?;
     crate::key_timing::action_ms(sent, t, s).ok_or("指令與畫面時間不符".into())
 }
+#[derive(Clone, Copy)]
+struct MeasuredEdit {
+    tab: u64,
+    token: u64,
+    revision: u64,
+}
+
+fn can_clear(t: &crate::tab::Tab, measured: Option<MeasuredEdit>) -> bool {
+    !t.buf.saving && t.buf.changing.is_none() && !t.view.pending_edits()
+        && (!t.buf.doc.dirty() || measured.is_some_and(|m| {
+            t.id == m.tab && t.is(crate::tab::Version::Revision(m.token, m.revision))
+        }))
+}
+
+fn clear_sample(a: &mut App, measured: Option<MeasuredEdit>) -> Result<(), String> {
+    if a.tabs.len() != 1 || !can_clear(a.tab(), measured) {
+        return Err("量測期間有其他內容，已保留並停止量測".into());
+    }
+    a.new_file(a.id());
+    Ok(())
+}
+
 fn open(p: &Path) -> Result<f64, String> {
     let p = p.to_owned();
-    call(|a| a.new_file(a.id()));
-    timed(move |a| a.open(a.id(), p, false), |a, visible| located(a, visible) && a.tab().buf.path.is_some())
+    call(|a| clear_sample(a, None))??;
+    measure_checked(move |a| {
+        if a.tabs.len() != 1 || !a.tab().is_unused() {
+            return Err("頁籤已有其他內容，已停止量測".into());
+        }
+        a.open(a.id(), p, false);
+        Ok(())
+    }, |a, visible| located(a, visible) && a.tab().buf.path.is_some()).map(|(drawing, _)| drawing)
 }
 /// Opening without buffering makes Windows drop the file from its cache.
 fn chill(p: &Path) {
@@ -348,17 +492,88 @@ fn log_text() -> String {
     }
     s
 }
-fn fill(p: &Path, block: &[u8], len: f64) -> std::io::Result<()> {
-    let mut f = File::create(p)?;
+// The worker can still be letting go of the lock or the document source.
+fn retry_cleanup(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let since = Instant::now();
+    loop {
+        match action() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            // Access denied, sharing or lock violation, or a directory still
+            // being emptied. Never retry our own rejected identity check.
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) && since.elapsed() < Duration::from_secs(1) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Names alone are not ownership: a create can fail, a path can be reused,
+/// and the benchmark itself replaces a file in the save and rotation tests.
+#[derive(Default)]
+struct Samples(Vec<(PathBuf, files::Stamp)>);
+
+fn same_file(a: files::Stamp, b: files::Stamp) -> bool {
+    match (a.identity, b.identity) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a.id == b.id && !matches!(a.id.0, 0 | u32::MAX) && !matches!(a.id.1, 0 | u64::MAX),
+        _ => false,
+    }
+}
+
+impl Samples {
+    fn create(&mut self, path: &Path) -> io::Result<File> {
+        let f = OpenOptions::new().write(true).create_new(true)
+            .access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0).open(path)?;
+        match files::Stamp::of(&f) {
+            Ok(stamp) if same_file(stamp, stamp) => self.0.push((path.to_owned(), stamp)),
+            _ => {
+                let _ = files::delete(&f);
+                return Err(io::Error::other("無法辨識量測檔案"));
+            }
+        }
+        Ok(f)
+    }
+
+    fn owned(&mut self, path: &Path) -> io::Result<&mut (PathBuf, files::Stamp)> {
+        self.0.iter_mut().find(|(name, _)| name == path).ok_or_else(|| io::Error::other("未建立量測檔案"))
+    }
+
+    fn cleanup(self) -> io::Result<()> {
+        let mut result = Ok(());
+        for (path, stamp) in self.0 {
+            // Check and remove through the same exclusive handle. Still try
+            // the remaining files if one was swapped, is busy or disappeared.
+            let cleaned = retry_cleanup(|| {
+                let f = OpenOptions::new().access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
+                    .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&path)?;
+                if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                    || !same_file(stamp, files::Stamp::of(&f)?)
+                {
+                    return Err(io::Error::other("量測檔案身分不符，已保留"));
+                }
+                files::delete(&f)
+            });
+            result = result.and(cleaned);
+        }
+        result
+    }
+}
+
+fn fill(samples: &mut Samples, p: &Path, block: &[u8], len: f64) -> std::io::Result<()> {
+    let mut f = samples.create(p)?;
     let mut n = 0;
     while (n as f64) < len {
+        if CONTROL.cancelled() {
+            return Err(std::io::Error::other("已要求關閉量測視窗"));
+        }
         f.write_all(block)?;
         n += block.len();
     }
     f.sync_all()
 }
 
-fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
+fn run(p: &Plan, dir: &Path, r: &mut Report, samples: &mut Samples) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let far = remote(&p.dir);
     machine(r);
@@ -368,9 +583,9 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
         (true, _) => "顯示卡".to_string(),
         (false, Some(e)) => format!("軟體（未切換，錯誤 {e:#010X}）"),
         (false, None) => "軟體".to_string(),
-    });
+    })?;
     r.line(&format!("以下量測的繪圖方式：{drawing}"));
-    let ((w, h), dpi) = call(|a| (a.size, a.dpi));
+    let ((w, h), dpi) = call(|a| (a.size, a.dpi))?;
     r.line(&format!("視窗客戶區：{w}×{h} 像素，縮放 {:.0}%", dpi / 96.0 * 100.0));
     r.line(&format!("測試位置：{}，檔案大小比例 {}", if far { "網路磁碟" } else { "本機磁碟" }, p.scale));
 
@@ -378,11 +593,11 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
     let text = log_text();
     let f = |i: usize| dir.join(FILES[i]);
     let t = Instant::now();
-    fill(&f(0), text.as_bytes(), 2.0 * gb).map_err(io)?;
-    fill(&f(1), &Enc::Big5.encode(&text).unwrap(), 2.0 * gb).map_err(io)?;
-    fill(&f(2), &Enc::Utf16Le.encode(&text).unwrap(), gb).map_err(io)?;
-    fill(&f(3), text.replace("\r\n", ",").as_bytes(), 0.5 * gb).map_err(io)?;
-    fill(&f(4), &text.as_bytes()[..text.find("[W").unwrap_or(100)], 1.0).map_err(io)?;
+    fill(samples, &f(0), text.as_bytes(), 2.0 * gb).map_err(io)?;
+    fill(samples, &f(1), &Enc::Big5.encode(&text).unwrap(), 2.0 * gb).map_err(io)?;
+    fill(samples, &f(2), &Enc::Utf16Le.encode(&text).unwrap(), gb).map_err(io)?;
+    fill(samples, &f(3), text.replace("\r\n", ",").as_bytes(), 0.5 * gb).map_err(io)?;
+    fill(samples, &f(4), &text.as_bytes()[..text.find("[W").unwrap_or(100)], 1.0).map_err(io)?;
     r.line(&format!("建立測試檔：{:.0} 秒", t.elapsed().as_secs_f64()));
 
     let (cold, warm) = if far { (500.0, 500.0) } else { (300.0, 100.0) };
@@ -391,7 +606,7 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
         r.head(&format!("{name}，{}", crate::text::size(len)));
         let mut cold_ms = vec![];
         for _ in 0..3 {
-            call(|a| a.new_file(a.id()));
+            call(|a| clear_sample(a, None))??;
             std::thread::sleep(Duration::from_millis(100));
             chill(&f(i));
             cold_ms.push(open(&f(i))?);
@@ -424,26 +639,34 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
                 if far { r.line(&format!("參考  {name}：{:.0} 毫秒", median(ms))) } else { r.check(&name, median(ms), "毫秒", 1000.0) }
             }
         }
-        if i == 0 {
-            typing(r, f(0), len, &text)?;
+        let measured = if i == 0 {
+            let edit = typing(r, f(0), len, &text)?;
             zooming(r)?;
-        }
+            Some(edit)
+        } else { None };
         // Last, so that taking things apart changes none of the numbers above.
         if i == 0 || i == 3 {
             breakdown(r)?;
+        }
+        if measured.is_some() {
+            call(move |a| clear_sample(a, measured))??;
         }
         if i == 3 {
             large(r, &f(3), len, far)?;
         }
     }
-    sharing(r, dir)?;
+    sharing(r, dir, samples)?;
     tabs::run(r, dir)?;
     if !far {
-        attributes(r, dir)?;
-        fill(&f(5), text.as_bytes(), 0.5 * gb).map_err(io)?;
+        attributes(r, dir, samples)?;
+        fill(samples, &f(5), text.as_bytes(), 0.5 * gb).map_err(io)?;
+        continuing()?;
         startup(r, &f(4), &f(5), &f(8));
+        continuing()?;
         switching(r, &f(4), &f(9));
+        continuing()?;
         cards(r, &[("超長單行檔", &f(3)), ("一般記錄檔", &f(5))], &f(9));
+        continuing()?;
         compare(p, r, &f(4), &f(5));
     }
     Ok(())
@@ -451,16 +674,16 @@ fn run(p: &Plan, dir: &Path, r: &mut Report) -> Result<(), String> {
 
 /// Jumps to the end and to 59 other places, while line numbers are still being counted.
 fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
-    call(|a| a.stats.stall = 0.0);
+    call(|a| a.stats.stall = 0.0)?;
     let ms = timed(|a| a.push(Cmd::Move(Move::DocEnd, false)), located)?;
     let t = Instant::now();
-    if !call(move |a| a.tab().view.selection() == (len, len) && a.tab().buf.doc.snapshot().len() == len) {
+    if !call(move |a| a.tab().view.selection() == (len, len) && a.tab().buf.doc.snapshot().len() == len)? {
         return Err("跳轉後的游標或檔案長度與測試檔尾不符".into());
     }
     r.check("跳到檔尾", ms, "毫秒", if far { 500.0 } else { 100.0 });
     wait("建立行號", LIMIT, |a| a.tab().buf.state != State::Loading)?;
     r.line(&format!("參考  行號全部算完：{:.0} 毫秒", t.elapsed().as_secs_f64() * 1e3));
-    if let Some(([queued, started, loaded], shown)) = call(|a| a.tab().buf.source.first_tail().zip(a.stats.shown)) {
+    if let Some(([queued, started, loaded], shown)) = call(|a| a.tab().buf.source.first_tail().zip(a.stats.shown))? {
         r.line(&format!(
             "參考  檔尾首筆分頁請求：排隊 {:.1}，讀取 {:.1}，讀完至跳尾畫面 {:.1} 毫秒（可能已預讀）",
             (started - queued).as_secs_f64() * 1e3,
@@ -472,11 +695,11 @@ fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
         let pos = (n * 37 % 61) as f64 / 61.0;
         timed(move |a| a.push(Cmd::ScrollTo(pos)), scrolled)?;
     }
-    r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall) as f64, "毫秒", 50.0);
-    r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())));
+    r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall)? as f64, "毫秒", 50.0);
+    r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())?));
     if len > fastedit_core::SMALL_FILE {
         r.check("記憶體", own_usage()?.working, "MB", 150.0);
-        let (pages, (rows, units)) = call(|a| (a.tab().buf.source.cached_bytes(), a.tab().view.layouts()));
+        let (pages, (rows, units)) = call(|a| (a.tab().buf.source.cached_bytes(), a.tab().view.layouts()))?;
         let u = own_usage()?;
         r.line(&format!(
             "參考  記憶體細目：工作集 {:.1} MB，私有 {:.1} MB，尖峰工作集 {:.1} MB，頁面快取 {pages} 位元組，排版快取 {rows} 列 {units} 字",
@@ -504,7 +727,7 @@ fn breakdown(r: &mut Report) -> Result<(), String> {
             free(&mut || a.tab().buf.source.drop_pages())?,
             free(&mut || a.gfx.release_target())?,
         ])
-    })?;
+    })??;
     for (i, what) in ["排版快取（含整理堆積）", "頁面快取", "繪圖目標"].iter().enumerate() {
         r.line(&format!(
             "參考  清掉{what}：私有記憶體減少 {:.1} MB，工作集減少 {:.1} MB",
@@ -525,9 +748,10 @@ fn large(r: &mut Report, file: &Path, len: u64, far: bool) -> Result<(), String>
     r.head("超長單行檔，大視窗（2560×1360）");
     enlarged(r, |r| {
         call(|a| {
-            a.new_file(a.id());
+            clear_sample(a, None)?;
             a.tab_mut().view.drop_layouts();
-        });
+            Ok::<_, String>(())
+        })??;
         open(file)?;
         jumps(r, len, far)?;
         breakdown(r)
@@ -536,7 +760,7 @@ fn large(r: &mut Report, file: &Path, len: u64, far: bool) -> Result<(), String>
 
 /// Runs `f` with the client area as large as `LARGE`, then gives the window back its size.
 fn enlarged(r: &mut Report, f: impl FnOnce(&mut Report) -> Result<(), String>) -> Result<(), String> {
-    let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
+    let hwnd = HWND(call(|a| a.hwnd.0 as isize)? as _);
     let mut was = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut was) }.map_err(|e| e.to_string())?;
     // Called from this thread, so the window handles its new size while the app is free.
@@ -549,7 +773,7 @@ fn enlarged(r: &mut Report, f: impl FnOnce(&mut Report) -> Result<(), String>) -
         let h = LARGE.1 as i32 + (outer.bottom - outer.top) - inner.bottom;
         let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
-    let (w, h) = call(|a| a.size);
+    let (w, h) = call(|a| a.size)?;
     r.line(&format!("參考  實際客戶區：{w}×{h} 像素"));
     r.fact("視窗已放大到指定大小", (w, h) == LARGE);
     let result = f(r);
@@ -573,19 +797,52 @@ fn zooming(r: &mut Report) -> Result<(), String> {
 
 // ---- Graphics card ----------------------------------------------------------------------
 
+fn fresh_output(base: &Path) -> Result<PathBuf, String> {
+    let out = base.with_extension(files::unique());
+    match out.try_exists() {
+        Ok(false) => Ok(out),
+        _ => Err("無法確認子行程的結果檔尚未存在".into()),
+    }
+}
+
+/// Mark the very end of a child's output. A failed exclusive create or
+/// incomplete write cannot turn an unrelated or partial file into a result.
+pub(super) fn write_child(path: &Path, text: &str) -> io::Result<()> {
+    write_new(path, format!("{text}\r\nFastEdit\t{}\r\n", std::process::id()).as_bytes())
+}
+
+fn child_report(path: &Path, pid: u32) -> io::Result<String> {
+    use std::io::Read;
+    let mut f = OpenOptions::new().read(true).access_mode((FILE_GENERIC_READ | DELETE).0)
+        .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+    let attrs = f.metadata()?.file_attributes();
+    if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY).0 != 0 {
+        return Err(io::Error::other("量測結果檔不是一般檔案"));
+    }
+    let mut text = String::new();
+    const MAX_REPORT: u64 = 1 << 20;
+    (&mut f).take(MAX_REPORT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_REPORT {
+        return Err(io::Error::other("量測結果檔過大，已保留"));
+    }
+    let trailer = format!("\r\nFastEdit\t{pid}\r\n");
+    if !text.ends_with(&trailer) {
+        return Err(io::Error::other("量測結果不完整或行程不符"));
+    }
+    text.truncate(text.len() - trailer.len());
+    files::delete(&f)?;
+    Ok(text)
+}
+
 /// Runs this program again to measure something in a process of its own, where the
 /// graphics driver is loaded from cold, or not at all.
 fn child(r: &mut Report, how: &str, file: &Path, out: &Path) -> Result<(), String> {
-    let _ = std::fs::remove_file(out);
+    continuing()?;
+    let out = fresh_output(out)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut s = spawn(Command::new(exe).arg("--bench-start").arg(out).arg(file).arg(how)).map_err(|e| e.to_string())?;
-    let ended = reap(&mut s.child, LIMIT);
-    let text = std::fs::read_to_string(out);
-    let _ = std::fs::remove_file(out);
-    if !ended {
-        return Err("超過 180 秒沒有結束".into());
-    }
-    let text = text.map_err(|_| "沒有寫出結果")?;
+    let mut s = spawn(Command::new(exe).arg("--bench-start").arg(&out).arg(file).arg(how)).map_err(|e| e.to_string())?;
+    reap(&mut s.child, LIMIT)?;
+    let text = child_report(&out, s.child.id()).map_err(|e| format!("未取得本次子行程的結果（{e}）"))?;
     let (head, lines) = text.split_once('\n').ok_or("結果不完整")?;
     let (bad, unmeasured) = crate::key_timing::read_child_head(head).ok_or("結果不完整")?;
     r.bad += bad;
@@ -621,7 +878,8 @@ fn cards(r: &mut Report, files: &[(&str, &Path)], out: &Path) {
 pub fn drive(args: &[std::ffi::OsString]) {
     let Some(how) = boot::how(args).filter(|h| boot::driven(h)).map(str::to_string) else { return };
     let out = PathBuf::from(&args[1]);
-    std::thread::spawn(move || {
+    let Some(active) = CONTROL.begin() else { return };
+    let worker = std::thread::Builder::new().spawn(move || {
         let mut r = Report::default();
         let done = match how.as_str() {
             "switch" => switch_run(&mut r),
@@ -631,9 +889,16 @@ pub fn drive(args: &[std::ffi::OsString]) {
             r.line(&format!("    未能量測：{e}"));
             r.bad += 1;
         }
-        let _ = std::fs::write(out, format!("{}\n{}", crate::key_timing::child_head(r.bad, &r.unmeasured), r.text));
-        post(|a| a.quit = true);
+        let text = format!("{}\n{}", crate::key_timing::child_head(r.bad, &r.unmeasured), r.text);
+        let _ = write_child(&out, &text);
+        post(move |a| {
+            drop(active);
+            a.quit = true;
+        });
     });
+    if worker.is_err() {
+        post(|a| a.quit = true);
+    }
 }
 
 /// A key press or a wheel step, taking turns.
@@ -648,7 +913,7 @@ fn input(h: HWND, i: u32) {
 }
 
 /// The longest stall since the last call, and its details.
-fn stall() -> (f64, String) {
+fn stall() -> Result<(f64, String), String> {
     call(take_stall)
 }
 
@@ -661,18 +926,19 @@ const SWITCHED: &str = "已換成顯示卡繪圖";
 
 fn switch_run(r: &mut Report) -> Result<(), String> {
     wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.frame_complete)?;
-    let hwnd = HWND(call(|a| a.hwnd.0 as isize) as _);
+    let hwnd = HWND(call(|a| a.hwnd.0 as isize)? as _);
     let software = own_usage()?;
-    stall();
+    stall()?;
     let t = Instant::now();
     let mut i = 0;
-    while call(|a| a.gfx.card.under_way()) && t.elapsed() < Duration::from_secs(60) {
+    while call(|a| a.gfx.card.under_way())? && t.elapsed() < Duration::from_secs(60) {
+        continuing()?;
         input(hwnd, i);
         i += 1;
         std::thread::sleep(Duration::from_millis(15));
     }
-    let (during, during_at) = stall();
-    let (ready, ms, error) = call(|a| (a.gfx.card.ready() || a.gfx.on_card, a.gfx.card.log.prepared_ms, a.gfx.card.log.error));
+    let (during, during_at) = stall()?;
+    let (ready, ms, error) = call(|a| (a.gfx.card.ready() || a.gfx.on_card, a.gfx.card.log.prepared_ms, a.gfx.card.log.error))?;
     r.line(&format!("參考  背景準備用時：{ms:.0} 毫秒"));
     r.check("背景準備期間畫面最長停頓", during, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{during_at}"));
@@ -698,12 +964,12 @@ fn switch_run(r: &mut Report) -> Result<(), String> {
         i += 1;
         std::thread::sleep(Duration::from_millis(15));
     }
-    let (after, after_at) = stall();
+    let (after, after_at) = stall()?;
     let (moved, frame, still) = call(|a| {
         let log = &a.gfx.card.log;
         let moved = log.switched.zip(log.started).map_or(0.0, |(to, from)| (to - from).as_secs_f64() * 1e3);
         (moved, log.frame_ms, a.gfx.on_card)
-    });
+    })?;
     r.line(&format!("參考  第一個完整畫面到換成顯示卡：{moved:.0} 毫秒（含模擬輸入的時間）"));
     r.line(&format!("參考  換後第一個畫面：{frame:.1} 毫秒"));
     r.check(AFTER_SWITCH, after, "毫秒", 50.0);
@@ -717,17 +983,31 @@ fn switch_run(r: &mut Report) -> Result<(), String> {
     Ok(())
 }
 
+/// Unlike switching, this child explicitly requires a hardware draw. A
+/// missing device explains the missing numbers but still fails this run.
+fn hardware_draw(r: &mut Report, on: bool, error: Option<i32>) -> Result<(), String> {
+    if on {
+        return Ok(());
+    }
+    let why = error.map_or_else(String::new, |e| format!("，錯誤 {e:#010X}"));
+    if error.is_some_and(crate::card::no_card) {
+        r.unmeasured.push(format!("大視窗顯示卡繪圖{why}"));
+    }
+    Err(format!("顯示卡不可用（未切換{why}），沒有數字"))
+}
+
 fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
     wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.tab().buf.state != State::Loading)?;
-    call(|a| a.make_copy(a.id()));
+    call(|a| a.make_copy(a.id()))?;
     wait("本機副本", LIMIT, |a| a.tab().buf.state == State::Ready)?;
     enlarged(r, |r| {
         if card {
-            call(|a| a.gfx.set_card(true));
+            call(|a| a.gfx.set_card(true))?;
         }
         timed(|a| a.push(Cmd::ScrollTo(0.5)), scrolled)?;
-        if card && !call(|a| a.gfx.on_card) {
-            return Err("顯示卡不可用（未切換），沒有數字".into());
+        if card {
+            let (on, error) = call(|a| (a.gfx.on_card, a.gfx.card.log.error))?;
+            hardware_draw(r, on, error)?;
         }
         let mut scroll = vec![];
         for _ in 0..200 {
@@ -750,7 +1030,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
                 return None;
             }
             Some((t.id, t.buf.token, doc.revision(), at, doc.snapshot().len(), a.body_reuses, a.row_repaints, a.stats.complete))
-        }).ok_or("大視窗輸入前檔案或游標位置不符")?;
+        })?.ok_or("大視窗輸入前檔案或游標位置不符")?;
         let mut expected = String::new();
         let mut typing = vec![];
         let mut elapsed = vec![];
@@ -781,7 +1061,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
                 doc.snapshot().clone(), take_layouts(), take_stall(a),
                 a.body_reuses - before, a.row_repaints - rows, a.stats.complete - paints,
             ))
-        }).ok_or("大視窗逐鍵輸入未完成")?;
+        })?.ok_or("大視窗逐鍵輸入未完成")?;
         verify_typed(&snap, start, len, expected.as_bytes())?;
         if detail.is_empty() || pause <= 0.0 {
             return Err("大視窗打字期間畫面訊息計時不完整".into());
@@ -815,7 +1095,7 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
         let u = own_usage()?;
         r.line(&format!("    記憶體：工作集 {:.1} MB，私有 {:.1} MB", u.working, u.private));
         r.check("大視窗工作集", u.working, "MB", 150.0);
-        r.fact("    量測期間繪圖方式沒有改變", call(|a| a.gfx.on_card) == card);
+        r.fact("    量測期間繪圖方式沒有改變", call(|a| a.gfx.on_card)? == card);
         Ok(())
     })
 }
@@ -825,16 +1105,27 @@ fn draw_run(r: &mut Report, card: bool) -> Result<(), String> {
 /// How long a process started here may take to end.
 const CHILD_LIMIT: Duration = Duration::from_secs(30);
 
-/// Waits for a child to end; after `limit` it is killed. True if it ended by itself.
-fn reap(c: &mut Child, limit: Duration) -> bool {
-    // Waits on the process itself, so nothing is lost to polling.
-    let ms = limit.as_millis() as u32;
-    let ended = unsafe { WaitForSingleObject(HANDLE(c.as_raw_handle()), ms) } == WAIT_OBJECT_0;
-    if !ended {
+/// Wait on the process itself. Never wait indefinitely after a failed kill,
+/// and never accept a report from a child that did not exit successfully.
+fn reap(c: &mut Child, limit: Duration) -> Result<(), String> {
+    let handle = HANDLE(c.as_raw_handle());
+    let status = unsafe { WaitForSingleObject(handle, limit.as_millis() as u32) };
+    if status != WAIT_OBJECT_0 {
         let _ = c.kill();
+        if unsafe { WaitForSingleObject(handle, 5000) } != WAIT_OBJECT_0 {
+            return Err("子行程未能結束".into());
+        }
+        return Err(if status == WAIT_TIMEOUT {
+            format!("超過 {} 秒沒有結束", limit.as_secs())
+        } else {
+            "無法等候子行程".into()
+        });
     }
-    let _ = c.wait();
-    ended
+    let status = c.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("子行程未正常結束（{status}）"));
+    }
+    Ok(())
 }
 
 struct Spawned {
@@ -842,25 +1133,24 @@ struct Spawned {
     /// The time just before the call that starts the process.
     before: u64,
     /// Milliseconds after `before`: when Windows says the process was created, and when the call returned.
-    created: f64,
-    returned: f64,
+    created: Option<f64>,
+    returned: Option<f64>,
 }
 fn spawn(c: &mut Command) -> std::io::Result<Spawned> {
     let before = boot::now();
     let child = c.spawn()?;
     let after = boot::now();
     let born = boot::times(HANDLE(child.as_raw_handle())).0;
-    Ok(Spawned { child, before, created: boot::since(before, born), returned: boot::since(before, after) })
+    Ok(Spawned { child, before, created: born.and_then(|t| boot::since(before, t)), returned: boot::since(before, after) })
 }
 
 /// For a program that only starts and ends: when the call returned and when the process ended.
 fn start_and_end(c: &mut Command) -> Result<(f64, f64), String> {
     let mut s = spawn(c).map_err(|e| e.to_string())?;
-    if !reap(&mut s.child, CHILD_LIMIT) {
-        return Err("超過 30 秒沒有結束".into());
-    }
+    reap(&mut s.child, CHILD_LIMIT)?;
     let ended = boot::times(HANDLE(s.child.as_raw_handle())).1;
-    Ok((s.returned, boot::since(s.before, ended)))
+    let elapsed = ended.and_then(|t| boot::since(s.before, t)).ok_or("未記錄行程結束時間")?;
+    Ok((s.returned.ok_or("未記錄建立行程的呼叫返回時間")?, elapsed))
 }
 
 /// One start of this program with a file, in milliseconds after just before the call.
@@ -884,26 +1174,24 @@ impl Start {
 }
 
 fn start_once(file: &Path, out: &Path, how: Option<&str>) -> Result<Start, String> {
-    let _ = std::fs::remove_file(out);
+    continuing()?;
+    let out = fresh_output(out)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut c = Command::new(exe);
-    c.arg("--bench-start").arg(out).arg(file);
+    c.arg("--bench-start").arg(&out).arg(file);
     c.args(how);
     let mut s = spawn(&mut c).map_err(|e| e.to_string())?;
-    let ended = reap(&mut s.child, CHILD_LIMIT);
-    let text = std::fs::read_to_string(out);
-    let _ = std::fs::remove_file(out);
-    if !ended {
-        return Err("超過 30 秒沒有結束".into());
-    }
-    let text = text.map_err(|_| "沒有寫出結果")?;
+    reap(&mut s.child, CHILD_LIMIT)?;
+    let text = child_report(&out, s.child.id()).map_err(|e| format!("未取得本次子行程的結果（{e}）"))?;
     let value = |name: &str| text.lines().find_map(|l| l.split_once('\t').filter(|p| p.0 == name).map(|p| p.1));
-    let at = boot::NAMES.map(|name| value(name)?.parse::<f64>().ok().map(|ms| s.created + ms));
+    let created = s.created.ok_or("未記錄行程建立時間")?;
+    let returned = s.returned.ok_or("未記錄建立行程的呼叫返回時間")?;
+    let at = boot::NAMES.map(|name| value(name)?.parse::<f64>().ok().map(|ms| created + ms).filter(|ms| ms.is_finite()));
     if at[boot::At::Frame as usize].is_none() {
         return Err("結果不完整".into());
     }
     let drawn_by = value(boot::DRAWN_BY).unwrap_or("未記錄").to_string();
-    Ok(Start { created: s.created, returned: s.returned, at, drawn_by })
+    Ok(Start { created, returned, at, drawn_by })
 }
 
 /// One line per step, one column per group of starts, each the median of its group.
@@ -963,15 +1251,16 @@ fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), S
     let (mut windows, mut empty, mut usual, mut hardware, mut software) = (vec![], vec![], vec![], vec![], vec![]);
     let own = std::env::current_exe().map_err(|e| e.to_string())?;
     for _ in 0..3 {
-        let mut cmd = Command::new(system().join("cmd.exe"));
-        windows.push(start_and_end(cmd.args(["/c", "exit"]).creation_flags(CREATE_NO_WINDOW.0))?);
+        continuing()?;
+        let mut cmd = Command::new(system()?.join("cmd.exe"));
+        windows.push(start_and_end(cmd.args(["/d", "/c", "exit"]).creation_flags(CREATE_NO_WINDOW.0))?);
         empty.push(start_and_end(Command::new(&own).arg("--bench-exit"))?);
         usual.push(start_once(small, out, None)?);
         hardware.push(start_once(small, out, Some("hardware"))?);
         software.push(start_once(small, out, Some("software"))?);
     }
     r.line("對照：只啟動就結束（3 次中位數）：");
-    for (name, v) in [("Windows 內建 cmd.exe /c exit", windows), ("本量測程式，進入 main 就結束", empty)] {
+    for (name, v) in [("Windows 內建 cmd.exe /d /c exit", windows), ("本量測程式，進入 main 就結束", empty)] {
         r.line(&format!(
             "    {name}：呼叫前到返回 {:.1} 毫秒，到行程結束 {:.1} 毫秒",
             median(v.iter().map(|p| p.0).collect()),
@@ -991,28 +1280,28 @@ fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), S
 fn search(q: &str) -> Result<(f64, Option<u64>), String> {
     let q = q.to_string();
     let t = Instant::now();
-    let snap = call(|a| a.tab().buf.doc.snapshot().clone());
+    let snap = call(|a| a.tab().buf.doc.snapshot().clone())?;
     let query = fastedit_core::search::Query::new(&q, snap.enc, true).map_err(|c| c.to_string())?;
     let found = query.count(&snap, files::threads(), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
     Ok((t.elapsed().as_secs_f64(), found))
 }
 
-fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), String> {
+fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<MeasuredEdit, String> {
     let (line, start) = crate::key_timing::middle(block, len).ok_or("測試記錄檔長度不符")?;
     let before = call(|a| {
         take_stall(a);
         crate::window::trace::take_labels();
         activity(a)
-    });
+    })?;
     let t = Instant::now();
-    call(|a| a.make_copy(a.id()));
+    call(|a| a.make_copy(a.id()))?;
     wait("本機副本", LIMIT, |a| matches!(a.tab().buf.state, State::Ready))?;
     r.line(&format!("參考  建立可編輯的本機副本：{:.1} 秒", t.elapsed().as_secs_f64()));
     // Include the switch to the editable copy. Never accept a frame from
     // before the jump, or reset an unreported stall before the first key.
     let ms = timed(move |a| a.push(Cmd::GotoLine(line)), located)?;
     let ((pause, detail), after, [made, reused, direct]) =
-        call(|a| (take_stall(a), activity(a), crate::window::trace::take_labels()));
+        call(|a| (take_stall(a), activity(a), crate::window::trace::take_labels()))?;
     let (paints, unchanged) = after.refreshes_since(&before);
     r.line(&format!("參考  建立本機副本至跳到中段的繪製次數：{}", paints - unchanged));
     r.line(&format!("參考  同期畫面更新要求 {paints} 次、畫面相同免送出 {unchanged} 次"));
@@ -1026,7 +1315,7 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<(), St
 
 /// A thousand edits to a fresh, generated document. Verify the bytes as
 /// well as the revision count before using the timing samples.
-fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: u64) -> Result<(), String> {
+fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: u64) -> Result<MeasuredEdit, String> {
     let targets = targets.iter().map(|p| files::disk_path(p)).collect::<std::io::Result<Vec<_>>>().map_err(|e| e.to_string())?;
     let hwnd = call(move |a| {
         let t = a.tab();
@@ -1040,10 +1329,14 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
         }
         a.stats.typing = Some(KeyFrames::new((t.id, t.buf.token), doc.revision()));
         Some(a.hwnd.0 as isize)
-    }).ok_or("輸入前的檔案、編碼或游標位置與測試資料不符")?;
+    })?.ok_or("輸入前的檔案、編碼或游標位置與測試資料不符")?;
     let mut expected = String::new();
     let mut sent = Vec::with_capacity(KEYS);
     for i in 0..KEYS {
+        if let Err(e) = continuing() {
+            call(|a| a.stats.typing = None)?;
+            return Err(e);
+        }
         let c = if i % 50 == 49 { '\r' } else { ['a', '中', ' ', 'z'][i % 4] };
         if c == '\r' {
             expected.push_str("\r\n");
@@ -1054,18 +1347,22 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
         // SAFETY: the benchmark's own window, with a single UTF-16 unit and no pointer.
         let result = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_CHAR, WPARAM(c as usize), LPARAM(0)) };
         if let Err(e) = result {
-            call(|a| a.stats.typing = None);
+            call(|a| a.stats.typing = None)?;
             return Err(format!("無法送出測試按鍵（{e}）"));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(200));
+    let complete = wait("最後一個按鍵的畫面", Duration::from_secs(5), |a| {
+        let t = a.tab();
+        t.view.pending() == 0 && a.stats.typing.as_ref().is_some_and(|s| s.complete((t.id, t.buf.token), t.buf.doc.revision()))
+    });
     let (sample, id, revision, typed, snap, (pause, detail)) = call(|a| {
         let sample = a.stats.typing.take();
         let t = a.tab();
         let doc = &t.buf.doc;
         (sample, (t.id, t.buf.token), doc.revision(), doc.dirty(), doc.snapshot().clone(), take_stall(a))
-    });
+    })?;
+    complete?;
     let Some((mut keys, mut frames)) = sample.and_then(|s| s.elapsed(&sent, id, revision)) else {
         return Err("未能核對每次按鍵和顯示畫面".into());
     };
@@ -1081,7 +1378,7 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
     r.line(&format!("參考  逐鍵反應時間中位數 {:.1} 毫秒", keys[keys.len() / 2]));
     r.check("輸入期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
-    Ok(())
+    Ok(MeasuredEdit { tab: id.0, token: id.1, revision })
 }
 
 fn verify_typed(snap: &fastedit_core::Snapshot, start: u64, len: u64, bytes: &[u8]) -> Result<(), String> {
@@ -1093,45 +1390,91 @@ fn verify_typed(snap: &fastedit_core::Snapshot, start: u64, len: u64, bytes: &[u
     Ok(())
 }
 
+fn observed(start: Instant, event: Option<Instant>) -> Option<Duration> {
+    event?.checked_duration_since(start)
+}
+
 /// Another program must be able to keep writing, and we must notice.
-fn sharing(r: &mut Report, dir: &Path) -> Result<(), String> {
+fn sharing(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), String> {
     r.head("與其他程式共用檔案");
     let p = dir.join(FILES[7]);
-    std::fs::write(&p, "第一行\r\n".repeat(1000)).map_err(|e| e.to_string())?;
+    samples.create(&p).and_then(|mut f| f.write_all("第一行\r\n".repeat(1000).as_bytes())).map_err(|e| e.to_string())?;
     open(&p)?;
     wait("載入", LIMIT, |a| a.tab().buf.state != State::Loading)?;
     std::thread::sleep(Duration::from_millis(1100));
-    let step = |name: &str, f: &dyn Fn() -> std::io::Result<()>, r: &mut Report| {
-        call(|a| a.stats.external_at = None);
+    let step = |name: &str, f: &mut dyn FnMut() -> std::io::Result<()>, r: &mut Report| -> Result<(), String> {
+        continuing()?;
+        let id = call(|a| {
+            a.stats.external_at = None;
+            (a.id(), a.tab().buf.token)
+        })?;
         let t = Instant::now();
         r.fact(&format!("開著檔案時，其他程式可以{name}"), f().is_ok());
-        let seen = wait("偵測", Duration::from_secs(5), |a| a.stats.external_at.is_some()).is_ok();
-        let secs = if seen { (call(|a| a.stats.external_at.unwrap()) - t).as_secs_f64() } else { 99.0 };
-        r.check(&format!("偵測到{name}"), secs, "秒", 2.0);
+        let seen = wait_for("偵測", Duration::from_secs(5), move |a| {
+            let b = &a.tab().buf;
+            if (a.id(), b.token) != id || b.external.is_none() {
+                return None;
+            }
+            observed(t, a.stats.external_at)
+        });
+        r.check(&format!("偵測到{name}"), seen.map_or(99.0, |d| d.as_secs_f64()), "秒", 2.0);
+        continuing()
     };
-    step("新增內容", &|| OpenOptions::new().append(true).open(&p)?.write_all(b"x\r\n"), r);
-    step("截短", &|| OpenOptions::new().write(true).open(&p)?.set_len(10), r);
+    let mut edit = |append: bool| -> io::Result<()> {
+        let mut f = OpenOptions::new().read(true).write(!append).append(append).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&p)?;
+        if !same_file(samples.owned(&p)?.1, files::Stamp::of(&f)?) {
+            return Err(io::Error::other("量測檔案身分不符"));
+        }
+        if append { f.write_all(b"x\r\n") } else { f.set_len(10) }
+    };
+    step("新增內容", &mut || edit(true), r)?;
+    step("截短", &mut || edit(false), r)?;
     let away = p.with_extension("old");
-    step("輪替", &|| {
-        std::fs::rename(&p, &away)?;
-        std::fs::write(&p, b"new\r\n")
-    }, r);
-    let _ = std::fs::remove_file(&away);
-    Ok(())
+    step("輪替", &mut || {
+        let owned = samples.owned(&p)?;
+        let file = OpenOptions::new().access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&p)?;
+        if !same_file(owned.1, files::Stamp::of(&file)?) {
+            return Err(io::Error::other("量測檔案身分不符"));
+        }
+        files::rotate_sample(&file, &away)?;
+        owned.0 = away.clone();
+        samples.create(&p)?.write_all(b"new\r\n")
+    }, r)
 }
 
-fn system() -> PathBuf {
+fn system_folder(b: &[u16], n: usize) -> Result<PathBuf, String> {
+    let missing = || "無法取得 Windows 系統目錄".to_string();
+    if n == 0 || n >= b.len() || b[..n].contains(&0) {
+        return Err(missing());
+    }
+    let path = PathBuf::from(String::from_utf16(&b[..n]).map_err(|_| missing())?);
+    if !path.is_absolute() || drive_letter(&path).is_none() {
+        return Err(missing());
+    }
+    Ok(path)
+}
+
+fn system() -> Result<PathBuf, String> {
     let mut b = [0u16; 512];
     let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
-    PathBuf::from(String::from_utf16_lossy(&b[..n]))
+    system_folder(&b, n)
 }
-fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
+fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), String> {
     r.head("存檔");
     let e = |e: std::io::Error| e.to_string();
     let p = dir.join(FILES[6]);
-    std::fs::write(&p, "原始內容\r\n").map_err(e)?;
+    continuing()?;
+    samples.create(&p).and_then(|mut f| f.write_all("原始內容\r\n".as_bytes())).map_err(e)?;
+    let original = samples.owned(&p).map_err(e)?.1;
+    // Deny replacement of the sample while icacls uses its name.
+    let hold = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&p).map_err(e)?;
+    if !same_file(original, files::Stamp::of(&hold).map_err(e)?) {
+        return Err("存檔量測檔案身分不符".into());
+    }
     // A permission of its own, so a save that lost it would show.
-    let granted = Command::new(system().join("icacls.exe")).arg(&p).args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
+    let granted = Command::new(system()?.join("icacls.exe")).arg(&p).args(["/grant", "*S-1-1-0:R"]).creation_flags(CREATE_NO_WINDOW.0).output();
     std::thread::sleep(Duration::from_millis(50));
     let look = |p: &Path| std::fs::metadata(p).map(|m| (m.creation_time(), m.file_attributes())).map_err(e);
     let (before, acl) = (look(&p)?, files::access_list(&p).ok());
@@ -1139,11 +1482,35 @@ fn attributes(r: &mut Report, dir: &Path) -> Result<(), String> {
     r.fact("測試檔已有自己的存取權限", own);
     open(&p)?;
     wait("載入", LIMIT, |a| a.tab().buf.state == State::Ready)?;
-    call(|a| {
+    drop(hold);
+    let expected = p.clone();
+    let (id, token) = call(move |a| {
+        let b = &a.tab().buf;
+        if CONTROL.cancelled() || b.path.as_ref() != Some(&expected) || b.doc.dirty() || b.saving
+            || !b.stamp.is_some_and(|stamp| same_file(original, stamp))
+        {
+            return None;
+        }
+        let target = (a.id(), b.token);
         a.push(Cmd::Insert("新增 ".into(), fastedit_core::EditKind::Single));
-        a.save(a.id(), None, false);
-    });
-    wait("存檔", LIMIT, |a| !a.tab().buf.doc.dirty())?;
+        a.save(target.0, None, false);
+        Some(target)
+    })?.ok_or("存檔量測已中斷或檔案已變更")?;
+    // Even on close, collect the stamp from the save already in flight.
+    // Never adopt the path's current occupant or a different tab's file.
+    let stamp = until("存檔", LIMIT, || {
+        let expected = p.clone();
+        call(move |a| {
+            let Some(i) = a.at(id) else { return Some(None) };
+            let b = &a.tabs[i].buf;
+            if b.token != token || b.path.as_ref() != Some(&expected) {
+                return Some(None);
+            }
+            (!b.saving).then_some(b.stamp.filter(|_| !b.doc.dirty()))
+        })
+    })?.ok_or("未能確認量測存檔結果")?;
+    samples.owned(&p).map_err(e)?.1 = stamp;
+    continuing()?;
     r.fact("內容正確", std::fs::read(&p).map_err(e)? == "新增 原始內容\r\n".as_bytes());
     r.fact("建立時間與屬性不變", look(&p)? == before);
     r.fact("存取權限不變", own && files::access_list(&p).ok() == acl);
@@ -1183,6 +1550,7 @@ struct Launch {
 }
 /// Starts an editor with a file and waits until its window names the file and answers messages.
 fn launch(exe: &Path, args: &[&str], file: &Path) -> Result<Launch, String> {
+    continuing()?;
     let t = Instant::now();
     let mut command = Command::new(exe);
     command.args(args).arg(file);
@@ -1202,13 +1570,20 @@ fn launch(exe: &Path, args: &[&str], file: &Path) -> Result<Launch, String> {
                 std::thread::sleep(Duration::from_millis(1500));
                 let used = usage(HANDLE(c.as_raw_handle()));
                 let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                break used.map(|u| Launch { ms, mb: u.working, created, returned });
+                break used.and_then(|u| Ok(Launch {
+                    ms,
+                    mb: u.working,
+                    created: created.ok_or("未記錄行程建立時間")?,
+                    returned: returned.ok_or("未記錄建立行程的呼叫返回時間")?,
+                }));
             }
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    reap(&mut c, Duration::from_secs(10));
-    result
+    let ended = reap(&mut c, Duration::from_secs(10));
+    let stats = result?;
+    ended?;
+    Ok(stats)
 }
 fn version(p: &Path) -> String {
     unsafe {
@@ -1233,7 +1608,11 @@ fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) {
     r.line("量法相同：從啟動程式，到視窗標題出現檔名且能回應為止；各 3 次取中位數。");
     r.line("但那一刻各程式載入的範圍不同（FastEdit 先顯示第一頁，其餘在背景讀），數字只供參考。");
     let size = std::fs::metadata(big).map_or(0, |m| m.len());
-    let mut editors = vec![("FastEdit".to_string(), std::env::current_exe().unwrap_or_default(), vec![])];
+    let Ok(own) = std::env::current_exe() else {
+        r.fact("可辨識量測程式位置", false);
+        return;
+    };
+    let mut editors = vec![("FastEdit".to_string(), own, vec![])];
     editors.extend(p.editors.iter().cloned());
     for (name, exe, args) in editors {
         let v = if name == "FastEdit" { env!("CARGO_PKG_VERSION").into() } else { version(&exe) };
@@ -1277,4 +1656,209 @@ fn machine(r: &mut Report) {
         m.ullTotalPhys as f64 / 1073741824.0
     ));
     r.line("「畫面」的時間都算到繪圖指令完成為止，不含桌面合成與螢幕更新。");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_synthetic_edits_requires_the_exact_measured_revision() {
+        let mut t = crate::tab::Tab::new();
+        assert!(can_clear(&t, None));
+        t.buf.doc.edit(0, 0, b"sample", 0, fastedit_core::EditKind::Single);
+        let verified = Some(MeasuredEdit { tab: t.id, token: t.buf.token, revision: t.buf.doc.revision() });
+        assert!(!can_clear(&t, None));
+        assert!(can_clear(&t, verified));
+        t.buf.saving = true;
+        assert!(!can_clear(&t, verified));
+        t.buf.saving = false;
+        let mut other = crate::tab::Tab::new();
+        other.buf.doc.edit(0, 0, b"draft", 0, fastedit_core::EditKind::Single);
+        assert!(!can_clear(&other, verified));
+        t.buf.token += 1;
+        assert!(!can_clear(&t, verified));
+        t.buf.token -= 1;
+        t.buf.doc.edit(0, 0, b"edit", 0, fastedit_core::EditKind::Single);
+        assert!(!can_clear(&t, verified));
+    }
+
+    #[test]
+    fn drive_roots_handle_extended_paths_and_unicode() {
+        assert_eq!(drive_letter(Path::new(r"C:\資料")), Some(b'C'));
+        assert_eq!(drive_letter(Path::new(r"\\?\C:\資料")), Some(b'C'));
+        assert_eq!(drive_letter(Path::new(r"\\server\share\file")), None);
+        assert_eq!(drive_letter(Path::new(r"\\?\UNC\server\share\file")), None);
+        let here = drive_letter(&std::env::current_dir().unwrap());
+        for short in [".", "a", "測試", r".\測試"] {
+            assert_eq!(drive_letter(Path::new(short)), here);
+        }
+    }
+
+    #[test]
+    fn a_missing_or_short_system_directory_never_falls_back_to_search() {
+        let path = wide(r"C:\Windows\System32");
+        assert_eq!(system_folder(&path, path.len() - 1).unwrap(), Path::new(r"C:\Windows\System32"));
+        for n in [0, path.len(), path.len() + 1] {
+            assert!(system_folder(&path, n).is_err());
+        }
+        assert!(system_folder(&wide("dir"), 3).is_err());
+        assert!(system_folder(&[0xd800, 0], 1).is_err());
+    }
+
+    #[test]
+    fn reports_never_replace_an_existing_result_or_open_it_on_error() {
+        let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work");
+        std::fs::create_dir_all(&work).unwrap();
+        let p = work.join(format!("report-{}.txt", files::unique()));
+        write_new(&p, b"first").unwrap();
+        assert!(write_new(&p, b"other").is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"first");
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn interactive_reports_retry_collisions_but_automation_keeps_its_pid_contract() {
+        let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work");
+        std::fs::create_dir_all(&work).unwrap();
+        let dir = work.join(format!("reports-{}", files::unique()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = save_report(&dir, b"original", true).unwrap();
+        assert_eq!(first, dir.join(format!("FastEdit-量測結果-{}.txt", std::process::id())));
+        assert!(save_report(&dir, b"automated", true).is_err());
+        let later = save_report(&dir, b"interactive", false).unwrap();
+        assert_ne!(first, later);
+        assert_eq!(std::fs::read(&first).unwrap(), b"original");
+        assert_eq!(std::fs::read(&later).unwrap(), b"interactive");
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(later).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_child_must_have_finished_its_own_report_before_we_consume_it() {
+        let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work");
+        std::fs::create_dir_all(&work).unwrap();
+        let path = fresh_output(&work.join("child.txt")).unwrap();
+        write_child(&path, "0\nmeasured").unwrap();
+        let pid = std::process::id();
+        assert!(child_report(&path, pid.wrapping_add(1)).is_err());
+        assert!(path.is_file());
+        assert_eq!(child_report(&path, pid).unwrap(), "0\nmeasured");
+        assert!(!path.exists());
+        write_new(&path, b"0\npartial").unwrap();
+        assert!(child_report(&path, pid).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"0\npartial");
+        std::fs::remove_file(path).unwrap();
+        let path = fresh_output(&work.join("large.txt")).unwrap();
+        write_child(&path, &"x".repeat(1 << 20)).unwrap();
+        assert!(child_report(&path, pid).is_err());
+        assert!(path.is_file());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cleanup_never_removes_a_collision_or_replacement_and_continues_after_a_failure() {
+        let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work");
+        std::fs::create_dir_all(&work).unwrap();
+        let dir = work.join(format!("measurement-{}", files::unique()));
+        std::fs::create_dir(&dir).unwrap();
+        let (collision, replaced, moved, ours) = (dir.join(FILES[0]), dir.join(FILES[1]), dir.join("moved"), dir.join(FILES[2]));
+        let mut files = Samples::default();
+        write_new(&collision, b"old").unwrap();
+        assert!(files.create(&collision).is_err());
+        files.create(&replaced).unwrap().write_all(b"original").unwrap();
+        std::fs::rename(&replaced, &moved).unwrap();
+        write_new(&replaced, b"new").unwrap();
+        drop(files.create(&ours).unwrap());
+        assert!(files.cleanup().is_err());
+        assert!(!ours.exists());
+        for (path, text) in [(collision, "old"), (replaced, "new"), (moved, "original")] {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_transient_cleanup_failures_are_retried() {
+        let mut attempts = 0;
+        let failed = retry_cleanup(|| {
+            attempts += 1;
+            Err(io::Error::other("identity mismatch"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(attempts, 1);
+        let mut busy = true;
+        retry_cleanup(|| {
+            if std::mem::take(&mut busy) { Err(io::Error::from_raw_os_error(32)) } else { Ok(()) }
+        }).unwrap();
+        retry_cleanup(|| Err(io::ErrorKind::NotFound.into())).unwrap();
+    }
+
+    #[test]
+    fn an_in_flight_save_can_finish_even_after_close_has_been_requested() {
+        let control = Control::new();
+        let _run = control.begin().unwrap();
+        assert!(control.defer_close());
+        let mut pending = true;
+        let saved = until("save", Duration::from_secs(1), || {
+            assert!(control.cancelled());
+            Ok((!std::mem::take(&mut pending)).then_some(42))
+        });
+        assert_eq!(saved, Ok(42));
+        assert!(until::<()>("save", Duration::ZERO, || Ok(None)).is_err());
+    }
+
+    #[test]
+    fn closing_requests_cancellation_but_allows_cleanup_before_quitting() {
+        let control = Control::new();
+        assert!(!control.defer_close());
+        let run = control.begin().unwrap();
+        assert!(control.begin().is_none());
+        assert!(control.defer_close());
+        assert!(control.defer_close());
+        assert!(control.cancelled());
+        assert!(control.begin().is_none());
+        drop(run);
+        assert!(!control.defer_close());
+        let _another = control.begin().unwrap();
+        assert!(!control.cancelled());
+    }
+
+    #[test]
+    fn disconnected_window_is_an_error_not_a_panic() {
+        let (tx, rx) = channel::<u32>();
+        drop(tx);
+        assert!(reply(rx).is_err());
+    }
+
+    #[test]
+    fn an_older_notice_never_counts_as_a_zero_latency_event() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(50);
+        assert_eq!(observed(now, None), None);
+        assert_eq!(observed(later, Some(now)), None);
+        assert_eq!(observed(now, Some(later)), Some(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn missing_hardware_is_named_but_does_not_pass_the_required_draw() {
+        let mut r = Report::default();
+        assert!(hardware_draw(&mut r, true, None).is_ok());
+        assert!(hardware_draw(&mut r, false, Some(0x8000_4005u32 as i32)).is_err());
+        assert!(r.unmeasured.is_empty());
+        let e = hardware_draw(&mut r, false, Some(0x887a_0004u32 as i32)).unwrap_err();
+        assert!(e.contains("887A0004"));
+        assert_eq!(r.unmeasured.len(), 1);
+    }
+
+    #[test]
+    fn startup_rows_preserve_a_negative_interval_and_do_not_bridge_a_missing_mark() {
+        let mut start = Start { created: 1.0, returned: 3.0, at: [None; boot::NAMES.len()], drawn_by: String::new() };
+        start.at[0] = Some(0.5);
+        start.at[2] = Some(4.0);
+        start.at[3] = Some(5.0);
+        assert_eq!(&start.rows()[2..6], &[Some((0.5, -0.5)), None, None, Some((5.0, 1.0))]);
+    }
 }

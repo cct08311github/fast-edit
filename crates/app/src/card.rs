@@ -2,7 +2,9 @@
 //! much sooner; a background thread then gets a target on the card ready, and the UI
 //! thread takes it over when the person pauses.
 use crate::gfx::{self, rgb};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use fastedit_core::theme::LIGHT as COLOR;
 use windows::core::Result;
@@ -48,11 +50,22 @@ unsafe impl Send for Set {}
 /// What a preparation brought, and how long it took.
 type Prepared = (Result<Set>, Duration);
 
+struct Preparation {
+    rx: Receiver<Prepared>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 enum State {
     Off,
     /// To be prepared, not before this time.
     Waiting(Instant),
-    Preparing(Receiver<Prepared>),
+    Preparing(Preparation),
     Ready(Set),
     /// Drawing with the card since then.
     Active(Instant),
@@ -103,24 +116,36 @@ impl Card {
             return;
         }
         let (tx, rx) = channel();
+        let preparing = Preparation { rx, cancel: Arc::default() };
+        let cancel = preparing.cancel.clone();
         let (hwnd, kind) = (hwnd.0 as isize, self.kind);
         let started = crate::background::spawn(move || {
             let from = Instant::now();
-            let set = prepare(HWND(hwnd as _), kind, size, dpi, font_size);
+            let set = prepare(HWND(hwnd as _), kind, size, dpi, font_size, &cancel);
             let _ = tx.send((set, from.elapsed()));
+            // Closing keeps the window pumping messages until preparation ends.
+            // Also wake it if Windows could not arm the retry timer.
+            if cancel.load(Ordering::Acquire) && Arc::strong_count(&cancel) > 1 {
+                crate::window::post(|_| {});
+            }
         });
         if started.is_err() {
             return self.failed();
         }
-        self.state = State::Preparing(rx);
+        self.state = State::Preparing(preparing);
         #[cfg(feature = "bench")]
         self.log.started.get_or_insert(now);
     }
 
     /// Takes in what the background thread has sent, without waiting.
     pub fn poll(&mut self) {
-        let State::Preparing(rx) = &self.state else { return };
-        match rx.try_recv() {
+        let State::Preparing(p) = &self.state else { return };
+        match p.rx.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            _ if p.cancel.load(Ordering::Acquire) => {
+                // If closing is called off, the window can use the card again.
+                self.state = State::Waiting(Instant::now() + RETRY);
+            }
             Ok((set, _took)) => {
                 #[cfg(feature = "bench")]
                 {
@@ -132,7 +157,6 @@ impl Card {
                     Err(_) => self.failed(),
                 }
             }
-            Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => self.failed(),
         }
     }
@@ -161,10 +185,13 @@ impl Card {
     }
     /// The target in use stopped working.
     pub fn lost(&mut self) {
+        self.lost_at(Instant::now());
+    }
+    fn lost_at(&mut self, now: Instant) {
         match self.state {
             // Not looking for the card at all.
             State::Off => return,
-            State::Active(since) if since.elapsed() >= STEADY => self.failures = 0,
+            State::Active(since) if now.saturating_duration_since(since) >= STEADY => self.failures = 0,
             _ => {}
         }
         self.failed();
@@ -174,10 +201,32 @@ impl Card {
         self.state = if self.failures < TRIES { State::Waiting(Instant::now() + RETRY) } else { State::Off };
     }
 
-    /// Gives a preparation still running a moment, for a program that is ending.
+    /// Called on the owning thread before DestroyWindow. Do not destroy the
+    /// HWND while a driver call can still use it. Do not block the window either.
+    pub fn ready_to_close(&mut self) -> bool {
+        if let State::Preparing(p) = &self.state {
+            p.cancel.store(true, Ordering::Release);
+            self.poll();
+        }
+        !matches!(self.state, State::Preparing(_))
+    }
+
+    /// After detach, cover an abnormal exit from the message loop. The normal
+    /// close already drained the worker. Keep dispatching synchronous sends
+    /// without removing queued messages or re-entering with an App borrow.
     pub fn finish(self, limit: Duration) {
-        if let State::Preparing(rx) = self.state {
-            let _ = rx.recv_timeout(limit);
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE};
+        if let State::Preparing(p) = self.state {
+            p.cancel.store(true, Ordering::Release);
+            let start = Instant::now();
+            while start.elapsed() < limit {
+                // SAFETY: a valid local buffer. Peek dispatches pending sent messages.
+                let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+                let left = limit.saturating_sub(start.elapsed());
+                if !matches!(p.rx.recv_timeout(left.min(Duration::from_millis(10))), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    break;
+                }
+            }
         }
     }
 
@@ -193,11 +242,27 @@ impl Card {
     }
 }
 
+fn may_prepare(hwnd: HWND, cancel: &AtomicBool) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    // The normal close path keeps this HWND alive. Also reject a window
+    // already gone after an unexpected teardown.
+    if cancel.load(Ordering::Acquire) || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
+    Ok(())
+}
+
 /// Runs on a thread of its own, with a factory of its own.
-fn prepare(hwnd: HWND, kind: D2D1_RENDER_TARGET_TYPE, size: (u32, u32), dpi: f32, font_size: f32) -> Result<Set> {
+fn prepare(
+    hwnd: HWND, kind: D2D1_RENDER_TARGET_TYPE, size: (u32, u32), dpi: f32, font_size: f32, cancel: &AtomicBool,
+) -> Result<Set> {
+    may_prepare(hwnd, cancel)?;
     let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
+    may_prepare(hwnd, cancel)?;
     let target = gfx::target(&factory, hwnd, kind, size)?;
+    may_prepare(hwnd, cancel)?;
     unsafe { target.rt.SetDpi(dpi, dpi) };
+    may_prepare(hwnd, cancel)?;
     warm_up(&target.rt, &target.brush, font_size)?;
     Ok(Set { factory, target })
 }
@@ -274,7 +339,7 @@ mod tests {
     #[test]
     fn a_tiny_target_still_prepares_the_copy_label() {
         let hwnd = test_window(32, 16);
-        let set = prepare(hwnd, D2D1_RENDER_TARGET_TYPE_SOFTWARE, (32, 16), 144.0, 15.0).unwrap();
+        let set = prepare(hwnd, D2D1_RENDER_TARGET_TYPE_SOFTWARE, (32, 16), 144.0, 15.0, &AtomicBool::new(false)).unwrap();
         let pixels = unsafe { set.target.rt.GetPixelSize() };
         assert_eq!((pixels.width, pixels.height), (32, 16));
         drop(set);
@@ -296,6 +361,65 @@ mod tests {
             assert!(m.width > 0.0 && m.width <= MIN_WIDTH - LEFT);
             assert!(m.height > 0.0 && m.height <= crate::view::STATUS_H);
         }
+    }
+
+    #[test]
+    fn closing_cancels_a_slow_preparation_without_blocking_the_message_loop() {
+        let hwnd = test_window(32, 16);
+        let mut card = Card::new();
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        card.state = State::Preparing(Preparation { rx, cancel: cancel.clone() });
+        // Withhold completion until close returns. If close blocks, release
+        // the channel after a timeout so that the regression fails promptly.
+        let (release, wait) = channel();
+        let worker = std::thread::spawn(move || {
+            if wait.recv_timeout(Duration::from_secs(5)).is_ok() {
+                let _ = tx.send((Err(windows::Win32::Foundation::E_ABORT.into()), Duration::ZERO));
+            }
+        });
+        assert!(!card.ready_to_close());
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(may_prepare(hwnd, &cancel).is_err());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(card.ready_to_close());
+        assert_eq!(card.failures, 0);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        assert!(may_prepare(hwnd, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn disconnected_workers_and_dropped_receivers_do_not_leave_a_preparation_running() {
+        let mut card = Card::new();
+        let (tx, rx) = channel();
+        card.state = State::Preparing(Preparation { rx, cancel: Arc::default() });
+        drop(tx);
+        card.poll();
+        assert_eq!(card.failures, 1);
+        assert!(matches!(card.state, State::Waiting(_)));
+        let (_tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        card.state = State::Preparing(Preparation { rx, cancel: cancel.clone() });
+        card.finish(Duration::ZERO);
+        assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn losing_a_steady_card_resets_failures_and_off_ignores_loss() {
+        let mut card = Card::off();
+        card.lost();
+        assert_eq!(card.failures, 0);
+        card.failures = TRIES - 1;
+        card.active();
+        card.lost();
+        assert_eq!(card.failures, TRIES);
+        assert!(matches!(card.state, State::Off));
+        let active = Instant::now();
+        card.state = State::Active(active);
+        card.lost_at(active + STEADY);
+        assert_eq!(card.failures, 1);
+        assert!(matches!(card.state, State::Waiting(_)));
     }
 
     #[test]

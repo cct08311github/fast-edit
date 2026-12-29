@@ -73,6 +73,10 @@ impl App {
 
     /// The window is to close.
     pub fn quit_asked(&mut self) {
+        #[cfg(feature = "bench")]
+        if crate::bench::defer_close() {
+            return;
+        }
         // Closing does not wait for a session that another process holds.
         self.journal.stop_waiting();
         if !self.round.as_ref().is_some_and(|r| r.plan.is_quit()) {

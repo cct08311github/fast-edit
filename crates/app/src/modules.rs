@@ -10,22 +10,24 @@ use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW
 use windows::Win32::System::ProcessStatus::K32EnumProcessModules;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-static AT_MAIN: OnceLock<Vec<isize>> = OnceLock::new();
+static AT_MAIN: OnceLock<Vec<String>> = OnceLock::new();
 /// Full paths: loaded on entering main, and added up to the first frame.
 static SEEN: OnceLock<[Vec<String>; 2]> = OnceLock::new();
 
 /// The K32 form is part of kernel32, so asking loads nothing.
-fn loaded() -> Vec<isize> {
+fn loaded() -> Vec<String> {
     let mut m = [HMODULE::default(); 1024];
     let mut needed = 0;
     let ok = unsafe { K32EnumProcessModules(GetCurrentProcess(), m.as_mut_ptr(), size_of_val(&m) as u32, &mut needed) };
     let n = if ok.as_bool() { (needed as usize / size_of::<HMODULE>()).min(m.len()) } else { 0 };
-    m[..n].iter().map(|m| m.0 as isize).collect()
+    // Resolve names in this snapshot. A handle may be invalid or reused by
+    // the time of the next one. Reuse the buffer during the startup measurement.
+    let mut buffer = vec![0u16; 32768];
+    m[..n].iter().filter_map(|&m| path(m, &mut buffer)).collect()
 }
-fn path(m: HMODULE) -> String {
-    let mut b = vec![0u16; 32768];
-    let n = unsafe { GetModuleFileNameW(Some(m), &mut b) } as usize;
-    String::from_utf16_lossy(&b[..n.min(b.len())])
+fn path(m: HMODULE, b: &mut [u16]) -> Option<String> {
+    let n = unsafe { GetModuleFileNameW(Some(m), b) } as usize;
+    (n > 0 && n < b.len()).then(|| String::from_utf16_lossy(&b[..n]))
 }
 /// Call first thing in main.
 pub fn enter() {
@@ -35,8 +37,11 @@ pub fn enter() {
 pub fn first_frame() {
     let now = loaded();
     let before = AT_MAIN.get().map_or(&[][..], |v| v);
-    let paths = |v: &mut dyn Iterator<Item = &isize>| v.map(|&m| path(HMODULE(m as _))).collect();
-    let _ = SEEN.set([paths(&mut before.iter()), paths(&mut now.iter().filter(|m| !before.contains(m)))]);
+    let _ = SEEN.set(snapshots(before, now));
+}
+
+fn snapshots(before: &[String], now: Vec<String>) -> [Vec<String>; 2] {
+    [before.to_vec(), now.into_iter().filter(|path| !before.contains(path)).collect()]
 }
 
 /// What a version block holds under `key`, as UTF-16 units; `unit` is the bytes per
@@ -76,7 +81,7 @@ fn name(path: &str) -> String {
 }
 /// File names of those not from Microsoft, by their own account, this program aside.
 fn others(seen: &[Vec<String>; 2]) -> Vec<String> {
-    let own = unsafe { GetModuleHandleW(None) }.map(|m| path(m)).unwrap_or_default();
+    let own = unsafe { GetModuleHandleW(None) }.ok().and_then(|m| path(m, &mut vec![0; 32768])).unwrap_or_default();
     let all = seen.iter().flatten().filter(|p| **p != own);
     all.filter(|p| !company(p).is_some_and(|c| c.starts_with("Microsoft"))).map(|p| name(p)).collect()
 }
@@ -123,4 +128,18 @@ pub fn report(main: Option<f64>, frame: Option<f64>) -> Vec<String> {
     r.push(each("main 到第一個畫面的時間 ÷ 新增模組數", frame.zip(main).map(|(f, m)| f - m), added));
     r.push(format!("對照  只啟動就結束（--bench-exit）停在進入 main：載入 {first} 個模組"));
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_snapshot_survives_unloading_and_address_reuse() {
+        let before = vec![r"C:\first\first.dll".to_string(), r"C:\same\same.dll".to_string()];
+        let after = vec![r"C:\later\later.dll".to_string(), before[1].clone()];
+        let seen = snapshots(&before, after);
+        assert_eq!(names(&seen[0]), ["first.dll", "same.dll"]);
+        assert_eq!(names(&seen[1]), ["later.dll"]);
+    }
 }

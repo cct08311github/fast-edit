@@ -52,6 +52,7 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
     let mut paths = vec![];
     let mut handles = vec![];
     for n in 0..COUNT {
+        super::continuing()?;
         let path = dir.join(format!("fe-memory-{n:03}.txt"));
         // Windows removes precisely these files, including after a partial write or
         // a failed measurement. The editor opens for reading with delete sharing.
@@ -109,10 +110,10 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
 }
 
 fn open_and_measure(r: &mut Report, paths: Vec<PathBuf>) -> Result<(), String> {
-    stall();
+    stall()?;
     let start = Instant::now();
     let (home, recent, tabs, before) = call(move |a| {
-        if paths.iter().any(|p| a.holder(&p.to_string_lossy()).is_some()) {
+        if paths.iter().any(|p| a.holder_path(p).is_some()) {
             return Err("已有頁籤使用量測檔名");
         }
         let (home, first) = (a.id(), a.tabs.len());
@@ -121,7 +122,7 @@ fn open_and_measure(r: &mut Report, paths: Vec<PathBuf>) -> Result<(), String> {
         let before = super::open_batch(a, paths.clone());
         let tabs: Batch = a.tabs[first..].iter().map(|t| t.id).zip(paths).collect();
         Ok((home, recent, tabs, before))
-    })?;
+    })??;
     let result = measure(r, start, tabs.clone(), before);
     call(move |a| {
         a.stats.want = None;
@@ -140,7 +141,7 @@ fn open_and_measure(r: &mut Report, paths: Vec<PathBuf>) -> Result<(), String> {
         if a.recent_files.on {
             a.recent_files.files = recent;
         }
-    });
+    })?;
     result
 }
 
@@ -188,7 +189,7 @@ fn visit(tabs: &Batch, n: usize, most: &mut u64) -> Result<(f64, u64, Weak<Sourc
             return Err(format!("未切回頁籤 {n:03}"));
         }
         Ok((b.doc.snapshot().clone(), b.token, Arc::downgrade(&b.source), bytes))
-    })?;
+    })??;
     *most = (*most).max(bytes);
     // Blocking reads and the comparison stay on the measurement thread.
     verify(n, &snap)?;
@@ -211,9 +212,9 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch, before: super::Activity)
             })
     })?;
     let batch = tabs.clone();
-    let (_, mut most) = call(move |a| footprint(a, &batch))?;
+    let (_, mut most) = call(move |a| footprint(a, &batch))??;
     r.line(&format!("參考  一次開啟至背景工作完成 {:.0} 毫秒，常駐內容 {:.1} MiB", start.elapsed().as_secs_f64() * 1e3, most as f64 / MIB));
-    super::opening_report(r, before);
+    super::opening_report(r, before)?;
 
     // An inactive tab can be parked before being read. Load each one first,
     // so that first reads can never be counted as successful reloads.
@@ -223,7 +224,7 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch, before: super::Activity)
         first.push((token, source));
     }
     let batch = tabs.clone();
-    let (parked, bytes) = call(move |a| footprint(a, &batch))?;
+    let (parked, bytes) = call(move |a| footprint(a, &batch))??;
     // The last drop can run on a background thread.
     let released = || first.iter().filter(|(_, s)| s.strong_count() == 0).count();
     let since = Instant::now();
@@ -255,8 +256,28 @@ fn measure(r: &mut Report, start: Instant, tabs: Batch, before: super::Activity)
     r.check("開啟與逐次切換完成後的常駐內容最大值", most as f64 / MIB, "MiB", RESIDENT_LIMIT as f64 / MIB);
     let longest = ms.iter().copied().fold(0.0, f64::max);
     r.line(&format!("參考  切換至內容載入且畫面完成，中位數 {:.1} 毫秒、最長 {longest:.1} 毫秒", median(ms)));
-    let (pause, detail) = stall();
+    let (pause, detail) = stall()?;
     r.check("切換與重讀期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_cover_the_tail_even_when_page_and_block_boundaries_differ() {
+        let mut total = 0;
+        let mut last = 0;
+        for (offset, bytes) in blocks(1) {
+            assert_eq!(offset, total as u64);
+            assert_eq!(bytes.last(), Some(&0xff));
+            total += bytes.len();
+            last = bytes.len();
+        }
+        assert_eq!(total, SIZE);
+        assert_eq!(last, SIZE % ((64 << 10) + 13));
+        assert_ne!(last, 0);
+    }
 }

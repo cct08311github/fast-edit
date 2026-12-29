@@ -134,7 +134,7 @@ impl App {
         // file, or saying that nothing is left, takes no room.
         if let Some((g, content)) = self.closed.peek() {
             let kept = matches!(content, Content::Kept(_));
-            let held = g.path.as_ref().is_some_and(|p| self.holder(&p.to_string_lossy()).is_some());
+            let held = g.path.as_ref().is_some_and(|p| self.holder_path(p).is_some());
             let opens = kept || !held && !(g.path.is_none() && *content == Content::Lost);
             // Kept content whose file is taken comes back unnamed.
             let path = g.path.as_deref().filter(|_| !held).unwrap_or(Path::new("")).to_path_buf();
@@ -148,7 +148,7 @@ impl App {
             let why = format!("「{}」沒有檔名，關閉時的內容超過保留上限或無法讀出，沒有保留，無法復原。", g.name());
             return self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Command, None, why));
         }
-        let holder = g.path.as_ref().and_then(|p| self.holder(&p.to_string_lossy()));
+        let holder = g.path.as_ref().and_then(|p| self.holder_path(p));
         if let (Some(tab), false) = (holder, matches!(content, Content::Kept(_))) {
             if let Some(path) = &g.path {
                 self.check_spelling(tab, path, g.local_only);

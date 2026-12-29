@@ -11,10 +11,10 @@ use crate::tab::{State, Tab, Version};
 use crate::text::plain;
 use crate::view::UI;
 use crate::watch;
-use fastedit_core::filelist::{path_key, same_path};
 use fastedit_core::tabs::ASK_ABOVE;
 use fastedit_core::{Document, Enc, Snapshot, Source, SMALL_FILE};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -89,16 +89,21 @@ impl App {
         }
     }
 
-    fn held_names(&self) -> impl Iterator<Item = (String, u64)> + '_ {
-        self.tabs.iter().flat_map(|t| t.buf.held_paths().map(move |p| (path_key(&p.to_string_lossy()), t.id)))
+    fn held_names(&self) -> impl Iterator<Item = (OsString, u64)> + '_ {
+        self.tabs.iter().flat_map(|t| t.buf.held_paths().map(move |p| (files::name_key(p), t.id)))
     }
 
     /// The tab that has, awaits or is writing this path. Only the text is compared.
-    pub fn holder(&self, name: &str) -> Option<u64> {
-        self.holder_by_key(&path_key(name))
+    pub fn holder_path(&self, name: &Path) -> Option<u64> {
+        self.holder_by_key(&files::name_key(name))
     }
 
-    fn holder_by_key(&self, key: &str) -> Option<u64> {
+    #[cfg(test)]
+    pub fn holder(&self, name: &str) -> Option<u64> {
+        self.holder_path(Path::new(name))
+    }
+
+    fn holder_by_key(&self, key: &OsStr) -> Option<u64> {
         self.held_names().find_map(|(other, id)| (key == other).then_some(id))
     }
 
@@ -113,10 +118,10 @@ impl App {
         self.request_file(path, destination, None, &mut room);
     }
 
-    fn request_file(&mut self, path: PathBuf, destination: Destination, batch: Option<&mut HashMap<String, u64>>, room: &mut Room) {
+    fn request_file(&mut self, path: PathBuf, destination: Destination, batch: Option<&mut HashMap<OsString, u64>>, room: &mut Room) {
         // Text only; the disk is not asked.
         let path = std::path::absolute(&path).unwrap_or(path);
-        let key = path_key(&path.to_string_lossy());
+        let key = files::name_key(&path);
         let found = match &batch {
             Some(held) => held.get(&key).copied(),
             None => self.holder_by_key(&key),
@@ -157,8 +162,8 @@ impl App {
     pub(crate) fn check_spelling(&mut self, tab: u64, path: &Path, local_only: bool) {
         let Some(i) = self.at(tab) else { return };
         let b = &self.tabs[i].buf;
-        let key = path_key(&path.to_string_lossy());
-        let Some(held) = b.held_paths().find(|p| path_key(&p.to_string_lossy()) == key) else { return };
+        let key = files::name_key(path);
+        let Some(held) = b.held_paths().find(|p| files::name_key(p) == key) else { return };
         if held.as_os_str() == path.as_os_str() {
             return;
         }
@@ -330,8 +335,7 @@ impl App {
         let tab = self.tabs[i].id;
         // A matching identity is only a hint: FAT reuses them, and ReFS does not promise
         // that 64 bits of one are unique. Some file systems give none.
-        let id = a.o.stamp.id;
-        let like = |t: &&Tab| t.id != tab && id.1 != 0 && t.buf.stamp.is_some_and(|s| s.id == id);
+        let like = |t: &&Tab| t.id != tab && t.buf.stamp.is_some_and(|s| s.identity_hint(&a.o.stamp));
         let hinted = self.tabs.iter().filter(like).filter_map(|t| {
             let path = t.buf.path.as_ref()?;
             // Neither an unrequested dormant tab nor a local open should
@@ -393,15 +397,17 @@ impl App {
         }
         self.tabs[n].buf.temporary = destination.temporary;
         self.tabs[n].buf.destination.at = destination.at;
+        // Only a background file may be parked before the first scan.
+        // Make the new foreground tab visible before deciding whether to defer.
+        if taken && shown && !composing {
+            self.activate(to);
+        }
         self.opened(n, o, at);
         if let Some(note) = note {
             self.tabs[n].buf.message = note;
         }
         if let Load::Back(back) = how {
             self.restored(n, back);
-        }
-        if taken && shown && !composing {
-            self.activate(to);
         }
     }
 
@@ -454,7 +460,7 @@ impl App {
     fn opened(&mut self, i: usize, o: Opened, at: (u64, u64)) {
         let t = &mut self.tabs[i];
         // Reading the same file again keeps the read-only asked for; another document does not.
-        let same = |p: &PathBuf| same_path(&p.to_string_lossy(), &o.path.to_string_lossy());
+        let same = |p: &PathBuf| files::name_key(p) == files::name_key(&o.path);
         let read_only = t.buf.read_only && t.buf.path.as_ref().is_some_and(same);
         t.reset(Document::new(Snapshot::from_source(o.source.clone(), o.enc)), o.source.clone());
         let Tab { buf, view, .. } = t;

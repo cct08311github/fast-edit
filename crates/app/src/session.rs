@@ -300,7 +300,7 @@ impl App {
             let mut room = self.room();
             for p in files {
                 let path = std::path::absolute(&p).unwrap_or(p);
-                if let Some(tab) = self.holder(&path.to_string_lossy()) {
+                if let Some(tab) = self.holder_path(&path) {
                     self.check_spelling(tab, &path, false);
                 } else {
                     if !room.take(true, &path) {
@@ -417,13 +417,13 @@ impl App {
     fn claimed_paths(&self) -> HashSet<String> {
         self.tabs.iter()
             .flat_map(|t| t.buf.held_paths())
-            .map(|p| path_key(&p.to_string_lossy()))
+            .filter_map(|p| p.to_str().map(path_key))
             .collect()
     }
 
     /// A tab that shows this path and holds nothing of the person's.
     fn untouched(&self, key: &str) -> Option<usize> {
-        self.tabs.iter().position(|t| t.buf.held_paths().any(|p| path_key(&p.to_string_lossy()) == key) && self.holds_nothing(t))
+        self.tabs.iter().position(|t| t.buf.held_paths().any(|p| p.to_str().is_some_and(|s| path_key(s) == key)) && self.holds_nothing(t))
     }
 
     fn holds_nothing(&self, t: &Tab) -> bool {
@@ -503,7 +503,7 @@ impl App {
         let mut free = 1..=u32::MAX;
         let mut added = Vec::with_capacity(s.tabs.len());
         let mut front = None;
-        let early: HashSet<_> = std::mem::take(&mut self.journal.early).iter().map(|p| path_key(&p.to_string_lossy())).collect();
+        let early: HashSet<_> = std::mem::take(&mut self.journal.early).iter().filter_map(|p| p.to_str().map(path_key)).collect();
         // Tabs that only show a file of the command line, and give way to
         // what the session has for it.
         let mut replaced = Vec::new();

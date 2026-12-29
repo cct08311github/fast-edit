@@ -51,6 +51,84 @@ fn asking_for_the_same_path_twice_gives_one_tab() {
 }
 
 #[test]
+fn raw_windows_names_are_distinct_in_a_batch_and_when_opened_separately() {
+    use std::os::windows::ffi::OsStringExt;
+    let name = |u| PathBuf::from(std::ffi::OsString::from_wide(&[u]));
+    let names = [name(0xd800), name(0xdc00), name(0xfffd)];
+    for batch in [false, true] {
+        let mut a = app();
+        if batch {
+            a.open_now(names.to_vec());
+        } else {
+            for p in &names {
+                a.open_file(p.clone());
+            }
+        }
+        assert_eq!(a.tabs.len(), 3);
+        for (t, p) in a.tabs.iter().zip(&names) {
+            assert_eq!(a.holder_path(&std::path::absolute(p).unwrap()), Some(t.id));
+        }
+    }
+}
+
+#[test]
+fn a_long_only_alias_is_still_confirmed_before_reusing_a_tab() {
+    for verdict in [Some(false), None, Some(true)] {
+        VERDICT.set(verdict);
+        let mut a = app();
+        for name in ["first", "second"] {
+            a.open_file(name.into());
+            let tab = a.id();
+            let mut o = file(name, 0).unwrap();
+            o.stamp.identity = Some((45, [1; 16]));
+            arrive(&mut a, tab, Ok(o), name, ASKED);
+        }
+        assert_eq!(a.tabs.len(), if verdict == Some(true) { 1 } else { 2 });
+    }
+    VERDICT.set(Some(true));
+}
+
+#[test]
+fn a_late_foreground_open_never_parks_before_its_first_scan() {
+    for composing in [false, true] {
+        let mut a = app();
+        // Reserve the resident budget for an unrelated reload in flight.
+        a.add_tab();
+        let busy = &mut a.tabs[1].buf;
+        busy.parked = Some(crate::memory::Parked::First([0; 32]));
+        busy.wanted = Some(path("busy"));
+        busy.stamp = Some(Stamp { len: crate::memory::RESIDENT_LIMIT, ..file("busy", 2).unwrap().stamp });
+        let first = a.id();
+        a.open_file("arriving".into());
+        a.tab_mut().buf.doc.edit(0, 0, b"typed", 0, EditKind::Single);
+        if composing {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        }
+        let mut o = file("arriving", 1).unwrap();
+        o.head_hash = Some([1; 32]);
+        arrive(&mut a, first, Ok(o), "arriving", Load::Asked { made: false });
+        assert!(a.tabs[0].buf.doc.dirty());
+        assert_eq!(a.tabs[0].view.comp.is_some(), composing);
+        assert_eq!(a.tabs.len(), 3);
+        assert_eq!(a.active, if composing { 0 } else { 2 });
+        assert_eq!(a.tabs[2].buf.parked.is_some(), composing);
+        assert!(a.tabs[2].buf.wanted.is_none());
+    }
+}
+
+#[test]
+fn disposing_a_test_window_retires_loaded_file_watches() {
+    let mut a = app();
+    let first = a.id();
+    a.open_file("watch".into());
+    arrive(&mut a, first, file("watch", 1), "watch", Load::Asked { made: false });
+    let token = a.tab().buf.token;
+    assert!(watch::registered(first, token, &path("watch")));
+    drop(a);
+    assert!(!watch::registered(first, token, &path("watch")));
+}
+
+#[test]
 fn a_batch_matches_individual_requests_for_loaded_pending_and_new_names() {
     for batch in [false, true] {
         let mut a = app();

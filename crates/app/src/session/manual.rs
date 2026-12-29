@@ -134,7 +134,7 @@ impl App {
         if !self.begin_manual(Transfer::Writing) {
             return;
         }
-        if self.holder(&path.to_string_lossy()).is_some() {
+        if self.holder_path(&path).is_some() {
             return self.manual_failed(io::Error::other("這個名稱已由其他頁籤使用"));
         }
         let session = match self.manual_session() {

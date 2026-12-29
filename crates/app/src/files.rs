@@ -194,6 +194,11 @@ pub fn disk_path(p: &Path) -> io::Result<PathBuf> {
 fn open_regular(p: &Path) -> io::Result<File> {
     regular(open_shared(p)?)
 }
+
+#[cfg(feature = "bench")]
+pub(crate) fn rotate_sample(file: &File, to: &Path) -> io::Result<()> {
+    store::rename(file, to, false)
+}
 /// Opens to ask about a file only. Asking for its attributes breaks no other program's
 /// oplock and cannot run into anyone's sharing mode.
 fn open_to_ask(p: &Path, local_only: bool) -> io::Result<File> {
@@ -241,13 +246,15 @@ pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only
     let file = open_document(path, local_only)?;
     let stamp = Stamp::of(&file)?;
     let readonly = file.metadata()?.permissions().readonly();
-    let prefetch_tail = stamp.len > SMALL_FILE
-        && fixed_drive(path)
-        && real_path(&file).is_ok_and(|p| crate::instance::local::same_volume(path, &p));
-    let source = if local_only {
-        Source::from_pinned(path, file, stamp.len, on_page)
-    } else {
-        Source::from_file(path, file, stamp.len, on_page)
+    let prefetch = stamp.len > SMALL_FILE && fixed_drive(path);
+    let can_reopen = !local_only && stamp.identity.is_some();
+    let device = (prefetch || can_reopen).then(|| real_path(&file).ok()).flatten();
+    let prefetch_tail = prefetch && device.as_ref().is_some_and(|p| crate::instance::local::same_volume(path, p));
+    let source = match device.filter(|p| can_reopen && p.to_str().is_some()) {
+        Some(original) => Source::from_checked(path, file, stamp.len, on_page, move |candidate| {
+            reconnects(stamp, &original, candidate)
+        }),
+        None => Source::from_pinned(path, file, stamp.len, on_page),
     };
     let page = if stamp.len == 0 {
         None
@@ -513,18 +520,43 @@ fn usable_long_id(volume: u64, id: [u8; 16]) -> Option<(u64, [u8; 16])> {
     (volume != 0 && volume != u64::MAX && id != [0; 16] && id != [0xff; 16]).then_some((volume, id))
 }
 
+fn usable_index(id: (u32, u64)) -> bool {
+    !matches!(id.0, 0 | u32::MAX) && !matches!(id.1, 0 | u64::MAX)
+}
+
+/// Preserve unpaired UTF-16 code units. Only display strings may replace them.
+pub(crate) fn name_key(p: &Path) -> std::ffi::OsString {
+    p.to_str().map_or_else(|| p.as_os_str().to_owned(), |s| filelist::path_key(s).into())
+}
+
+fn compare_locations(by_id: Option<bool>, a: &Path, b: &Path) -> Option<bool> {
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => filelist::one_file(by_id, a, b),
+        _ => by_id.filter(|same| !same),
+    }
+}
+
+/// A disconnected handle cannot establish identity by a second query.
+/// Compare against the original facts, including where the volume was.
+fn reconnects(stamp: Stamp, original: &Path, candidate: &File) -> bool {
+    stamp.identity.is_some()
+        && disk_handle(candidate)
+        && Stamp::of(candidate).is_ok_and(|now| now == stamp)
+        && real_path(candidate).is_ok_and(|now| compare_locations(Some(true), original, &now) == Some(true))
+}
+
 /// Whether two open handles are of one file. Both are held while they are compared, so
 /// an identity cannot have passed from a deleted file to another, as it can on FAT.
 fn identical(a: &File, b: &File) -> Option<bool> {
     let by_id = match (long_id(a), long_id(b)) {
         (Some(x), Some(y)) => Some(x == y),
         _ => match (Stamp::of(a), Stamp::of(b)) {
-            (Ok(x), Ok(y)) if x.id.1 != 0 && y.id.1 != 0 => Some(x.id == y.id),
+            (Ok(x), Ok(y)) if usable_index(x.id) && usable_index(y.id) => Some(x.id == y.id),
             _ => None,
         },
     };
     match (real_path(a), real_path(b)) {
-        (Ok(x), Ok(y)) => filelist::one_file(by_id, &x.to_string_lossy(), &y.to_string_lossy()),
+        (Ok(x), Ok(y)) => compare_locations(by_id, &x, &y),
         // Where they are cannot be told, so neither can whether a match is a copy.
         _ => by_id.filter(|&same| !same),
     }
@@ -771,9 +803,7 @@ fn identity(f: &File) -> Option<Identity> {
 /// `long_id` already discards placeholder fields. A legacy index alone
 /// cannot identify the volume, and a serial number alone cannot name a file.
 fn replacement_identity(stamp: Stamp) -> io::Result<Identity> {
-    if stamp.identity.is_none()
-        && (matches!(stamp.id.0, 0 | u32::MAX) || matches!(stamp.id.1, 0 | u64::MAX))
-    {
+    if stamp.identity.is_none() && !usable_index(stamp.id) {
         return Err(io::Error::other("無法確認目的檔的識別碼，請另存新檔"));
     }
     Ok((stamp.id, stamp.identity))
@@ -1737,6 +1767,52 @@ pub(crate) mod tests {
 
     fn same_file(a: &Path, b: &Path) -> Option<bool> {
         Probe::new(a, false).same_file(&Probe::new(b, false))
+    }
+
+    #[test]
+    fn invalid_utf16_is_not_the_replacement_character_or_another_surrogate() {
+        let raw = |unit| {
+            let mut name: Vec<_> = r"\Device\HarddiskVolume2\".encode_utf16().collect();
+            name.push(unit);
+            PathBuf::from(std::ffi::OsString::from_wide(&name))
+        };
+        let a = raw(0xd800);
+        let b = raw(0xd801);
+        assert_eq!(a.to_string_lossy(), b.to_string_lossy());
+        assert_ne!(name_key(&a), name_key(&b));
+        assert_ne!(name_key(&a), name_key(&raw(0xfffd)));
+        assert_eq!(name_key(&a), name_key(&a));
+        assert_eq!(name_key(Path::new(r"\\?\C:\A")), name_key(Path::new("c:/a")));
+        for by_id in [None, Some(true)] {
+            assert_eq!(compare_locations(by_id, &a, &b), None);
+        }
+        assert_eq!(compare_locations(Some(false), &a, &b), Some(false));
+    }
+
+    #[test]
+    fn reconnecting_requires_a_strong_id_and_the_same_location_and_protection() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("source");
+        std::fs::write(&path, b"abcd").unwrap();
+        let first = open_regular(&path).unwrap();
+        let stamp = Stamp::of(&first).unwrap();
+        let device = real_path(&first).unwrap();
+        let again = open_regular(&path).unwrap();
+        assert!(reconnects(stamp, &device, &again));
+        assert!(!reconnects(Stamp { identity: None, ..stamp }, &device, &again));
+        assert!(!reconnects(Stamp { encrypted: !stamp.encrypted, ..stamp }, &device, &again));
+        assert!(!reconnects(stamp, Path::new(r"\Device\MissingVolume\source"), &again));
+        std::fs::rename(&path, area.0.join("held")).unwrap();
+        let other = File::create(&path).unwrap();
+        other.set_len(stamp.len).unwrap();
+        other.set_modified(first.metadata().unwrap().modified().unwrap()).unwrap();
+        drop(other);
+        let other = open_regular(&path).unwrap();
+        assert!(!reconnects(stamp, &device, &other));
+        for id in [(0, 1), (u32::MAX, 1), (3, 0), (3, u64::MAX)] {
+            assert!(!usable_index(id));
+        }
+        assert!(usable_index((3, 1)));
     }
 
     #[test]

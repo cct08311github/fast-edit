@@ -154,6 +154,17 @@ pub struct App {
     born: Instant,
 }
 
+// Test windows can go away without closing every tab. Their workers
+// share a process with later tests and must not keep probing old paths.
+#[cfg(test)]
+impl Drop for App {
+    fn drop(&mut self) {
+        for tab in &self.tabs {
+            crate::watch::unwatch(tab.id);
+        }
+    }
+}
+
 impl App {
     pub fn new(hwnd: HWND, dpi: f32) -> windows::core::Result<App> {
         let tab = Tab::new();

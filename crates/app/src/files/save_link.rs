@@ -64,10 +64,9 @@ fn walk(path: &mut PathBuf, expected: Option<&[Link]>) -> Result<Vec<Link>, Save
         // absolute names outside the NT prefix and rooted relative names.
         let next = match link.target.strip_prefix(r"\??\") {
             Some(name) => PathBuf::from(format!(r"\\?\{name}")),
-            // A relative substitute starts in the directory containing
-            // the link, which may be behind a junction. In particular,
-            // ".." climbs out of that directory, not its visible alias.
-            None => std::fs::canonicalize(path.parent().ok_or_else(invalid)?)?.join(&link.target),
+            // A ".." can step out of a junction via the name used to
+            // open it. Do not replace this parent with its physical path.
+            None => path.parent().ok_or_else(invalid)?.join(&link.target),
         };
         *path = disk_path(&next)?;
         links.push(link);
@@ -76,7 +75,14 @@ fn walk(path: &mut PathBuf, expected: Option<&[Link]>) -> Result<Vec<Link>, Save
         return Err(SaveError::Changed);
     }
     if let Some(first) = links.first() {
-        *path = disk_path(&std::fs::canonicalize(&first.name)?)?;
+        // Never substitute an unexamined destination if Windows and
+        // the step-by-step walk disagree about the chain.
+        let opened = disk_path(&std::fs::canonicalize(&first.name)?)?;
+        let walked = disk_path(&std::fs::canonicalize(&*path)?)?;
+        if opened.as_os_str() != walked.as_os_str() {
+            return Err(SaveError::Changed);
+        }
+        *path = opened;
     }
     Ok(links)
 }
@@ -129,22 +135,29 @@ mod tests {
         let right = area.0.join("right");
         let real = right.join("real");
         fs::create_dir(&left).unwrap();
-        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(real.join("child")).unwrap();
         let junction = left.join("via");
         crate::files::tests::junction(&junction, &real);
-        let leaf = junction.join("entry");
-        let next = right.join("next");
-        let data = right.join("data");
+        // This '..' stays inside the junction. Leaving the junction via
+        // '..' is tested separately with both real and aliased opens.
+        let leaf = junction.join(r"child\entry");
+        let next = real.join("next");
+        let data = real.join("data");
         let decoy = left.join("next");
         fs::write(&data, b"real").unwrap();
-        symlink_file(r"..\next", real.join("entry")).unwrap();
+        symlink_file(r"..\next", real.join(r"child\entry")).unwrap();
         symlink_file("data", &next).unwrap();
         for has_decoy in [false, true] {
             if has_decoy {
                 fs::write(&decoy, b"unrelated").unwrap();
             }
+            assert_eq!(fs::read(&leaf).unwrap(), b"real");
             let mut path = leaf.clone();
-            let links = resolve(&mut path).ok().unwrap();
+            let links = match resolve(&mut path) {
+                Ok(links) => links,
+                Err(SaveError::Io(e)) => panic!("resolve {path:?}: {e}"),
+                Err(_) => panic!("unexpected change at {path:?}"),
+            };
             assert_eq!(links.len(), 2);
             assert_eq!(path, fs::canonicalize(&data).unwrap());
             assert!(verify(&links, &path).is_ok());

@@ -13,6 +13,16 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub(super) struct Descriptor(PSECURITY_DESCRIPTOR);
 
+// SYSTEM_MANDATORY_LABEL_ACE ends in a variable-length SID. An integrity
+// level has exactly one RID (S-1-16-level), which fits the SDK's SID.
+#[repr(C)]
+#[derive(PartialEq)]
+pub(super) struct MandatoryLabel {
+    header: ACE_HEADER,
+    policy: u32,
+    sid: SID,
+}
+
 /// Whose the new file is once it has the original's access list.
 pub(super) enum Owned {
     /// The original owner's.
@@ -112,21 +122,47 @@ impl Descriptor {
         }
     }
 
-    /// Only LABEL was requested from the file, using READ_CONTROL.
-    /// Serialize the resulting in-memory ACL without asking for audit access.
-    pub(super) fn labels(&self) -> io::Result<String> {
+    /// LABEL alone uses READ_CONTROL. SACL string conversion can omit
+    /// mandatory labels, so compare the returned entries themselves.
+    pub(super) fn labels(&self) -> io::Result<Vec<MandatoryLabel>> {
+        use windows::Win32::System::SystemServices::{SID_REVISION, SYSTEM_MANDATORY_LABEL_ACE_TYPE};
+        let invalid = || io::Error::other("無法讀取檔案的完整性標籤");
         let (mut present, mut defaulted) = (false.into(), false.into());
         let mut acl = std::ptr::null_mut();
-        // SAFETY: the descriptor owns the ACL throughout this inspection.
-        unsafe {
-            GetSecurityDescriptorSacl(self.0, &mut present, &mut acl, &mut defaulted)?;
-            if !present.as_bool() || acl.is_null() || (*acl).AceCount == 0 {
-                return Ok(String::new());
-            }
+        // SAFETY: the descriptor owns the ACL and all its entries throughout.
+        unsafe { GetSecurityDescriptorSacl(self.0, &mut present, &mut acl, &mut defaulted)? };
+        let mut labels = Vec::new();
+        if !present.as_bool() || acl.is_null() {
+            return Ok(labels);
         }
-        let labels = self.serialize(SACL_SECURITY_INFORMATION)?;
-        if !labels.contains("(ML;") {
-            return Err(io::Error::other("無法讀取檔案的完整性標籤"));
+        // SAFETY: check the ACL before asking for entries by index.
+        if !unsafe { IsValidAcl(acl) }.as_bool() {
+            return Err(invalid());
+        }
+        // SAFETY: a valid ACL contains the indicated number of ACEs.
+        let count = unsafe { (*acl).AceCount };
+        for index in 0..u32::from(count) {
+            let mut entry = std::ptr::null_mut();
+            // SAFETY: a successful GetAce on this valid ACL returns at
+            // least an ACE_HEADER. Check its type and size before reading
+            // the policy and the single-RID SID. No pointers escape.
+            let label = unsafe {
+                GetAce(acl, index, &mut entry)?;
+                let header = entry.cast::<ACE_HEADER>().read_unaligned();
+                if u32::from(header.AceType) != SYSTEM_MANDATORY_LABEL_ACE_TYPE
+                    || usize::from(header.AceSize) != size_of::<MandatoryLabel>()
+                {
+                    return Err(invalid());
+                }
+                entry.cast::<MandatoryLabel>().read_unaligned()
+            };
+            if u32::from(label.sid.Revision) != SID_REVISION
+                || label.sid.SubAuthorityCount != 1
+                || label.sid.IdentifierAuthority != SECURITY_MANDATORY_LABEL_AUTHORITY
+            {
+                return Err(invalid());
+            }
+            labels.push(label);
         }
         Ok(labels)
     }
@@ -368,6 +404,18 @@ mod tests {
         normal.same_labels(&normal).unwrap();
         low.same_labels(&low).unwrap();
         high.same_labels(&high).unwrap();
+    }
+
+    #[test]
+    fn mandatory_labels_are_read_independently_of_audit_entries() {
+        let first = Descriptor::parse("O:SYS:(ML;;NW;;;LW)").unwrap();
+        let second = Descriptor::parse("O:SYS:(ML;;NW;;;S-1-16-4096)").unwrap();
+        assert_eq!(first.labels().unwrap().len(), 1);
+        first.same_labels(&second).unwrap();
+        assert!(Descriptor::parse("O:SY").unwrap().labels().unwrap().is_empty());
+        // A nonempty list we did not request must not count as "no label".
+        let audit = Descriptor::parse("O:SYS:(AU;SA;FA;;;SY)").unwrap();
+        assert!(audit.labels().is_err());
     }
 
     #[test]

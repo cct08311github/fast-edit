@@ -657,20 +657,31 @@ mod tests {
     #[test]
     fn a_disk_that_cannot_be_told_is_asked_about_not_refused() {
         let _one = posted_alone();
-        // A letter with no device behind it, as far as this machine has one.
-        let letter = (b'D'..=b'Z')
+        // Only consult the local device table. Probing a drive root
+        // can connect to a share before the question has been asked.
+        let mut drives = crate::instance::network::Drives::default();
+        let path = (b'D'..=b'Z')
             .rev()
-            .map(char::from)
-            .find(|l| std::fs::metadata(format!(r"{l}:\")).is_err())
-            .expect("a free drive letter");
+            .map(|l| format!(r"{}:\file.txt", char::from(l)))
+            .find(|path| drives.mapping(path).is_none())
+            .expect("a drive without a verifiable mapping");
         let mut a = App::new(Default::default(), 96.0).unwrap();
-        let files = vec![opened(&format!(r"{letter}:\file.txt"))];
+        let files = vec![opened(&path)];
         assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         assert!(!a.open_requests(None));
-        let crate::app::Ask::Requested(_, text) = a.modals.pop_front().unwrap().ask else { panic!() };
-        assert!(text.contains("無法判斷磁碟的種類") && text.contains("file.txt"));
+        let crate::app::Ask::Requested(batch, text) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert!(text.contains("無法判斷磁碟的種類") && text.contains(&path));
         assert!(a.tab().buf.is_blank());
+
+        // Even a yes cannot confirm a mapping we never observed.
+        a.requests.push_front(batch);
+        assert!(!a.open_requests(None));
+        let crate::app::Ask::Error(text) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert!(text.contains(&path) && text.contains("無法確認"));
+        assert!(a.requests.is_empty() && a.tabs.len() == 1 && a.tab().buf.is_blank());
+        assert!(a.tab().buf.wanted.is_none() && a.recent_files.files.is_empty());
+        Permit::assert_empty();
     }
 
     #[test]

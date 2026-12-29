@@ -24,12 +24,18 @@ pub(crate) struct Destination {
     pub at: Option<(u64, u64)>,
 }
 
+/// A prompt about an unresolved location always requires evidence from
+/// the original check. An unreadable mapping cannot match a later one.
+enum DriveCheck {
+    NotRequired,
+    Exact(network::Mapping),
+    Unavailable,
+}
+
 struct Wanted {
     path: PathBuf,
     mapped: Option<String>,
-    /// For a path that could not be resolved, what its drive looked like when
-    /// the person was asked.
-    seen: Option<network::Mapping>,
+    seen: DriveCheck,
     destination: Destination,
 }
 
@@ -43,10 +49,12 @@ impl Wanted {
             // No drive lookup in the worker, watcher or a later session.
             return Ok(PathBuf::from(unc));
         }
-        if self.seen.as_ref().is_some_and(|seen| Some(seen) != drives.mapping(&name).as_ref()) {
-            return Err(self.path);
-        }
-        if self.destination.local_only && drives.remote(&name).is_some() {
+        let unchanged = match self.seen {
+            DriveCheck::NotRequired => true,
+            DriveCheck::Exact(mapping) => drives.mapping(&name) == Some(mapping),
+            DriveCheck::Unavailable => false,
+        };
+        if !unchanged || (self.destination.local_only && drives.remote(&name).is_some()) {
             return Err(self.path);
         }
         Ok(self.path)
@@ -61,7 +69,7 @@ fn a_mapping_must_still_have_the_confirmed_share_before_dispatch() {
     let wanted = || Wanted {
         path: path.into(),
         mapped: Some(drive(root).mapped(path).unwrap()),
-        seen: None,
+        seen: DriveCheck::NotRequired,
         destination: Destination::default(),
     };
     for other in [
@@ -84,22 +92,37 @@ fn an_unknown_or_local_drive_cannot_silently_change_to_a_server() {
         seen,
         destination: Destination { local_only, ..Default::default() },
     };
-    let local_seen = || Drives::simulated(b'X', r"\Device\HarddiskVolume1").mapping(path);
-    let unknown_seen = || Drives::simulated(b'X', r"\Device\Unknown").mapping(path);
+    let observed = |target| DriveCheck::Exact(Drives::simulated(b'X', target).mapping(path).unwrap());
+    let local_seen = || observed(r"\Device\HarddiskVolume1");
+    let unknown_seen = || observed(r"\Device\Unknown");
     let mut remote = Drives::simulated(b'X', r"\Device\Mup\Host\Share");
-    for item in [wanted(local_seen(), false), wanted(unknown_seen(), false), wanted(None, true)] {
+    for item in [wanted(local_seen(), false), wanted(unknown_seen(), false), wanted(DriveCheck::NotRequired, true)] {
         assert_eq!(item.confirmed(&mut remote), Err(path.into()));
     }
     let mut local = Drives::simulated(b'X', r"\Device\HarddiskVolume1");
     assert_eq!(wanted(local_seen(), false).confirmed(&mut local), Ok(path.into()));
-    assert_eq!(wanted(None, true).confirmed(&mut local), Ok(path.into()));
+    assert_eq!(wanted(DriveCheck::NotRequired, true).confirmed(&mut local), Ok(path.into()));
     let mut unsure = Drives::simulated(b'X', r"\Device\Unknown");
-    assert_eq!(wanted(None, true).confirmed(&mut unsure), Err(path.into()));
+    assert_eq!(wanted(DriveCheck::NotRequired, true).confirmed(&mut unsure), Err(path.into()));
     assert_eq!(wanted(unknown_seen(), false).confirmed(&mut unsure), Ok(path.into()));
     local.set(b'X', r"\Device\HarddiskVolume2");
     unsure.set(b'X', r"\Device\UnknownB");
     assert_eq!(wanted(local_seen(), false).confirmed(&mut local), Err(path.into()));
     assert_eq!(wanted(unknown_seen(), false).confirmed(&mut unsure), Err(path.into()));
+}
+
+#[test]
+fn a_later_mapping_cannot_supply_missing_evidence_from_the_question() {
+    let path = r"X:\file.txt";
+    for target in [r"\Device\HarddiskVolume1", r"\Device\Unknown", r"\Device\Mup\host\share", r"\??\X:\cycle"] {
+        let item = Wanted {
+            path: path.into(),
+            mapped: None,
+            seen: DriveCheck::Unavailable,
+            destination: Destination::default(),
+        };
+        assert_eq!(item.confirmed(&mut Drives::simulated(b'X', target)), Err(path.into()));
+    }
 }
 
 #[test]
@@ -187,14 +210,16 @@ impl Batch {
                 },
             }
             let seen = if let Some(why) = why {
-                // No repeatable observation means that a later consent
-                // cannot be matched to this drive.
-                let mapping = drives.mapping(name).ok_or(Code::PATH)?;
-                slot.reserve(mapping.iter().map(|s| s.len()).sum())?;
-                unsure.push(format!("{}（{why}）", plain(name)));
-                Some(mapping)
+                if let Some(mapping) = drives.mapping(name) {
+                    slot.reserve(mapping.iter().map(|s| s.len()).sum())?;
+                    unsure.push(format!("{}（{why}）", plain(name)));
+                    DriveCheck::Exact(mapping)
+                } else {
+                    unsure.push(format!("{}（{why}，無法核對磁碟對應，本次將略過）", plain(name)));
+                    DriveCheck::Unavailable
+                }
             } else {
-                None
+                DriveCheck::NotRequired
             };
             let at = (place.line.is_some() || place.column.is_some()).then(|| (place.line.unwrap_or(1), place.column.unwrap_or(1)));
             let destination = Destination { temporary: open.temporary, local_only, at };
@@ -258,7 +283,7 @@ fn questions(count: usize, servers: BTreeSet<String>, unsure: Vec<String>) -> Ve
     for (page, files) in unsure.chunks(8).enumerate() {
         prompt += "無法確認下列檔案實際在哪裡。開啟時 Windows 可能連到伺服器並自動傳送登入資訊。\n";
         prompt += &files.join("\n");
-        prompt += &format!("\n\n是否仍要開啟？（第 {}／{} 組，全部同意才會開啟）", page + 1, unsure.len().div_ceil(8));
+        prompt += &format!("\n\n是否繼續？（第 {}／{} 組，全部同意才會開啟可核對的檔案）", page + 1, unsure.len().div_ceil(8));
         questions.push_back(std::mem::take(&mut prompt));
     }
     if !prompt.is_empty() {
@@ -344,7 +369,7 @@ impl App {
             let destination = item.destination;
             match item.confirmed(&mut drives) {
                 Ok(path) => self.open_requested(path, destination),
-                Err(path) => self.open_failed(plain(&path.to_string_lossy()), "磁碟對應已變更，請重新開啟".into(), None),
+                Err(path) => self.open_failed(plain(&path.to_string_lossy()), "磁碟對應已變更或無法確認，請重新開啟".into(), None),
             }
             if start.elapsed() >= Duration::from_millis(3) {
                 break;

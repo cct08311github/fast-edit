@@ -2797,6 +2797,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn saving_a_relative_link_across_a_junction_confirms_the_opened_chain() {
+        use std::fs;
+        use std::os::windows::fs::symlink_file;
+        let area = crate::session::tests::Area::new();
+        let left = area.0.join("left");
+        let right = area.0.join("right");
+        let real = right.join("real");
+        let via = left.join("via");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        junction(&via, &real);
+        let direct = real.join("entry");
+        let alias = via.join("entry");
+        symlink_file(r"..\next", &direct).unwrap();
+        fs::write(right.join("data"), b"right").unwrap();
+        symlink_file("data", right.join("next")).unwrap();
+
+        // The same symlink object has two different parents for '..'.
+        // Establish the actual Windows destinations independently of save.
+        let original = FileVersion::capture(&direct, false).unwrap().unwrap();
+        let edit = snap(b"updated".to_vec());
+        assert_eq!(fs::read(&direct).unwrap(), b"right");
+        assert!(is_missing(&fs::read(&alias).unwrap_err()));
+        assert!(matches!(save(&edit, &alias, Some(original), false), Err(SaveError::Io(e)) if is_missing(&e)));
+        assert!(!left.join("next").exists());
+        let next = left.join("next");
+        fs::write(&next, b"unrelated").unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), b"unrelated");
+        assert!(matches!(save(&edit, &alias, Some(original), false), Err(SaveError::Changed)));
+        assert_eq!(fs::read(&next).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&direct).unwrap(), b"right");
+        fs::remove_file(&next).unwrap();
+        let data = left.join("data");
+        fs::write(&data, b"left").unwrap();
+        symlink_file("data", &next).unwrap();
+        let source = FileVersion::capture(&alias, false).unwrap().unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), b"left");
+        assert_eq!(fs::read(&direct).unwrap(), b"right");
+        assert!(matches!(save(&edit, &alias, Some(original), false), Err(SaveError::Changed)));
+
+        // Even an intervening link to the same file must be rechecked.
+        assert!(REDIRECT.replace(Some((next.clone(), data.clone()))).is_none());
+        let result = save(&edit, &alias, Some(source), false);
+        assert!(REDIRECT.take().is_none());
+        assert!(matches!(result, Err(SaveError::Changed)));
+        assert_eq!(Stamp::of_path(&data).unwrap(), source.stamp);
+        assert_eq!(fs::read(&alias).unwrap(), b"left");
+        assert_eq!(files_in(&left).len(), 3);
+        let saved = save(&edit, &alias, Some(source), false).ok().unwrap();
+        assert_eq!(Stamp::of_path(&alias).unwrap(), saved.stamp);
+        assert_eq!(fs::read(&data).unwrap(), b"updated");
+        assert_eq!(Stamp::of_path(&direct).unwrap(), original.stamp);
+        assert_eq!(fs::read(&direct).unwrap(), b"right");
+        assert!(fs::symlink_metadata(&direct).unwrap().is_symlink());
+        assert!(fs::symlink_metadata(&next).unwrap().is_symlink());
+        assert_eq!(files_in(&left).len(), 3);
+        assert_eq!(files_in(&right).len(), 3);
+        fs::remove_dir(via).unwrap();
+    }
+
+    #[test]
     fn a_save_rejects_an_indirect_stream_pipe_or_link_cycle() {
         use std::fs;
         use std::os::windows::fs::symlink_file;

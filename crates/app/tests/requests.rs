@@ -1,12 +1,35 @@
 //! Headless production switches. No request here reads a real session.
 #![cfg(all(windows, not(feature = "bench")))]
-#[cfg(feature = "test-hooks")]
 mod support;
 
 use fast_protocol::{Answer, Code};
 use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+#[test]
+fn unwinding_releases_only_the_owned_process_and_directory() {
+    let kept = support::Workspace::new("cleanup");
+    let mut path = None;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fastedit"))
+        .arg("--request")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = support::ChildGuard(&mut child);
+        let owned = support::Workspace::new("cleanup");
+        path = Some(owned.0.clone());
+        std::fs::write(owned.0.join("sample"), b"test").unwrap();
+        panic!("simulated assertion failure");
+    }));
+    let failure = result.unwrap_err();
+    assert_eq!(failure.downcast_ref::<&str>(), Some(&"simulated assertion failure"));
+    assert!(child.try_wait().unwrap().is_some());
+    assert!(kept.0.is_dir());
+    assert!(!path.unwrap().try_exists().unwrap());
+}
 
 fn invoke(arg: &str, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
@@ -24,12 +47,14 @@ fn run(mut command: Command, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let guard = support::ChildGuard(&mut child);
     let writer = input.map(|data| {
-        let mut pipe = child.stdin.take().unwrap();
+        let mut pipe = guard.0.stdin.take().unwrap();
         std::thread::spawn(move || pipe.write_all(&data))
     });
-    let reader = read_output(&mut child);
-    let status = wait_for_exit(&mut child);
+    let reader = read_output(guard.0);
+    let status = wait_for_exit(guard.0);
+    drop(guard);
     let wrote = writer.map(|thread| thread.join());
     let output = reader.join();
     let code = exit_code(status);
@@ -57,8 +82,6 @@ fn wait_for_exit(child: &mut Child) -> Option<ExitStatus> {
             return Some(status);
         }
         if start.elapsed() > Duration::from_secs(15) {
-            let _ = child.kill();
-            let _ = child.wait();
             return None;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -81,10 +104,12 @@ fn a_caller_that_keeps_stdin_open_cannot_block_startup_indefinitely() {
         .spawn()
         .unwrap();
     // Keep our end of the pipe out of Child::wait, which closes stdin.
-    let mut input = child.stdin.take().unwrap();
-    let reader = read_output(&mut child);
+    let guard = support::ChildGuard(&mut child);
+    let mut input = guard.0.stdin.take().unwrap();
+    let reader = read_output(guard.0);
     let wrote = input.write_all(b"{");
-    let status = wait_for_exit(&mut child);
+    let status = wait_for_exit(guard.0);
+    drop(guard);
     drop(input);
     let output = reader.join();
     assert_eq!(exit_code(status), 2);

@@ -18,17 +18,19 @@ pub struct Tooltip {
 
 impl Tooltip {
     /// Says what the pointer is over now, `None` for nothing that has a note. Moving
-    /// within one target does not start the wait again.
+    /// within one anchor or changing its words keeps the original delay. Send
+    /// `None` between distinct targets that occupy the same rectangle.
     pub fn over(&mut self, target: Option<(Rect, &str)>, now: Instant) {
-        let same = match (&self.target, target) {
-            (Some((r, s, _)), Some((anchor, text))) => *r == anchor && s == text,
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            self.suppressed = false;
-            self.target = target.filter(|t| !t.1.is_empty()).map(|(r, s)| (r, s.into(), now + DELAY));
+        if let (Some((r, words, _)), Some((anchor, text))) = (&mut self.target, target) {
+            if *r == anchor {
+                if words != text {
+                    text.clone_into(words);
+                }
+                return;
+            }
         }
+        self.suppressed = false;
+        self.target = target.filter(|t| !t.1.is_empty()).map(|(r, s)| (r, s.into(), now + DELAY));
     }
 
     /// Takes it away, as on a click or a key, until the pointer changes targets.
@@ -38,12 +40,13 @@ impl Tooltip {
 
     /// Whether it shows at this time.
     pub fn visible(&self, now: Instant) -> bool {
-        !self.suppressed && self.target.as_ref().is_some_and(|t| now >= t.2)
+        !self.suppressed && self.target.as_ref().is_some_and(|(_, words, at)| !words.is_empty() && now >= *at)
     }
 
     /// When to draw again for it to appear.
     pub fn wake(&self, now: Instant) -> Option<Instant> {
-        self.target.as_ref().map(|t| t.2).filter(|&at| !self.suppressed && at > now)
+        let (_, words, at) = self.target.as_ref()?;
+        (!self.suppressed && !words.is_empty() && *at > now).then_some(*at)
     }
 
     /// Draws it below the target, or above if there is no room, always inside `bounds`.
@@ -126,6 +129,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn changing_the_words_preserves_the_delay_and_click_suppression() {
+        let r = Rect::new(5.0, 8.0, 100.0, 28.0);
+        let start = Instant::now();
+        let mut tip = Tooltip::default();
+        for (ms, text) in [(0, "10%"), (200, "20%"), (400, "30%")] {
+            let now = start + Duration::from_millis(ms);
+            tip.over(Some((r, text)), now);
+            assert_eq!(tip.wake(now), Some(start + DELAY));
+        }
+        assert!(tip.visible(start + DELAY));
+        assert_eq!(tip.target.as_ref().unwrap().1, "30%");
+        tip.hide();
+        tip.over(Some((r, "")), start + DELAY);
+        assert_eq!(tip.wake(start + DELAY), None);
+        tip.over(Some((r, "40%")), start + DELAY);
+        assert_eq!(tip.wake(start + DELAY), None);
+        assert!(!tip.visible(start + 2 * DELAY));
+        tip.over(None, start + 2 * DELAY);
+        tip.over(Some((r, "50%")), start + 2 * DELAY);
+        assert!(tip.visible(start + 3 * DELAY));
     }
 
     #[test]

@@ -303,6 +303,7 @@ impl EditStyle {
     pub fn colors(&self, dc: HDC) -> HBRUSH {
         // SAFETY: a stale device context only makes these calls fail.
         unsafe {
+            SetBkMode(dc, OPAQUE);
             SetTextColor(dc, self.text);
             SetBkColor(dc, self.back);
         }

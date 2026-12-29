@@ -277,6 +277,82 @@ fn refreshing_and_repositioning_preserve_a_scrolled_view() {
 }
 
 #[test]
+fn updates_do_not_pull_a_scrolled_view_back_to_a_moved_selection() {
+    let mut items = ids(100);
+    let mut l = list(&items);
+    l.event(&Event::Wheel(12.5), &items);
+    let offset = l.bar.offset;
+    items.0.insert(0, 150);
+    l.update(&items);
+    assert_eq!((l.selected(), l.bar.offset), (Some(1), offset));
+    assert_eq!(items.id(1), 1);
+    // When the selection disappears the first enabled row takes its place.
+    items.0.remove(1);
+    l.update(&items);
+    assert_eq!((l.selected(), l.bar.offset), (Some(0), offset));
+    key(&mut l, &items, Key::Down);
+    assert_eq!((l.selected(), l.visible()), (Some(1), 1..11));
+}
+
+#[test]
+fn an_intermediate_zero_height_does_not_scroll_the_list() {
+    let items = ids(100);
+    let mut l = list(&items);
+    let rect = l.rect();
+    for i in [5, 60] {
+        l.select(i, &items);
+        let before = l.visible();
+        l.set_rect(Rect { h: 0.0, ..rect });
+        assert!(l.visible().is_empty());
+        l.update(&items);
+        l.set_rect(rect);
+        assert_eq!(l.visible(), before);
+    }
+}
+
+#[test]
+fn a_double_click_opens_only_the_item_of_the_first_click() {
+    let (x, y) = row(0);
+    let double = Event::DoubleClick(x, y);
+    for remove in [false, true] {
+        let mut items = ids(10);
+        let mut l = list(&items);
+        assert_eq!(click(&mut l, &items, row(0)), Some(ListAction::Selected(0)));
+        // ReleaseCapture after WM_LBUTTONUP is normal.
+        l.event(&Event::CaptureLost, &items);
+        if remove {
+            items.0.remove(0);
+        } else {
+            items.0.swap(0, 1);
+        }
+        l.update(&items);
+        assert_eq!(l.event(&double, &items), None);
+        assert_eq!(l.event(&up(row(0)), &items), Some(ListAction::Selected(0)));
+        assert_eq!(l.event(&double, &items), Some(ListAction::Activated(0)));
+    }
+    let mut moved = ids(10);
+    let mut l = list(&moved);
+    assert_eq!(click(&mut l, &moved, row(0)), Some(ListAction::Selected(0)));
+    l.event(&Event::CaptureLost, &moved);
+    moved.0.swap(0, 1);
+    l.update(&moved);
+    let (x, y) = row(1);
+    assert_eq!(l.event(&Event::DoubleClick(x, y), &moved), Some(ListAction::Activated(1)));
+
+    let items = ids(3);
+    let mut l = list(&items);
+    // A preselected row, or a press cancelled before Up, is not a first click.
+    l.event(&down(row(0)), &items);
+    l.event(&Event::CaptureLost, &items);
+    l.event(&up(row(0)), &items);
+    assert_eq!(l.event(&double, &items), None);
+    l.event(&up(row(0)), &items);
+    l.reset();
+    l.update(&items);
+    assert_eq!(l.event(&double, &items), None);
+}
+
+#[test]
 fn a_moved_row_no_longer_looks_hovered() {
     let mut items = ids(100);
     let mut l = list(&items);

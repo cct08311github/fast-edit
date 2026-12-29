@@ -64,9 +64,9 @@ fn main() -> windows::core::Result<()> {
     let (w, h) = scene::sheet(&mut p);
     let shapes: Vec<Shape> = p.finish();
     let size = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
-    let mut drawn = Ok(());
-    let image = offscreen::render(size, 96.0 * scale, |t| drawn = renderer.draw(t, &shapes))?;
-    drawn?;
+    let mut drawn = None;
+    let image = offscreen::render(size, 96.0 * scale, |t| drawn = Some(renderer.draw(t, &shapes)))?;
+    drawn.ok_or(windows::Win32::Foundation::E_FAIL)??;
     prepare_output(&path)?;
     offscreen::save(&image, &path).map(drop)
 }

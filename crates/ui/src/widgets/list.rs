@@ -75,6 +75,8 @@ pub struct List {
     selected: Option<(usize, u64)>,
     /// By id.
     press: Press<u64>,
+    /// Identity of the completed first click, independent of automatic selection.
+    clicked: Option<u64>,
     bar: Scrollbar,
 }
 
@@ -90,6 +92,7 @@ impl List {
             count: 0,
             selected: None,
             press: Press::default(),
+            clicked: None,
             bar: Scrollbar::default(),
         }
     }
@@ -115,7 +118,7 @@ impl List {
         if rect == self.rect {
             return;
         }
-        let keep = self.selected().filter(|i| rect.h != self.rect.h && self.visible().contains(i));
+        let keep = self.selected().filter(|i| rect.h > 0.0 && rect.h != self.rect.h && self.visible().contains(i));
         self.press.hover = None;
         self.rect = rect;
         self.layout();
@@ -160,7 +163,7 @@ impl List {
 
     /// Forgets selection and scrolling: for a list opened again or given other data.
     pub fn reset(&mut self) {
-        (self.count, self.selected, self.press) = (0, None, Press::default());
+        (self.count, self.selected, self.press, self.clicked) = (0, None, Press::default(), None);
         if let Some(b) = &mut self.action {
             b.press = Press::default();
         }
@@ -171,6 +174,9 @@ impl List {
     /// Takes changed data. The selected item stays selected wherever it now is; if it
     /// has gone, the first that can be chosen is.
     pub fn update(&mut self, items: &dyn Items) {
+        // Capture visibility before a changed count can clamp the scroll offset.
+        let previous = self.selected;
+        let follow = self.selected().is_none_or(|i| self.visible().contains(&i));
         self.count = items.count();
         self.press.hover = None;
         if self.count == 0 {
@@ -179,17 +185,17 @@ impl List {
             b.press = Press::default();
         }
         self.layout();
-        match self.selected.and_then(|(_, id)| items.position(id)).filter(|&i| items.enabled(i)) {
-            // Refreshing in place must not undo a wheel scroll away from the selection.
-            Some(i) if self.selected() == Some(i) => {}
-            Some(i) => self.select(i, items),
-            None => {
-                self.selected = None;
+        let current = previous.and_then(|(_, id)| items.position(id)).filter(|&i| i < self.count && items.enabled(i));
+        if current.is_none() {
+            self.clicked = None;
+            if follow {
                 self.bar.scroll_to(0.0);
-                if let Some(i) = self.scan(items, 0, false) {
-                    self.select(i, items);
-                }
             }
+        }
+        let index = current.or_else(|| self.scan(items, 0, false));
+        self.selected = index.map(|i| (i, items.id(i)));
+        if let Some(i) = index.filter(|_| follow && previous != self.selected) {
+            self.reveal(i);
         }
     }
 
@@ -201,6 +207,7 @@ impl List {
     /// Selects an item and scrolls it into sight; one that is not there is ignored.
     pub fn select(&mut self, index: usize, items: &dyn Items) {
         if index < self.count && index < items.count() && items.enabled(index) {
+            self.clicked = None;
             self.selected = Some((index, items.id(index)));
             self.reveal(index);
         }
@@ -284,6 +291,11 @@ impl List {
 
     /// Follows the mouse, the wheel and the keys.
     pub fn event(&mut self, event: &Event, items: &dyn Items) -> Option<ListAction> {
+        // CaptureLost follows even a successful release on Windows. Preserve that
+        // first click until a new press, a key, or the second click consumes it.
+        if matches!(event, Event::Down(..) | Event::Key(_)) {
+            self.clicked = None;
+        }
         match *event {
             Event::Key(_) if self.focus == Focus::Pointer => self.focus = Focus::Keyboard,
             Event::Down(x, y) | Event::DoubleClick(x, y)
@@ -315,15 +327,20 @@ impl List {
             return None;
         }
         if let Event::DoubleClick(x, y) = *event {
+            let first = self.clicked.take();
             let index = self.item_at(x, y, items)?;
-            self.select(index, items);
-            return Some(ListAction::Activated(index));
+            if first == Some(items.id(index)) {
+                self.select(index, items);
+                return Some(ListAction::Activated(index));
+            }
+            // A different row under the pointer starts a new single click.
         }
         let mut press = self.press;
         let clicked = press.pointer(event, |x, y| self.item_at(x, y, items).map(|i| items.id(i)));
         self.press = press;
         let index = items.position(clicked?)?;
         self.select(index, items);
+        self.clicked = clicked;
         Some(ListAction::Selected(index))
     }
 

@@ -16,7 +16,8 @@ pub enum FieldAction {
 /// The frame of a one line text field: label, box, hint and error message. Typing is
 /// left to a system edit control placed on [`Field::edit_rect`], so input methods work
 /// as usual. Show it only while [`Field::editing`]. The field still draws the text
-/// when disabled or unfocused, so static views need no edit control.
+/// when disabled or unfocused, so static views need no edit control. A live EDIT must
+/// be opaque and cover the same pixel-snapped rectangle as this fallback text.
 #[derive(Clone, Debug, Default)]
 pub struct Field {
     /// Above the box; empty for none.
@@ -165,7 +166,7 @@ impl Field {
         }
         if self.disabled || !self.focused {
             let (words, ink) = if self.value.is_empty() { (&self.placeholder, dim) } else { (&self.value, ink) };
-            p.text(Text::new(self.edit_rect(), words, Font::Body, ink));
+            p.text(Text::new(p.snap(self.edit_rect()), words, Font::Body, ink));
         }
         if let (Some(e), true) = (&self.error, self.message.h > 0.0) {
             let m = self.message;
@@ -241,6 +242,28 @@ mod tests {
         let mut p = Painter::new(LIGHT, 1.0, &Fixed);
         f.paint(&mut p);
         assert!(p.finish().iter().any(|s| matches!(s, Shape::Text(t) if t.text == "內容")));
+    }
+
+    #[test]
+    fn an_unfocused_value_is_drawn_within_the_opaque_edit_bounds() {
+        use crate::paint::Shape;
+        use crate::theme::LIGHT;
+        let mut field = Field::new("提示");
+        field.value = "保留內容".into();
+        field.place(12.3, 7.1, 205.7, &Fixed);
+        assert!(field.editing());
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let mut p = Painter::new(LIGHT, scale, &Fixed);
+            let area = p.snap(field.edit_rect());
+            field.paint(&mut p);
+            assert!(p.finish().iter().any(|s| matches!(s,
+                Shape::Text(t) if t.text == field.value && t.rect == area
+            )));
+        }
+        field.focused = true;
+        let mut p = Painter::new(LIGHT, 1.0, &Fixed);
+        field.paint(&mut p);
+        assert!(!p.finish().iter().any(|s| matches!(s, Shape::Text(t) if t.text == field.value)));
     }
 
     #[test]

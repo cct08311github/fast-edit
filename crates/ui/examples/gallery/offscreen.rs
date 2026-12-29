@@ -107,12 +107,25 @@ pub(crate) fn disposition(file: &File, delete: bool) -> Result<()> {
 
 /// An interrupted write should remove only the file being created.
 pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
+    publish_with(path, write, disposition)
+}
+
+pub(crate) fn publish_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+    mut mark: impl FnMut(&File, bool) -> Result<()>,
+) -> Result<File> {
     let mut file = OpenOptions::new().create_new(true).write(true).share_mode(0)
         .access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).0).open(output_path(path)?)?;
-    disposition(&file, true)?;
+    // Before this succeeds a failure can leave a new, empty file. Never reopen
+    // its path to delete it: another file may already have taken its place.
+    mark(&file, true).map_err(|error| {
+        let message = format!("無法設定刪除標記，可能留下空檔，請改用新檔名再試。{error}");
+        windows::core::Error::new(error.code(), message)
+    })?;
     write(&mut file)?;
     file.sync_all()?;
-    disposition(&file, false)?;
+    mark(&file, false)?;
     Ok(file)
 }
 

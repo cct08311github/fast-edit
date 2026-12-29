@@ -221,8 +221,14 @@ impl<'a> Painter<'a> {
 
     /// Whole device pixels contained in the given bounds, even at fractional DPI.
     pub(crate) fn inside(&self, r: Rect) -> Rect {
-        let start = |v: f32| (v * self.scale).ceil() / self.scale;
-        let end = |v: f32| (v * self.scale).floor() / self.scale;
+        // A snapped edge converted back from DIPs may straddle its pixel by
+        // a rounding error (e.g. 31 / 1.75 * 1.75). Leave genuine fractions alone.
+        let pixels = |v: f32| {
+            let px = v * self.scale;
+            if (px - px.round()).abs() < 0.001 { px.round() } else { px }
+        };
+        let start = |v| pixels(v).ceil() / self.scale;
+        let end = |v| pixels(v).floor() / self.scale;
         let (x, y) = (start(r.x), start(r.y));
         Rect::new(x, y, end(r.right()) - x, end(r.bottom()) - y)
     }
@@ -333,6 +339,23 @@ mod tests {
                 assert!(line.is_none_or(|w| w * scale >= 0.999));
                 assert!(r.h * scale >= 0.999);
             }
+        }
+    }
+
+    #[test]
+    fn inside_preserves_aligned_edges_but_excludes_partial_pixels() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let p = Painter::new(LIGHT, scale, &Fixed);
+            for px in -200..=200 {
+                let v = px as f32 / scale;
+                let aligned = p.snap(Rect::new(v, v, 64.0 / scale, 70.0 / scale));
+                assert_eq!(p.inside(aligned), aligned, "{px} at {scale}");
+            }
+            let r = Rect::new(0.25 / scale, -0.75 / scale, 5.5 / scale, 9.0 / scale);
+            let inside = p.inside(r);
+            assert_eq!((inside.x, inside.y), (1.0 / scale, 0.0));
+            assert!((inside.right() * scale - 5.0).abs() < 0.001);
+            assert!((inside.bottom() * scale - 8.0).abs() < 0.001);
         }
     }
 

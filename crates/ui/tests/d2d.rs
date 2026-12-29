@@ -11,9 +11,9 @@ mod offscreen;
 mod scene;
 
 fn draw(renderer: &Renderer, shapes: &[Shape], size: (u32, u32), dpi: f32) -> Vec<u8> {
-    let mut drawn = Ok(());
-    let image = offscreen::render(size, dpi, |t| drawn = renderer.draw(t, shapes)).unwrap();
-    drawn.unwrap();
+    let mut drawn = None;
+    let image = offscreen::render(size, dpi, |t| drawn = Some(renderer.draw(t, shapes))).unwrap();
+    drawn.expect("render did not call the drawing function").unwrap();
     offscreen::pixels(&image).unwrap().0
 }
 
@@ -44,17 +44,33 @@ fn tiny_lists_and_toasts_still_draw() {
     let items = scene::people();
     for size in [0.0, 1.0, 7.0, 25.0] {
         let bounds = Rect::new(0.0, 0.0, size, size);
-        let mut p = Painter::new(DARK, 1.25, &renderer);
+        let check = |paint: &dyn Fn(&mut Painter)| {
+            let mut p = Painter::new(DARK, 1.25, &renderer);
+            p.fill(Rect::new(0.0, 0.0, 32.0, 32.0), 0.0, DARK.bg);
+            paint(&mut p);
+            let pixels = draw(&renderer, &p.finish(), (32, 32), 120.0);
+            assert_eq!(pixels.len(), 32 * 32 * 4);
+            let edge = (size * 1.25).round() as usize;
+            let mut visible = false;
+            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                if pixel[..3] != DARK.bg.to_le_bytes()[..3] {
+                    assert!(i % 32 < edge && i / 32 < edge, "pixel {i} outside {size} DIPs");
+                    visible = true;
+                }
+            }
+            if size == 25.0 {
+                assert!(visible, "nothing painted in the visible area");
+            }
+        };
         let mut list = List::two_line("空清單").with_action("新增");
         list.set_rect(bounds);
-        list.paint(&mut p, &items);
+        check(&|p| list.paint(p, &items));
         list.update(&items);
-        list.paint(&mut p, &items);
+        check(&|p| list.paint(p, &items));
         let mut toast = Toast::default();
         toast.show("已刪除", Some("復原"), std::time::Instant::now());
         toast.place(bounds, &renderer);
-        toast.paint(&mut p);
-        assert_eq!(draw(&renderer, &p.finish(), (32, 32), 120.0).len(), 32 * 32 * 4);
+        check(&|p| toast.paint(p));
     }
 }
 
@@ -103,12 +119,15 @@ fn invalid_public_marks_are_ignored_but_valid_marks_still_draw() {
     offscreen::com().unwrap();
     let renderer = Renderer::new().unwrap();
     let mut t = Text::new(Rect::new(0.0, 0.0, 120.0, 28.0), "甲📝乙", Font::Body, 0xFFFFFF);
+    let plain = t.clone();
     let valid = 7..10;
     let good = t.clone().marked(std::slice::from_ref(&valid));
     t.marked = vec![1..3, 3..6, 3..3, 0..usize::MAX, 10..11, valid];
     t.marked.push(std::ops::Range { start: 7, end: 3 });
     let bg = Shape::Fill { rect: t.rect, radius: 0.0, color: 0, mark: false };
     let expected = draw(&renderer, &[bg.clone(), Shape::Text(good)], (120, 28), 96.0);
+    let unmarked = draw(&renderer, &[bg.clone(), Shape::Text(plain)], (120, 28), 96.0);
+    assert!(unmarked != expected, "valid text mark did not change any pixels");
     assert_eq!(draw(&renderer, &[bg, Shape::Text(t)], (120, 28), 96.0), expected);
 }
 
@@ -140,12 +159,45 @@ fn text_is_measured() {
 #[test]
 fn png_paths_exclude_devices_pipes_and_alternate_streams() {
     use std::path::Path;
-    for path in [r"\\.\pipe\output.png", r"\\host\pipe\output.png", r"C:\old.txt:output.png"] {
+    for path in [
+        r"\\.\pipe\output.png", r"\\host\pipe\output.png", r"C:\old.txt:output.png",
+        r"\\?\pipe\output.png", r"\\?\UNC\host\PIPE\output.png", r"\\host\PiPe\output.png",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\output.png", "//./pipe/output.png",
+        r"\\?\C:\old.txt:output.png", r"\\?\UNC\host\MailSlot\output.png",
+    ] {
         assert!(offscreen::output_path(Path::new(path)).is_err(), "{path}");
     }
     for path in [r"C:\圖例.png", r"\\?\C:\images\demo.png", r"\\host\share\output.png"] {
         assert_eq!(offscreen::output_path(Path::new(path)).unwrap(), Path::new(path));
     }
+}
+
+#[test]
+fn a_failed_initial_delete_mark_reports_the_empty_file_and_skips_writing() {
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+    offscreen::com().unwrap();
+    let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work");
+    std::fs::create_dir_all(&work).unwrap();
+    let path = work.join(format!("gallery-{}-mark.png", std::process::id()));
+    let mut original = None;
+    let error = offscreen::publish_with(
+        &path,
+        |_| panic!("write after failed mark"),
+        |file, delete| {
+            assert!(delete);
+            // Keep the exact file for inspection and cleanup, without reopening by name.
+            original = Some(file.try_clone()?);
+            Err(E_ACCESSDENIED.into())
+        },
+    ).unwrap_err();
+    let file = original.unwrap();
+    let length = file.metadata().unwrap().len();
+    offscreen::disposition(&file, true).unwrap();
+    drop(file);
+    assert!(!path.exists());
+    assert_eq!(length, 0);
+    assert_eq!(error.code(), E_ACCESSDENIED);
+    assert!(error.message().contains("空檔"));
 }
 
 #[test]

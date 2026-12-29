@@ -54,6 +54,8 @@ fn only_fills_inside_every_active_clip_can_be_the_background() {
     assert_eq!(behind(&scene, 9, 8.0, 2.0), 5);
 }
 
+const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+
 fn check(theme: Theme, scale: f32) -> usize {
     let mut p = Painter::new(theme, scale, &Fake);
     scene::sheet(&mut p);
@@ -73,7 +75,15 @@ fn check(theme: Theme, scale: f32) -> usize {
             Shape::Fill { rect, color, mark: true, .. } => {
                 (*color, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, 3.0)
             }
-            Shape::Frame { rect, color, .. } => (*color, rect.x - 0.5, rect.y + rect.h / 2.0, 3.0),
+            Shape::Frame { rect, color, width, .. } => {
+                let y = rect.y + rect.h / 2.0;
+                let half_pixel = 0.5 / scale;
+                // The selected row has a second, separately checked mark on the left.
+                let inside = behind(&shapes, i, rect.x + rect.w / 2.0, rect.y + width + half_pixel);
+                let got = contrast(*color, inside);
+                assert!(got >= 3.0, "{got:.2} for {color:06X} inside {inside:06X} at {scale}: {shape:?}");
+                (*color, rect.x - half_pixel, y, 3.0)
+            }
             _ => continue,
         };
         let back = behind(&shapes, i, x, y);
@@ -85,7 +95,7 @@ fn check(theme: Theme, scale: f32) -> usize {
 
 #[test]
 fn light_and_dark() {
-    for scale in [1.0, 1.25, 1.5, 2.0] {
+    for scale in SCALES {
         assert!(check(LIGHT, scale) > 150);
         assert!(check(DARK, scale) > 150);
     }
@@ -103,13 +113,53 @@ fn high_contrast_schemes() {
         gray_text: 0x600000,
     };
     for colors in [black, white] {
-        check(Theme::high_contrast(colors), 1.0);
+        for scale in SCALES {
+            assert!(check(Theme::high_contrast(colors), scale) > 150);
+        }
     }
 }
 
 #[test]
 fn the_themes_draw_the_same_shapes() {
     assert_eq!(check(LIGHT, 1.0), check(DARK, 1.0));
+}
+
+#[test]
+fn error_and_keyboard_focus_remain_distinct_on_fields_and_cards() {
+    use fast_ui::icons::Icon;
+    use fast_ui::widgets::*;
+    for theme in [LIGHT, DARK] {
+        for scale in SCALES {
+            let mut p = Painter::new(theme, scale, &Fake);
+            let mut field = Field::new("備註");
+            field.error = Some("請修改名稱".into());
+            field.focused = true;
+            field.place(16.0, 20.0, 300.0, &Fake);
+            field.paint(&mut p);
+            let mut retry = Button::new("再試一次", ButtonKind::Primary);
+            retry.focus = Focus::Keyboard;
+            let mut card = Card::new(CardKind::Error, "無法讀取", "格式不符", "請重新選擇", vec![retry]);
+            card.place(16.0, 110.0, 300.0, &Fake);
+            card.paint(&mut p);
+            let error = p.snap(field.box_rect());
+            let field_focus = p.snap(field.box_rect().inset(-3.0));
+            let button_focus = p.snap(card.buttons[0].rect.inset(-3.0));
+            let thick = p.line_width(2.0);
+            let shapes = p.finish();
+            let frame = |r, ink| shapes.iter().any(|s| matches!(s,
+                Shape::Frame { rect, width, color, .. } if *rect == r && *width == thick && *color == ink
+            ));
+            assert!(frame(error, theme.error));
+            assert!(frame(field_focus, theme.accent));
+            assert!(frame(button_focus, theme.accent));
+            assert!(shapes.iter().any(|s| matches!(s,
+                Shape::Icon { icon: Icon::Error, color, .. } if *color == theme.error
+            )));
+            assert!(shapes.iter().any(|s| matches!(s,
+                Shape::Text(t) if t.text == "請修改名稱" && t.color == theme.error
+            )));
+        }
+    }
 }
 
 #[test]

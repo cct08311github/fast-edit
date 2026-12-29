@@ -63,12 +63,12 @@ impl Toast {
         let widest = (bounds.w - 4.0 * SPACE).clamp(0.0, WIDEST);
         let words = m.measure(&self.message, Font::Body, None).0.ceil();
         let w = (words + button + gap + 2.0 * pad).min(widest);
-        let h = HEIGHT + 4.0 * SPACE;
+        let h = (HEIGHT + 4.0 * SPACE).min(bounds.h);
         let x = bounds.x + ((bounds.w - w) / 2.0).floor();
         self.rect = Rect::new(x, (bounds.bottom() - h - 4.0 * SPACE).max(bounds.y), w, h);
         let button = button.min((w - 2.0 * pad).max(0.0));
         if let Some(b) = &mut self.action {
-            b.rect = Rect::new(self.rect.right() - pad - button, self.rect.y + 2.0 * SPACE, button, HEIGHT);
+            b.rect = Rect::new(self.rect.right() - pad - button, self.rect.y + 2.0 * SPACE, button, h - 4.0 * SPACE);
             if let Some((x, y)) = self.pointer {
                 b.event(&Event::Move(x, y));
             }
@@ -129,16 +129,18 @@ impl Toast {
 
     /// Draws it.
     pub fn paint(&self, p: &mut Painter) {
-        if !self.is_open() {
+        if !self.is_open() || self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
         let t = p.theme;
-        p.fill(self.rect, RADIUS, t.surface);
-        p.frame(self.rect, RADIUS, 1.0, t.border);
-        p.text(Text::new(self.words, &self.message, Font::Body, t.text));
-        if let Some(b) = &self.action {
-            b.paint(p);
-        }
+        p.clip(self.rect, |p| {
+            p.fill(self.rect, RADIUS, t.surface);
+            p.frame(self.rect, RADIUS, 1.0, t.border);
+            p.text(Text::new(self.words, &self.message, Font::Body, t.text));
+            if let Some(b) = self.action.as_ref().filter(|b| b.rect.w > 0.0 && b.rect.h > 0.0) {
+                b.paint(p);
+            }
+        });
     }
 }
 
@@ -228,7 +230,9 @@ mod tests {
         t.show(&"很長".repeat(500), Some("復原"), now);
         for w in [0.0, 10.0, 100.0] {
             t.place(Rect::new(0.0, 0.0, w, 10.0), &Fixed);
-            assert!(t.rect().w <= w);
+            assert!(t.rect().w <= w && t.rect().bottom() <= 10.0);
+            let button = t.action.as_ref().unwrap().rect;
+            assert!(button.h == 0.0 || button.bottom() <= t.rect().bottom());
         }
     }
 }

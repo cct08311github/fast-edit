@@ -34,10 +34,17 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
         .and_then(|(_handles, paths)| measure(r, dir.join(FILES[7]), base.clone(), paths));
     // Even on failure, only touch our own store files and empty directories.
-    if let Err(e) = cleanup(owned) {
-        r.fact(&format!("工作階段量測暫存清理失敗（{e}）"), false);
-    }
-    result
+    finish_session(r, result, cleanup(owned))
+}
+
+fn finish_session(r: &mut Report, result: Result<(), String>, cleaned: io::Result<()>) -> Result<(), String> {
+    let Err(e) = cleaned else { return result };
+    let error = format!("工作階段量測暫存清理失敗（{e}）");
+    r.fact(&error, false);
+    Err(match result {
+        Ok(()) => error,
+        Err(primary) => format!("{primary}\r\n{error}"),
+    })
 }
 
 fn content(n: usize) -> String {
@@ -53,6 +60,13 @@ struct Owned {
 /// Record identity from the exclusive creating handle. If identification or
 /// writing fails, only that handle may delete the incomplete fixture.
 fn write_record(owned: &mut Owned, path: &Path, bytes: &[u8], identify: impl FnOnce(&File) -> io::Result<Stamp>) -> io::Result<()> {
+    write_record_with(owned, path, bytes, identify, Stamp::peek)
+}
+
+fn write_record_with(
+    owned: &mut Owned, path: &Path, bytes: &[u8],
+    identify: impl FnOnce(&File) -> io::Result<Stamp>, peek: impl FnOnce(&Path) -> io::Result<Stamp>,
+) -> io::Result<()> {
     let mut f = OpenOptions::new().write(true).create_new(true).share_mode(0)
         .access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0).open(path)?;
     let made = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| identify(&f))
@@ -64,15 +78,14 @@ fn write_record(owned: &mut Owned, path: &Path, bytes: &[u8], identify: impl FnO
             return Err(e);
         }
     };
-    owned.files.push((path.to_owned(), stamp));
     drop(f);
     // Last-write time can settle when the writer closes. Never adopt a
     // different file at the same name when taking the final timestamp.
-    let finished = Stamp::peek(path)?;
+    let finished = peek(path)?;
     if !super::same_file(stamp, finished) || finished.len != bytes.len() as u64 {
         return Err(io::Error::other("量測紀錄身分不符，已保留"));
     }
-    owned.files.last_mut().unwrap().1 = finished;
+    owned.files.push((path.to_owned(), finished));
     Ok(())
 }
 
@@ -324,6 +337,46 @@ mod tests {
         assert!(write_record(&mut owned, &path, b"sample", Stamp::of).is_err());
         cleanup(owned).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn an_unconfirmed_or_replaced_record_never_enters_the_cleanup_list() {
+        for replaced in [false, true] {
+            let dir = crate::session::tests::Area::new();
+            let path = dir.0.join("record");
+            let mut owned = Owned::default();
+            let result = write_record_with(&mut owned, &path, b"sample", Stamp::of, |path| {
+                if !replaced {
+                    return Err(io::Error::other("unconfirmed"));
+                }
+                fs::rename(path, dir.0.join("original"))?;
+                fs::write(path, b"theirs")?;
+                Stamp::peek(path)
+            });
+            assert!(result.is_err() && owned.files.is_empty());
+            cleanup(owned).unwrap();
+            assert_eq!(fs::read(path).unwrap(), if replaced { b"theirs" } else { b"sample" });
+        }
+    }
+
+    #[test]
+    fn session_cleanup_failure_is_reported_and_returned_alongside_a_measurement_error() {
+        for failed in [false, true] {
+            let dir = crate::session::tests::Area::new();
+            let mut owned = Owned::default();
+            let path = dir.0.join("record");
+            write_record(&mut owned, &path, b"sample", Stamp::of).unwrap();
+            fs::rename(&path, dir.0.join("original")).unwrap();
+            fs::write(&path, b"theirs").unwrap();
+            let mut report = Report::default();
+            let measured = if failed { Err("primary".into()) } else { Ok(()) };
+            let error = finish_session(&mut report, measured, cleanup(owned)).unwrap_err();
+            assert_eq!(error.starts_with("primary"), failed);
+            assert!(error.contains("量測檔案身分不符"));
+            assert!(report.text.contains("未達  工作階段量測暫存清理失敗"));
+            assert_eq!(report.bad, 1);
+            assert_eq!(fs::read(path).unwrap(), b"theirs");
+        }
     }
 
     #[test]

@@ -57,24 +57,36 @@ fn automated_output<T>(failed: &AtomicBool, result: io::Result<T>) -> io::Result
 /// The UI thread alone starts a run, requests closure and resumes normal quit.
 struct Control {
     state: AtomicU8,
+    cancel_search: AtomicBool,
 }
 struct Run<'a>(&'a Control);
 
 impl Control {
     const fn new() -> Self {
-        Self { state: AtomicU8::new(IDLE) }
+        Self { state: AtomicU8::new(IDLE), cancel_search: AtomicBool::new(false) }
     }
 
     fn begin(&self) -> Option<Run<'_>> {
-        self.state.compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Run(self))
+        self.state.compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        // Only the UI thread can start or close a run. Never reset a live search.
+        self.cancel_search.store(false, Ordering::Release);
+        Some(Run(self))
     }
 
     fn defer_close(&self) -> bool {
-        self.state.compare_exchange(RUNNING, CLOSING, Ordering::AcqRel, Ordering::Acquire) != Err(IDLE)
+        if self.state.compare_exchange(RUNNING, CLOSING, Ordering::AcqRel, Ordering::Acquire) == Err(IDLE) {
+            return false;
+        }
+        self.cancel_search.store(true, Ordering::Release);
+        true
     }
 
     fn cancelled(&self) -> bool {
         self.state.load(Ordering::Acquire) == CLOSING
+    }
+
+    fn continuing(&self) -> Result<(), String> {
+        if self.cancelled() { Err("已要求關閉量測視窗".into()) } else { Ok(()) }
     }
 }
 
@@ -89,7 +101,7 @@ pub(crate) fn defer_close() -> bool {
 }
 
 fn continuing() -> Result<(), String> {
-    if CONTROL.cancelled() { Err("已要求關閉量測視窗".into()) } else { Ok(()) }
+    CONTROL.continuing()
 }
 const FOLDER: &str = "FastEdit-量測暫存";
 const LIMIT: Duration = Duration::from_secs(180);
@@ -517,6 +529,14 @@ fn measure_checked(
 fn measure_with_limit(
     act: impl FnOnce(&mut App) -> Result<(), String> + Send + 'static, ready: fn(&App, bool) -> bool, limit: Duration,
 ) -> Result<(f64, f64), String> {
+    let (sent, started) = start_action(act, ready)?;
+    await_frame(sent, started, limit)
+}
+
+/// An action can run successfully even when its frame never arrives.
+fn start_action(
+    act: impl FnOnce(&mut App) -> Result<(), String> + Send + 'static, ready: fn(&App, bool) -> bool,
+) -> Result<(Instant, Instant), String> {
     continuing()?;
     let sent = Instant::now();
     let t = call(move |a| {
@@ -525,6 +545,10 @@ fn measure_with_limit(
         a.stats.want = Some(ready);
         act(a).inspect_err(|_| a.stats.want = None).map(|_| t)
     })??;
+    Ok((sent, t))
+}
+
+fn await_frame(sent: Instant, t: Instant, limit: Duration) -> Result<(f64, f64), String> {
     let s = wait_for("畫面", limit, |a| a.stats.shown).inspect_err(|_| {
         // The worker is the sole issuer of actions. Clear before its next action.
         let _ = call(|a| a.stats.want = None);
@@ -1150,32 +1174,110 @@ fn take_stall(a: &mut App) -> (f64, String) {
 const AFTER_SWITCH: &str = "換的那一刻到之後 1 秒，畫面最長停頓";
 const SWITCHED: &str = "已換成顯示卡繪圖";
 
+/// The original target plus only keys accepted by the window or its message queue.
+struct DrivenInput {
+    file: PathBuf,
+    before: MeasuredEdit,
+    start: u64,
+    len: u64,
+    expected: String,
+}
+
+impl DrivenInput {
+    fn start(a: &mut App, file: PathBuf) -> Option<Self> {
+        if !driven_target(a, &file) {
+            return None;
+        }
+        a.stats.measured = None;
+        let t = a.tab();
+        Some(Self {
+            file, before: MeasuredEdit::of(t), start: t.view.caret, len: t.buf.doc.snapshot().len(), expected: String::new(),
+        })
+    }
+
+    fn original(a: &App, file: &Path, before: MeasuredEdit) -> bool {
+        let t = a.tab();
+        a.tabs.len() == 1 && t.buf.path.as_deref() == Some(file) && t.buf.wanted.is_none()
+            && (t.id, t.buf.token) == (before.tab, before.token) && !t.buf.saving && t.buf.changing.is_none()
+    }
+
+    fn check(&self, a: &App) -> Result<Option<MeasuredEdit>, String> {
+        if !Self::original(a, &self.file, self.before) {
+            return Err("量測輸入的文件已變更".into());
+        }
+        let t = a.tab();
+        let after = MeasuredEdit::of(t);
+        // A posted WM_CHAR can still be outside the editor queue. Its revision
+        // must also have arrived, even when there are no pending edits yet.
+        let count = self.expected.chars().count();
+        let delta = after.revision.checked_sub(self.before.revision);
+        if t.view.pending() != 0 || t.view.comp.is_some() || delta.is_some_and(|n| n < count as u64) {
+            return Ok(None);
+        }
+        let end = self.start.checked_add(self.expected.len() as u64).ok_or("量測輸入位置超出範圍")?;
+        if !t.buf.doc.dirty() || t.view.selection() != (end, end) {
+            return Err("量測逐鍵輸入未完成或游標位置不符".into());
+        }
+        checked_keys(self.before, after, count, t.buf.doc.snapshot(), self.start, self.len, self.expected.as_bytes()).map(Some)
+    }
+
+    fn drain(self, limit: Duration) -> Result<(), String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let deadline = Instant::now() + limit;
+        let input = std::sync::Arc::new(self);
+        // Ignore cancellation during cleanup, but bound even a nonresponding
+        // window. A late job cannot authorize discarding anything.
+        until("量測輸入", limit, || {
+            let input = input.clone();
+            let (tx, rx) = channel();
+            post(move |a| {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                let checked = input.check(a);
+                if Instant::now() < deadline && tx.send(checked.clone()).is_ok() {
+                    if let Ok(Some(edit)) = checked {
+                        a.stats.measured = Some(edit);
+                    }
+                }
+            });
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|e| match e {
+                RecvTimeoutError::Disconnected if Instant::now() < deadline => "量測視窗已關閉".to_string(),
+                _ => "等候「量測輸入」逾時".to_string(),
+            })?
+        }).map(|_| ())
+    }
+
+    fn finish<T>(self, result: Result<T, String>) -> Result<T, String> {
+        let verified = if self.expected.is_empty() { Ok(()) } else { self.drain(Duration::from_secs(5)) };
+        result.and_then(|sample| {
+            continuing()?;
+            verified.map(|_| sample)
+        })
+    }
+}
+
 fn switch_run(r: &mut Report, file: PathBuf) -> Result<(), String> {
     wait("開檔", LIMIT, |a| a.tab().buf.path.is_some() && a.frame_complete)?;
-    let (hwnd, before, start, len) = call(move |a| {
-        let t = a.tab();
-        driven_target(a, &file).then(|| (a.hwnd.0 as isize, MeasuredEdit::of(t), t.view.caret, t.buf.doc.snapshot().len()))
+    let (hwnd, sample) = call(move |a| {
+        Some((a.hwnd.0 as isize, DrivenInput::start(a, file)?))
     })?.ok_or("切換量測前檔案或游標位置不符")?;
+    switch_keys(sample, |i| input(HWND(hwnd as _), i), |send| switching_input(r, send))
+}
+
+fn switch_keys(
+    mut sample: DrivenInput, mut input: impl FnMut(u32) -> Result<Option<char>, String>,
+    run: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
     let mut i = 0;
-    let mut expected = String::new();
-    let result = switching_input(r, || {
-        if let Some(key) = input(HWND(hwnd as _), i)? {
-            expected.push(key);
+    let result = run(&mut || {
+        if let Some(key) = input(i)? {
+            sample.expected.push(key);
         }
         i += 1;
         Ok(())
     });
-    if !expected.is_empty() {
-        // Even a complete first frame can precede the scan. Give queued test
-        // input time to drain before deciding which revision may be cleared.
-        if result.is_ok() {
-            wait("切換量測輸入", Duration::from_secs(5), |a| !a.tab().view.pending_edits())?;
-        }
-        let (after, snap) = call(|a| (MeasuredEdit::of(a.tab()), a.tab().buf.doc.snapshot().clone()))?;
-        let verified = checked_keys(before, after, expected.chars().count(), &snap, start, len, expected.as_bytes())?;
-        call(move |a| a.stats.measured = Some(verified))?;
-    }
-    result
+    sample.finish(result)
 }
 
 fn switching_input(r: &mut Report, mut send: impl FnMut() -> Result<(), String>) -> Result<(), String> {
@@ -1187,6 +1289,7 @@ fn switching_input(r: &mut Report, mut send: impl FnMut() -> Result<(), String>)
         send()?;
         std::thread::sleep(Duration::from_millis(15));
     }
+    continuing()?;
     let (during, during_at) = stall()?;
     let (ready, ms, error) = call(|a| (a.gfx.card.ready() || a.gfx.on_card, a.gfx.card.log.prepared_ms, a.gfx.card.log.error))?;
     r.line(&format!("參考  背景準備用時：{ms:.0} 毫秒"));
@@ -1208,11 +1311,7 @@ fn switching_input(r: &mut Report, mut send: impl FnMut() -> Result<(), String>)
         return Ok(());
     }
     wait("切換", Duration::from_secs(10), |a| a.gfx.on_card)?;
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(1) {
-        send()?;
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    after_switch(&CONTROL, send)?;
     let (after, after_at) = stall()?;
     let (moved, frame, still) = call(|a| {
         let log = &a.gfx.card.log;
@@ -1230,6 +1329,16 @@ fn switching_input(r: &mut Report, mut send: impl FnMut() -> Result<(), String>)
         software.working, software.private, card.working, card.private
     ));
     Ok(())
+}
+
+fn after_switch(control: &Control, mut send: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(1) {
+        control.continuing()?;
+        send()?;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    control.continuing()
 }
 
 /// Unlike switching, this child explicitly requires a hardware draw. A
@@ -1269,51 +1378,18 @@ fn draw_run(r: &mut Report, card: bool, file: PathBuf) -> Result<(), String> {
             }
         };
         timed(click, located)?;
-        let (id, token, revision, start, len, before, rows, paints) = call(move |a| {
+        let (sample, before, rows, paints) = call(move |a| {
             let t = a.tab();
-            let doc = &t.buf.doc;
-            let at = t.view.caret;
-            if t.buf.state != State::Ready || !driven_target(a, &file) || at == 0 || at >= doc.snapshot().len()
-            {
+            if t.buf.state != State::Ready || t.view.caret == 0 || t.view.caret >= t.buf.doc.snapshot().len() {
                 return None;
             }
-            Some((t.id, t.buf.token, doc.revision(), at, doc.snapshot().len(), a.body_reuses, a.row_repaints, a.stats.complete))
+            Some((DrivenInput::start(a, file)?, a.body_reuses, a.row_repaints, a.stats.complete))
         })?.ok_or("大視窗輸入前檔案或游標位置不符")?;
-        let mut expected = String::new();
-        let mut typing = vec![];
-        let mut elapsed = vec![];
-        for i in 0..200 {
-            let c = ["a", "中", " ", "z"][i % 4];
-            expected.push_str(c);
-            let (drawing, total) = measure_action(move |a| {
-                if i == 0 {
-                    take_stall(a);
-                    take_layouts();
-                }
-                a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing));
-            }, located)?;
-            typing.push(drawing);
-            elapsed.push(total);
-        }
-        let end = start + expected.len() as u64;
+        let (typing, mut elapsed) = draw_keys(sample, LIMIT)?;
         let keys = typing.len() as u64;
-        let (snap, layouts, (pause, detail), kept, partial, frames) = call(move |a| {
-            let t = a.tab();
-            let doc = &t.buf.doc;
-            if (t.id, t.buf.token) != (id, token) || doc.revision().checked_sub(revision) != Some(keys)
-                || !doc.dirty() || t.view.selection() != (end, end) || t.view.pending() != 0
-            {
-                return None;
-            }
-            Some((
-                doc.snapshot().clone(), take_layouts(), take_stall(a),
-                a.body_reuses - before, a.row_repaints - rows, a.stats.complete - paints,
-            ))
-        })?.ok_or("大視窗逐鍵輸入未完成")?;
-        verify_typed(&snap, start, len, expected.as_bytes())?;
-        // The checked revision delta above also proves the sum fits.
-        let verified = MeasuredEdit { tab: id, token, revision: revision + keys };
-        call(move |a| a.stats.measured = Some(verified))?;
+        let (layouts, (pause, detail), kept, partial, frames) = call(move |a| {
+            (take_layouts(), take_stall(a), a.body_reuses - before, a.row_repaints - rows, a.stats.complete - paints)
+        })?;
         if detail.is_empty() || pause <= 0.0 {
             return Err("大視窗打字期間畫面訊息計時不完整".into());
         }
@@ -1349,6 +1425,44 @@ fn draw_run(r: &mut Report, card: bool, file: PathBuf) -> Result<(), String> {
         r.fact("    量測期間繪圖方式沒有改變", call(|a| a.gfx.on_card)? == card);
         Ok(())
     })
+}
+
+fn draw_keys(mut sample: DrivenInput, limit: Duration) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let mut typing = Vec::with_capacity(200);
+    let mut elapsed = Vec::with_capacity(200);
+    let result = (|| {
+        for i in 0..200 {
+            let c = ['a', '中', ' ', 'z'][i % 4];
+            let before = sample.before;
+            let file = sample.file.clone();
+            let at = sample.start.checked_add(sample.expected.len() as u64).ok_or("量測輸入位置超出範圍")?;
+            let (sent, started) = start_action(move |a| {
+                continuing()?;
+                let t = a.tab();
+                let revision = t.buf.doc.revision();
+                if !DrivenInput::original(a, &file, before) || revision.checked_sub(before.revision) != Some(i as u64)
+                    || t.view.selection() != (at, at) || t.view.pending_edits()
+                {
+                    return Err("大視窗輸入期間檔案或游標位置已變更".into());
+                }
+                if i == 0 {
+                    take_stall(a);
+                    take_layouts();
+                }
+                a.push(Cmd::Insert(c.into(), fastedit_core::EditKind::Typing));
+                if a.tab().buf.doc.revision() == revision && !a.tab().view.pending_edits() {
+                    return Err("大視窗未能輸入測試按鍵".into());
+                }
+                Ok(())
+            }, located)?;
+            sample.expected.push(c);
+            let (drawing, total) = await_frame(sent, started, limit)?;
+            typing.push(drawing);
+            elapsed.push(total);
+        }
+        Ok((typing, elapsed))
+    })();
+    sample.finish(result)
 }
 
 // ---- Starting up -----------------------------------------------------------------------
@@ -1558,11 +1672,13 @@ fn started(r: &mut Report, small: &Path, big: &Path, out: &Path) -> Result<(), S
 
 /// Seconds, and the number found: `None` if the search did not finish.
 fn search(q: &str) -> Result<(f64, Option<u64>), String> {
+    continuing()?;
     let q = q.to_string();
     let t = Instant::now();
     let snap = call(|a| a.tab().buf.doc.snapshot().clone())?;
     let query = fastedit_core::search::Query::new(&q, snap.enc, true).map_err(|c| c.to_string())?;
-    let found = query.count(&snap, files::threads(), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
+    let found = query.count(&snap, files::threads(), &CONTROL.cancel_search).map_err(|e| e.to_string())?;
+    continuing()?;
     Ok((t.elapsed().as_secs_f64(), found))
 }
 
@@ -1686,9 +1802,10 @@ fn checked_keys(
 }
 
 fn verify_typed(snap: &fastedit_core::Snapshot, start: u64, len: u64, bytes: &[u8]) -> Result<(), String> {
-    let mut actual = Vec::new();
-    snap.read_into(start, start + bytes.len() as u64, &mut actual).map_err(|e| e.to_string())?;
-    if snap.enc != Enc::Utf8 || snap.len() != len + bytes.len() as u64 || actual != bytes {
+    // All inserted bytes are in memory. Never block the UI on an unexpected file span.
+    if snap.enc != Enc::Utf8 || snap.len().checked_sub(len) != Some(bytes.len() as u64) || start > len
+        || snap.read(start, start + bytes.len() as u64, fastedit_core::Access::Cached).as_deref() != Some(bytes)
+    {
         return Err("輸入測試未完成或內容不符".into());
     }
     Ok(())
@@ -2124,6 +2241,160 @@ mod tests {
         let mut a = App::new(HWND::default(), 96.0).unwrap();
         finish_driven(&mut a, path, true);
         assert!(a.quit);
+    }
+
+    fn driven_sample() -> (App, DrivenInput) {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let path = PathBuf::from("driven.txt");
+        let t = a.tab_mut();
+        t.buf.path = Some(path.clone());
+        t.buf.source = fastedit_core::Source::from_bytes(b"<>".to_vec(), Enc::Utf8);
+        t.buf.doc = fastedit_core::Document::new(fastedit_core::Snapshot::from_source(t.buf.source.clone(), Enc::Utf8));
+        (t.view.anchor, t.view.caret) = (1, 1);
+        let input = DrivenInput::start(&mut a, path).unwrap();
+        (a, input)
+    }
+
+    #[test]
+    fn draw_timeout_recovers_executed_keys_but_never_unrelated_edits() {
+        let _one = crate::window::posted_alone();
+        for change in ["none", "extra", "selection", "token", "path"] {
+            let (mut a, input) = driven_sample();
+            let worker = std::thread::spawn(move || draw_keys(input, Duration::ZERO));
+            crate::window::run_posted(&mut a, |a| a.tab().buf.doc.dirty() || worker.is_finished());
+            // Acknowledge only the first key's frame. The second insert still runs.
+            a.stats.shown = Some(Instant::now());
+            crate::window::run_posted(&mut a, |a| a.tab().buf.doc.revision() == 2 || worker.is_finished());
+            assert_eq!(a.tab().view.caret, 5);
+            match change {
+                "extra" => a.push(Cmd::Insert("!".into(), fastedit_core::EditKind::Typing)),
+                "selection" => a.tab_mut().view.anchor = 1,
+                "token" => a.tab_mut().buf.token += 1,
+                "path" => a.tab_mut().buf.path = Some("changed.txt".into()),
+                _ => {}
+            }
+            crate::window::run_posted(&mut a, |_| worker.is_finished());
+            assert_eq!(worker.join().unwrap().unwrap_err(), "等候「畫面」逾時");
+            assert!(a.stats.want.is_none());
+            assert_eq!(a.stats.measured.is_some(), change == "none", "{change}");
+            finish_driven(&mut a, Path::new("driven.txt"), false);
+            assert_eq!(a.quit, change == "none", "{change}");
+            if a.quit {
+                assert!(a.tab().buf.is_blank() && !a.unsaved());
+            } else {
+                let s = a.tab().buf.doc.snapshot();
+                let kept = if change == "extra" { "<a中!>" } else { "<a中>" };
+                assert_eq!(s.read(0, s.len(), fastedit_core::Access::Cached).as_deref(), Some(kept.as_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_draw_action_is_not_counted_as_an_executed_key() {
+        let _one = crate::window::posted_alone();
+        let (mut a, input) = driven_sample();
+        let worker = std::thread::spawn(move || draw_keys(input, Duration::ZERO));
+        crate::window::run_posted(&mut a, |a| a.tab().buf.doc.dirty() || worker.is_finished());
+        a.stats.shown = Some(Instant::now());
+        a.tab_mut().buf.read_only = true;
+        crate::window::run_posted(&mut a, |_| worker.is_finished());
+        assert_eq!(worker.join().unwrap().unwrap_err(), "大視窗未能輸入測試按鍵");
+        assert_eq!(a.stats.measured.unwrap().revision, 1);
+        finish_driven(&mut a, Path::new("driven.txt"), false);
+        assert!(a.quit && a.tab().buf.is_blank());
+    }
+
+    #[test]
+    fn switch_cancellation_drains_queued_keys_and_keeps_the_original_failure() {
+        let _one = crate::window::posted_alone();
+        for (cancel, interference) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (mut a, input) = driven_sample();
+            let worker = std::thread::spawn(move || {
+                let control = Control::new();
+                let _active = control.begin().unwrap();
+                switch_keys(input, |index| {
+                    let c = match index {
+                        0 => 'a',
+                        1 => return Ok(None), // wheel
+                        2 => '中',
+                        _ => panic!("sent input after cancellation"),
+                    };
+                    call(move |a| {
+                        let actual = if interference && c == 'a' { 'b' } else { c };
+                        a.tab_mut().view.queue.push_back(Cmd::Insert(actual.into(), fastedit_core::EditKind::Typing));
+                    })?;
+                    Ok(Some(c))
+                }, |send| {
+                    for _ in 0..3 {
+                        send()?;
+                    }
+                    let result = if cancel {
+                        assert!(control.defer_close());
+                        after_switch(&control, send)
+                    } else {
+                        Ok(())
+                    };
+                    // Keep both keys queued until the input phase has ended.
+                    call(|a| a.stats.shown = Some(Instant::now()))?;
+                    result
+                })
+            });
+            crate::window::run_posted(&mut a, |a| a.stats.shown.is_some() || worker.is_finished());
+            assert!(a.tab().view.pending() == 2 && a.stats.measured.is_none());
+            a.pump();
+            crate::window::run_posted(&mut a, |_| worker.is_finished());
+            let expected = match (cancel, interference) {
+                (true, _) => Err("已要求關閉量測視窗".into()),
+                (false, true) => Err("輸入測試未完成或內容不符".into()),
+                (false, false) => Ok(()),
+            };
+            assert_eq!(worker.join().unwrap(), expected);
+            assert_eq!(a.stats.measured.is_some(), !interference);
+            finish_driven(&mut a, Path::new("driven.txt"), false);
+            assert_eq!(a.quit, !interference);
+            if interference {
+                let s = a.tab().buf.doc.snapshot();
+                assert_eq!(s.read(0, s.len(), fastedit_core::Access::Cached).unwrap(), "<b中>".as_bytes());
+            } else {
+                assert!(a.tab().buf.is_blank() && !a.unsaved());
+            }
+        }
+    }
+
+    #[test]
+    fn driven_input_waits_for_delivery_and_expired_checks_cannot_adopt_late_edits() {
+        let _one = crate::window::posted_alone();
+        let (mut a, mut input) = driven_sample();
+        input.expected.push('a');
+        assert!(input.check(&a).unwrap().is_none());
+        a.tab_mut().view.queue.push_back(Cmd::Insert("a".into(), fastedit_core::EditKind::Typing));
+        assert!(input.check(&a).unwrap().is_none());
+        let worker = std::thread::spawn(move || input.drain(Duration::ZERO));
+        assert!(worker.join().unwrap().is_err());
+        a.pump();
+        post(|a| a.quit = true);
+        crate::window::run_posted(&mut a, |a| a.quit);
+        assert!(a.stats.measured.is_none());
+        finish_driven(&mut a, Path::new("driven.txt"), false);
+        assert!(!a.quit && a.unsaved());
+    }
+
+    #[test]
+    fn close_cancels_search_and_only_a_new_run_resets_its_signal() {
+        let control = Control::new();
+        let run = control.begin().unwrap();
+        let source = fastedit_core::Source::from_bytes(b"abcabc".to_vec(), Enc::Utf8);
+        let snap = fastedit_core::Snapshot::from_source(source, Enc::Utf8);
+        let query = fastedit_core::search::Query::new("abc", snap.enc, true).unwrap();
+        let count = || query.count(&snap, 2, &control.cancel_search).unwrap();
+        assert_eq!(count(), Some(2));
+        assert!(control.defer_close());
+        assert_eq!(count(), None);
+        assert!(control.begin().is_none());
+        assert_eq!(count(), None);
+        drop(run);
+        let _fresh = control.begin().unwrap();
+        assert_eq!(count(), Some(2));
     }
 
     #[test]

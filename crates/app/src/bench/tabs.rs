@@ -52,6 +52,7 @@ pub(super) fn run(r: &mut Report, dir: &Path) -> Result<(), String> {
 }
 
 fn close_samples(a: &mut App, paths: std::collections::HashSet<PathBuf>, recent: Vec<PathBuf>) -> bool {
+    a.stats.want = None;
     let verified = a.stats.measured.take();
     let ids: Vec<_> = a.tabs.iter().filter(|t| {
         t.file().is_some_and(|p| paths.contains(p)) && can_clear(t, verified)
@@ -183,6 +184,14 @@ mod tests {
             assert!(a.tab().buf.is_blank());
         }
         assert!(measurement_folder(Path::new(r"\\.\pipe\invalid")).is_err());
+    }
+
+    #[test]
+    fn aborting_a_batch_releases_its_frame_wait_even_when_no_file_opened() {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        a.stats.want = Some(|_, _| false);
+        assert!(close_samples(&mut a, Default::default(), vec![]));
+        assert!(a.stats.want.is_none());
     }
 
     #[test]

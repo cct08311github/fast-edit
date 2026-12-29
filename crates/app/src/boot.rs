@@ -141,11 +141,20 @@ fn failed(timed: bool) -> bool {
     timed
 }
 
+/// Consume only the terminal outcome. Reporting (including stderr) belongs
+/// to the caller, after the opening lock has been released.
+fn take_finished(pending: &Mutex<Option<Opening>>, decide: impl FnOnce(&mut Opening) -> Option<bool>) -> Option<bool> {
+    let mut slot = pending.lock().unwrap();
+    let timed = decide(slot.as_mut()?)?;
+    slot.take();
+    Some(timed)
+}
+
 pub(crate) fn open_failed(path: &Path) -> bool {
     if !awaiting_frame() || !WANTS_FILE.load(Ordering::Relaxed) {
         return false;
     }
-    OPENING.lock().unwrap().as_mut().and_then(|o| o.failed(path)).is_some_and(failed)
+    take_finished(&OPENING, |o| o.failed(path)).is_some_and(failed)
 }
 
 /// A cancelled request or an early refusal may have no worker result. Check
@@ -154,12 +163,17 @@ pub(crate) fn check_open(a: &mut crate::app::App) {
     if !awaiting_frame() || !WANTS_FILE.load(Ordering::Relaxed) {
         return;
     }
-    let pending = OPENING.lock().unwrap();
-    let Some(opening) = pending.as_ref() else { return };
-    if !opening.timed && a.tabs.iter().any(|t| t.buf.wanted.is_some()) {
-        return;
-    }
-    if opening.expired(opening.started.elapsed()) && failed(opening.timed) && !a.unsaved() {
+    check_open_with(a, &OPENING, failed);
+}
+
+fn check_open_with(a: &mut crate::app::App, pending: &Mutex<Option<Opening>>, report: impl FnOnce(bool) -> bool) {
+    let timed = take_finished(pending, |opening| {
+        if !opening.timed && a.tabs.iter().any(|t| t.buf.wanted.is_some()) {
+            return None;
+        }
+        opening.expired(opening.started.elapsed()).then_some(opening.timed)
+    });
+    if timed.is_some_and(report) && !a.unsaved() {
         a.quit = true;
     }
 }
@@ -254,6 +268,49 @@ mod tests {
         assert_eq!(plain.failed(Path::new("a")), Some(false));
         for flag in ["--bench", "--bench-window"] {
             assert!(Opening::new(&[flag.into()], None).is_none());
+        }
+    }
+
+    #[test]
+    fn startup_only_releases_the_last_failure_and_never_reports_under_the_lock() {
+        let pending = Mutex::new(Opening::new(&["a".into(), "b".into()], None));
+        for (file, expected) in [("other", None), ("b", None), ("a", Some(false)), ("a", None)] {
+            let finished = take_finished(&pending, |opening| opening.failed(Path::new(file)));
+            assert_eq!(finished, expected);
+            assert_eq!(pending.try_lock().unwrap().is_none(), file == "a");
+        }
+    }
+
+    #[test]
+    fn startup_timeout_waits_for_ordinary_opens_and_preserves_unsaved_edits() {
+        use crate::app::App;
+        use windows::Win32::Foundation::HWND;
+
+        for (timed, dirty) in [(false, false), (true, false), (true, true)] {
+            let file = OsString::from("sample.txt");
+            let mut opening = Opening::new(std::slice::from_ref(&file), timed.then_some(&file)).unwrap();
+            opening.limit = Duration::ZERO;
+            let pending = Mutex::new(Some(opening));
+            let mut a = App::new(HWND::default(), 96.0).unwrap();
+            if dirty {
+                a.tab_mut().buf.doc.edit(0, 0, b"keep", 0, fastedit_core::EditKind::Single);
+            }
+            a.tab_mut().buf.wanted = Some(file.into());
+            let mut reports = Vec::new();
+            let mut report = |is_timed| {
+                assert!(pending.try_lock().unwrap().is_none());
+                reports.push(is_timed);
+                is_timed
+            };
+            check_open_with(&mut a, &pending, &mut report);
+            assert_eq!(pending.lock().unwrap().is_none(), timed);
+            assert_eq!(a.quit, timed && !dirty);
+            a.tab_mut().buf.wanted = None;
+            check_open_with(&mut a, &pending, &mut report);
+            check_open_with(&mut a, &pending, &mut report);
+            assert_eq!(reports, [timed]);
+            assert!(pending.lock().unwrap().is_none());
+            assert_eq!((a.quit, a.unsaved()), (timed && !dirty, dirty));
         }
     }
 

@@ -370,7 +370,7 @@ fn only_a_confirmed_move_can_close_and_background_edits_always_win() {
             13 => t.buf.copy_asked = true,
             14 => t.buf.location_ticket += 1,
             15 => t.buf.local_only = !t.buf.local_only,
-            _ => t.buf.comparing = true,
+            _ => t.buf.pretend_comparing(),
         }
         a.finish_window(0, transfer, true, true);
         assert_eq!(a.id(), id, "change {change}");

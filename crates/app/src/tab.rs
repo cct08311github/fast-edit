@@ -3,7 +3,7 @@
 //! version it was started for.
 mod doing;
 pub(crate) use doing::Op;
-use doing::{Doing, Saving};
+use doing::{Check, Doing, Saving};
 
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
@@ -123,12 +123,7 @@ pub struct Buffer {
     /// The draft of this dormant tab could not be read the last time.
     pub unrestorable: Option<String>,
     pub confirm_original: bool,
-    /// A restored draft's original is being read back: until that ends, whether a
-    /// save has to ask is not known.
-    pub checking_original: bool,
     pub local_only: bool,
-    /// A move across volumes waits for a byte comparison before Save.
-    pub comparing: bool,
     pub omit_open: Option<u64>,
     pub temporary: bool,
     pub destination: crate::instance::Destination,
@@ -172,6 +167,7 @@ pub struct Buffer {
     /// The user's editing restriction follows the document across Save As.
     pub read_only: bool,
     doing: doing::Doing,
+    check: Check,
     /// Numbers the operations; never starts over.
     next_op: u64,
     pub message: String,
@@ -319,7 +315,7 @@ impl Buffer {
     /// opening the file belongs to a separate draft and can still be saved.
     pub fn can_save(&self) -> bool {
         self.state != State::Incomplete
-            && (self.path.is_none() || !self.doc.dirty() || self.state == State::Ready || self.comparing)
+            && (self.path.is_none() || !self.doc.dirty() || self.state == State::Ready || self.comparing())
             && self.parked.is_none()
             && !self.writing()
             && self.fixed.is_none()
@@ -367,9 +363,7 @@ impl Tab {
             probing: Default::default(),
             unrestorable: None,
             confirm_original: false,
-            checking_original: false,
             local_only: false,
-            comparing: false,
             omit_open: None,
             temporary: false,
             destination: Default::default(),
@@ -396,6 +390,7 @@ impl Tab {
             locked: false,
             read_only: false,
             doing: Default::default(),
+            check: Default::default(),
             next_op: 0,
             message: String::new(),
             resume_notice: String::new(),
@@ -449,8 +444,7 @@ impl Tab {
         b.location_origin = None;
         b.location_pending = None;
         b.protection = Arc::default();
-        b.comparing = false;
-        b.checking_original = false;
+        b.check = Check::None;
         if let Counting::Running(stop, _) = std::mem::take(&mut b.counting) {
             stop.store(true, Ordering::Relaxed);
         }
@@ -697,7 +691,7 @@ impl App {
     pub(crate) fn compared(&mut self, i: usize, verified: bool) {
         let tab = self.tabs[i].id;
         let b = &mut self.tabs[i].buf;
-        b.comparing = false;
+        b.end_comparison();
         b.confirm_original = !verified;
         if verified && std::mem::take(&mut b.stale) {
             b.external = None;
@@ -847,7 +841,7 @@ impl App {
         };
         // An original needing confirmation must first be independent
         // of the file it might replace. Only ready bytes can be approved.
-        if buf.state == State::ReadOnly && (to.is_some() || buf.confirm_original) && !buf.comparing {
+        if buf.state == State::ReadOnly && (to.is_some() || buf.confirm_original) && !buf.comparing() {
             if buf.source.index().is_none() || buf.guessing {
                 return self.give_up_saving(tab, "請等檔案讀取完成後再存檔。".into());
             }
@@ -872,10 +866,10 @@ impl App {
             buf.begin_copy_first(path, copy);
             return self.make_copy(tab);
         }
-        if (copy && buf.comparing) || (to.is_some() && buf.state != State::Ready) {
+        if (copy && buf.comparing()) || (to.is_some() && buf.state != State::Ready) {
             return self.give_up_saving(tab, "請先完成讀取、比對或建立本機副本，再另存複本。".into());
         }
-        if buf.comparing {
+        if buf.comparing() {
             buf.begin_compare_first(path, to);
             buf.message = "正在比對移動後的檔案，核對完再儲存…".into();
             return;

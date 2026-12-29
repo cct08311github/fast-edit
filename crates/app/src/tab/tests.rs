@@ -178,7 +178,7 @@ fn cancelling_one_save_does_not_stop_another_tabs_close() {
         a.tabs[0].buf.after = Some(After::Close);
         if comparing {
             let b = &mut a.tabs[0].buf;
-            b.comparing = true;
+            b.pretend_comparing();
             b.pretend_compare_first(None);
             b.doc.edit(0, 0, b"!", 0, EditKind::Single);
             a.compared(0, true);
@@ -391,7 +391,7 @@ fn waiting_for_a_comparison_preserves_save_and_save_as() {
     let b = &mut a.tab_mut().buf;
     b.path = Some(original.clone());
     b.stamp = Some(STAMP);
-    b.comparing = true;
+    b.pretend_comparing();
     b.state = State::ReadOnly;
     assert!(b.source.index().is_some());
     a.save(a.id(), None, false);
@@ -402,7 +402,7 @@ fn waiting_for_a_comparison_preserves_save_and_save_as() {
     assert_eq!(a.tab().buf.state, State::ReadOnly);
     let to = area.0.join("new.txt");
     a.tab_mut().buf.state = State::Ready;
-    a.tab_mut().buf.comparing = true;
+    a.tab_mut().buf.pretend_comparing();
     a.push(Cmd::Insert("draft".into(), EditKind::Single));
     a.save(a.id(), Some(to.clone()), false);
     assert_eq!(a.tab().buf.saving_to(), Some(&to));

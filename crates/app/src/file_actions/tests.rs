@@ -481,7 +481,7 @@ fn save_all_can_pass_a_draft_or_original_check_without_repeating_other_writes() 
             b.parked = Some(Parked::Draft([6; 16]));
             b.restoring = true;
         } else {
-            b.checking_original = true;
+            b.pretend_checking_original();
         }
         a.save_all();
         assert!(a.tabs[1].buf.writing() && !a.tabs[0].buf.writing());
@@ -491,7 +491,7 @@ fn save_all_can_pass_a_draft_or_original_check_without_repeating_other_writes() 
         assert_eq!(fs::read(&second).unwrap(), b"edited");
         assert_eq!(fs::read(&last).unwrap(), b"edited");
         let b = &mut a.tabs[0].buf;
-        b.checking_original = false;
+        b.pretend_checked();
         b.restoring = false;
         // Without a matching receipt, the dormant draft must stay unsaved.
         a.continue_saves();
@@ -740,7 +740,7 @@ fn a_pending_original_check_blocks_file_changes_even_after_save_as() {
     assert!(a.can_manage_file());
     // Hold the original check open as when a restored draft is on screen.
     a.tab_mut().buf.confirm_original = true;
-    a.tab_mut().buf.checking_original = true;
+    a.tab_mut().buf.pretend_checking_original();
     for path in [&original, &saved] {
         if path == &saved {
             a.save(a.id(), Some(saved.clone()), false);
@@ -749,7 +749,7 @@ fn a_pending_original_check_blocks_file_changes_even_after_save_as() {
             assert!(!a.tab().buf.confirm_original && !a.tab().buf.doc.dirty());
             assert_eq!(fs::read(&saved).unwrap(), b"edited");
         }
-        assert!(a.tab().buf.checking_original && !a.can_manage_file());
+        assert!(a.tab().buf.checking_original() && !a.can_manage_file());
         for target in [None, Some(renamed.clone())] {
             a.change_file(target);
             let b = &a.tab().buf;
@@ -761,7 +761,7 @@ fn a_pending_original_check_blocks_file_changes_even_after_save_as() {
             assert_eq!(fs::read(&original).unwrap(), b"initial");
         }
     }
-    a.tab_mut().buf.checking_original = false;
+    a.tab_mut().buf.pretend_checked();
     assert!(a.can_manage_file());
 }
 
@@ -1311,7 +1311,7 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
         assert!(count > 0);
         let mut a = app();
         a.begin_session(Some(dir.0.clone()));
-        let settled = |a: &App| !a.journal.starting() && !a.tab().buf.restoring && !a.tab().buf.comparing && !a.tab().buf.checking_original;
+        let settled = |a: &App| !a.journal.starting() && !a.tab().buf.restoring && !a.tab().buf.comparing() && !a.tab().buf.checking_original();
         run_posted(&mut a, settled);
         assert!(a.tabs.len() == 2 && a.tabs[0].buf.dormant_draft());
         if damaged {
@@ -1371,7 +1371,7 @@ fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
         a.begin_session(Some(dir.0.clone()));
         // run_posted dispatches one job at a time. Stop after reading the
         // draft, before dispatching the worker's answer about its original.
-        run_posted(&mut a, |a| !a.journal.starting() && a.tab().buf.checking_original);
+        run_posted(&mut a, |a| !a.journal.starting() && a.tab().buf.checking_original());
         assert_eq!(bytes(a.tab()), b"edit first");
         assert!(a.tab().buf.doc.dirty());
         if waiting {
@@ -1384,7 +1384,7 @@ fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
             assert!(!b.stamp.unwrap().encrypted);
             b.observed_encryption(tab, b.token, Some(&path), b.stamp);
         }
-        run_posted(&mut a, |a| !a.tab().buf.checking_original);
+        run_posted(&mut a, |a| !a.tab().buf.checking_original());
         let b = &a.tab().buf;
         assert!(watch::registered(a.id(), b.token, &path));
         if upgraded {

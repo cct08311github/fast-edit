@@ -286,7 +286,7 @@ fn settled(t: &Tab) -> bool {
         && b.saving_to().is_none()
         && b.after.is_none()
         && !b.copy_asked
-        && !b.comparing
+        && !b.comparing()
         && !b.converting()
         && !b.confirm_original
         && b.external.is_none()

@@ -525,7 +525,9 @@ fn only_a_clean_checked_unused_file_is_reclaimable() {
     a.tabs[0].buf.pretend_writing(None);
     assert!(!a.tabs[0].reclaimable(), "writing");
     a.tabs[0].buf.pretend_idle();
-    held!(comparing, true);
+    a.tabs[0].buf.pretend_comparing();
+    assert!(!a.tabs[0].reclaimable(), "comparing");
+    a.tabs[0].buf.pretend_checked();
     held!(confirm_original, true);
     held!(external, Some("changed"));
     a.tabs[0].view.queue.push_back(Cmd::Delete);

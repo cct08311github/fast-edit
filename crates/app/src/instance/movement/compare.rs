@@ -21,6 +21,7 @@ pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
     }
     let Some(saved) = b.doc.saved_snapshot().filter(|s| s.len() == expected.len).cloned() else { return };
     let (id, token, cancel) = (t.id, b.token, b.cancel.clone());
+    let op = b.next_op();
     let job = background::scan_job(&path.clone(), id, saved.len() > SMALL_FILE, move || {
         let verified = same(&saved, &path, expected, &cancel, None).unwrap_or_else(|e| {
             if !cancel.load(Ordering::Relaxed) {
@@ -29,8 +30,8 @@ pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
             false
         });
         deliver(id, Version::Content(token), move |a, i| {
-            let b = &a.tabs[i].buf;
-            if b.comparing {
+            let b = &mut a.tabs[i].buf;
+            if b.settle_check(op) {
                 let unchanged = b.path.as_ref() == Some(&path) && b.stamp == Some(expected);
                 a.compared(i, verified && unchanged);
             }
@@ -38,7 +39,7 @@ pub(super) fn begin(t: &mut Tab, path: PathBuf, expected: Stamp) {
     });
     match job {
         Ok(()) => {
-            b.comparing = true;
+            b.begin_comparison(op);
             b.message = "正在比對移動前後的內容…".into();
         }
         Err(e) => crate::diagnostics::failure(crate::diagnostics::Stage::FileAction, e.raw_os_error()),

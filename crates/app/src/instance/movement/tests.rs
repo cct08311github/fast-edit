@@ -411,7 +411,7 @@ fn a_cross_volume_save_waits_for_the_saved_revision_not_the_dirty_text() {
         a.tab_mut().buf.stamp = Some(fake);
         let ready = plan(&a, &request(&old, &new));
         counts(apply(&mut a, ready), 1, 0);
-        assert!(a.tab().buf.comparing && a.tab().buf.confirm_original);
+        assert!(a.tab().buf.comparing() && a.tab().buf.confirm_original);
         a.save(a.id(), None, false);
         assert!(a.tab().buf.writing() && a.modals.is_empty());
         assert_eq!(fs::read(&new).unwrap(), target);
@@ -419,7 +419,7 @@ fn a_cross_volume_save_waits_for_the_saved_revision_not_the_dirty_text() {
             a.push(Cmd::Insert("y".into(), EditKind::Single));
         }
         run_posted(&mut a, |a| !a.tab().buf.writing());
-        assert!(!a.tab().buf.comparing);
+        assert!(!a.tab().buf.comparing());
         if mismatch {
             assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == new));
         } else {
@@ -449,7 +449,7 @@ fn a_missing_saved_revision_and_an_alias_cannot_authorize_an_overwrite() {
     fs::rename(&old, &new).unwrap();
     fs::hard_link(&new, &alias).unwrap();
     counts(run(&mut a, request(&old, &new)), 1, 0);
-    assert!(!a.tab().buf.comparing && a.tab().buf.confirm_original);
+    assert!(!a.tab().buf.comparing() && a.tab().buf.confirm_original);
     a.save(a.id(), Some(alias.clone()), false);
     run_posted(&mut a, |a| !a.tab().buf.writing());
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == alias));
@@ -494,9 +494,9 @@ fn unread_drafts_are_never_relabelled_and_a_late_efs_change_releases_the_save() 
     target.stamp.encrypted = false;
     counts(apply(&mut a, ready), 1, 0);
     a.save(a.id(), None, false);
-    assert!(a.tab().buf.comparing && a.tab().buf.writing());
+    assert!(a.tab().buf.comparing() && a.tab().buf.writing());
     a.tab_mut().buf.stamp.as_mut().unwrap().encrypted = true;
-    run_posted(&mut a, |a| !a.tab().buf.comparing && !a.tab().buf.writing());
+    run_posted(&mut a, |a| !a.tab().buf.comparing() && !a.tab().buf.writing());
     assert!(a.tab().buf.confirm_original && !a.tab().buf.writing());
     assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::SaveChanged(p)) if p.path == new));
     assert_eq!(fs::read(&new).unwrap(), before);
@@ -723,7 +723,7 @@ fn replacing_the_document_retires_its_comparison_and_waiting_save() {
     let token = a.tab().buf.token;
     let retired = Arc::downgrade(&a.tab().buf.cancel);
     compare::begin(a.tab_mut(), path.clone(), stamp);
-    assert!(a.tab().buf.comparing);
+    assert!(a.tab().buf.comparing());
     a.save(a.id(), None, false);
     assert!(a.tab().buf.writing() && a.tab().buf.saving_to().is_some());
     let source = Source::from_bytes(b"other".to_vec(), Enc::Utf8);
@@ -731,7 +731,7 @@ fn replacing_the_document_retires_its_comparison_and_waiting_save() {
     a.tab_mut().reset(document, source);
     let b = &a.tab().buf;
     assert_ne!(b.token, token);
-    assert!(!b.comparing && !b.writing() && b.saving_to().is_none());
+    assert!(!b.comparing() && !b.writing() && b.saving_to().is_none());
     // The comparison holds the retired cancellation flag through its
     // final file check and the posting of the reply. Drain that reply too.
     run_posted(&mut a, |_| retired.upgrade().is_none());

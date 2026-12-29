@@ -173,7 +173,7 @@ fn movable(t: &Tab) -> Option<Stamp> {
         || b.pending_paths().next().is_some()
         || b.converting()
         || b.restoring
-        || b.comparing
+        || b.comparing()
         || b.after.is_some()
         || matches!(b.state, State::Copying | State::Incomplete)
         || (b.state == State::Loading && b.parked.is_none())

@@ -103,7 +103,7 @@ impl Tab {
             && b.wanted.is_none()
             && b.after.is_none()
             && !b.writing()
-            && !b.comparing
+            && !b.comparing()
             && !b.converting()
             && !b.confirm_original
             && b.external.is_none()

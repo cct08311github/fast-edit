@@ -220,7 +220,7 @@ fn an_efs_upgrade_that_fails_keeps_the_old_draft_readable_and_protects_its_next_
         assert!(carried.encrypt_next && carried.backup == Some(first.id));
         assert!(!carried.stamp.is_some_and(|s| s.encrypted));
         a.activate(a.tabs[0].id);
-        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
         assert_eq!(bytes(&a), b"old");
         assert_eq!(a.tab().buf.confirm_original, named);
         assert!(a.tab().buf.backup_stamp().unwrap().encrypted && !a.tab().buf.protected());
@@ -382,7 +382,7 @@ fn an_unavailable_comparison_worker_still_registers_the_restored_original() {
     crate::resources::starved(|| run_posted(&mut a, |a| !a.tab().buf.restoring));
     let b = &a.tab().buf;
     assert_eq!(bytes(&a), b"restored");
-    assert!(b.confirm_original && !b.checking_original && b.message.contains("無法核對"));
+    assert!(b.confirm_original && !b.checking_original() && b.message.contains("無法核對"));
     assert!(watch::registered(a.id(), b.token, &path));
     watch::unwatch(a.id());
 }
@@ -568,7 +568,7 @@ fn modified_removed_and_unchanged_originals_never_receive_an_automatic_write() {
         }
         let now = fs::read(&path).ok();
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
         assert!(watch::registered(a.id(), a.tab().buf.token, &path));
         assert_eq!(a.tab().buf.path.as_ref(), Some(&path));
         assert_eq!(bytes(&a), edited);
@@ -619,7 +619,7 @@ fn a_draft_compares_the_saved_revision_even_after_more_typing_and_a_same_stamp_c
             other();
         }
         let mut a = start(&d);
-        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+        run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
         assert!(watch::registered(a.id(), a.tab().buf.token, &path));
         assert_eq!(bytes(&a), edited);
         assert_eq!(a.tab().buf.confirm_original, matches!(condition, "different bytes" | "no digest"));
@@ -1528,7 +1528,7 @@ fn quit_after_delayed_save(case: ExitCase) {
 
 fn restored_draft(d: &Area, path: &Path, current: &[u8], disk: &[u8]) {
     let mut a = start(d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
     assert!(watch::registered(a.id(), a.tab().buf.token, path));
     assert_eq!(bytes(&a), current);
     assert!(a.tab().buf.doc.dirty() && a.tab().buf.protected());
@@ -2591,7 +2591,7 @@ fn the_first_encryption_observation_survives_a_restart_without_another_write() {
     assert_eq!(entry.confirm_original, encrypted);
     assert!(entry.backup.is_some());
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
     assert_eq!(a.tab().buf.confirm_original, encrypted);
     assert_eq!(a.tab().buf.stamp, Some(stamp));
     assert_eq!(bytes(&a), b"draft");
@@ -3040,7 +3040,7 @@ fn a_late_efs_result_survives_the_probe_window_and_the_next_checkpoint() {
     assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
     drop(a);
     let mut a = start(&d);
-    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original());
     assert_eq!(bytes(&a), b"private again");
     assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
     watch::unwatch(a.id());

@@ -162,7 +162,7 @@ impl App {
             if item.no_longer_dirty(t) {
                 continue;
             }
-            if b.checking_original && t.is(item.version) && item.path == b.path {
+            if b.checking_original() && t.is(item.version) && item.path == b.path {
                 batch.todo.push_back(item);
                 continue;
             }
@@ -238,10 +238,10 @@ impl App {
             && !b.converting()
             && b.after.is_none()
             // Save As can clear the warning before the old check returns.
-            && !b.checking_original
+            && !b.checking_original()
             && !b.confirm_original
             && b.external.is_none()
-            && !b.comparing
+            && !b.comparing()
             && !b.writing()
             && !b.temporary
             && !b.restoring

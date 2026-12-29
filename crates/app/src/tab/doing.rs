@@ -30,6 +30,17 @@ pub(crate) enum Doing {
     FileAction { op: Op, change: Change, omit_recent: bool },
 }
 
+/// The original being read in the background. A save may run beside it.
+#[derive(Default, PartialEq)]
+pub(crate) enum Check {
+    #[default]
+    None,
+    /// Whether a restored draft's original is still what it was.
+    Original(Op),
+    /// Whether a file moved across volumes has the same bytes.
+    Moved(Op),
+}
+
 /// A save that has been sent to the writer.
 pub(crate) struct Saving {
     op: Op,
@@ -107,7 +118,43 @@ impl Buffer {
         }
     }
 
-    fn next_op(&mut self) -> Op {
+    /// Until this ends, whether a save has to ask is not known.
+    pub(crate) fn checking_original(&self) -> bool {
+        matches!(self.check, Check::Original(_))
+    }
+
+    /// Save waits for this comparison.
+    pub(crate) fn comparing(&self) -> bool {
+        matches!(self.check, Check::Moved(_))
+    }
+
+    pub(crate) fn begin_original_check(&mut self) -> Op {
+        let op = self.next_op();
+        self.check = Check::Original(op);
+        op
+    }
+
+    /// The number is taken first: the comparison only counts once its worker runs.
+    pub(crate) fn begin_comparison(&mut self, op: Op) {
+        self.check = Check::Moved(op);
+    }
+
+    /// Ends the check a reply belongs to; false for an earlier one.
+    pub(crate) fn settle_check(&mut self, op: Op) -> bool {
+        let current = matches!(self.check, Check::Original(now) | Check::Moved(now) if now == op);
+        if current {
+            self.check = Check::None;
+        }
+        current
+    }
+
+    pub(super) fn end_comparison(&mut self) {
+        if self.comparing() {
+            self.check = Check::None;
+        }
+    }
+
+    pub(crate) fn next_op(&mut self) -> Op {
         self.next_op += 1;
         Op(self.next_op)
     }
@@ -247,6 +294,19 @@ impl Buffer {
 
     pub(crate) fn pretend_idle(&mut self) {
         self.doing = Doing::Idle;
+    }
+
+    pub(crate) fn pretend_checking_original(&mut self) {
+        self.begin_original_check();
+    }
+
+    pub(crate) fn pretend_comparing(&mut self) {
+        let op = self.next_op();
+        self.begin_comparison(op);
+    }
+
+    pub(crate) fn pretend_checked(&mut self) {
+        self.check = Check::None;
     }
 
     pub(crate) fn pretend_copy_first(&mut self, to: PathBuf, copy: bool) {

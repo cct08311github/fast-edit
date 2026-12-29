@@ -122,7 +122,7 @@ impl App {
                 || b.wanted.is_some()
                 || b.restoring
                 || b.converting()
-                || b.comparing
+                || b.comparing()
                 || (b.state == State::Loading && b.parked.is_none())
             {
                 return Err(io::Error::other("有頁籤正在處理檔案，請稍後再試"));

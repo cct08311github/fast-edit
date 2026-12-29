@@ -99,7 +99,7 @@ fn ready(t: &Tab) -> bool {
         && !b.writing()
         && !b.restoring
         && !b.guessing
-        && !b.comparing
+        && !b.comparing()
         && !b.copy_asked
         && matches!(b.state, State::Ready | State::ReadOnly)
         && b.source.index().is_some()

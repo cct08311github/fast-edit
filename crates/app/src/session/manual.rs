@@ -30,8 +30,32 @@ pub(crate) struct Import {
     questions: VecDeque<String>,
 }
 
+enum Completed {
+    Saved,
+    Loaded(Import),
+}
+
+#[derive(Debug)]
+struct Unconfirmed(io::Error);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "請先確認工作階段檔是否已建立（{}）", self.0)
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+fn error_code(error: &io::Error) -> Option<i32> {
+    error.raw_os_error().or_else(|| error.get_ref()?.downcast_ref::<Unconfirmed>()?.0.raw_os_error())
+}
+
 fn location_error(e: io::Error) -> io::Error {
-    io::Error::new(e.kind(), format!("工作階段檔需放在可直接存取的本機資料夾。{e}"))
+    if e.raw_os_error().is_none() && e.kind() == io::ErrorKind::InvalidInput {
+        io::Error::new(e.kind(), format!("工作階段檔需放在可直接存取的本機資料夾。{e}"))
+    } else {
+        e
+    }
 }
 
 /// Apply the same rules before opening or publishing a portable list.
@@ -75,7 +99,7 @@ fn write(path: &Path, mut session: Session) -> io::Result<()> {
     match files::save_new_local(&snap, pin, &crate::protection::Protection::new(encrypted)) {
         Ok(_) => Ok(()),
         Err(SaveError::Io(e) | SaveError::NoTemp(e)) => Err(e),
-        Err(SaveError::Unconfirmed(e, _)) => Err(io::Error::other(format!("請先確認工作階段檔是否已建立（{e}）"))),
+        Err(SaveError::Unconfirmed(e, _)) => Err(io::Error::new(e.kind(), Unconfirmed(e))),
         Err(_) => Err(io::Error::other("請選擇尚未使用的新檔名")),
     }
 }
@@ -134,7 +158,7 @@ impl App {
             "載入"
         };
         self.journal.manual = Transfer::Idle;
-        self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Session, error.raw_os_error(), format!("無法{action}工作階段（{error}）")));
+        self.ask(self.id(), Ask::error(crate::diagnostics::Stage::Session, error_code(&error), format!("無法{action}工作階段（{error}）")));
     }
 
     pub fn save_session_file(&mut self, path: PathBuf) {
@@ -148,45 +172,57 @@ impl App {
             Ok(session) => session,
             Err(e) => return self.manual_failed(e),
         };
-        if let Err(e) = background::spawn(move || {
-            let result = write(&path, session);
-            post(move |a| {
-                a.in_background(|a| match result {
-                    Ok(()) => {
-                        a.journal.manual = Transfer::Idle;
-                        a.tab_mut().buf.message = "已儲存工作階段，未包含暫時檔案與檔案內容".into();
-                    }
-                    Err(e) => a.manual_failed(e),
-                });
-                a.advance();
-            });
-        }) {
-            self.manual_failed(e);
-        }
+        self.run_manual(move || write(&path, session).map(|()| Completed::Saved));
     }
 
     pub fn load_session_file(&mut self, path: PathBuf) {
-        if !self.begin_manual(Transfer::Reading) {
-            return;
+        if self.begin_manual(Transfer::Reading) {
+            self.run_manual(move || read(&path).map(Completed::Loaded));
         }
+    }
+
+    fn run_manual(&mut self, job: impl FnOnce() -> io::Result<Completed> + Send + std::panic::UnwindSafe + 'static) {
+        let writing = self.journal.manual_writing();
         if let Err(e) = background::spawn(move || {
-            let result = read(&path);
+            // In builds that unwind, a failed worker must release the
+            // transfer too. An interrupted write may already have landed.
+            let result = std::panic::catch_unwind(job).unwrap_or_else(|_| {
+                let e = io::Error::other("工作階段處理中斷");
+                Err(if writing { io::Error::other(Unconfirmed(e)) } else { e })
+            });
             post(move |a| {
-                a.in_background(|a| match result {
-                    Ok(batch) => a.begin_import(batch),
-                    Err(e) => a.manual_failed(e),
+                a.in_background(|a| {
+                    if !writing && a.cancel_import_for_close() {
+                        return;
+                    }
+                    match result {
+                        Ok(Completed::Saved) => {
+                            a.journal.manual = Transfer::Idle;
+                            a.tab_mut().buf.message = "已儲存工作階段，未包含暫時檔案與檔案內容".into();
+                        }
+                        Ok(Completed::Loaded(batch)) => a.begin_import(batch),
+                        Err(e) => a.manual_failed(e),
+                    }
                 });
+                if writing {
+                    a.advance();
+                }
             });
         }) {
             self.manual_failed(e);
         }
     }
 
-    fn begin_import(&mut self, mut batch: Import) {
-        if self.quit || self.round.is_some() {
-            self.journal.manual = Transfer::Idle;
-            return;
+    fn cancel_import_for_close(&mut self) -> bool {
+        if !self.quit && self.round.is_none() {
+            return false;
         }
+        self.journal.manual = Transfer::Idle;
+        self.tab_mut().buf.message = "因正在關閉，已取消載入工作階段。請稍後再試".into();
+        true
+    }
+
+    fn begin_import(&mut self, mut batch: Import) {
         if !batch.questions.is_empty() {
             // No reason to ask about a batch we already know cannot fit.
             self.retain_new_tabs(&mut batch.session);
@@ -211,8 +247,7 @@ impl App {
     }
 
     fn next_import(&mut self, mut batch: Box<Import>) {
-        if self.quit || self.round.is_some() {
-            self.journal.manual = Transfer::Idle;
+        if self.cancel_import_for_close() {
             return;
         }
         if let Some(text) = batch.questions.pop_front() {
@@ -270,7 +305,7 @@ impl App {
             if b.path.is_none() && b.wanted.is_some() && (b.doc.dirty() || t.view.pending_edits()) {
                 tabs += 1;
             }
-            bytes += b.held_paths().map(|p| p.to_string_lossy().len()).max().unwrap_or(0);
+            bytes += t.path_bytes();
         }
         if self.recent_files.on {
             bytes += self.recent_files.files.iter().map(|p| 4 + p.to_string_lossy().len()).sum::<usize>();

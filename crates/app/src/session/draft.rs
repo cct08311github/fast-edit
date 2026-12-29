@@ -4,7 +4,7 @@ use super::*;
 use crate::app::{deliver, repaint_later};
 use crate::files::{
     self,
-    store::backup::{Id, Recovered},
+    store::backup::{Id, PinnedBackup, Recovered},
 };
 use crate::tab::Version;
 use crate::watch;
@@ -15,6 +15,12 @@ struct Ready {
     data: Recovered,
     start: u64,
     place: (u64, u64, u64),
+}
+
+// A separate statement boundary ensures the mutex guard cannot survive
+// into the checksum, indexing or decoding work in PinnedBackup::read.
+pub(super) fn pin_draft(store: &Mutex<Store>, id: Id, encrypted: bool, cancel: &AtomicBool) -> io::Result<PinnedBackup> {
+    store.lock().map_err(|_| io::Error::other("備份讀取中斷"))?.pin_backup(id, encrypted, cancel)
 }
 
 impl App {
@@ -88,13 +94,8 @@ impl App {
         // or point at an arbitrary share, but the draft is always local.
         let started = background::scan_job(Path::new("backups"), tab, false, move || {
             let result = (|| {
-                let data = store.lock().map_err(|_| io::Error::other("備份讀取中斷"))?.read_backup(
-                    id,
-                    enc,
-                    encrypted,
-                    &cancel,
-                    repaint_later(),
-                )?;
+                let pinned = pin_draft(&store, id, encrypted, &cancel)?;
+                let data = pinned.read(enc, &cancel, repaint_later())?;
                 let (start, _) = files::header(&data.snap, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?;
                 let place = restore::position(&data.snap, start, place).ok_or(io::ErrorKind::UnexpectedEof)?;
                 io::Result::Ok(Ready { data, start, place })

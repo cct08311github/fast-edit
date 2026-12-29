@@ -2,7 +2,7 @@
 //! must recover both published slots, including the last acknowledged draft.
 use super::{spelling, Document, Enc, Entry, Session, Snapshot, Source, Stamp, Store};
 use crate::files;
-use crate::files::store::{FOLDER, LOCK, SLOTS};
+use crate::files::store::{backup::Id, FOLDER, LOCK, SLOTS};
 use fastedit_core::{Access, EditKind};
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
@@ -38,7 +38,11 @@ fn draft(run: u64, generation: u64) -> Vec<u8> {
     format!("{run:016x} 第 {generation} 版 🌱\r\n").repeat(8192).into_bytes()
 }
 
-fn record(path: &Path, stamp: Stamp, generation: u64, id: [u8; 16]) -> Session {
+fn second_tab(run: u64) -> Vec<u8> {
+    format!("untitled {run:016x}").into_bytes()
+}
+
+fn record(path: &Path, stamp: Stamp, generation: u64, id: Id, previous_backup: Option<Id>, other: Id) -> Session {
     let tab = Entry {
         path: Some(spelling(path).unwrap()),
         stamp: Some(stamp.into()),
@@ -46,9 +50,16 @@ fn record(path: &Path, stamp: Stamp, generation: u64, id: [u8; 16]) -> Session {
         enc: Some(Enc::Utf8),
         caret: generation,
         backup: Some(id),
+        previous_backup,
         ..Entry::default()
     };
-    Session { tabs: vec![tab], ..Session::default() }
+    let other = Entry {
+        backup: Some(other),
+        enc: Some(Enc::Utf8),
+        untitled: 1,
+        ..Default::default()
+    };
+    Session { tabs: vec![tab, other], ..Session::default() }
 }
 
 // Only a numeric nonce crosses the pipe. Never accept a path, reuse a store,
@@ -65,6 +76,11 @@ fn writer(target: &Path) {
     let _base = pin(&base);
     let path = base.join("original.txt");
     File::create_new(&path).unwrap().write_all(ORIGINAL).unwrap();
+    if run % 3 == 2 {
+        // Include cleanup after protected publication where EFS is
+        // available. Windows CI requires the encrypted case.
+        super::tests::encrypt_fixture(&path);
+    }
     let stamp = Stamp::of_path(&path).unwrap();
     let mut store = Store::at(base.clone()).unwrap();
     let source = Source::from_bytes(ORIGINAL.to_vec(), Enc::Utf8);
@@ -76,6 +92,11 @@ fn writer(target: &Path) {
             assert_eq!(go, [1]);
         }
     };
+    // Both generations share an unselected draft. Retiring an older
+    // revision of the first tab must never also retire this one.
+    let other = Source::from_bytes(second_tab(run), Enc::Utf8);
+    let stable = store.write_backup(&Snapshot::from_source(other.clone(), Enc::Utf8), &other, false, None).unwrap();
+    let mut previous = None;
     for generation in 1..=3 {
         let mut doc = Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
         doc.edit(0, 0, &draft(run, generation), 0, EditKind::Single);
@@ -87,7 +108,8 @@ fn writer(target: &Path) {
             break;
         }
         gate(generation, 1);
-        store.write_session(&record(&path, stamp, generation, saved.id)).unwrap();
+        store.write_session(&record(&path, stamp, generation, saved.id, previous, stable.id)).unwrap();
+        previous = Some(saved.id);
         gate(generation, 2);
         store.clean_backups().unwrap();
     }
@@ -145,7 +167,7 @@ fn interrupt(root: &Path, run: u64, delay: Duration) -> (Stamp, Session) {
     (stamp, acknowledged)
 }
 
-fn recover(base: &Path, run: u64, stamp: Stamp, acknowledged: &Session) -> [[u8; 16]; 2] {
+fn recover(base: &Path, run: u64, stamp: Stamp, acknowledged: &Session) -> [Id; 3] {
     let path = base.join("original.txt");
     let mut store = Store::at(base.to_owned()).unwrap();
     let loaded = store.load();
@@ -162,9 +184,16 @@ fn recover(base: &Path, run: u64, stamp: Stamp, acknowledged: &Session) -> [[u8;
     }
     assert!(loaded.session == slots[usize::from(latest == 2)], "restored the wrong generation");
     store.clean_backups().unwrap();
+    let stable = acknowledged.tabs[1].backup.unwrap();
+    let other = store.read_backup(stable, Enc::Utf8, false, &AtomicBool::new(false), Arc::new(|| {})).unwrap();
+    assert_eq!(other.snap.read(0, other.snap.len(), Access::Block).unwrap(), second_tab(run));
+    let current = slots[usize::from(latest == 2)].tabs[0].previous_backup;
+    assert_eq!(current, slots[usize::from(latest == 3)].tabs[0].backup);
     for (session, n) in slots.iter().zip([if latest == 2 { 1 } else { 3 }, 2]) {
         let id = session.tabs[0].backup.unwrap();
-        assert!(session == &record(&path, stamp, n, id), "wrong metadata in generation {n}");
+        let previous = session.tabs[0].previous_backup;
+        assert_eq!(previous.is_some(), n > 1);
+        assert!(session == &record(&path, stamp, n, id, previous, stable), "wrong metadata in generation {n}");
         let recovered = store.read_backup(id, Enc::Utf8, stamp.encrypted, &AtomicBool::new(false), Arc::new(|| {})).unwrap();
         let mut expected = draft(run, n);
         expected.extend_from_slice(ORIGINAL);
@@ -178,12 +207,12 @@ fn recover(base: &Path, run: u64, stamp: Stamp, acknowledged: &Session) -> [[u8;
     }
     assert_eq!(Stamp::of_path(&path).unwrap(), stamp);
     assert!(fs::read(path).unwrap() == ORIGINAL);
-    slots.map(|s| s.tabs[0].backup.unwrap())
+    [slots[0].tabs[0].backup.unwrap(), slots[1].tabs[0].backup.unwrap(), stable]
 }
 
 // Never recurse or delete an unexpected entry. Pin each directory until its
 // contents have been removed and delete the original only by verified handle.
-fn cleanup(root: &Path, stamp: Stamp, ids: [[u8; 16]; 2]) {
+fn cleanup(root: &Path, stamp: Stamp, ids: [Id; 3]) {
     let base = root.join("writer");
     let app = base.join("FastEdit");
     let state = app.join(FOLDER);

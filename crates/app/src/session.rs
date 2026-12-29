@@ -59,6 +59,8 @@ pub struct Journal {
     /// With unreadable preferences we still hold the lease to read old
     /// drafts. No checkpoint or settings writer is given this handle.
     recovery: Option<Arc<Mutex<Store>>>,
+    /// History stays disabled even if no readable draft warrants a lease.
+    settings_unavailable: bool,
     loading: Option<u64>,
     initial: Vec<PathBuf>,
     /// Files of the command line that were opened before the session was read.
@@ -152,6 +154,11 @@ fn spelling(path: &Path) -> io::Result<String> {
 }
 
 impl Tab {
+    /// A tab reserves the longest of its current and pending names.
+    fn path_bytes(&self) -> usize {
+        self.buf.held_paths().map(|p| p.to_string_lossy().len()).max().unwrap_or(0)
+    }
+
     pub(crate) fn session_entry(&self) -> io::Result<Option<Entry>> {
         let b = &self.buf;
         if b.temporary_file() {
@@ -363,13 +370,16 @@ impl App {
         if !said.is_empty() {
             self.kept = Some(said);
         }
+        self.journal.settings_unavailable = settings_unavailable;
         if settings_unavailable {
             settings.recent = false;
             settings.backup = false;
             self.recent_shown.clear();
             self.recent_files.set_on(false);
             self.journal.backup_off = true;
-            self.journal.recovery = Some(Arc::new(Mutex::new(store)));
+            if !unreadable_draft {
+                self.journal.recovery = Some(Arc::new(Mutex::new(store)));
+            }
         } else if !unreadable_draft {
             if !store.needs_settings() {
                 self.journal.settings = Some(settings);
@@ -398,7 +408,7 @@ impl App {
                 t.buf.omit_save = true;
             }
         }
-        if self.journal.recovery.is_some() {
+        if self.journal.settings_unavailable {
             self.kept = Some("設定無法讀取，未清除磁碟上的最近檔案紀錄，也未寫入新備份。".into());
             return;
         }
@@ -408,7 +418,7 @@ impl App {
     }
 
     pub fn toggle_recent(&mut self) {
-        if self.journal.recovery.is_some() {
+        if self.journal.settings_unavailable {
             self.kept = Some("設定無法讀取，請修復設定後重新啟動，才能變更最近檔案紀錄。".into());
             return;
         }
@@ -510,12 +520,12 @@ impl App {
         spare.sort_by_key(|&id| id == current);
         let mut turned_away = false;
         for id in spare {
-            if fits(tabs, bytes) {
+            if self.tabs.len() == 1 || fits(tabs, bytes) {
                 break;
             }
             let Some(n) = self.at(id) else { continue };
             tabs -= 1;
-            bytes -= self.tabs[n].buf.held_paths().map(|p| p.to_string_lossy().len()).max().unwrap_or(0);
+            bytes -= self.tabs[n].path_bytes();
             self.discard_untouched(id);
             turned_away = true;
         }

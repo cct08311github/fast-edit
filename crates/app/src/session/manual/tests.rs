@@ -23,7 +23,7 @@ fn an_export_with_a_lost_reply_still_opens_and_cannot_be_replaced() {
     let path = d.0.join("tabs.fes");
     let s = Session { tabs: vec![d.entry(1)], ..Default::default() };
     let lost = fail_at(Point::AfterRename, 64, || write(&path, s.clone()));
-    assert!(lost.is_err_and(|e| e.to_string().contains("請先確認")));
+    assert!(lost.is_err_and(|e| e.to_string().contains("請先確認") && error_code(&e) == Some(64)));
     let saved = fs::read(&path).unwrap();
     let opened = read(&path).unwrap();
     assert_eq!(opened.session.tabs.len(), 1);
@@ -422,4 +422,123 @@ fn export_and_an_empty_window_leave_the_same_spare_tabs() {
     let rejected = d.0.join("too-many.fes");
     assert!(write(&rejected, list).is_err_and(|e| e.to_string().contains("容量上限")));
     assert!(!rejected.exists());
+}
+
+#[test]
+fn a_pending_file_is_busy_even_when_another_tab_can_be_exported() {
+    let mut a = app();
+    a.tab_mut().buf.path = Some(r"C:\saved.txt".into());
+    assert_eq!(a.manual_session().unwrap().tabs.len(), 1);
+    a.add_tab();
+    a.tabs[1].buf.wanted = Some(r"C:\pending.txt".into());
+    assert!(a.manual_session().is_err_and(|e| e.to_string().contains("正在處理")));
+}
+
+#[test]
+fn a_missing_list_retains_the_native_error_and_a_bad_location_has_guidance() {
+    let d = Area::new();
+    let error = read(&d.0.join("missing.fes")).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.raw_os_error().is_some() && !error.to_string().contains("本機資料夾"));
+    let invalid = read(Path::new("relative.fes")).err().unwrap();
+    assert_eq!(invalid.kind(), io::ErrorKind::InvalidInput);
+    assert!(invalid.to_string().contains("本機資料夾"));
+    for code in [5, 32] {
+        assert_eq!(location_error(io::Error::from_raw_os_error(code)).raw_os_error(), Some(code));
+    }
+}
+
+#[test]
+fn an_import_finishing_during_quit_neither_opens_tabs_nor_inserts_an_error() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let good = d.0.join("ready.fes");
+    let bad = d.0.join("broken.fes");
+    let entry = d.entry(1);
+    write(&good, Session { tabs: vec![entry.clone()], ..Default::default() }).unwrap();
+    fs::write(&bad, b"broken").unwrap();
+    for path in [&good, &bad] {
+        for dirty in [false, true] {
+            let mut a = app();
+            if dirty {
+                a.push(Cmd::Insert("keep".into(), EditKind::Typing));
+            }
+            let before = a.id();
+            a.load_session_file(path.clone());
+            assert!(!idle(&a));
+            a.quit_asked();
+            assert_eq!((a.quit, a.round.is_some()), (!dirty, dirty));
+            run_posted(&mut a, idle);
+            assert_eq!((a.id(), a.tabs.len(), a.modals.len()), (before, 1, usize::from(dirty)));
+            assert!(a.modals.iter().all(|m| matches!(m.ask, Ask::Dirty(_))));
+            assert!(a.tab().buf.message.contains("取消載入工作階段"));
+            a.carry_on();
+            if dirty {
+                a.modals.pop_front().unwrap();
+                assert!(a.tab().buf.doc.dirty());
+            }
+            a.load_session_file(good.clone());
+            run_posted(&mut a, |a| idle(a) && a.tabs.iter().all(|t| t.buf.wanted.is_none()));
+            assert_eq!(a.tabs.len(), 1 + usize::from(dirty));
+            assert!(a.modals.is_empty());
+            assert!(a.tabs.iter().any(|t| t.buf.path.as_deref() == entry.path.as_deref().map(Path::new)));
+        }
+    }
+}
+
+#[test]
+fn answering_an_import_while_quitting_releases_the_transfer() {
+    let _one = posted_alone();
+    let mut a = app();
+    let before = a.id();
+    assert!(a.begin_manual(Transfer::Reading));
+    let batch = Import { session: Session::default(), questions: VecDeque::from(["confirm".into()]) };
+    a.next_import(Box::new(batch));
+    let Ask::Import(batch, _) = a.modals.pop_front().unwrap().ask else { panic!() };
+    a.quit_asked();
+    a.answer_import(batch, true);
+    assert!(idle(&a) && a.quit && a.modals.is_empty() && a.id() == before);
+    assert!(a.tab().buf.message.contains("取消載入工作階段"));
+    a.carry_on();
+    assert!(a.begin_manual(Transfer::Reading));
+}
+
+#[test]
+fn interrupted_transfers_allow_retry_and_a_failed_export_cancels_quit() {
+    let _one = posted_alone();
+    let d = Area::new();
+    for writing in [false, true] {
+        let mut a = app();
+        a.tab_mut().buf.path = Some(d.entry(1).path.unwrap().into());
+        assert!(a.begin_manual(if writing { Transfer::Writing } else { Transfer::Reading }));
+        a.run_manual(|| panic!("worker interrupted"));
+        if writing {
+            a.quit_asked();
+            assert!(a.quit && !a.may_quit());
+        }
+        run_posted(&mut a, idle);
+        assert!(!a.quit && !a.unsaved() && a.modals.len() == 1);
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(s) if s.contains("中斷")));
+        let retry = d.0.join(format!("retry-{writing}.fes"));
+        a.save_session_file(retry.clone());
+        run_posted(&mut a, idle);
+        assert!(a.modals.is_empty() && read(&retry).is_ok());
+    }
+}
+
+#[test]
+fn export_rejects_the_private_state_directory_without_leaving_a_file() {
+    let d = Area::new();
+    let folder = d.0.join("FastEdit").join(files::store::FOLDER);
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("list.fes");
+    let session = Session { tabs: vec![d.entry(1)], ..Default::default() };
+    files::with_test_data(&d.0, || {
+        let refused = write(&path, session.clone());
+        assert!(refused.is_err_and(|e| e.to_string().contains("私用資料夾")));
+        assert!(!path.try_exists().unwrap() && fs::read_dir(&folder).unwrap().next().is_none());
+        let retry = d.0.join("list.fes");
+        write(&retry, session).unwrap();
+        assert_eq!(read(&retry).unwrap().session.tabs.len(), 1);
+    });
 }

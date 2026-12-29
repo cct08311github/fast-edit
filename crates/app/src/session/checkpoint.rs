@@ -334,7 +334,7 @@ impl App {
         let mut unrecorded = vec![];
         // Numbers for drafts that lose their name here, unlike any in use.
         let mut taken: HashSet<u32> = self.tabs.iter()
-            .filter(|t| t.file().is_none() && t.buf.fixed.is_none())
+            .filter(|t| t.buf.path.is_none() && t.buf.fixed.is_none())
             .map(|t| t.buf.untitled)
             .collect();
         let mut free = 1..=u32::MAX;
@@ -380,7 +380,8 @@ impl App {
                 unverified.extend(previous.backup);
                 if previous.path.as_deref().map(Path::new) != b.path.as_deref() {
                     previous.path = None;
-                    previous.untitled = b.untitled;
+                    // A named tab's old number may already be in use.
+                    previous.untitled = free.find(|n| taken.insert(*n)).unwrap_or(1);
                     previous.stamp = detached_stamp(previous.stamp.map(Into::into)).map(Into::into);
                     previous.digest = None;
                     previous.confirm_original = false;
@@ -580,7 +581,9 @@ impl App {
         };
         let started = files::write_job(move || {
             let reply = Reply { ticket, send: Some(send) };
-            let (mut recorded, mut configured) = (!session, !prefs);
+            // A skipped operation may still be waiting for its own retry.
+            // Acknowledge only writes that actually succeeded.
+            let (mut recorded, mut configured) = (false, false);
             let mut config_error = None;
             let mut report = Report::default();
             batch.probe(&mut report);
@@ -599,7 +602,7 @@ impl App {
                 } else {
                     Ok(())
                 };
-                recorded = write.is_ok();
+                recorded = session && write.is_ok();
                 if prefs && !purge {
                     config_error = s.write_settings(&settings).err();
                     configured = config_error.is_none();
@@ -655,9 +658,7 @@ impl App {
                 }
                 if configured {
                     a.journal.settings = Some(settings);
-                    if prefs {
-                        a.journal.prefs_retry.succeeded();
-                    }
+                    a.journal.prefs_retry.succeeded();
                 }
                 let result_failed = result.is_err();
                 let other_notice = purge || config_error.is_some() || result_failed || report.cleanup.is_some();
@@ -883,6 +884,25 @@ mod tests {
         assert!(ran.load(Ordering::Relaxed));
         let snap = a.tab().buf.doc.snapshot();
         assert_eq!(snap.read(0, snap.len(), Access::Block).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn a_cancelled_sign_out_does_not_take_a_pending_quit_rounds_reply() {
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = start(&d);
+        a.push(Cmd::Insert("keep".into(), EditKind::Typing));
+        files::interruption::before_reply(|| { a.checkpoint(true); });
+        a.quit_asked();
+        assert!(a.round.is_some() && a.journal.writing && !a.quit);
+        // WM_ENDSESSION(false) retires this request without synchronously
+        // collecting the writer. The queued wake still owns the reply.
+        let request = Arc::new(());
+        a.journal.ending = Some(Ending::Again(Arc::downgrade(&request)));
+        drop(request);
+        run_posted(&mut a, |a| a.round.is_none() && !a.journal.writing);
+        assert!(a.journal.ending.is_none() && a.quit && a.tab().buf.protected());
+        assert!(a.modals.is_empty() && a.may_quit());
     }
 
     #[test]

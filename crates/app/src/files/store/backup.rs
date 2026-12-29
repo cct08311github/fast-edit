@@ -372,16 +372,29 @@ impl Backups {
         Ok((Base { stamp: Some(stamp), ..base }, file))
     }
 
+    fn pin_base(&self, saved: &mut Saved) -> io::Result<Option<(Base, File)>> {
+        let Some(b) = saved.base else { return Ok(None) };
+        let (base, file) = self.open_base(b, saved.encrypted)?;
+        saved.base = Some(base);
+        saved.encrypted |= base.stamp.is_some_and(|s| s.encrypted);
+        Ok(Some((base, file)))
+    }
+
     fn checked_base(
         &self,
         saved: &mut Saved,
         cancel: &AtomicBool,
         on_page: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Option<Arc<Source>>> {
-        let Some(b) = saved.base else { return Ok(None) };
-        let (base, file) = self.open_base(b, saved.encrypted)?;
-        saved.base = Some(base);
-        saved.encrypted |= base.stamp.is_some_and(|s| s.encrypted);
+        Self::check_copy(self.pin_base(saved)?, cancel, on_page)
+    }
+
+    fn check_copy(
+        copy: Option<(Base, File)>,
+        cancel: &AtomicBool,
+        on_page: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Option<Arc<Source>>> {
+        let Some((base, file)) = copy else { return Ok(None) };
         // Use only the validated handle. A local copy must not use the
         // shared-file reconnect path after a read error.
         let src = Source::from_pinned(Path::new(""), file, base.len, on_page);
@@ -471,6 +484,38 @@ impl Backups {
     }
 }
 
+/// All names and headers have been checked. Reading the actual bytes
+/// needs neither a pathname nor the store mutex, even after rotation.
+pub(crate) struct PinnedBackup {
+    saved: Saved,
+    file: File,
+    bytes: u64,
+    copy: Option<(Base, File)>,
+    _folder: File,
+}
+
+impl PinnedBackup {
+    pub(crate) fn read(self, enc: Enc, cancel: &AtomicBool, on_page: Arc<dyn Fn() + Send + Sync>) -> io::Result<Recovered> {
+        check_cancel(cancel)?;
+        let Self { saved, file, bytes, copy, .. } = self;
+        let source = Backups::check_copy(copy, cancel, on_page)?;
+        if let Some(src) = &source {
+            if !src.build_index(enc, index_threads(), cancel, &|_| {}) {
+                check_cancel(cancel)?;
+                return Err(invalid());
+            }
+        }
+        check_cancel(cancel)?;
+        let decoded = backup::read(BufReader::new(Payload { file, cancel }), bytes, source);
+        check_cancel(cancel)?;
+        let (snap, source) = decoded?;
+        if snap.enc != enc || (snap.len() > SMALL_FILE) != saved.base.is_some() {
+            return Err(invalid());
+        }
+        Ok(Recovered { saved, snap, source })
+    }
+}
+
 impl Store {
     #[cfg(test)]
     pub fn write_backup(&self, snap: &Snapshot, source: &Source, encrypted: bool, reuse: Option<Base>) -> io::Result<Saved> {
@@ -522,6 +567,17 @@ impl Store {
         })
     }
 
+    /// Pin both objects while the checkpoint writer is excluded. These
+    /// read handles deny write/delete sharing, including to our collector.
+    pub(crate) fn pin_backup(&self, id: Id, encrypted: bool, cancel: &AtomicBool) -> io::Result<PinnedBackup> {
+        check_cancel(cancel)?;
+        let dir = Backups::at(self, false)?;
+        let (mut saved, file, bytes) = dir.draft(id, encrypted)?;
+        let copy = dir.pin_base(&mut saved)?;
+        Ok(PinnedBackup { saved, file, bytes, copy, _folder: dir.folder })
+    }
+
+    #[cfg(test)]
     pub fn read_backup(
         &self,
         id: Id,
@@ -530,24 +586,7 @@ impl Store {
         cancel: &AtomicBool,
         on_page: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Recovered> {
-        check_cancel(cancel)?;
-        let dir = Backups::at(self, false)?;
-        let (mut saved, file, bytes) = dir.draft(id, encrypted)?;
-        let source = dir.checked_base(&mut saved, cancel, on_page)?;
-        if let Some(src) = &source {
-            if !src.build_index(enc, index_threads(), cancel, &|_| {}) {
-                check_cancel(cancel)?;
-                return Err(invalid());
-            }
-        }
-        check_cancel(cancel)?;
-        let decoded = backup::read(BufReader::new(Payload { file, cancel }), bytes, source);
-        check_cancel(cancel)?;
-        let (snap, source) = decoded?;
-        if snap.enc != enc || (snap.len() > SMALL_FILE) != saved.base.is_some() {
-            return Err(invalid());
-        }
-        Ok(Recovered { saved, snap, source })
+        self.pin_backup(id, encrypted, cancel)?.read(enc, cancel, on_page)
     }
 
     // Check the on-disk bytes and encoding without opening the original,
@@ -746,8 +785,7 @@ impl Store {
     /// Whether an attempt to encrypt failed because this computer or the
     /// disk holding the backups cannot, and not for some passing reason.
     pub fn cannot_encrypt(&self, e: &io::Error) -> bool {
-        const NO_EFS: [u32; 3] = [ERROR_NO_EFS.0, ERROR_VOLUME_NOT_SUPPORT_EFS.0, ERROR_EFS_DISABLED.0];
-        if e.raw_os_error().is_some_and(|code| NO_EFS.contains(&(code as u32))) {
+        if explicitly_no_efs(e) {
             return true;
         }
         let dir = match Backups::at(self, false) {
@@ -767,5 +805,21 @@ impl Store {
     }
 }
 
+fn explicitly_no_efs(e: &io::Error) -> bool {
+    const NO_EFS: [u32; 3] = [ERROR_NO_EFS.0, ERROR_VOLUME_NOT_SUPPORT_EFS.0, ERROR_EFS_DISABLED.0];
+    e.raw_os_error().is_some_and(|code| NO_EFS.contains(&(code as u32)))
+}
+
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn only_explicit_efs_unavailability_counts_without_volume_evidence() {
+    for code in [ERROR_NO_EFS, ERROR_VOLUME_NOT_SUPPORT_EFS, ERROR_EFS_DISABLED] {
+        assert!(explicitly_no_efs(&io::Error::from_raw_os_error(code.0 as i32)));
+    }
+    for code in [5, 32, 112, 6000, 6006] {
+        assert!(!explicitly_no_efs(&io::Error::from_raw_os_error(code)));
+    }
+    assert!(!explicitly_no_efs(&io::Error::other("no result")));
+}

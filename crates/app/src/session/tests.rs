@@ -673,3 +673,89 @@ fn no_backup_setting_can_be_changed_before_the_session_has_been_installed() {
         assert_eq!(a.backup_enabled(), backup);
     }
 }
+
+#[test]
+fn making_room_counts_the_longest_lossy_path_but_keeps_the_last_tab() {
+    use std::os::windows::ffi::OsStringExt;
+    let mut a = app();
+    a.recent_files.set_on(true);
+    a.recent_files.files.push("x".repeat(fastedit_core::session::MAX_BYTES).into());
+    let first = a.id();
+    a.tab_mut().buf.path = Some("first".into());
+    let (_, before) = a.room().used();
+    let other = a.add_tab();
+    let pending = std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x62]);
+    a.tabs[1].buf.path = Some("z".into());
+    a.tabs[1].buf.wanted = Some(pending.clone().into());
+    assert_eq!(a.room().used().1 - before, pending.to_string_lossy().len());
+    a.make_room(&[first, other]);
+    assert_eq!((a.tabs.len(), a.id(), a.room().used().1), (1, first, before));
+    assert_eq!(a.modals.len(), 1);
+}
+
+#[test]
+fn a_large_session_tab_restores_position_then_asks_before_applying_queued_text() {
+    use std::io::Write;
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = d.0.join("large.txt");
+    let mut file = fs::File::create_new(&path).unwrap();
+    file.write_all(b"abc\r\ndef\r\n").unwrap();
+    file.set_len(fastedit_core::SMALL_FILE + 1).unwrap();
+    drop(file);
+    let entry = Entry {
+        path: Some(spelling(&path).unwrap()),
+        stamp: Some(Stamp::of_path(&path).unwrap().into()),
+        enc: Some(Enc::Utf8),
+        top: 5,
+        caret: 8,
+        anchor: 6,
+        ..Default::default()
+    };
+    let mut a = app();
+    a.merge_tabs(&Session { tabs: vec![entry], ..Default::default() });
+    a.resume_file();
+    assert!(a.tab().buf.wanted.is_some());
+    a.push(Cmd::Insert("queued".into(), EditKind::Typing));
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && a.tab().buf.state != State::Loading);
+    a.pump();
+    let t = a.tab();
+    assert!(t.buf.parked.is_none() && t.buf.wanted.is_none() && !t.buf.doc.dirty());
+    assert_eq!((t.buf.state, t.buf.doc.snapshot().enc), (State::ReadOnly, Enc::Utf8));
+    assert_eq!((t.view.top, t.view.caret, t.view.anchor), (5, 8, 6));
+    assert!(matches!(t.view.queue.front(), Some(Cmd::Insert(s, _)) if s == "queued"));
+    assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Copy)));
+    assert_eq!(t.buf.doc.snapshot().read(0, 8, Access::Block).unwrap(), b"abc\r\ndef");
+    watch::unwatch(t.id);
+}
+
+#[test]
+fn cancelling_a_queued_restore_leaves_the_next_request_to_complete() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let first = d.entry(1);
+    let next = d.entry(2);
+    let mut a = app();
+    let held = Arc::new(Mutex::new(()));
+    let block = held.lock().unwrap();
+    let gate = held.clone();
+    background::scan_job(Path::new(first.path.as_ref().unwrap()), 0, false, move || drop(gate.lock())).unwrap();
+    a.merge_tabs(&Session { tabs: vec![first], ..Default::default() });
+    a.resume_file();
+    let id = a.id();
+    let old = a.tab().buf.cancel.clone();
+    assert!(a.tab().buf.wanted.is_some());
+    a.remove_tabs(&[id], id);
+    assert!(old.load(Ordering::Relaxed) && a.at(id).is_none());
+    a.merge_tabs(&Session { tabs: vec![next.clone()], ..Default::default() });
+    a.resume_file();
+    assert_eq!(a.tab().buf.wanted.as_deref(), next.path.as_deref().map(Path::new));
+    drop(block);
+    run_posted(&mut a, |a| a.tab().buf.wanted.is_none() && Arc::strong_count(&old) == 1);
+    let t = a.tab();
+    assert_ne!(t.id, id);
+    assert_eq!(t.buf.state, State::Ready);
+    assert_eq!(t.buf.path.as_deref(), next.path.as_deref().map(Path::new));
+    assert!(t.buf.parked.is_none() && a.modals.is_empty());
+    watch::unwatch(t.id);
+}

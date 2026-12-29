@@ -77,7 +77,7 @@ fn a_clean_restored_piece_tree_is_not_the_older_base_file() {
 }
 
 #[test]
-fn late_source_encryption_survives_a_later_disconnection() {
+fn late_efs_survives_disconnect_or_refuses_a_plain_draft_without_efs() {
     let _one = posted_alone();
     let d = Area::new();
     let path = PathBuf::from(d.entry(1).path.unwrap());
@@ -87,7 +87,17 @@ fn late_source_encryption_survives_a_later_disconnection() {
     a.tab_mut().buf.stamp = Some(before);
     insert(&mut a, "edited");
     if !encrypt_fixture(&path) {
-        eprintln!("The test volume lacks EFS. Actual encryption is required in Windows CI.");
+        // Without EFS, simulate the observation before losing the
+        // original. The next real write must refuse plaintext.
+        a.tab_mut().buf.stamp.as_mut().unwrap().encrypted = true;
+        fs::remove_file(&path).unwrap();
+        insert(&mut a, " again");
+        assert!(!a.checkpoint(true));
+        write_ends(&mut a);
+        assert!(a.journal.failed && !a.tab().buf.protected() && a.tab().buf.backup_warning.is_some());
+        assert!(a.tab().buf.receipt.is_none() && backups_of(&a).iter().all(Option::is_none));
+        assert!(!draft_dir(&d).try_exists().unwrap() || count(&d) == 0);
+        assert_eq!(bytes(&a), b"edited again");
         return;
     }
     assert!(!a.tab().buf.stamp.unwrap().encrypted);
@@ -335,6 +345,7 @@ fn an_old_receipt_does_not_protect_a_newly_encrypted_revision() {
     receipt.saved.encrypted = false;
     let b = &mut a.tab_mut().buf;
     b.receipt = Some(receipt);
+    assert!(b.protected());
     b.stamp = Some(Stamp { id: (3, 4), identity: None, encrypted: true, modified: 5, len: 0 });
     assert!(!b.protected());
 }
@@ -741,6 +752,7 @@ fn an_undo_before_the_save_reply_survives_a_checkpoint_and_restart() {
         a.push(Cmd::Undo);
         assert_eq!(bytes(&a), b"before");
         assert!(a.tab().buf.saving && !a.tab().buf.doc.dirty());
+        assert!(a.tab().buf.needs_backup() && a.unsaved());
         // The old revision is still the last acknowledged one in memory,
         // but no longer exists at its original name on disk.
         if lost {
@@ -1178,7 +1190,7 @@ fn a_queued_checkpoint_rechecks_efs_after_a_new_name_is_published() {
 }
 
 #[test]
-fn a_new_file_inherits_efs_before_any_save_reply_is_dispatched() {
+fn a_new_file_inherits_efs_before_the_reply_or_rejects_an_impossible_upgrade() {
     use files::interruption::{before_reply, fail_at, Point};
     let _one = posted_alone();
     for lost in [false, true] {
@@ -1226,6 +1238,21 @@ fn a_new_file_inherits_efs_before_any_save_reply_is_dispatched() {
         durable(&mut a);
         let saved = a.tab().buf.receipt.unwrap().saved;
         assert_eq!(read_generation(&a, saved.id, encrypted), b"draft again");
+        if !encrypted {
+            // The plain round trip also ran. A later requirement must
+            // leave that revision intact and the new edit unprotected.
+            let old = backups_of(&a);
+            let files: HashSet<_> = fs::read_dir(draft_dir(&d)).unwrap().map(|file| file.unwrap().path()).collect();
+            a.tab().buf.protection.require();
+            insert(&mut a, " protected");
+            assert!(!a.checkpoint(true));
+            write_ends(&mut a);
+            assert!(a.journal.failed && !a.tab().buf.protected());
+            assert_eq!(backups_of(&a), old);
+            assert!(fs::read_dir(draft_dir(&d)).unwrap().all(|file| files.contains(&file.unwrap().path())));
+            assert_eq!(read_generation(&a, saved.id, false), b"draft again");
+            assert_eq!(bytes(&a), b"draft again protected");
+        }
         assert_eq!(fs::read(&to).unwrap(), b"draft published");
     }
 }
@@ -1957,18 +1984,29 @@ fn an_unread_tab_keeps_its_published_entry_while_others_are_backed_up() {
 fn an_unanswered_probe_falls_back_only_where_nothing_can_encrypt() {
     use files::interruption::{before_reply, fail_at, Point};
     let _one = posted_alone();
-    let share = PathBuf::from(r"\\fe-probe.invalid\share\note.txt");
+    let source = Area::new();
+    let local = PathBuf::from(source.entry(1).path.unwrap());
+    let mut probes = Vec::new();
     let held = Arc::new(std::sync::Mutex::new(()));
     let block = held.lock().unwrap();
-    // Both places of this share are taken, so no look at it ever returns.
+    // Both slots for this drive are held. After the timeout, queued
+    // probes can only inspect the synthetic file in this test area.
     for _ in 0..2 {
         let held = held.clone();
-        crate::background::open_job(&share, 0, move || drop(held.lock())).unwrap();
+        crate::background::open_job(&local, 0, move || drop(held.lock())).unwrap();
     }
-    for (encrypted, code, plain) in [(false, 6004, true), (false, 5, false), (true, 6004, false)] {
+    for (encrypted, code) in [(false, 6004), (false, 5), (true, 6004)] {
         let d = Area::new();
         let mut a = start(&d);
-        a.tab_mut().buf.path = Some(share.clone());
+        // An access error alone is inconclusive. A volume that cannot
+        // encrypt at all is independent evidence, even without EFS.
+        let unsupported = a.journal.store.as_ref().unwrap().lock().unwrap()
+            .cannot_encrypt(&io::Error::other("no error code"));
+        if cfg!(feature = "efs-ci") || std::env::var_os("GITHUB_ACTIONS").is_some() {
+            assert!(!unsupported);
+        }
+        let plain = !encrypted && (code == 6004 || unsupported);
+        a.tab_mut().buf.path = Some(local.clone());
         a.tab_mut().buf.stamp = Some(Stamp { encrypted, ..fastedit_core::session::FileState::default().into() });
         insert(&mut a, "offline edit");
         fail_at(Point::Encrypt, code, || before_reply(|| {
@@ -1984,9 +2022,13 @@ fn an_unanswered_probe_falls_back_only_where_nothing_can_encrypt() {
             write_ends(&mut a);
             // The buffer and the one look still waiting.
             assert_eq!(Arc::strong_count(&a.tab().buf.probing), 2);
+            probes.push(a.tab().buf.probing.clone());
         }
     }
     drop(block);
+    run_posted(&mut app(), |_| {
+        Arc::strong_count(&held) == 1 && probes.iter().all(|p| Arc::strong_count(p) == 1 && !p.load(Ordering::Acquire))
+    });
 }
 
 #[test]
@@ -2488,11 +2530,17 @@ fn a_full_session_takes_no_more_files() {
     while a.tabs.len() < MAX_TABS - SPARE_TABS - 1 {
         a.add_tab();
     }
-    a.open_now((0..3).map(|n| PathBuf::from(d.entry(n).path.unwrap())).collect());
+    let paths: Vec<_> = (0..3).map(|n| PathBuf::from(d.entry(n).path.unwrap())).collect();
+    let first = paths[0].clone();
+    a.open_now(paths);
     a.new_tab();
     assert_eq!(a.tabs.len(), MAX_TABS - SPARE_TABS);
     let said = a.modals.iter().filter(|m| matches!(&m.ask, Ask::Error(t) if t.contains("最多同時開啟"))).count();
     assert_eq!(said, 1);
+    run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted.is_none() && t.buf.state != State::Loading));
+    let opened = a.tabs.iter().find(|t| t.buf.path.as_ref() == Some(&first)).unwrap();
+    assert_eq!(opened.buf.state, State::Ready);
+    watch::unwatch(opened.id);
 }
 
 #[test]
@@ -2684,4 +2732,176 @@ fn an_unavailable_protection_lock_only_holds_back_its_own_tab() {
             assert_eq!(bytes(&a), b"old");
         }
     }
+}
+
+#[test]
+fn unreadable_preferences_and_draft_release_the_lease_without_enabling_history() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut store = Store::at(d.0.clone()).unwrap();
+    store.load();
+    let source = Source::from_bytes(b"kept".to_vec(), Enc::Utf8);
+    let snap = Snapshot::from_source(source.clone(), Enc::Utf8);
+    let saved = store.write_backup(&snap, &source, false, None).unwrap();
+    let entry = Entry { backup: Some(saved.id), enc: None, ..Default::default() };
+    let original = Session { tabs: vec![entry], ..Default::default() };
+    store.write_session(&original).unwrap();
+    drop(store);
+    let prefs = d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SETTINGS);
+    fs::write(&prefs, b"broken").unwrap();
+    let mut a = start(&d);
+    assert!(a.kept.as_deref().is_some_and(|s| s.contains("無法還原的備份") && s.contains("最近")));
+    assert!(a.journal.store.is_none() && a.journal.recovery.is_none() && a.journal.last.is_none());
+    assert!(a.pristine() && !a.recent_files.on && !a.backup_enabled());
+    let mut other = Store::at(d.0.clone()).unwrap();
+    a.toggle_recent();
+    a.clear_recent();
+    insert(&mut a, "private");
+    assert!(a.checkpoint(true));
+    assert!(!a.recent_files.on && !a.journal.purge_recent && !a.tab().buf.protected());
+    assert_eq!(other.load().session, original);
+    other.check_backup(saved, Enc::Utf8, false).unwrap();
+    assert_eq!(fs::read(prefs).unwrap(), b"broken");
+}
+
+#[test]
+fn a_poisoned_settings_only_write_never_reports_a_completed_checkpoint() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    durable(&mut a);
+    let before = (a.journal.last.clone(), a.journal.settings);
+    a.strip.single = !a.strip.single;
+    assert_ne!(a.journal.settings, Some(a.settings()));
+    let store = a.journal.store.clone().unwrap();
+    assert!(std::panic::catch_unwind(|| {
+        let _held = store.lock().unwrap();
+        panic!("interrupted writer");
+    }).is_err());
+    assert!(!a.checkpoint(true) && a.journal.writing);
+    write_ends(&mut a);
+    assert!(a.journal.failed);
+    assert_eq!((a.journal.last.clone(), a.journal.settings), before);
+    let notice = a.kept.as_deref().unwrap();
+    assert!(notice.contains("工作階段寫入中斷") && !notice.contains("已寫入工作階段"));
+}
+
+#[test]
+fn a_retained_draft_losing_its_name_gets_a_distinct_number_on_disk() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "untitled");
+    a.new_tab();
+    a.tab_mut().buf.path = Some(d.0.join("before.txt"));
+    insert(&mut a, "named");
+    durable(&mut a);
+    let old = backups_of(&a);
+    a.journal.backup_off = true;
+    a.tab_mut().buf.path = Some(d.0.join("after.txt"));
+    a.tab_mut().buf.untitled = a.tabs[0].buf.untitled;
+    a.tab().buf.protection.require();
+    durable(&mut a);
+    let recorded = a.journal.store.as_ref().unwrap().lock().unwrap().load().session;
+    assert_eq!(a.journal.last.as_ref(), Some(&recorded));
+    assert_eq!(backups_of(&a), old);
+    assert!(recorded.tabs.iter().all(|t| t.path.is_none() && t.untitled != 0));
+    assert_ne!(recorded.tabs[0].untitled, recorded.tabs[1].untitled);
+    assert!(recorded.tabs[1].encrypt_next || recorded.tabs[1].stamp.is_some_and(|s| s.encrypted));
+    assert!(a.checkpoint(true));
+    // A restored draft can also have lost its old name altogether.
+    // Its tab number must not collide with the earlier untitled draft.
+    a.tab_mut().buf.path = None;
+    durable(&mut a);
+    let unnamed = &a.journal.last.as_ref().unwrap().tabs;
+    assert_ne!(unnamed[0].untitled, unnamed[1].untitled);
+    assert!(a.checkpoint(true));
+}
+
+#[test]
+fn a_pinned_restore_survives_rotation_and_cleanup_while_other_edits_are_published() {
+    use std::io::Write;
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    let store = a.journal.store.clone().unwrap();
+    let len = fastedit_core::SMALL_FILE + 1;
+    let path = d.0.join("large.txt");
+    let mut file = fs::File::create_new(&path).unwrap();
+    file.set_len(len).unwrap();
+    file.write_all(b"old\n").unwrap();
+    let source = Source::from_file(&path, file, len, Arc::new(|| {}));
+    let cancel = AtomicBool::new(false);
+    assert!(source.build_index(Enc::Utf8, 1, &cancel, &|_| {}));
+    let mut doc = Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
+    doc.edit(0, 3, b"draft", 0, EditKind::Single);
+    let saved = {
+        let mut s = store.lock().unwrap();
+        let saved = s.write_backup(doc.snapshot(), &source, false, None).unwrap();
+        let entry = Entry { backup: Some(saved.id), enc: Some(Enc::Utf8), ..Default::default() };
+        s.write_session(&Session { tabs: vec![entry], ..Default::default() }).unwrap();
+        saved
+    };
+    assert!(saved.base.is_some());
+    drop(doc);
+    drop(source);
+    fs::remove_file(path).unwrap();
+    // Hold both handles at the boundary before the long scan. The real
+    // writer must be able to rotate twice without retiring either object.
+    let pending = draft::pin_draft(&store, saved.id, false, &cancel).unwrap();
+    assert!(store.try_lock().is_ok());
+    for text in ["other", " again"] {
+        insert(&mut a, text);
+        durable(&mut a);
+        assert!(a.tab().buf.protected());
+    }
+    let slots = store.lock().unwrap().generations().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert!(slots.iter().all(|s| s.tabs[0].backup != Some(saved.id)));
+    assert_eq!(count(&d), 4);
+    let name = format!("{:032x}.draft", u128::from_be_bytes(saved.id));
+    let mut locked = 0;
+    for entry in fs::read_dir(draft_dir(&d)).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "base") || path.ends_with(&name) {
+            assert!(fs::OpenOptions::new().write(true).open(path).is_err());
+            locked += 1;
+        }
+    }
+    assert_eq!(locked, 2);
+    let restored = pending.read(Enc::Utf8, &cancel, Arc::new(|| {})).unwrap();
+    assert_eq!(restored.saved, saved);
+    assert_eq!(restored.snap.read(0, 6, Access::Block).unwrap(), b"draft\n");
+    store.lock().unwrap().clean_backups().unwrap();
+    assert_eq!(count(&d), 3);
+    drop(restored);
+    store.lock().unwrap().clean_backups().unwrap();
+    assert_eq!(count(&d), 2);
+    assert_eq!(bytes(&a), b"other again");
+    let latest = backups_of(&a)[0].unwrap();
+    for session in slots {
+        let id = session.tabs[0].backup.unwrap();
+        let expected = if id == latest { b"other again".as_slice() } else { b"other" };
+        assert_eq!(read_generation(&a, id, false), expected);
+    }
+}
+
+#[test]
+fn a_checkpoint_during_the_preferences_retry_delay_cannot_acknowledge_them() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    durable(&mut a);
+    let original = a.journal.settings.unwrap();
+    a.strip.single = !a.strip.single;
+    a.journal.prefs_retry.failed(Instant::now());
+    a.clear_recent();
+    assert!(!a.checkpoint(false) && a.journal.writing);
+    finish(&mut a);
+    assert_eq!(a.journal.settings, Some(original));
+    assert_ne!(a.settings(), original);
+    assert!(!a.checkpoint(true) && a.journal.writing);
+    finish(&mut a);
+    assert_eq!(a.journal.settings, Some(a.settings()));
+    assert_eq!(a.journal.store.as_ref().unwrap().lock().unwrap().load().settings, a.settings());
 }

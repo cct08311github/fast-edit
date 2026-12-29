@@ -224,6 +224,7 @@ impl App {
         match result {
             Err(e) => {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Read, e.raw_os_error());
+                crate::separate::unavailable(&mut self.window_request, t.id);
                 t.buf.message = format!("無法確認與原檔相同，沒有套用。按 F5 重新載入（{e}）");
                 crate::opening::append_notice(&mut t.buf.message, &t.buf.resume_notice);
                 self.rescue_typing(i);
@@ -246,45 +247,58 @@ impl App {
     /// Pending insertions have no trustworthy destination after a failed
     /// verification. Keep the exact input, without applying cuts or navigation.
     pub fn rescue_typing(&mut self, i: usize) {
+        const LOST: &str = "剪貼簿文字含有不成對的代理字元，沒有貼上";
         let mut input = String::new();
+        let mut lost = false;
         let Tab { buf, view, .. } = &mut self.tabs[i];
         for c in view.queue.drain(..) {
             match c {
                 Cmd::Insert(text, _) => input.push_str(&text),
                 Cmd::Paste(units) | Cmd::Pasting(crate::edit::Pasting { units, .. }) => match crate::text::pasted(&units) {
                     Some(text) => input.push_str(&text),
-                    None => {
-                        const LOST: &str = "剪貼簿文字含有不成對的代理字元，沒有貼上";
-                        if buf.message.is_empty() {
-                            buf.message = LOST.into();
-                        } else if !buf.message.contains(LOST) {
-                            buf.message = format!("{}；{LOST}", buf.message);
-                        }
-                    }
+                    None => lost = true,
                 },
                 _ => {}
             }
+        }
+        if lost {
+            crate::opening::append_notice(&mut buf.message, LOST);
         }
         if input.is_empty() {
             return;
         }
         let name = self.tabs[i].name();
-        let encrypted = self.tabs[i].buf.stamp.filter(|s| s.encrypted);
+        let encrypted = crate::session::detached_stamp(self.tabs[i].buf.backup_stamp());
         let temporary = self.tabs[i].buf.temporary_file();
         let id = self.add_tab();
         let draft = self.tabs.last_mut().unwrap();
         // As with detached closed drafts, never drop EFS protection.
         draft.buf.stamp = encrypted;
         draft.buf.temporary = temporary;
-        draft.buf.doc.edit(0, 0, input.as_bytes(), 0, fastedit_core::EditKind::Single);
-        draft.view.caret = input.len() as u64;
-        draft.view.anchor = draft.view.caret;
         draft.buf.message = format!("無法核對「{name}」，等待期間輸入的文字另存於此，尚未寫入磁碟");
+        if lost {
+            crate::opening::append_notice(&mut draft.buf.message, LOST);
+        }
+        if draft.buf.doc.try_edit(0, 0, input.as_bytes(), 0, fastedit_core::EditKind::Single).is_err() {
+            // The queue is already drained. Even if a single undoable
+            // insertion was refused, keep its bytes as an unsaved draft.
+            (draft.buf.doc, draft.buf.source) = rescue_snapshot(input);
+            crate::opening::append_notice(&mut draft.buf.message, "已保留文字，無法復原這次插入");
+        }
+        draft.view.caret = draft.buf.doc.snapshot().len();
+        draft.view.anchor = draft.view.caret;
         if i == self.active && self.tabs[i].view.comp.is_none() {
             self.activate(id);
         }
         self.trim_undo();
     }
+}
+
+fn rescue_snapshot(input: String) -> (Document, std::sync::Arc<Source>) {
+    let source = Source::from_bytes(input.into_bytes(), Enc::Utf8);
+    let mut doc = Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
+    doc.unsaved();
+    (doc, source)
 }
 
 fn checked(path: &Path, stamp: Stamp, why: Parked, enc: Enc, cancel: &AtomicBool, local_only: bool) -> io::Result<(Opened, Scan, Option<[u8; 32]>)> {

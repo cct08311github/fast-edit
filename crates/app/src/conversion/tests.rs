@@ -528,13 +528,86 @@ fn no_op_and_background_thread_failure_do_not_mark_the_document_dirty() {
     let mut a = document(Enc::Utf8, b"abc\n".to_vec());
     change(&mut a, Target::Newlines(Eol::Lf));
     assert!(!a.tab().buf.doc.has_history());
-    background::FAIL.set(true);
-    a.change_format(Action::Rewrite(UTF16));
-    background::FAIL.set(false);
+    crate::resources::starved(|| a.change_format(Action::Rewrite(UTF16)));
     assert!(a.tab().buf.changing.is_none());
+    assert!(!a.tab().buf.message.contains("正在"));
     assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
     assert!(!a.tab().buf.doc.dirty());
     assert_eq!(bytes(&a), b"abc\n");
+}
+
+#[test]
+fn failing_to_launch_the_confirmed_pass_stops_the_progress_message_and_allows_retry() {
+    let _one = posted_alone();
+    let mut a = document(Enc::Big5, vec![0xa3, 0xe1]);
+    let id = a.id();
+    a.change_format(Action::Rewrite(UTF16));
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    let Ask::Conversion(warning) = a.modals.pop_front().unwrap().ask else { panic!() };
+    crate::resources::starved(|| a.confirm_conversion(id, *warning, true));
+    assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
+    assert!(!a.tab().buf.message.contains("正在") && a.can_change_format());
+    assert!(!a.tab().buf.doc.dirty() && !a.tab().buf.doc.has_history());
+    assert_eq!(bytes(&a), [0xa3, 0xe1]);
+    a.change_format(Action::Rewrite(UTF16));
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    let Ask::Conversion(warning) = a.modals.pop_front().unwrap().ask else { panic!() };
+    a.confirm_conversion(id, *warning, true);
+    finish(&mut a);
+    assert!(a.tab().buf.doc.dirty());
+}
+
+#[test]
+fn late_read_only_refuses_a_rewrite_but_allows_reading_again() {
+    let _one = posted_alone();
+    for locked in [true, false] {
+        let mut a = document(Enc::Utf8, b"abc".to_vec());
+        a.change_format(Action::Rewrite(UTF16));
+        let b = &mut a.tab_mut().buf;
+        assert!(b.changing.is_some());
+        b.locked = locked;
+        b.read_only = !locked;
+        finish(&mut a);
+        assert_eq!(bytes(&a), b"abc");
+        assert!(!a.tab().buf.doc.dirty() && a.tab().buf.message.contains("未套用"));
+        a.change_format(Action::Rewrite(UTF16));
+        assert!(a.tab().buf.changing.is_none() && a.tab().buf.message.contains("唯讀"));
+        let source = a.tab().buf.source.id();
+        a.change_format(Action::Read(Enc::Utf8));
+        finish(&mut a);
+        assert_eq!(a.tab().buf.source.id(), source);
+        assert_eq!(bytes(&a), b"abc");
+        assert!(a.tab().buf.message.contains("重新解讀"));
+        assert_eq!((a.tab().buf.locked, a.tab().buf.read_only), (locked, !locked));
+    }
+}
+
+#[test]
+fn closing_during_copy_scan_or_confirmation_cannot_apply_a_late_conversion() {
+    let _one = posted_alone();
+    for stage in ["copy", "scan", "confirm"] {
+        let mut a = document(Enc::Big5, vec![0xa3, 0xe1]);
+        let id = a.id();
+        if stage == "copy" {
+            a.tab_mut().buf.state = State::ReadOnly;
+        }
+        a.change_format(Action::Rewrite(UTF16));
+        let cancel = a.tab().buf.changing.as_ref().unwrap().cancel.clone();
+        let warning = if stage == "confirm" {
+            run_posted(&mut a, |a| !a.modals.is_empty());
+            let Ask::Conversion(warning) = a.modals.pop_front().unwrap().ask else { panic!() };
+            Some(warning)
+        } else {
+            None
+        };
+        a.close_tab(id);
+        assert!(a.at(id).is_none(), "{stage}");
+        assert!(cancel.load(Ordering::Relaxed));
+        if let Some(warning) = warning {
+            a.confirm_conversion(id, *warning, true);
+        }
+        assert!(a.modals.is_empty() && a.tab().buf.is_blank() && !a.unsaved());
+    }
 }
 
 #[test]

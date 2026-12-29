@@ -83,8 +83,17 @@ fn held(path: &Path) -> bool {
     exclusive(path).err().is_some_and(|e| e.raw_os_error() == Some(32))
 }
 
+const PHASE: Duration = Duration::from_secs(12);
+
+#[test]
+fn endpoint_wait_covers_all_eight_race_phases_and_cleanup() {
+    let budget = Duration::from_millis(support::endpoint::WAIT_MS.into());
+    assert!(budget >= PHASE * 8 + Duration::from_secs(30));
+    assert!(budget <= Duration::from_secs(180));
+}
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(12);
+    let end = Instant::now() + PHASE;
     while !done() {
         assert!(Instant::now() < end, "{what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -129,7 +138,7 @@ fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
     assert_eq!(waiting.running(), 1);
     drop(kept);
     let mut last;
-    let end = Instant::now() + Duration::from_secs(12);
+    let end = Instant::now() + PHASE;
     while {
         last = open(&file);
         last.is_err()

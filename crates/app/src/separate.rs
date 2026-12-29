@@ -147,7 +147,7 @@ fn receive_from(input: impl Read + AsRawHandle + Send + 'static, output: &impl A
 impl App {
     pub(crate) fn accept_window(&mut self, mut request: Request) {
         if self.tabs.len() != 1 || !self.tab().buf.is_blank() || self.tab().view.comp.is_some() || !self.tab().view.queue.is_empty() {
-            return;
+            return reply(Answer::Retained);
         }
         // Reuse session restoration's byte-boundary checks, encoding and
         // local-only reader without opening the primary window's session.
@@ -189,6 +189,14 @@ impl App {
         self.tabs[i].buf.crlf = e.crlf;
         // No file name, metadata, fingerprint, or text is ever returned.
         reply(Answer::Ready);
+    }
+}
+
+/// Only the matching child tab can end its parent's wait. A failed load
+/// must not be acknowledged later by a retry, even if that retry works.
+pub(crate) fn unavailable(pending: &mut Option<Request>, tab: u64) {
+    if pending.take_if(|r| r.tab == tab).is_some() {
+        reply(Answer::Retained);
     }
 }
 
@@ -485,7 +493,19 @@ impl App {
     fn finish_window(&mut self, i: usize, origin: Origin, moving: bool, confirmed: bool) {
         let busy = self.window_busy(self.tabs[i].id);
         let t = &mut self.tabs[i];
-        if !confirmed || busy || Origin::capture(t).as_ref() != Some(&origin) {
+        let unchanged = Origin::capture(t).is_some_and(|mut now| {
+            // Navigation after requesting a second view does not undo the
+            // open. A move must still match every field before closing.
+            if !moving {
+                now.location_ticket = origin.location_ticket;
+                now.entry.top = origin.entry.top;
+                now.entry.caret = origin.entry.caret;
+                now.entry.anchor = origin.entry.anchor;
+                now.entry.x = origin.entry.x;
+            }
+            now == origin
+        });
+        if !confirmed || busy || !unchanged {
             t.buf.message = UNCERTAIN.into();
         } else if moving {
             let tab = t.id;

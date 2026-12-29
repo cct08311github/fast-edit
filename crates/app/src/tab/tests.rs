@@ -199,6 +199,96 @@ fn cancelling_one_save_does_not_stop_another_tabs_close() {
 }
 
 #[test]
+fn an_unverified_paged_original_becomes_editable_before_overwrite_is_offered() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("original.txt");
+    std::fs::write(&path, b"original").unwrap();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let id = a.id();
+    let t = a.tab_mut();
+    let source = Source::from_bytes(b"original".to_vec(), Enc::Utf8);
+    t.reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    t.buf.path = Some(path.clone());
+    t.buf.stamp = Some(Stamp::of_path(&path).unwrap());
+    t.buf.state = State::ReadOnly;
+    t.buf.confirm_original = true;
+    a.save(id, None, false);
+    assert!(a.tab().buf.state == State::Copying && a.tab().buf.saving);
+    crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert_eq!(a.tab().buf.state, State::Ready);
+    let Ask::SaveChanged(request) = asked(&mut a).ask else { panic!("missing confirmation") };
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    std::fs::write(&path, b"unrelated bytes").unwrap();
+    a.replace_named_file(id, *request);
+    crate::window::run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(matches!(asked(&mut a).ask, Ask::Error(_)));
+    assert_eq!(std::fs::read(path).unwrap(), b"unrelated bytes");
+    assert!(a.tab().buf.confirm_original);
+}
+
+#[test]
+fn a_copy_never_takes_an_existing_name_and_explains_what_to_do() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let to = area.0.join("copy.txt");
+    std::fs::write(&to, b"already here").unwrap();
+    let (mut a, first, other) = two();
+    a.save(first, Some(to.clone()), true);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    let m = asked(&mut a);
+    assert_eq!(m.tab, first);
+    assert!(matches!(m.ask, Ask::Error(why) if why.contains("換一個名稱")));
+    assert_eq!(std::fs::read(to).unwrap(), b"already here");
+    assert!(a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.path.is_none());
+    untouched(&a, other);
+}
+
+#[test]
+fn rechecking_a_different_save_as_name_uses_the_scope_of_that_name() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let old = area.0.join("old.txt");
+    let new = area.0.join("new.txt");
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&new, b"new").unwrap();
+    let (mut a, _, _) = two();
+    let b = &mut a.tabs[0].buf;
+    b.local_only = true;
+    b.path = Some(old.clone());
+    assert!(b.restrict_destination(&old));
+    assert!(!b.restrict_destination(&new));
+    let version = Version::Revision(b.token, b.doc.revision());
+    a.changed_target(0, new.clone(), version);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+    let Ask::SaveChanged(request) = asked(&mut a).ask else { panic!() };
+    assert_eq!(request.original, Some(old));
+    assert_eq!(request.path, new);
+    assert!(a.tabs[0].buf.local_only);
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn an_interrupted_writer_releases_waiters_and_leaves_the_selected_revision_unsaved() {
+    let _one = crate::window::posted_alone();
+    for copy in [false, true] {
+        let (mut a, first, other) = two();
+        let b = &mut a.tabs[0].buf;
+        b.saving = true;
+        b.saving_to = Some("selected.txt".into());
+        b.after = Some(After::Close);
+        let job = SaveAttempt { tab: first, path: "selected.txt".into(), copy, revision: b.doc.revision(), token: b.token };
+        job.start(|| panic!("interrupted test writer")).unwrap();
+        crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.saving);
+        assert!(a.tabs[0].buf.after.is_none() && a.tabs[0].buf.saving_to.is_none());
+        assert!(a.tabs[0].buf.doc.dirty());
+        assert_eq!(content(&a, first), b"first");
+        assert!(matches!(asked(&mut a).ask, Ask::Error(why) if why.contains("無法確認") && !why.contains("interrupted")));
+        untouched(&a, other);
+    }
+}
+
+#[test]
 fn an_unusable_large_file_destination_never_starts_a_local_copy() {
     for (copy, locked, taken) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
         let mut a = App::new(HWND::default(), 96.0).unwrap();
@@ -752,9 +842,11 @@ fn a_failed_write_retains_new_source_encryption_for_an_offline_retry() {
         let (mut a, first, _) = two();
         a.tabs[0].buf.path = Some(old.clone());
         a.tabs[0].buf.stamp = Some(opened);
-        if !encrypt_fixture(&old) {
-            eprintln!("EFS unavailable on this volume. The Windows CI fixture requires EFS.");
-            return;
+        let encrypted = encrypt_fixture(&old);
+        if !encrypted {
+            // CI requires real EFS. Where the volume cannot supply it,
+            // an inherited requirement must still prevent plaintext.
+            a.tabs[0].buf.protection.require();
         }
         for retry in [false, true] {
             if retry {
@@ -767,8 +859,15 @@ fn a_failed_write_retains_new_source_encryption_for_an_offline_retry() {
             assert!(!to.try_exists().unwrap());
             let b = &a.tabs[0].buf;
             assert_eq!(b.path.as_ref(), Some(&old));
-            assert_eq!(b.stamp, Some(Stamp { encrypted: true, ..opened }));
-            assert!(b.confirm_original && b.doc.dirty());
+            assert!(b.protection.checkpoint().unwrap().is_none());
+            assert!(b.protection.before_rename(false).is_err());
+            if encrypted {
+                assert_eq!(b.stamp, Some(Stamp { encrypted: true, ..opened }));
+                assert!(b.confirm_original);
+            } else {
+                assert!(b.protection.required());
+            }
+            assert!(b.doc.dirty());
             assert_eq!(content(&a, first), b"first");
         }
     }
@@ -776,18 +875,36 @@ fn a_failed_write_retains_new_source_encryption_for_an_offline_retry() {
 
 #[test]
 fn a_source_encryption_observation_applies_only_to_the_original_document_and_version() {
-    let mut b = Tab::new().buf;
+    let mut t = Tab::new();
+    let b = &mut t.buf;
     b.path = Some("original.txt".into());
     b.stamp = Some(STAMP);
     let original = Some(Path::new("original.txt"));
-    b.observed_encryption(b.token + 1, original, b.stamp);
-    b.observed_encryption(b.token, Some(Path::new("other.txt")), b.stamp);
-    b.observed_encryption(b.token, original, None);
+    b.observed_encryption(t.id, b.token + 1, original, b.stamp);
+    b.observed_encryption(t.id, b.token, Some(Path::new("other.txt")), b.stamp);
+    b.observed_encryption(t.id, b.token, original, None);
     assert_eq!(b.stamp, Some(STAMP));
     assert!(!b.confirm_original);
-    b.observed_encryption(b.token, original, b.stamp);
+    b.observed_encryption(t.id, b.token, original, b.stamp);
     assert_eq!(b.stamp, Some(Stamp { encrypted: true, ..STAMP }));
     assert!(b.confirm_original);
+}
+
+#[test]
+fn a_retry_keeps_a_confirmed_source_policy_but_retires_a_destinations_policy() {
+    for encrypted in [false, true] {
+        let mut t = Tab::new();
+        let b = &mut t.buf;
+        b.path = Some("source.txt".into());
+        b.stamp = Some(Stamp { encrypted, ..STAMP });
+        b.publishing = Some((b.doc.revision(), false));
+        let old = b.protection.clone();
+        old.require();
+        b.end_publication();
+        assert!(old.checkpoint().unwrap().is_none());
+        assert_eq!(b.protection.checkpoint().unwrap().is_none(), encrypted);
+        assert_eq!(b.protection.before_rename(false).is_err(), encrypted);
+    }
 }
 
 #[test]

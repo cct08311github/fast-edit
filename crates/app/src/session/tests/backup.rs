@@ -101,11 +101,15 @@ fn late_efs_survives_disconnect_or_refuses_a_plain_draft_without_efs() {
         return;
     }
     assert!(!a.tab().buf.stamp.unwrap().encrypted);
+    assert!(watch::watch(a.id(), a.tab().buf.token, path.clone(), before, false));
     durable(&mut a);
     assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
+    assert!(a.tab().buf.protection.checkpoint().unwrap().is_none());
     assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
     assert!(a.journal.last.as_ref().unwrap().tabs[0].stamp.unwrap().encrypted);
     fs::remove_file(&path).unwrap();
+    watch::focus(a.id());
+    run_posted(&mut a, |a| a.tab().buf.external == Some("檔案已被移除或改名"));
     insert(&mut a, " again");
     durable(&mut a);
     assert!(a.tab().buf.receipt.unwrap().saved.encrypted);

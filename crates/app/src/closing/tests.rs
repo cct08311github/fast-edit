@@ -368,6 +368,26 @@ fn the_end_of_the_session_leaves_the_questions_to_be_found() {
 }
 
 #[test]
+fn the_next_quit_question_after_a_save_reply_waits_for_a_pause() {
+    let (mut a, ids) = five(&[1, 3]);
+    let b = &mut a.tabs[1].buf;
+    let (revision, token) = (b.doc.revision(), b.token);
+    b.saving = true;
+    a.quit_asked();
+    assert!(!a.quit && a.modals.is_empty());
+    a.receive(ids[1], crate::tab::Version::Any, move |a, i| {
+        a.save_ended(i, Ok(STAMP.into()), "first.txt".into(), false, revision, token);
+    });
+    assert!(matches!(a.next_question(Some(std::time::Duration::ZERO)), Err(Some(_))));
+    let m = a.next_question(Some(std::time::Duration::from_secs(1))).expect("after pause");
+    assert!(m.background && matches!(m.ask, Ask::Dirty(After::Close)));
+    assert_eq!(m.tab, ids[3]);
+    a.answer(|a| a.stay(m.tab));
+    assert!(!a.quit && a.round.is_none());
+    assert_eq!(text(&a, ids[3]), b"text 3");
+}
+
+#[test]
 fn a_question_from_the_background_waits_for_a_pause_in_typing() {
     let (mut a, ids) = five(&[1]);
     let tab = ids[1];

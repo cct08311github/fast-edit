@@ -1120,9 +1120,10 @@ fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
         assert_eq!(bytes(a.tab()), b"edit first");
         assert!(a.tab().buf.doc.dirty());
         if upgraded {
+            let tab = a.id();
             let b = &mut a.tab_mut().buf;
             assert!(!b.stamp.unwrap().encrypted);
-            b.observed_encryption(b.token, Some(&path), b.stamp);
+            b.observed_encryption(tab, b.token, Some(&path), b.stamp);
             run_posted(&mut a, |a| !a.tab().buf.checking_original);
             let b = &a.tab().buf;
             assert!(b.stamp.unwrap().encrypted && b.confirm_original);

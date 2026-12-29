@@ -134,10 +134,17 @@ struct Batch {
     unrecorded: Vec<(u64, &'static str)>,
 }
 
+struct Upgrade {
+    tab: u64,
+    token: u64,
+    path: PathBuf,
+    stamp: Option<Stamp>,
+}
+
 #[derive(Default)]
 struct Report {
     receipts: Vec<(u64, u64, Receipt)>,
-    encrypted: Vec<(u64, u64, Option<Stamp>)>,
+    encrypted: Vec<Upgrade>,
     failed: Vec<(u64, u64, String)>,
     cleanup: Option<String>,
     recent_warning: Option<String>,
@@ -190,7 +197,10 @@ impl Batch {
             // disconnect. Encryption inherited by the backup directory
             // alone says nothing about the original.
             if matches!(encrypted, Ok(true)) {
-                report.encrypted.push((w.tab, w.token, w.stamp));
+                w.protection.require();
+                if let Some(path) = w.original.take() {
+                    report.encrypted.push(Upgrade { tab: w.tab, token: w.token, path, stamp: w.stamp });
+                }
                 // A crash can occur before the UI observes the result. Record
                 // the decision now, without attaching a name or file ID to
                 // a draft whose original could not be recorded.
@@ -638,13 +648,9 @@ impl App {
                     return;
                 }
                 a.journal.writing = false;
-                for (tab, token, stamp) in report.encrypted.drain(..) {
-                    if let Some(i) = a.at(tab).filter(|&i| a.tabs[i].is(Version::Content(token))) {
-                        let b = &mut a.tabs[i].buf;
-                        if b.stamp == stamp && b.path.is_some() {
-                            b.stamp.get_or_insert_with(|| FileState::default().into()).encrypted = true;
-                            b.confirm_original = true;
-                        }
+                for Upgrade { tab, token, path, stamp } in report.encrypted.drain(..) {
+                    if let Some(i) = a.at(tab) {
+                        a.tabs[i].buf.observed_encryption(tab, token, Some(&path), stamp);
                     }
                 }
                 if recorded {

@@ -7,10 +7,12 @@ use crate::files::Stamp;
 use crate::tab::Version;
 use fastedit_core::watchplan::{self, FRONT, GAP};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 struct Probe {
     token: u64,
     path: PathBuf,
@@ -35,6 +37,8 @@ struct Watched {
     files: HashMap<u64, File>,
     /// Groups that have a thread, whether it is waiting or stuck.
     threads: HashSet<String>,
+    /// A blocked call delays even new registrations in the same group.
+    probing: HashMap<String, Instant>,
     front: u64,
 }
 static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
@@ -68,8 +72,14 @@ impl Watched {
     }
 
     fn unavailable(&self, tab: u64, token: u64) -> bool {
+        self.unavailable_at(tab, token, Instant::now())
+    }
+
+    fn unavailable_at(&self, tab: u64, token: u64, now: Instant) -> bool {
         self.files.get(&tab).is_some_and(|f| {
-            f.probe.token == token && (f.delayed || !self.threads.contains(&f.probe.group))
+            let group = &f.probe.group;
+            f.probe.token == token && (f.delayed || !self.threads.contains(group)
+                || self.probing.get(group).is_some_and(|start| now.saturating_duration_since(*start) >= watchplan::LONGEST))
         })
     }
 
@@ -90,7 +100,7 @@ impl Watched {
         if !self.current(tab, probe) {
             return None;
         }
-        let away = found.as_ref().is_err_and(|e| e.raw_os_error().is_some_and(watchplan::unreachable));
+        let away = found.as_ref().is_err_and(offline);
         let note = match found {
             Ok(now) if *now == probe.was => None,
             Ok(now) if now.id != probe.was.id => Some("檔案已被換成另一個新檔"),
@@ -149,6 +159,18 @@ pub fn unwatch(tab: u64) {
     WAKE.notify_all();
 }
 
+/// A stronger protection requirement keeps the same file and token.
+/// Invalidate outstanding replies and recheck even unchanged observations.
+pub(crate) fn restamp(tab: u64, token: u64, path: &Path, old: Stamp, new: Stamp) {
+    with(|w| {
+        let Some(f) = w.files.get_mut(&tab) else { return };
+        if f.probe.token == token && f.probe.path.as_os_str() == path.as_os_str() && f.probe.was == old && old != new {
+            Arc::make_mut(&mut f.probe).was = new;
+            f.refresh = true;
+        }
+    });
+}
+
 #[cfg(test)]
 pub(crate) fn registered(tab: u64, content: u64, path: &std::path::Path) -> bool {
     with(|w| w.files.get(&tab).is_some_and(|f| content == f.probe.token && f.probe.path == path))
@@ -189,10 +211,30 @@ fn next(group: &str, last: &mut Instant) -> Option<(u64, Arc<Probe>)> {
             if tab != front {
                 *last = now;
             }
-            return Some((tab, f.probe.clone()));
+            let probe = f.probe.clone();
+            w.probing.insert(group.to_owned(), now);
+            return Some((tab, probe));
         }
         lock = WAKE.wait_timeout(lock, at - now).unwrap().0;
     }
+}
+
+/// ERROR_PATH_NOT_FOUND on a disconnected drive is not proof of deletion.
+/// Only a worker may confirm the root. Keep the native cause for diagnostics.
+pub(crate) fn check_absence(path: &Path, local_only: bool, error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(3) && crate::files::root_available(path, local_only) {
+        io::Error::new(io::ErrorKind::NotFound, error)
+    } else {
+        error
+    }
+}
+
+pub(crate) fn error_code(error: &io::Error) -> Option<i32> {
+    error.raw_os_error().or_else(|| error.get_ref()?.downcast_ref::<io::Error>()?.raw_os_error())
+}
+
+pub(crate) fn offline(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| code == 3 || watchplan::unreachable(code))
 }
 
 fn run(group: String) {
@@ -200,13 +242,17 @@ fn run(group: String) {
     let mut wait = FRONT;
     let mut last = Instant::now();
     while let Some((tab, probe)) = next(&group, &mut last) {
-        let found = Stamp::probe(&probe.path, probe.local_only);
-        let Some(note) = with(|w| w.report(tab, &probe, &found, &mut wait, Instant::now())) else {
+        let found = Stamp::probe(&probe.path, probe.local_only)
+            .map_err(|e| check_absence(&probe.path, probe.local_only, e));
+        let Some(note) = with(|w| {
+            w.probing.remove(&group);
+            w.report(tab, &probe, &found, &mut wait, Instant::now())
+        }) else {
             continue;
         };
         if let Err(e) = found {
-            if e.raw_os_error().is_some_and(watchplan::unreachable) || e.kind() != std::io::ErrorKind::NotFound {
-                crate::diagnostics::failure(crate::diagnostics::Stage::Watch, e.raw_os_error());
+            if offline(&e) || e.kind() != io::ErrorKind::NotFound {
+                crate::diagnostics::failure(crate::diagnostics::Stage::Watch, error_code(&e));
             }
         }
         deliver(tab, Version::Content(probe.token), move |a, i| {
@@ -264,6 +310,21 @@ mod tests {
     }
 
     #[test]
+    fn unverified_missing_path_does_not_announce_file_removal() {
+        let mut files = Watched::default();
+        let now = Instant::now();
+        let probe = Arc::new(sample());
+        files.register(1, probe.clone(), now);
+        let mut wait = FRONT;
+        let lost = Err(std::io::Error::from_raw_os_error(3));
+        assert_eq!(files.report(1, &probe, &lost, &mut wait, now), Some(Some("目前連不上這個檔案")));
+        assert!(wait > FRONT);
+        let denied = std::io::Error::from_raw_os_error(5);
+        let checked = check_absence(&probe.path, true, denied);
+        assert_eq!(checked.raw_os_error(), Some(5));
+    }
+
+    #[test]
     fn temporary_loss_and_return_of_a_drive_reschedules_only_its_group() {
         let mut files = Watched { front: 1, ..Default::default() };
         let mut wait = FRONT;
@@ -299,6 +360,64 @@ mod tests {
         assert!(files.unavailable(2, peer.token));
         assert_eq!(files.report(2, &peer, &Ok(peer.was), &mut wait, now), Some(None));
         assert!(!files.unavailable(2, peer.token));
+    }
+
+    #[test]
+    fn a_stalled_probe_delays_only_its_group_before_the_call_returns() {
+        let mut w = Watched::default();
+        let now = Instant::now();
+        for id in 1..=2 {
+            w.register(id, Arc::new(sample()), now);
+        }
+        w.register(3, Arc::new(Probe { group: "e:".into(), ..sample() }), now);
+        w.threads.extend(["d:".to_owned(), "e:".to_owned()]);
+        w.probing.insert("d:".into(), now);
+        let deadline = now + watchplan::LONGEST;
+        assert!(!w.unavailable_at(1, 42, deadline - FRONT));
+        assert!(w.unavailable_at(1, 42, deadline));
+        assert!(w.unavailable_at(2, 42, deadline));
+        assert!(!w.unavailable_at(2, 43, deadline));
+        assert!(!w.unavailable_at(3, 42, deadline));
+        w.probing.remove("d:");
+        assert!(!w.unavailable_at(1, 42, deadline));
+    }
+
+    #[test]
+    fn probe_replies_reach_the_tab_after_an_encryption_upgrade_and_keep_stale_notices() {
+        use crate::window::{posted_alone, run_posted};
+        use windows::Win32::Foundation::HWND;
+        let _one = posted_alone();
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("watch.txt");
+        std::fs::write(&path, b"sample").unwrap();
+        let mut a = crate::app::App::new(HWND::default(), 96.0).unwrap();
+        let id = a.id();
+        let b = &mut a.tab_mut().buf;
+        let token = b.token;
+        let disk = Stamp::probe(&path, false).unwrap();
+        let plain = Stamp { encrypted: false, ..disk };
+        b.path = Some(path.clone());
+        b.stamp = Some(plain);
+        assert!(watch(id, token, path.clone(), plain, false));
+        let previous = with(|w| w.files[&id].probe.clone());
+        b.observed_encryption(id, token, Some(&path), Some(plain));
+        assert!(!with(|w| w.current(id, &previous)));
+        assert_eq!(with(|w| w.files[&id].probe.was), b.stamp.unwrap());
+        std::fs::write(&path, b"sample grows").unwrap();
+        focus(id);
+        run_posted(&mut a, |a| a.tab().buf.external == Some("檔案有新增內容"));
+        let current = Stamp::probe(&path, false).unwrap();
+        let b = &mut a.tab_mut().buf;
+        b.stamp = Some(current);
+        b.stale = true;
+        assert!(watch(id, token, path.clone(), current, false));
+        focus(id);
+        run_posted(&mut a, |a| a.tab().buf.external == Some(CHANGED));
+        a.tab_mut().buf.stale = false;
+        assert!(watch(id, token, path, current, false));
+        focus(id);
+        run_posted(&mut a, |a| a.tab().buf.external.is_none());
+        unwatch(id);
     }
 
     #[test]

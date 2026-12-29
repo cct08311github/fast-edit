@@ -248,6 +248,18 @@ fn attribute_options() -> OpenOptions {
     o.access_mode(FILE_READ_ATTRIBUTES.0).share_mode(1 | 2 | 4).security_qos_flags(1 << 16);
     o
 }
+
+/// For a background operation already allowed to open this path. Check
+/// the root, never a missing parent or another share named in a link.
+pub(crate) fn root_available(path: &Path, local_only: bool) -> bool {
+    if local_only {
+        return crate::instance::local::root_available(path);
+    }
+    let Ok(full) = disk_path(path) else { return false };
+    let Some(root) = full.ancestors().last() else { return false };
+    attribute_options().custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(root)
+        .and_then(|f| f.metadata()).is_ok_and(|m| m.is_dir())
+}
 fn disk_handle(file: &File) -> bool {
     // SAFETY: the file owns its live handle.
     unsafe { GetFileType(HANDLE(file.as_raw_handle())) == FILE_TYPE_DISK }

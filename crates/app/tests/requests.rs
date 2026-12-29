@@ -160,6 +160,23 @@ fn a_failed_endpoint_test_does_not_poison_the_next_one() {
 }
 
 #[test]
+fn a_local_contender_honours_the_same_deadline() {
+    let owner = support::endpoint::acquire();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let contender = std::thread::spawn(move || {
+        let start = Instant::now();
+        let failed = support::endpoint::acquire_for(25).is_none();
+        let _ = tx.send((failed, start.elapsed()));
+    });
+    let result = rx.recv_timeout(Duration::from_secs(5));
+    drop(owner);
+    contender.join().unwrap();
+    let (failed, elapsed) = result.expect("the process-local lock waited for the owner");
+    assert!(failed);
+    assert!(elapsed >= Duration::from_millis(25));
+}
+
+#[test]
 fn endpoint_access_is_exclusive_across_test_processes() {
     const ARGS: [&str; 4] = [
         "--exact", "endpoint_access_is_exclusive_across_test_processes", "--test-threads=1", "--nocapture",

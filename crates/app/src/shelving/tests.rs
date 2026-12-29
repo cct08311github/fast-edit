@@ -343,14 +343,52 @@ fn a_tab_that_closing_many_would_push_out_is_told_beforehand() {
 
 #[test]
 fn an_offline_drive_or_share_can_be_retried_but_a_missing_file_cannot() {
-    for code in [21, 53, 55, 67, 1167, 2, 3] {
+    for code in [15, 21, 53, 55, 67, 1167, 2, 3] {
         let mut a = app();
         shelve_file(&mut a, r"X:\missing.txt");
         let (g, _) = a.closed.pop().unwrap();
         let back = g.back(false, a.closed.generation());
         a.not_brought_back(0, g.path.as_ref().unwrap(), back, &std::io::Error::from_raw_os_error(code));
-        assert_eq!(a.closed.is_empty(), matches!(code, 2 | 3), "{code}");
+        assert_eq!(a.closed.is_empty(), code == 2, "{code}");
     }
+}
+
+#[test]
+fn a_missing_folder_on_a_reachable_drive_does_not_hold_up_earlier_tabs() {
+    let dir = crate::session::tests::Area::new();
+    let path = dir.0.join("missing").join("missing.txt");
+    let mut a = app();
+    shelve_file(&mut a, path.to_str().unwrap());
+    let (g, _) = a.closed.pop().unwrap();
+    let back = g.back(false, a.closed.generation());
+    let error = std::fs::File::open(&path).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(3));
+    let error = crate::watch::check_absence(&path, false, error);
+    assert_eq!(crate::watch::error_code(&error), Some(3));
+    a.not_brought_back(0, &path, back, &error);
+    assert!(a.closed.is_empty());
+}
+
+#[test]
+fn deleting_the_last_typed_byte_while_reopening_preserves_the_pending_entry() {
+    let mut a = app();
+    let path = r"X:\waiting.txt";
+    shelve_file(&mut a, path);
+    let (g, _) = a.closed.pop().unwrap();
+    let back = g.back(true, a.closed.generation());
+    a.tab_mut().buf.pending_back = Some(back);
+    a.tab_mut().buf.wanted = g.path.clone();
+    typed(&mut a, "a");
+    a.tab_mut().buf.doc.try_edit(0, 1, b"", 1, EditKind::Single).unwrap();
+    assert!(a.tab().buf.doc.dirty() && a.tab().buf.doc.snapshot().is_empty());
+    let id = a.id();
+    super::shelve(&mut a.closed, &a.tabs, &[id]);
+    let (remembered, content) = a.closed.pop().unwrap();
+    assert_eq!(remembered.path, g.path);
+    assert_eq!(content, fastedit_core::shelf::Content::Lost);
+    a.closed.clear();
+    super::shelve(&mut a.closed, &a.tabs, &[id]);
+    assert!(a.closed.is_empty());
 }
 
 #[test]
@@ -374,6 +412,57 @@ fn a_file_that_cannot_be_read_again_stays_to_be_tried() {
     let i = a.at(a.id()).unwrap();
     a.open_ended(i, Err(std::io::ErrorKind::NotFound.into()), r"X:\dir\a.txt".into(), 0, (0, 0), Load::Back(back));
     assert!(a.closed.is_empty());
+}
+
+#[test]
+fn a_retry_reads_the_current_file_attribute_instead_of_the_closed_tabs_lock() {
+    let _one = crate::window::posted_alone();
+    for old in [false, true] {
+        let d = crate::session::tests::Area::new();
+        let path = d.0.join("flags.txt");
+        std::fs::write(&path, b"ok").unwrap();
+        let mut a = app();
+        a.new_tab();
+        a.tab_mut().buf.path = Some(path.clone());
+        a.tab_mut().buf.locked = old;
+        a.close_tab(a.id());
+        crate::background::FAIL.set(true);
+        a.reopen();
+        crate::background::FAIL.set(false);
+        assert!(!a.closed.is_empty());
+        a.modals.clear();
+        let (g, _) = a.closed.pop().unwrap();
+        let back = g.back(false, a.closed.generation());
+        let mut o = crate::files::open(&path, std::sync::Arc::new(|| {})).unwrap();
+        o.readonly = !old;
+        a.tab_mut().buf.wanted = Some(path.clone());
+        a.open_ended(a.active, Ok(o), path, 0, (0, 0), Load::Back(back));
+        assert_eq!(a.tab().buf.locked, !old);
+        assert!(a.closed.is_empty());
+        crate::watch::unwatch(a.id());
+    }
+}
+
+#[test]
+fn a_late_reopen_that_no_longer_fits_is_retryable_without_losing_input() {
+    use fastedit_core::session::{MAX_TABS, SPARE_TABS};
+    let _one = crate::window::posted_alone();
+    let d = crate::session::tests::Area::new();
+    let path = d.0.join("waiting.txt");
+    std::fs::write(&path, b"on disk").unwrap();
+    let mut a = app();
+    shelve_file(&mut a, path.to_str().unwrap());
+    let (g, _) = a.closed.pop().unwrap();
+    let back = g.back(false, a.closed.generation());
+    let o = crate::files::open(&path, std::sync::Arc::new(|| {})).unwrap();
+    a.tabs.resize_with(MAX_TABS - SPARE_TABS, crate::tab::Tab::new);
+    a.tab_mut().buf.wanted = Some(path.clone());
+    a.tab_mut().buf.pending_back = Some(back);
+    typed(&mut a, "mine");
+    a.open_ended(a.active, Ok(o), path.clone(), 0, (0, 0), Load::Back(back));
+    assert_eq!(text(&a), b"mine");
+    assert_eq!(a.tabs.len(), MAX_TABS - SPARE_TABS);
+    assert_eq!(a.closed.pop().unwrap().0.path, Some(path));
 }
 
 #[test]

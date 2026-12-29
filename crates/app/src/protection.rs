@@ -18,11 +18,11 @@ impl Protection {
 
     /// A failed save can stop before before_rename. Its checkpoint may
     /// still be committing, even after the user has started another save.
-    pub fn next_attempt(&self) -> Self {
+    pub fn next_attempt(&self, source_encrypted: bool) -> Self {
         // Retire the old permission before a retry can raise a separate
         // flag. Queued plaintext checkpoints still refer to this instance.
         self.require();
-        Self { encrypted: AtomicBool::new(false), committing: self.committing.clone() }
+        Self { encrypted: AtomicBool::new(source_encrypted), committing: self.committing.clone() }
     }
 
     pub fn required(&self) -> bool {
@@ -68,9 +68,18 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn a_confirmed_source_upgrade_survives_the_retry_boundary() {
+        let first = Protection::new(true);
+        let retry = first.next_attempt(true);
+        assert!(retry.checkpoint().unwrap().is_none());
+        assert!(retry.before_rename(false).is_err());
+        assert!(first.checkpoint().unwrap().is_none());
+    }
+
+    #[test]
     fn a_retry_retires_any_uncommitted_plain_checkpoint_without_a_precondition() {
         let first = Protection::new(false);
-        let retry = first.next_attempt();
+        let retry = first.next_attempt(false);
         retry.before_rename(true).unwrap();
         assert!(first.checkpoint().unwrap().is_none());
         assert!(first.before_rename(false).is_err());
@@ -81,7 +90,7 @@ mod tests {
         let first = Protection::new(false);
         let plain = first.checkpoint().unwrap().unwrap();
         first.require();
-        let retry = first.next_attempt();
+        let retry = first.next_attempt(false);
         assert!(!retry.required() && first.required());
         assert!(matches!(retry.committing.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
         drop(plain);

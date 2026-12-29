@@ -548,3 +548,55 @@ fn rescuing_keeps_the_failure_and_adds_the_paste_that_was_lost() {
     a.rescue_typing(0);
     assert_eq!(a.tab().buf.message, "讀取失敗；剪貼簿文字含有不成對的代理字元，沒有貼上");
 }
+
+#[test]
+fn incomplete_pastes_keep_valid_input_and_show_any_loss_in_both_tabs() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let original = a.id();
+    let t = a.tab_mut();
+    t.buf.state = State::Incomplete;
+    t.buf.protection.require();
+    t.buf.message = "讀取失敗".into();
+    t.view.queue.push_back(Cmd::Insert("前".into(), EditKind::Single));
+    for unit in [0xd800, 0xdc00] {
+        t.view.queue.push_back(Cmd::Paste(std::sync::Arc::new(vec![unit])));
+    }
+    let units = "後\r\n😀\0略過".encode_utf16().collect();
+    a.push(Cmd::Paste(std::sync::Arc::new(units)));
+    assert_eq!(a.tabs.len(), 2);
+    assert_ne!(a.id(), original);
+    let expected = "前後\r\n😀";
+    let t = a.tab();
+    assert_eq!(t.view.caret, expected.len() as u64);
+    assert_eq!(t.view.anchor, t.view.caret);
+    assert_eq!(t.buf.doc.snapshot().read(0, t.view.caret, Access::Cached).unwrap(), expected.as_bytes());
+    assert!(t.buf.doc.dirty() && t.buf.doc.has_history() && t.buf.path.is_none());
+    assert!(t.buf.message.contains("尚未寫入磁碟") && a.tabs[0].buf.message.starts_with("讀取失敗"));
+    for tab in &a.tabs {
+        assert_eq!(tab.buf.message.matches("沒有貼上").count(), 1);
+        assert!(!tab.view.pending_edits());
+    }
+    assert!(t.buf.stamp.is_some_and(|s| s.encrypted && s.len == 0 && s.id == (0, 0) && s.identity.is_none()));
+    assert!(!a.tabs[0].buf.doc.dirty());
+}
+
+#[test]
+fn a_rescue_without_an_undo_step_keeps_the_exact_unsaved_utf8() {
+    let input = "甲\r\n乙😀";
+    let (doc, source) = rescue_snapshot(input.to_owned());
+    assert!(doc.dirty() && !doc.has_history());
+    assert_eq!(source.len(), input.len() as u64);
+    assert_eq!(doc.snapshot().read(0, source.len(), Access::Cached).unwrap(), input.as_bytes());
+}
+
+#[test]
+fn requesting_exit_defers_the_card_switch_until_cancelled() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let quiet = std::time::Duration::MAX;
+    assert!(a.may_switch_card(quiet, false));
+    a.quit = true;
+    assert!(!a.may_switch_card(quiet, false));
+    a.push(Cmd::Insert("保留".into(), EditKind::Single));
+    assert!(!a.may_quit());
+    assert!(!a.quit && a.may_switch_card(quiet, false));
+}

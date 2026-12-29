@@ -515,6 +515,11 @@ impl App {
 
     // ---- Window --------------------------------------------------------------------
 
+    pub(crate) fn may_switch_card(&self, quiet: Duration, dragging: bool) -> bool {
+        let view = &self.tab().view;
+        !self.quit && card::idle(quiet, view.comp.is_some(), !view.queue.is_empty(), dragging)
+    }
+
     /// Gets a target on the graphics card ready after the first frame, and moves to it
     /// once the person pauses. Returns (moved, something still under way).
     pub fn card_tick(&mut self, quiet: Duration, dragging: bool) -> (bool, bool) {
@@ -528,8 +533,7 @@ impl App {
             self.gfx.prepare_card(self.size, self.dpi, Instant::now());
         }
         self.gfx.card.poll();
-        let pause = card::idle(quiet, tab.view.comp.is_some(), !tab.view.queue.is_empty(), dragging);
-        let moved = pause && self.gfx.card.ready() && {
+        let moved = self.may_switch_card(quiet, dragging) && self.gfx.card.ready() && {
             mark("換卡");
             self.gfx.switch(self.size)
         };

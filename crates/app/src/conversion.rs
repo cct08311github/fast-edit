@@ -199,6 +199,7 @@ impl Request {
             && self.local_only == b.local_only
             && self.positions[1..] == position(t)[1..]
             && self.before == b.format()
+            && (!matches!(self.action, Action::Rewrite(_)) || !(b.read_only || b.locked))
             && ready(t)
             && self.paged_original == (b.state == State::ReadOnly)
     }
@@ -309,7 +310,7 @@ impl App {
         if t.buf.changing.is_none() {
             return;
         }
-        if !same || !ready(t) || self.quit || self.round.is_some() {
+        if !same || !ready(t) || t.buf.read_only || t.buf.locked || self.quit || self.round.is_some() {
             t.buf.changing = None;
             t.buf.message = "複製期間原檔或輸入已改變，未轉換".into();
             return;
@@ -343,6 +344,7 @@ impl App {
         });
         if let Err(e) = started {
             t.buf.changing = None;
+            t.buf.message = "無法啟動編碼工作，文件未變更".into();
             self.ask(tab, Ask::error(crate::diagnostics::Stage::Convert, e.raw_os_error(), format!("無法啟動編碼工作，文件未變更。\n\n{e}")));
         }
     }
@@ -382,7 +384,8 @@ impl App {
         // still have observed encryption on this same source.
         let current = self.current_change(i, &request);
         if request.observed {
-            self.tabs[i].buf.observed_encryption(request.token, request.path.as_deref(), request.stamp);
+            let tab = self.tabs[i].id;
+            self.tabs[i].buf.observed_encryption(tab, request.token, request.path.as_deref(), request.stamp);
         }
         if !current {
             background::release((input, result));

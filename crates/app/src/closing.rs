@@ -255,6 +255,7 @@ impl App {
         let mut kept = vec![];
         for t in std::mem::take(&mut self.tabs) {
             if gone.contains(&t.id) {
+                crate::separate::unavailable(&mut self.window_request, t.id);
                 watch::unwatch(t.id);
                 self.recent.remove(t.id);
                 t.view.find_cancel.store(true, std::sync::atomic::Ordering::Relaxed);

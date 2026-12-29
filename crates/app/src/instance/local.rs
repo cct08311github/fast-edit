@@ -170,6 +170,13 @@ pub(crate) fn shared(path: &Path, read: bool) -> io::Result<File> {
     leaf(path, read, Links::Harmless)
 }
 
+/// Check only the direct local volume. The placeholder is never opened.
+pub(crate) fn root_available(path: &Path) -> bool {
+    path.is_absolute() && path.ancestors().last().is_some_and(|root| {
+        parents_of(&root.join("probe"), Links::Harmless, Purpose::Observe).is_ok()
+    })
+}
+
 // Only the pinned handoff retains the parent handles after opening the file.
 fn leaf(path: &Path, read: bool, links: Links) -> io::Result<File> {
     parents_of(path, links, Purpose::Observe)?.observe(read)

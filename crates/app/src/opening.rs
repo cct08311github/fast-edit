@@ -290,7 +290,9 @@ impl App {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let r = files::open_scoped(&path, repaint_later(), local_only);
+            let r = files::open_scoped(&path, repaint_later(), local_only).map_err(|e| {
+                if matches!(how, Load::Back(_)) { watch::check_absence(&path, local_only, e) } else { e }
+            });
             let how = match (how, &r) {
                 (Load::Back(back), Ok(o)) => Load::Back(back.aligned(o)),
                 _ => how,
@@ -327,7 +329,7 @@ impl App {
                 if self.tabs[i].buf.parked.is_some() {
                     self.tabs[i].buf.message = "檔案無法重讀，請按 F5 再試一次".into();
                     self.rescue_typing(i);
-                } else {
+                } else if self.tabs[i].buf.message == OPENING {
                     self.tabs[i].buf.message.clear();
                 }
                 if unused && !(shown && composing) {
@@ -339,7 +341,7 @@ impl App {
                     self.quit = true;
                     return;
                 }
-                self.open_failed(plain(&path.to_string_lossy()), e.to_string(), e.raw_os_error());
+                self.open_failed(plain(&path.to_string_lossy()), e.to_string(), watch::error_code(&e));
                 return;
             }
         };
@@ -428,6 +430,19 @@ impl App {
         let taken = !self.tabs[i].is_unused();
         // If the empty tab was typed into meanwhile, what was typed stays where it is.
         let omitted = buf.omit_open == Some(buf.opening);
+        // The request reserved the empty tab. Input or a composition
+        // can now occupy that slot, even after an identity check.
+        if taken && !self.room().take(true, &o.path) {
+            if let Load::Back(back) = how {
+                self.not_brought_back(i, &o.path, back, &io::ErrorKind::WouldBlock.into());
+            }
+            #[cfg(feature = "bench")]
+            if matches!(how, Load::Asked { .. }) {
+                crate::boot::open_failed(&o.path);
+            }
+            discard(o);
+            return self.refuse_full();
+        }
         let to = if taken { self.add_tab() } else { tab };
         let Some(n) = self.at(to) else { return };
         if taken && omitted {
@@ -617,6 +632,7 @@ impl App {
     }
 
     fn scan_failed(&mut self, i: usize, message: String) {
+        crate::separate::unavailable(&mut self.window_request, self.tabs[i].id);
         crate::diagnostics::failure(crate::diagnostics::Stage::Read, None);
         self.tabs[i].view.reload_position = false;
         let buf = &mut self.tabs[i].buf;

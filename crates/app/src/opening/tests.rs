@@ -200,6 +200,16 @@ fn a_file_system_without_identities_tells_nothing_apart() {
 }
 
 #[test]
+fn failed_open_leaves_a_newer_message_intact() {
+    let mut a = app();
+    for (old, kept) in [(OPENING, ""), ("輸入未完成", "輸入未完成")] {
+        a.tab_mut().buf.message = old.into();
+        a.open_ended(0, Err(io::ErrorKind::PermissionDenied.into()), path("refused"), 0, (0, 0), Load::Here);
+        assert_eq!(a.tab().buf.message, kept);
+    }
+}
+
+#[test]
 fn a_file_that_cannot_be_opened_leaves_no_tab() {
     let mut a = app();
     let first = a.id();
@@ -233,6 +243,23 @@ fn typing_in_the_waiting_tab_is_kept_and_the_file_gets_another() {
     assert!(a.tabs[0].buf.message.is_empty());
     assert_eq!(a.tabs[1].buf.path, Some(path("a.txt")));
     assert!(a.modals.is_empty());
+}
+
+#[test]
+fn input_in_the_last_slot_cannot_overflow_the_session_when_the_file_arrives() {
+    use fastedit_core::session::{MAX_TABS, SPARE_TABS};
+    let mut a = app();
+    let first = a.id();
+    a.tabs.resize_with(MAX_TABS - SPARE_TABS, Tab::new);
+    a.open_file("last.txt".into());
+    assert_eq!(a.tab().buf.wanted, Some(path("last.txt")));
+    a.tab_mut().buf.doc.edit(0, 0, b"typed", 0, EditKind::Single);
+    arrive(&mut a, first, file("last.txt", 9), "last.txt", Load::Asked { made: false });
+    assert_eq!((a.tabs.len(), a.id()), (MAX_TABS - SPARE_TABS, first));
+    let b = &a.tab().buf;
+    assert!(b.doc.dirty() && b.path.is_none() && b.wanted.is_none());
+    assert_eq!(b.doc.snapshot().read(0, 5, crate::view::UI).unwrap(), b"typed");
+    assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(t) if t.contains("最多同時開啟"))));
 }
 
 #[test]

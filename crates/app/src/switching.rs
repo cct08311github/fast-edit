@@ -170,6 +170,47 @@ mod tests {
     }
 
     #[test]
+    fn dragging_clamps_both_zones_without_changing_the_active_tab() {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        for _ in 1..4 {
+            a.add_tab();
+        }
+        let t = ids(&a);
+        a.toggle_pin(t[0]);
+        a.toggle_pin(t[1]);
+        a.activate(t[2]);
+        a.drop_tab(t[0], usize::MAX);
+        a.drop_tab(t[3], 0);
+        assert_eq!(ids(&a), [t[1], t[0], t[3], t[2]]);
+        assert_eq!((a.id(), a.pinned()), (t[2], 2));
+        a.drop_tab(t[2], 0);
+        assert_eq!((ids(&a), a.active), (vec![t[1], t[0], t[2], t[3]], 2));
+        a.drop_tab(u64::MAX, 0);
+        assert_eq!(a.id(), t[2]);
+    }
+
+    #[test]
+    fn reverse_cycle_wraps_and_the_tab_list_escapes_accelerators() {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        a.new_tab();
+        a.new_tab();
+        let t = ids(&a);
+        a.tabs[0].buf.path = Some(r"C:\test\a&b.txt".into());
+        a.cycle(true);
+        assert_eq!(a.id(), t[0]);
+        let list = a.tab_list();
+        assert_eq!(list.iter().filter(|(_, _, selected)| *selected).count(), 1);
+        assert!(list[0].1.contains("a&&b.txt") && list[0].2);
+        a.cycle(true);
+        assert_eq!(a.id(), t[1]);
+        a.cycle(false);
+        assert_eq!(a.id(), t[0]);
+        a.recent.release();
+        a.cycle(true);
+        assert_eq!(a.id(), t[1]);
+    }
+
+    #[test]
     fn ctrl_tab_follows_use_and_keeps_its_order_while_held() {
         let mut a = App::new(HWND::default(), 96.0).unwrap();
         let first = a.id();

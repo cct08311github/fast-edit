@@ -9,7 +9,7 @@ use crate::view::UI;
 use crate::watch;
 use fastedit_core::shelf::{fits, Content, Shelf, KEPT_DOC};
 use fastedit_core::tabs::{zone, Mark};
-use fastedit_core::{watchplan, Access, Document, Enc, Snapshot, Source};
+use fastedit_core::{Access, Document, Enc, Snapshot, Source};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -111,7 +111,7 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
         // The placeholder has neither the file version nor its old position.
         // Preserve the original entry until the read succeeds. A draft
         // typed into this tab in the meantime takes precedence.
-        if let Some(back) = t.buf.pending_back.filter(|_| !t.buf.doc.dirty() && t.buf.path.is_none()) {
+        if let Some(back) = t.buf.pending_back.filter(|_| !gives_up(t) && t.buf.path.is_none()) {
             if let Some(path) = t.buf.wanted.clone().filter(|_| back.generation == closed.generation()) {
                 let gone = back.entry(t, index, path);
                 closed.push(gone, if back.lost { Content::Lost } else { Content::Disk });
@@ -286,7 +286,7 @@ impl App {
     /// tried again. A file that is certainly gone is given up, or it would stand in the
     /// way of all closed before it.
     pub(crate) fn not_brought_back(&mut self, i: usize, path: &Path, back: Back, e: &io::Error) {
-        if e.kind() == io::ErrorKind::NotFound && !e.raw_os_error().is_some_and(watchplan::unreachable) {
+        if e.kind() == io::ErrorKind::NotFound && !watch::offline(e) {
             return;
         }
         let gone = back.entry(&self.tabs[i], i, path.to_path_buf());

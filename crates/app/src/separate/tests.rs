@@ -73,6 +73,8 @@ fn input_requires_a_single_verified_local_entry_without_drafts() {
         Entry { path: Some(r"\\host\share\sample.txt".into()), ..e.clone() },
         Entry { confirm_original: true, ..e.clone() },
         Entry { backup: Some([7; 16]), ..e.clone() },
+        Entry { backup: Some([7; 16]), encrypt_next: true, confirm_original: true,
+            stamp: Some(fastedit_core::session::FileState { encrypted: false, ..e.stamp.unwrap() }), ..e.clone() },
         Entry { backup: Some([7; 16]), previous_backup: Some([6; 16]), ..e.clone() },
         Entry { enc: None, ..e.clone() },
         Entry { stamp: Some(fastedit_core::session::FileState { identity: None, ..e.stamp.unwrap() }), ..e.clone() },
@@ -235,8 +237,72 @@ fn a_changed_file_is_never_acknowledged() {
     REPLY.set(None);
     child.accept_window(request);
     run_posted(&mut child, |a| a.tab().buf.wanted.is_none());
-    assert_eq!(REPLY.get(), None);
+    assert_eq!(REPLY.get(), Some(Answer::Retained));
+    assert!(child.window_request.is_none());
     assert!(child.tab().buf.parked.is_some());
+}
+
+#[test]
+fn rejecting_a_request_or_failing_to_start_or_finish_a_scan_retains_the_original_once() {
+    let _one = posted_alone();
+    let (_area, parent) = fixture();
+    let original = Origin::capture(parent.tab()).unwrap().encode().unwrap();
+    for reason in 0..4 {
+        let mut child = app();
+        let mut request = decode(&original).unwrap();
+        REPLY.set(None);
+        match reason {
+            0 => {
+                child.new_tab();
+                child.accept_window(request);
+            }
+            1 => crate::resources::starved(|| child.accept_window(request)),
+            2 => {
+                request.tab = child.id();
+                child.window_request = Some(request);
+                child.scanned(0, crate::files::Scan::Failed, None);
+            }
+            _ => {
+                request.tab = child.id();
+                child.window_request = Some(request);
+                child.close_tab(child.id());
+            }
+        }
+        assert_eq!(REPLY.take(), Some(Answer::Retained), "reason {reason}");
+        assert!(child.window_request.is_none());
+        child.window_loaded(0);
+        assert!(REPLY.get().is_none());
+    }
+}
+
+#[test]
+fn an_acknowledged_open_survives_navigation_but_a_move_or_different_document_does_not() {
+    for (moving, replace) in [(false, false), (false, true), (true, false)] {
+        let (_area, mut a) = fixture();
+        let id = a.id();
+        let origin = Origin::capture(a.tab()).unwrap();
+        let t = a.tab_mut();
+        (t.view.top, t.view.caret, t.view.anchor, t.view.x) = (0, 2, 1, 0.0);
+        t.buf.location_ticket += 1;
+        if replace {
+            t.buf.token += 1;
+        }
+        a.finish_window(0, origin, moving, true);
+        assert_eq!(a.id(), id);
+        assert_eq!(a.tab().buf.message, if moving || replace { UNCERTAIN } else { "已在新視窗開啟" });
+    }
+}
+
+#[test]
+fn neither_a_ready_pipe_nor_a_second_try_extends_the_launch_deadline() {
+    assert_eq!(WAIT, Duration::from_secs(30));
+    let (input, output) = io::pipe().unwrap();
+    send_reply(output, Answer::Ready);
+    for cancelled in [true, false] {
+        let until = if cancelled { Instant::now() + WAIT } else { Instant::now() };
+        assert_eq!(wait(&input, &AtomicBool::new(cancelled), until, || panic!()).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+    assert_eq!(acknowledged(&input).unwrap(), Some(Answer::Ready));
 }
 
 #[test]

@@ -1,6 +1,8 @@
 # FastEdit 交接
 
-**接力棒：** 可接手（Codex，2026-12-29 21:35 UTC+8）。原登記 #30 留言 8161091103、#35 留言 8161091768、#36 留言 8161092391、#37 留言 8167998162，交棒進度見各議題的擁有者留言。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。確認 PR 已併入主線且已記錄完工後，此任務的接力棒即為「可接手」，從最新的 `origin/main` 接續。
+**接力棒：** 可接手（Codex 主責，Claude 於 2026-12-30 02:20 UTC+8 交棒）。接手範圍是**下面「下一步」的全部項目，做到 1.0 正式版發佈為止**，不是只做一項。每完成一項就更新本檔並推送，接著做下一項。
+
+**接續分支：** `claude/project-thread-7lzq1r`。它包含 `claude/project-thread-6waowu` 到 `7f9b69c` 的全部內容，再加上頁籤狀態的整理。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 仍以 `claude/project-thread-6waowu` 為來源，取得審查收據並經使用者同意後，再把它快轉到接續分支的審過提交。PR #1 併入主線後，從最新的 `origin/main` 接續。原登記見 #30、#35、#36、#37 各議題的擁有者留言，頁籤整理的登記是 #37 留言 8191028879。
 
 **審查規則已更新（使用者 2026-12-29）：** 最多三輪，只剩低風險時列清單一次決定，合併和發佈前先問。見 [工作方式](workflow.md#審查與交付)。
 
@@ -8,7 +10,9 @@
 
 ## 現況
 
-- 第 0、1 步由 PR #1 整合。#11 按多檔案、內容保護與單一視窗的整合範圍結案。#7、#28、#32 已結案。#30、#35、#36、#37 的結案進度以各議題及 PR 的完工紀錄為準。fast-protocol 仍釘在 `f3ffb6d`，[fast-common 於 `1b4d7cf` 的交接文件](https://github.com/cct08311github/fast-common/blob/1b4d7cf7492f1536e5fbdba7060580383eed292c/docs/HANDOFF.md)標示該提交尚未完成全版審查。
+- **頁籤狀態整理完成（2026-12-30，Claude），待 ai-review。** 範圍 `bbd8d50` 之後、接續分支上 `crates/app` 的變更。約 25 個進行中旗標改成 `tab/doing.rs` 的單一狀態與動作編號，「可否開始」只問 `can_start`，「可否關閉」只問 `keeps_open`，規則見[設計](design.md#頁籤的進行中動作)。不改行為，唯一差別是極少見的先後順序，也寫在該節。`36f16b0` 的 [Windows 檢查](https://github.com/cct08311github/fast-edit/actions/runs/52575102020)全部通過，主程式 1,117 項，三台量測各 110 項達標、未量測 0 項。之後只改了文件與還原 `ci.yml`。沒參與撰寫的審查者做過 Code Review 與安全檢查各一輪，沒有必修，小建議已處理。
+- fast-common 已定案：`f60e38acaaefc259b5db16d2c0125065ba5cc706`（在它的 `main`），可以釘選。本庫尚未換，仍在 `f3ffb6d`。
+- 第 0、1 步由 PR #1 整合。#11 按多檔案、內容保護與單一視窗的整合範圍結案。#7、#28、#32 已結案。#30、#35、#36、#37 的結案進度以各議題及 PR 的完工紀錄為準。
 - #30 的 `be26eb8` 與 `4d726ba` 讓兩條 `status` 路徑只查記憶體，無法確認時回 `unknown`，移動共用原期限。#35 的 `357325e`、`b88efb0`、`4917683` 補強每次改名前的身分與連結核對。#36 的 `b65bcc2`、`5e60382` 提示停用備份未完成時清除最近檔案也會延後，核對未寫入、回覆遺失及成功重試。
 - [`7b5fe4f` 的 Windows 自動驗收](https://github.com/cct08311github/fast-edit/actions/runs/52518895410)主程式 1085 項通過。逐名核對 #30、#35、#36、#37 的回歸測試各 46、20、7、665 項。共用路徑、雙使用者 EFS、元件自動測試、圖庫產生、兩版執行檔及供應鏈均通過。本機啟用所有功能的工作區測試 476 項、工具 47 項及 Windows 五種組態交叉檢查通過。
 - 同一版 `7b5fe4f` 的三台 GitHub Actions Windows 測試機使用同一建置，依序 110、110、110 項達標，未量測 0 項。大視窗從送出按鍵至繪圖指令完成的 p99，超長單行檔最高 5.6 毫秒，一般記錄檔最高 4.4 毫秒。開 100、200 檔最長停頓分別為 6.4、11.6 毫秒，百檔重讀逐位元組相同。還原 200 頁最久 8.1 毫秒，期間最長停頓 2.9 毫秒。這些數字已核對執行紀錄，畫面仍待逐張驗收，實機待測。
@@ -63,11 +67,27 @@
 
 ## 下一步
 
-1. [#37](https://github.com/cct08311github/fast-edit/issues/37) 與原三項議題沿用 PR #1。先核對 `e72c7e3` 的整合測試與交接提交的 Windows 結果。對照第五輪 42 份報告逐項確認剩餘工作，含背景作業、編輯核心、開存檔、工作階段、搜尋、畫面及驗收工具。依 `cd2e0e6` 的驗收條件先補測試再修正。完成程式碼審查後凍結提交，重新核對本機測試、Windows 驗收、三台量測、圖庫和各機截圖、保護規則、安全檢查與獨立複審。全部通過後合併，核對主線內容、結案並清理任務分支。若已合併且確認完工，直接從最新的 `origin/main` 開 #12 工作分支。
-2. **第 2 步（#12）：新介面。** 改用 fast-common 的畫面元件與輸入法並刪掉 `crates/ui`，作法已定案，見 [handoff-details.md 第 4 節](handoff-details.md)；之後照[設計的後續步驟](design.md#後續步驟)第 1 項做選單、頁籤列、狀態列等。開工前先看 fast-common 的 `docs/HANDOFF.md`：全版審查定案後才換用元件並換 fast-protocol 的釘選提交；還沒定案時先做不依賴它的部分。
-3. **還沒審的程式：** `wip/core-table`、`wip/core-syntax`、`wip/core-folding` 沒審過，`wip/core-diff` 有 3 項必修未修；併入前都要處理並審查，見 [handoff-details.md 第 3 節](handoff-details.md)。
-4. `hide_results`、`quick_note` 只給 FastNotes，FastEdit 不宣告，收到回代碼 4。
-5. 依[設計的後續步驟](design.md#後續步驟)做 #13、#14、#15，最後 #16 驗收[工作情境](工作情境驗收.md)與[實機清單](實機確認清單.md)。
+目標是發佈 1.0 正式版。依序做，中間不用再問使用者要不要繼續；合併與發佈前要問。每一項都照[審查規則](workflow.md#審查與交付)，並先看[設計的後續步驟](design.md#後續步驟)與[功能對照表](功能對照.md)。
+
+1. **收完第 1 步（[#37](https://github.com/cct08311github/fast-edit/issues/37)，含 #30、#35、#36）。** 對照第五輪 42 份報告逐項確認剩餘的必修，依 `cd2e0e6` 的驗收條件先補測試再修正。新修正沿用 `tab/doing.rs` 的狀態，不加新的旗標。同一批拿掉 `ACTIONS` 對 `status` 與 `moved` 的宣告，處理程式保留（見上節）。
+2. **換成 fast-common 定案版 `f60e38a`。** 先讀它的 [HANDOFF「工具換提交時會碰到的改變」](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/docs/HANDOFF.md)與[溝通格式](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/protocol/SPEC.md)。
+   - 改 `crates/app/Cargo.toml` 的 `rev` 與 `Cargo.lock`，並更新[設計](design.md#與其他工具整合)裡的規格連結。重跑 `python3 tools/licences.py` 與 `cargo deny`。
+   - `--request` 的答案前面多了 4 位元組小端序長度。`crates/app/tests/requests.rs` 自己讀輸出，`run`、`read_output`、`reply` 要改成先讀長度再讀內容，並測長度不足、過長與內容被截斷。`--capabilities` 沒有長度，不可一起改。收下要求後、送出答案前不可印字，而且一定要回答。
+   - `Receiver::take` 多了呼叫端程序編號，要改 `instance/listener.rs`。編號只能和最上層的視窗比對，不能當身分證明。`Action` 多了 `HideResults`、`QuickNote`，本工具不宣告，收到回代碼 4。
+   - 代碼 9 代表要求可能已送到，不可自動重送，也不可說成對方沒有收下。
+3. **第 1 步與第 2 項整批送審並合併。** 凍結後重新核對本機測試、Windows 驗收、三台量測、圖庫與截圖，再做 Code Review、安全檢查與 `ai-review`。頁籤狀態的整理一起送。通過並經使用者同意後併入 `main`，結案並清理分支。
+4. **第 2 步：新介面（[#12](https://github.com/cct08311github/fast-edit/issues/12)）。** 改用 fast-common 的畫面元件與輸入法並刪掉 `crates/ui`，作法見[交接細節第 4 節](handoff-details.md)。再依序做選單、頁籤列、狀態列、文字比對、版本時光機、未存檔的修改、萬用搜尋列、工作情境、保護模式、側欄、設定、分割與自動換行，以及用預設程式開啟、移至資源回收筒、從 Notepad++ 匯入。啟動時間（[#6](https://github.com/cct08311github/fast-edit/issues/6)）在這一步一起看。
+5. **第 3 步：編輯與上色（[#13](https://github.com/cct08311github/fast-edit/issues/13)）。** 先改善超長單行的打字反應，再做多游標與直欄選取、行操作、語法上色、摺疊、函式清單、自動完成、巨集與示範改寫。
+6. **第 4 步：搜尋取代（[#14](https://github.com/cct08311github/fast-edit/issues/14)）。** 先目前檔案，再擴大到已開檔案與資料夾，加上繁簡與全半形通用搜尋。
+7. **第 5 步：專用工具（[#15](https://github.com/cct08311github/fast-edit/issues/15)）。** 版本比對與三方合併先做，再做 SQL、大型表格、結構化資料、十六進位、記錄檔歸納與遮蔽後複製。
+8. **第 6 步：1.0 驗收（[#16](https://github.com/cct08311github/fast-edit/issues/16)）。** 逐項驗收[工作情境](工作情境驗收.md)與[功能對照表](功能對照.md)，做速度比較與長時間隨機操作。版本由 `0.1.0` 改為 `1.0.0`，補上使用說明與免安裝版的打包步驟，正式版執行檔須通過 `tools/check_exe.py`。
+9. **全版審查。** 功能凍結後以 `ai-review` 審完全部程式碼，含安全。必修修完並補審，低風險列一份編號清單請使用者一次決定。
+10. **請使用者測試一次。** 附上從[實機確認清單](實機確認清單.md)整理的短清單。有修正就重跑檢查，並補上變更部分的收據。
+11. **發佈 1.0。** 先問使用者，同意後才發佈免安裝版，附 SHA-256，並下載成品核對雜湊與執行。FastSetup 擱置，不建立簽章金鑰。
+
+`wip/` 分支在第 4 到 7 項用到時才併入：`wip/core-diff` 有 3 項必修未修，`wip/core-table`、`wip/core-syntax`、`wip/core-folding` 沒審過，都沒在 Windows 跑過。見[交接細節第 3 節](handoff-details.md)。
+
+既有的小問題，可在第 1 項順手處理：存檔還在等副本、比對或核對目標時清除最近檔案清單，真正存檔後該檔名會再被加回清單。
 
 ## 已定案，不重議
 

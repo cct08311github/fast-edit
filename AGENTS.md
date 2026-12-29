@@ -8,7 +8,7 @@ Windows 原生的高速文字編輯器，適合大型記錄檔、SQL 與程式�
 
 **主責：** Codex（2026-12-28 起由 Codex 接回）
 
-**工作分支：** [PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前沿用 `claude/project-thread-6waowu`。合併後以 `main` 為準，新任務從最新的 `origin/main` 開議題分支。
+**工作分支：** [PR #1](https://github.com/cct08311github/fast-edit/pull/1) 合併前接續 `claude/project-thread-7lzq1r`，它包含 PR 來源分支 `claude/project-thread-6waowu` 的全部內容。合併後以 `main` 為準，新任務從最新的 `origin/main` 開議題分支。
 
 **現況與下一步：** [docs/HANDOFF.md](docs/HANDOFF.md)
 

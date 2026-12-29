@@ -4,13 +4,13 @@
 //! Nothing held here belongs to a device, so losing one needs no care: brushes are
 //! made for each frame, and text layouts come from DirectWrite alone.
 use crate::icons;
-use crate::paint::{Align, Font, Measure, Shape, Text};
+use crate::paint::{Align, Font, Measure, Rect, Shape, Text};
 use crate::theme::{SystemColors, Theme};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use windows::core::{w, Result, BOOL, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_INVALIDARG, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -49,13 +49,32 @@ fn color(c: u32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: 1.0 }
 }
 
-fn rect(r: crate::paint::Rect) -> D2D_RECT_F {
-    D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
+fn rect(r: Rect) -> Result<D2D_RECT_F> {
+    if !r.valid() {
+        return Err(E_INVALIDARG.into());
+    }
+    Ok(D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() })
 }
 
-fn rounded(r: crate::paint::Rect, radius: f32) -> D2D1_ROUNDED_RECT {
-    let radius = radius.clamp(0.0, r.w.min(r.h) / 2.0);
-    D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }
+fn rounded(r: Rect, radius: f32) -> Result<D2D1_ROUNDED_RECT> {
+    let rect = rect(r)?;
+    let radius = radius.max(0.0).min(r.w.min(r.h) / 2.0);
+    Ok(D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius })
+}
+
+/// Only the clips pushed by this draw, never any belonging to the caller.
+struct Clips<'a> {
+    target: &'a ID2D1RenderTarget,
+    depth: usize,
+}
+
+impl Drop for Clips<'_> {
+    fn drop(&mut self) {
+        for _ in 0..self.depth {
+            // SAFETY: even on a failed layout each remaining push has one pop.
+            unsafe { self.target.PopAxisAlignedClip() };
+        }
+    }
 }
 
 /// Microsoft JhengHei UI, or Segoe UI where it is not installed.
@@ -95,6 +114,7 @@ impl Renderer {
     }
 
     fn layout(&self, t: &Text) -> Result<IDWriteTextLayout> {
+        rect(t.rect)?;
         let size = (t.rect.w.to_bits(), t.rect.h.to_bits());
         let key =
             Key { text: t.text.clone(), font: t.font, align: t.align, wrap: t.wrap, size, marked: t.marked.clone() };
@@ -107,6 +127,7 @@ impl Renderer {
             Font::Title => 2,
         }];
         let units: Vec<u16> = t.text.encode_utf16().collect();
+        u32::try_from(units.len()).map_err(|_| E_INVALIDARG)?;
         // SAFETY: plain COM calls with valid arguments.
         let layout = unsafe {
             let l = self.dw.CreateTextLayout(&units, format, t.rect.w, t.rect.h)?;
@@ -124,8 +145,10 @@ impl Renderer {
                 l.SetTrimming(&trim, ellipsis)?;
             }
             for r in &t.marked {
+                // A caller can also populate the public ranges without Text::marked.
+                let Some(part) = t.text.get(r.clone()).filter(|s| !s.is_empty()) else { continue };
                 let start = t.text[..r.start].encode_utf16().count() as u32;
-                let length = t.text[r.clone()].encode_utf16().count() as u32;
+                let length = part.encode_utf16().count() as u32;
                 let range = DWRITE_TEXT_RANGE { startPosition: start, length };
                 l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
                 l.SetUnderline(true, range)?;
@@ -154,21 +177,25 @@ impl Renderer {
                 ..Default::default()
             };
             let round = target.GetFactory()?.CreateStrokeStyle(&round, None)?;
-            let mut clips = 0;
+            let mut clips = Clips { target, depth: 0 };
             for shape in shapes {
                 match shape {
                     Shape::Fill { rect: r, radius, color: c, .. } => {
                         brush.SetColor(&color(*c));
                         if *radius > 0.0 {
-                            target.FillRoundedRectangle(&rounded(*r, *radius), &brush);
+                            target.FillRoundedRectangle(&rounded(*r, *radius)?, &brush);
                         } else {
-                            target.FillRectangle(&rect(*r), &brush);
+                            target.FillRectangle(&rect(*r)?, &brush);
                         }
                     }
                     Shape::Frame { rect: r, radius, color: c, width } => {
                         brush.SetColor(&color(*c));
                         // A stroke is centred on its path; keep all of it inside.
-                        let inner = rounded(r.inset(width / 2.0), radius - width / 2.0);
+                        rect(*r)?;
+                        if !width.is_finite() || *width < 0.0 {
+                            return Err(E_INVALIDARG.into());
+                        }
+                        let inner = rounded(r.inset(width / 2.0), radius - width / 2.0)?;
                         target.DrawRoundedRectangle(&inner, &brush, *width, None);
                     }
                     Shape::Icon { x, y, icon, color: c } => {
@@ -187,18 +214,15 @@ impl Renderer {
                         target.DrawTextLayout(origin, &self.layout(t)?, &brush, options);
                     }
                     Shape::Clip(r) => {
-                        target.PushAxisAlignedClip(&rect(*r), D2D1_ANTIALIAS_MODE_ALIASED);
-                        clips += 1;
+                        target.PushAxisAlignedClip(&rect(*r)?, D2D1_ANTIALIAS_MODE_ALIASED);
+                        clips.depth += 1;
                     }
-                    Shape::Unclip if clips > 0 => {
+                    Shape::Unclip if clips.depth > 0 => {
                         target.PopAxisAlignedClip();
-                        clips -= 1;
+                        clips.depth -= 1;
                     }
                     Shape::Unclip => {}
                 }
-            }
-            for _ in 0..clips {
-                target.PopAxisAlignedClip();
             }
         }
         Ok(())

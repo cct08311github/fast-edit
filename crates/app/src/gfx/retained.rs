@@ -1,10 +1,9 @@
 //! Repainting tests on a hidden software target.
 use super::*;
-use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 #[test]
 fn software_pixels_survive_only_an_uninterrupted_successful_frame() {
-    let hwnd = test_window(240, 125);
+    let (hwnd, _window) = owned_test_window(240, 125);
     let mut g = Gfx::new(hwnd, 15.0).unwrap();
     let paint = |g: &mut Gfx, retained: bool| {
         assert!(g.frame((240, 125), 96.0, |c| {
@@ -30,13 +29,11 @@ fn software_pixels_survive_only_an_uninterrupted_successful_frame() {
         unsafe { c.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) };
     }));
     paint(&mut g, false);
-    drop(g);
-    unsafe { DestroyWindow(hwnd) }.unwrap();
 }
 
 #[test]
 fn a_target_without_preservation_draws_every_frame() {
-    let hwnd = test_window(240, 125);
+    let (hwnd, _window) = owned_test_window(240, 125);
     let mut g = Gfx::new(hwnd, 15.0).unwrap();
     let size = (240, 125);
     // Use the same construction as the fallback if retention is refused.
@@ -50,8 +47,6 @@ fn a_target_without_preservation_draws_every_frame() {
             c.clear(rgb(0xFFFFFF));
         }));
     }
-    drop(g);
-    unsafe { DestroyWindow(hwnd) }.unwrap();
 }
 
 // Use a software HWND target with GDI readback enabled only in this
@@ -125,7 +120,7 @@ fn compare_edit(a: &mut crate::app::App, cmd: crate::edit::Cmd, partial: bool) {
 #[test]
 fn long_row_anchor_changes_match_a_fresh_frame_and_hit_tests() {
     let size = (336, 68);
-    let hwnd = test_window(size.0 as i32, size.1 as i32);
+    let (hwnd, _window) = owned_test_window(size.0 as i32, size.1 as i32);
     let mut g = Gfx::new(hwnd, 15.0).unwrap();
     readable_target(&mut g, size);
     for (dpi, font) in [(96.0, 13.0), (120.0, 15.0), (144.0, 19.0)] {
@@ -181,9 +176,6 @@ fn long_row_anchor_changes_match_a_fresh_frame_and_hit_tests() {
             }
         }
     }
-    drop(g);
-    // SAFETY: this thread owns the hidden window and its target has been dropped.
-    unsafe { DestroyWindow(hwnd) }.unwrap();
 }
 
 #[test]
@@ -193,7 +185,7 @@ fn one_edited_row_matches_full_pixels_and_caret_even_at_fractional_line_heights(
 
     let insert = |s: &str| Cmd::Insert(s.into(), EditKind::Single);
     for dpi in [96.0, 120.0, 144.0] {
-        let hwnd = test_window(432, 348);
+        let (hwnd, _window) = owned_test_window(432, 348);
         let mut a = App::new(hwnd, dpi).unwrap();
         a.size = (432, 348);
         readable_target(&mut a.gfx, a.size);
@@ -290,8 +282,6 @@ fn one_edited_row_matches_full_pixels_and_caret_even_at_fractional_line_heights(
             compare_edit(&mut a, insert("T"), false);
             assert!(long.text.line.cache.iter().any(|piece| piece.layout.get().is_none()));
         }
-        drop(a);
-        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }
 
@@ -311,7 +301,7 @@ fn distant_moving_cuts_match_a_full_paint_after_each_edit() {
     bytes[1740] = b'0';
     let text = String::from_utf8(bytes).unwrap();
     for dpi in [96.0, 120.0, 144.0] {
-        let hwnd = test_window(500, 540);
+        let (hwnd, _window) = owned_test_window(500, 540);
         let mut a = App::new(hwnd, dpi).unwrap();
         a.size = (500, 540);
         readable_target(&mut a.gfx, a.size);
@@ -365,8 +355,6 @@ fn distant_moving_cuts_match_a_full_paint_after_each_edit() {
         assert_eq!(s.row_start(1711, UI), Some(1711));
         assert_eq!(a.tab().view.top, 0);
         compare_edit(&mut a, insert("\n"), false);
-        drop(a);
-        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }
 
@@ -479,7 +467,7 @@ fn only_an_unchanged_internal_refresh_can_keep_the_entire_frame() {
 fn a_narrow_window_keeps_the_backup_and_recent_files_warning_visible() {
     use crate::session::DELAYED_CLEAR;
     for dpi in [96.0, 144.0, 192.0] {
-        let (hwnd, mut a) = editor(dpi, "a");
+        let (_window, mut a) = editor(dpi, "a");
         a.tab_mut().buf.message = "頁籤提示".into();
         a.kept = Some(format!("{DELAYED_CLEAR}無法儲存設定。"));
         a.paint();
@@ -503,8 +491,6 @@ fn a_narrow_window_keeps_the_backup_and_recent_files_warning_visible() {
             .labels
             .iter()
             .any(|label| label.text.contains("UTF-8")));
-        drop(a);
-        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }
 
@@ -515,7 +501,7 @@ fn retained_tabs_match_the_first_frame_after_status_and_pointer_changes() {
     use std::sync::atomic::Ordering;
 
     let size = (672, 164);
-    let hwnd = test_window(size.0 as i32, size.1 as i32);
+    let (hwnd, _window) = owned_test_window(size.0 as i32, size.1 as i32);
     let mut a = App::new(hwnd, 96.0).unwrap();
     a.size = size;
     a.blink = false;
@@ -621,9 +607,6 @@ fn retained_tabs_match_the_first_frame_after_status_and_pointer_changes() {
     assert!(a.painted.is_none());
     assert_eq!(a.tab().buf.doc.snapshot().read(0, 100, crate::view::UI).unwrap(), vec![b'a'; 100]);
     assert_eq!(a.tabs[1].buf.doc.snapshot().read(0, 1, crate::view::UI).unwrap(), b"x");
-    drop(a);
-    // SAFETY: all resources using the hidden window have been released.
-    unsafe { DestroyWindow(hwnd) }.unwrap();
 }
 
 #[test]
@@ -631,7 +614,7 @@ fn reusing_the_document_matches_a_full_repaint_pixel_for_pixel() {
     use crate::{app::App, edit::Cmd};
     use fastedit_core::EditKind;
 
-    let hwnd = test_window(456, 184);
+    let (hwnd, _window) = owned_test_window(456, 184);
     let mut a = App::new(hwnd, 96.0).unwrap();
     a.size = (456, 184);
     readable_target(&mut a.gfx, a.size);
@@ -769,23 +752,34 @@ fn reusing_the_document_matches_a_full_repaint_pixel_for_pixel() {
     a.here().push(Cmd::Insert("X".into(), EditKind::Typing));
     paint(&mut a, false);
     compare(&mut a);
-    drop(a);
-    unsafe { DestroyWindow(hwnd) }.unwrap();
 }
 
 /// A window-sized editor on a target whose pixels can be read back.
-fn editor(dpi: f32, text: &str) -> (HWND, crate::app::App) {
-    let hwnd = test_window(432, 200);
+fn editor(dpi: f32, text: &str) -> (impl Drop, crate::app::App) {
+    let (hwnd, window) = owned_test_window(432, 200);
     let mut a = crate::app::App::new(hwnd, dpi).unwrap();
     a.size = (432, 200);
     a.focused = true;
     a.tab_mut().buf.doc.edit(0, 0, text.as_bytes(), 0, fastedit_core::EditKind::Single);
     a.tab_mut().view.reveal = false;
     readable_target(&mut a.gfx, a.size);
-    (hwnd, a)
+    (window, a)
 }
+
+/// Restore the previous injection even if a test unwinds.
+fn fail_layout_on(unit: u16) -> impl Drop {
+    struct Restore(Option<u16>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FAIL_LAYOUT.set(self.0);
+        }
+    }
+    Restore(FAIL_LAYOUT.replace(Some(unit)))
+}
+
 /// The colours between two columns of the row at `top`.
 fn colours(a: &crate::app::App, pixels: &[u32], columns: std::ops::Range<f32>, top: f32) -> std::collections::HashSet<u32> {
+    assert_eq!(a.dpi, 96.0, "the sample coordinates must be physical pixels");
     let width = a.size.0 as usize;
     let rows = top.ceil() as usize..(top + a.gfx.line_height).floor() as usize;
     rows.flat_map(|y| (columns.start.ceil() as usize..columns.end.floor() as usize).map(move |x| pixels[y * width + x])).collect()
@@ -794,7 +788,7 @@ fn colours(a: &crate::app::App, pixels: &[u32], columns: std::ops::Range<f32>, t
 #[test]
 fn a_caret_scrolled_off_to_the_left_is_not_drawn() {
     // Only spaces: whatever is dark in the row is the caret.
-    let (hwnd, mut a) = editor(96.0, &" ".repeat(400));
+    let (_window, mut a) = editor(96.0, &" ".repeat(400));
     let (top, lh) = (a.head(), a.gfx.line_height);
     a.tab_mut().view.x = 500.0;
     let at = a.paint().unwrap();
@@ -806,17 +800,17 @@ fn a_caret_scrolled_off_to_the_left_is_not_drawn() {
     a.tab_mut().view.x = 0.0;
     a.paint();
     assert!(colours(&a, &read_pixels(&a.gfx), gutter..432.0, top).len() > 1);
-    drop(a);
-    unsafe { DestroyWindow(hwnd) }.unwrap();
 }
 
 #[test]
 fn a_row_that_cannot_be_laid_out_says_so_and_the_rows_below_are_shown() {
-    let (hwnd, mut a) = editor(96.0, "first\nbad ¤\nthird");
+    let (_window, mut a) = editor(96.0, "first\nbad ¤\nthird");
     a.focused = false;
-    FAIL_LAYOUT.set(Some(0xa4));
-    a.paint();
-    FAIL_LAYOUT.set(None);
+    {
+        let _fail = fail_layout_on(0xa4);
+        a.paint();
+    }
+    assert_eq!(FAIL_LAYOUT.get(), None);
     assert!(!a.frame_complete);
     assert_eq!(a.tab().view.rows.len(), 3);
     let (lh, gutter) = (a.gfx.line_height, a.tab().view.gutter);
@@ -827,8 +821,44 @@ fn a_row_that_cannot_be_laid_out_says_so_and_the_rows_below_are_shown() {
     // The next frame tries again, and succeeds.
     a.paint();
     assert!(a.frame_complete);
-    drop(a);
-    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
+fn reusing_a_marked_piece_on_a_new_target_keeps_no_brush_or_old_marks() {
+    let size = (280, 60);
+    let (hwnd, _window) = owned_test_window(size.0 as i32, size.1 as i32);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    let text = vec![b'W' as u16; 1024];
+    let mut old = g.line(text.clone());
+    old.marks.stand_ins.push(0..4);
+    let paint = |g: &mut Gfx, line: &Line| {
+        assert!(g.frame(size, 96.0, |c| {
+            c.clear(rgb(0xFFFFFF));
+            c.line(0.0, 0.0, line, rgb(0), (0.0, size.0 as f32));
+        }));
+        read_pixels(g)
+    };
+    readable_target(&mut g, size);
+    let marked = paint(&mut g, &old);
+    let piece = old.layout(0).unwrap();
+    let mut effect = None;
+    // SAFETY: the first visible unit is present, and the output lives past the call.
+    unsafe { piece.GetDrawingEffect(0, &mut effect, None) }.unwrap();
+    assert!(effect.is_none());
+    let plain = g.line(text);
+    plain.reuse(&old);
+    assert_eq!(plain.layout(0).unwrap().as_raw(), piece.as_raw());
+    g.target = None;
+    readable_target(&mut g, size);
+    let normal = paint(&mut g, &plain);
+    assert!(marked != normal);
+    assert!(paint(&mut g, &old) == marked);
+    {
+        let _fail = fail_layout_on(b'W' as u16);
+        assert!(paint(&mut g, &old) == normal);
+    }
+    old.marks.stand_ins.clear();
+    assert!(paint(&mut g, &old) == normal);
 }
 
 #[test]
@@ -842,7 +872,7 @@ fn stand_ins_are_faint_and_look_alike_spaces_get_a_dot() {
         ("\0\0\0", true, false),
         ("\u{2400}\u{2400}\u{2400}", true, true),
     ] {
-        let (hwnd, mut a) = editor(96.0, text);
+        let (_window, mut a) = editor(96.0, text);
         a.focused = false;
         a.paint();
         let (top, gutter) = (a.head(), a.tab().view.gutter);
@@ -851,26 +881,22 @@ fn stand_ins_are_faint_and_look_alike_spaces_get_a_dot() {
         let dark = |c: &u32| (c & 0xff) + (c >> 8 & 0xff) + (c >> 16 & 0xff) < 0x100;
         assert_eq!(found.iter().any(dark), ink, "{text:?}: {found:x?}");
         assert_eq!(a.tab().buf.doc.snapshot().len(), text.len() as u64);
-        drop(a);
-        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }
 
 #[test]
 fn frames_that_fail_are_counted_until_one_succeeds() {
     use crate::window::{flagged, redraw_delay};
+    let (hwnd, _window) = owned_test_window(200, 100);
     let mut a = crate::app::App::new(HWND::default(), 96.0).unwrap();
     for n in 1..=6 {
         a.paint();
         assert_eq!(a.draw_failures, n);
     }
-    let hwnd = test_window(200, 100);
     (a.size, a.gfx.hwnd) = ((200, 100), hwnd);
     a.paint();
     assert_eq!(a.draw_failures, 0);
     assert_eq!([1, 2, 3, 40].map(redraw_delay), [50, 100, 200, 5000]);
     assert_eq!(flagged("a".into(), 4), "a");
     assert_ne!(flagged("a".into(), 5), "a");
-    drop(a);
-    unsafe { DestroyWindow(hwnd) }.unwrap();
 }

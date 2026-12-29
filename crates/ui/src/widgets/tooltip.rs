@@ -47,20 +47,27 @@ impl Tooltip {
     /// Draws it below the target, or above if there is no room, always inside `bounds`.
     pub fn paint(&self, p: &mut Painter, bounds: Rect, now: Instant) {
         let Some((anchor, text, _)) = self.target.as_ref().filter(|_| self.visible(now)) else { return };
+        let bounds = p.inside(bounds);
+        if !bounds.valid() || bounds.w <= 4.0 * SPACE || bounds.h <= 2.0 * SPACE {
+            return;
+        }
         let t = p.theme;
-        let room = (bounds.w - 4.0 * SPACE).clamp(1.0, WIDEST);
+        let room = (bounds.w - 4.0 * SPACE).min(WIDEST);
         let (tw, th) = p.measure(text, Font::Small, Some(room));
-        let (w, h) = (tw.ceil().min(room) + 4.0 * SPACE, th.ceil() + 2.0 * SPACE);
+        let w = tw.ceil().min(room) + 4.0 * SPACE;
+        let h = (th.ceil() + 2.0 * SPACE).min(bounds.h);
         let x = anchor.x.min(bounds.right() - w).max(bounds.x);
         let below = anchor.bottom() + SPACE;
-        let y = if below + h <= bounds.bottom() { below } else { (anchor.y - SPACE - h).max(bounds.y) };
+        let above = anchor.y - SPACE - h;
+        let y = if below + h <= bounds.bottom() { below } else { above.min(bounds.bottom() - h) };
+        let y = y.max(bounds.y);
         let r = Rect::new(x, y, w, h);
         p.fill(r, RADIUS, t.tip);
         // In high contrast the fill is the window's own.
         if t.tip == t.bg {
             p.frame(r, RADIUS, 1.0, t.on_tip);
         }
-        let words = Rect::new(r.x + 2.0 * SPACE, r.y + SPACE, w - 4.0 * SPACE, th.ceil());
+        let words = Rect::new(r.x + 2.0 * SPACE, r.y + SPACE, w - 4.0 * SPACE, h - 2.0 * SPACE);
         p.text(Text::new(words, text, Font::Small, t.on_tip).wrapped());
     }
 }
@@ -68,6 +75,56 @@ impl Tooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_the_tip_and_its_text_stay_within_the_window() {
+        use crate::paint::{Measure, Shape};
+        use crate::theme::LIGHT;
+
+        struct Fixed;
+        impl Measure for Fixed {
+            fn measure(&self, _: &str, font: Font, _: Option<f32>) -> (f32, f32) {
+                (50.0, font.line())
+            }
+        }
+        let start = Instant::now();
+        for (scale, x0, y0, w, h) in [
+            (1.0, 12.0, 8.0, 180.0, 100.0),
+            (1.0, 12.0, 8.0, 32.0, 16.0),
+            (1.0, 12.0, 8.0, 2.0, 1.0),
+            (1.0, 12.0, 8.0, 0.0, 0.0),
+            (1.25, 12.1, 8.1, 160.4, 80.4),
+            (1.5, 12.3, 8.1, 32.2, 16.2),
+        ] {
+            let bounds = Rect::new(x0, y0, w, h);
+            for (x, y) in [(-50.0, -60.0), (240.0, 400.0), (180.0, 88.0), (36.0, 12.0)] {
+                let mut tip = Tooltip::default();
+                let anchor = Rect::new(x, y, 16.0, 16.0);
+                tip.over(Some((anchor, "提示")), start);
+                let mut p = Painter::new(LIGHT, scale, &Fixed);
+                tip.paint(&mut p, bounds, start + DELAY);
+                let shapes = p.finish();
+                if w == 180.0 {
+                    let Shape::Fill { rect, .. } = &shapes[0] else { panic!("no tooltip") };
+                    if y == 88.0 {
+                        assert_eq!(rect.bottom(), y - SPACE);
+                        assert_eq!(rect.right(), bounds.right());
+                    } else if y == 12.0 {
+                        assert_eq!(rect.y, anchor.bottom() + SPACE);
+                    }
+                }
+                for shape in shapes {
+                    let r = match shape {
+                        Shape::Fill { rect, .. } | Shape::Frame { rect, .. } => rect,
+                        Shape::Text(t) => t.rect,
+                        _ => panic!("unexpected shape"),
+                    };
+                    assert!(r.x >= bounds.x && r.y >= bounds.y, "{r:?}");
+                    assert!(r.right() <= bounds.right() && r.bottom() <= bounds.bottom(), "{r:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn waits_then_shows_until_the_target_changes() {

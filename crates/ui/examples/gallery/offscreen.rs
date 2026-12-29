@@ -2,7 +2,7 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{Result, PCWSTR};
-use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, GENERIC_WRITE};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
@@ -18,8 +18,19 @@ fn wic() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
 
+/// WIC takes both the stride and the byte count as unsigned 32-bit values.
+pub(crate) fn pixel_size(w: u32, h: u32) -> Result<(u32, u32)> {
+    let stride = w.checked_mul(4).ok_or(E_INVALIDARG)?;
+    let bytes = stride.checked_mul(h).filter(|&n| n != 0).ok_or(E_INVALIDARG)?;
+    Ok((stride, bytes))
+}
+
 /// A new bitmap of `size` pixels with what `draw` puts on it, on its own new device.
 pub fn render((w, h): (u32, u32), dpi: f32, draw: impl FnOnce(&ID2D1RenderTarget)) -> Result<IWICBitmap> {
+    pixel_size(w, h)?;
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return Err(E_INVALIDARG.into());
+    }
     // SAFETY: plain COM calls with valid arguments.
     unsafe {
         let bitmap = wic()?.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
@@ -37,13 +48,15 @@ pub fn render((w, h): (u32, u32), dpi: f32, draw: impl FnOnce(&ID2D1RenderTarget
 #[allow(dead_code)]
 pub fn pixels(bitmap: &IWICBitmap) -> Result<(Vec<u8>, usize)> {
     let (mut w, mut h) = (0, 0);
-    // SAFETY: the buffer is as large as the stride and height say.
-    unsafe {
-        bitmap.GetSize(&mut w, &mut h)?;
-        let mut all = vec![0; (w * h * 4) as usize];
-        bitmap.CopyPixels(std::ptr::null(), w * 4, &mut all)?;
-        Ok((all, w as usize * 4))
-    }
+    // SAFETY: both output variables outlive the call.
+    unsafe { bitmap.GetSize(&mut w, &mut h)? };
+    let (stride, bytes) = pixel_size(w, h)?;
+    let mut all = Vec::new();
+    all.try_reserve_exact(bytes as usize).map_err(|_| E_OUTOFMEMORY)?;
+    all.resize(bytes as usize, 0);
+    // SAFETY: the checked stride times the bitmap height is exactly the buffer length.
+    unsafe { bitmap.CopyPixels(std::ptr::null(), stride, &mut all)? };
+    Ok((all, stride as usize))
 }
 
 /// Writes the bitmap as a PNG file.

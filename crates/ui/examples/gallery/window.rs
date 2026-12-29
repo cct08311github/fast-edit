@@ -75,11 +75,34 @@ fn update(f: impl FnOnce(&mut App)) {
     });
 }
 
-fn text_of(edit: HWND) -> String {
-    let mut buf = [0u16; 256];
-    // SAFETY: the length goes with the buffer.
-    let n = unsafe { GetWindowTextW(edit, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+fn dpi_scale(dpi: u32) -> f32 {
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+/// A short read or incomplete surrogate pair must never be written back into the edit.
+fn text_of(edit: HWND) -> Option<String> {
+    if edit.is_invalid() {
+        return None;
+    }
+    // SAFETY: the slice length fits the signed count expected by GetWindowTextW.
+    // Leave one spare unit before the terminator so even a growing value is detected.
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let len = GetWindowTextLengthW(edit);
+        if len < 0 || (len == 0 && GetLastError() != ERROR_SUCCESS) {
+            return None;
+        }
+        let size = len.checked_add(2)? as usize;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).ok()?;
+        buf.resize(size, 0);
+        SetLastError(ERROR_SUCCESS);
+        let n = GetWindowTextW(edit, &mut buf);
+        if n != len || (n == 0 && GetLastError() != ERROR_SUCCESS) {
+            return None;
+        }
+        String::from_utf16(&buf[..n as usize]).ok()
+    }
 }
 
 fn filtered(all: &Sample, typed: &str) -> Sample {
@@ -148,12 +171,14 @@ impl App {
     }
 
     fn mention_results(&self) -> Sample {
-        let text = text_of(self.note);
-        filtered(&people(), text.rsplit_once('@').map_or("", |t| t.1))
+        filtered(&people(), self.field.value.rsplit_once('@').map_or("", |t| t.1))
     }
 
     fn open_palette(&mut self) {
-        (self.palette_open, self.mention_open, self.focus) = (true, false, None);
+        // A shortcut can interrupt a held button or drag beneath the new list.
+        self.mouse(Event::CaptureLost);
+        (self.palette_open, self.mention_open) = (true, false);
+        self.focus_control(None, Focus::None);
         self.palette.reset();
         self.found = filtered(&self.all, "");
         self.palette.update(&self.found);
@@ -181,15 +206,23 @@ impl App {
 
     /// The text in one of the edit controls changed.
     fn typed(&mut self, edit: HWND) {
-        if edit == self.query && self.palette_open {
-            self.found = filtered(&self.all, &text_of(self.query));
+        if edit != self.note && !(edit == self.query && self.palette_open) {
+            return;
+        }
+        let Some(text) = text_of(edit) else {
+            self.close_lists();
+            self.done("無法讀取完整文字，請確認輸入後再試。", false);
+            return;
+        };
+        if edit == self.query {
+            self.found = filtered(&self.all, &text);
             self.palette.update(&self.found);
-        } else if edit == self.note {
-            let text = text_of(self.note);
+        } else {
             self.field.error = text.contains('/').then(|| "不能含有「/」，請改用其他符號。".into());
-            self.field.value.clone_from(&text);
             let asking = text.rsplit_once('@').is_some_and(|t| !t.1.contains(' '));
+            self.field.value = text;
             if asking && !self.mention_open {
+                self.mouse(Event::CaptureLost);
                 self.mention.reset();
             }
             self.mention_open = asking;
@@ -259,9 +292,11 @@ impl App {
 
     fn retheme(&mut self) {
         self.theme = system_theme().unwrap_or(if self.dark { DARK } else { LIGHT });
-        self.style = self.renderer.edit_style(&self.theme, self.scale);
-        self.style.apply(self.note, "");
-        self.style.apply(self.query, "輸入檔名或指令");
+        let next = self.renderer.edit_style(&self.theme, self.scale);
+        next.apply(self.note, "");
+        next.apply(self.query, "輸入檔名或指令");
+        // Both edits have released the old font.
+        self.style = next;
     }
 
     fn picked(&mut self, palette: bool, index: usize) {
@@ -270,14 +305,21 @@ impl App {
             self.close_lists();
             self.done(&format!("已執行「{name}」"), false);
         } else {
+            // Do not replace a different or unreadable value with a stale copy.
+            if text_of(self.note).as_ref() != Some(&self.field.value) {
+                self.typed(self.note);
+                return;
+            }
             let found = self.mention_results();
-            let text = text_of(self.note);
-            if let (Some(row), Some((before, _))) = (found.0.get(index), text.rsplit_once('@')) {
+            if let (Some(row), Some((before, _))) = (found.0.get(index), self.field.value.rsplit_once('@')) {
                 let text: Vec<u16> = format!("{before}@{} ", row.1.text).encode_utf16().chain([0]).collect();
                 self.mention_open = false;
                 // SAFETY: the text is null-terminated; -1 puts the caret at its end.
                 unsafe {
-                    let _ = SetWindowTextW(self.note, PCWSTR(text.as_ptr()));
+                    if SetWindowTextW(self.note, PCWSTR(text.as_ptr())).is_err() {
+                        self.done("無法更新備註，請確認輸入後再試。", false);
+                        return;
+                    }
                     SendMessageW(self.note, 0x00B1, Some(WPARAM(text.len() - 1)), Some(LPARAM(-1)));
                 }
                 // The notice of the change finds the window busy here.
@@ -310,6 +352,15 @@ impl App {
         true
     }
 
+    fn focus_control(&mut self, at: Option<usize>, source: Focus) {
+        self.focus = at;
+        for (i, b) in self.toolbar.iter_mut().chain(&mut self.card.buttons).enumerate() {
+            b.focus = if at == Some(i) { source } else { Focus::None };
+        }
+        let list = self.toolbar.len() + self.card.buttons.len();
+        self.list.focus = if at == Some(list) { source } else { Focus::None };
+    }
+
     fn mouse(&mut self, event: Event) {
         let now = Instant::now();
         // The list is on top: what happens over it goes to nothing below.
@@ -319,11 +370,12 @@ impl App {
             self.mention_open.then(|| self.mention.rect())
         };
         if let Some(r) = list {
-            self.to_list(&event);
-            match event {
-                Event::Down(x, y) if !r.contains(x, y) => self.close_lists(),
-                _ => return,
+            if matches!(event, Event::Down(x, y) | Event::DoubleClick(x, y) if !r.contains(x, y)) {
+                self.close_lists();
+            } else {
+                self.to_list(&event);
             }
+            return;
         }
         if self.toast.event(&event, now) {
             self.restore();
@@ -346,16 +398,15 @@ impl App {
             }
         }
         match event {
-            Event::Down(x, y) => {
+            Event::Down(x, y) | Event::DoubleClick(x, y) => {
                 self.tip.hide();
                 // A clicked list takes the arrow keys from then on.
-                let listed = self.list.rect().contains(x, y);
-                self.list.focus = if listed { Focus::Pointer } else { Focus::None };
-                self.focus = if listed {
+                let at = if self.list.rect().contains(x, y) {
                     Some(self.toolbar.len() + self.card.buttons.len())
                 } else {
-                    self.toolbar.iter().position(|b| b.rect.contains(x, y))
+                    self.toolbar.iter().chain(&self.card.buttons).position(|b| b.rect.contains(x, y))
                 };
+                self.focus_control(at, Focus::Pointer);
             }
             Event::Move(x, y) => {
                 let over = self.toolbar.iter().find(|b| b.rect.contains(x, y));
@@ -388,11 +439,8 @@ impl App {
         let n = self.toolbar.len();
         let buttons = n + self.card.buttons.len();
         if key == Key::Tab {
-            self.focus = next_focus(self.focus, buttons + 1, shift, |_| true);
-            for (i, b) in self.toolbar.iter_mut().chain(&mut self.card.buttons).enumerate() {
-                b.focus = if self.focus == Some(i) { Focus::Keyboard } else { Focus::None };
-            }
-            self.list.focus = if self.focus == Some(buttons) { Focus::Keyboard } else { Focus::None };
+            let at = next_focus(self.focus, buttons + 1, shift, |_| true);
+            self.focus_control(at, Focus::Keyboard);
             return;
         }
         let Some(at) = self.focus else { return };
@@ -608,6 +656,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         WM_COMMAND if matches!((wparam.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => update(|app| {
             if lparam.0 == app.note.0 as isize {
                 app.field.focused = (wparam.0 >> 16) as u32 == EN_SETFOCUS;
+                if app.field.focused {
+                    app.focus_control(None, Focus::None);
+                }
                 app.layout();
             }
         }),
@@ -616,11 +667,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 return LRESULT(brush.0 as isize);
             }
         }
+        WM_DPICHANGED if lparam.0 == 0 => return LRESULT(0),
         WM_DPICHANGED => {
             // SAFETY: for this message, lparam points to the suggested rectangle.
             let r = unsafe { *(lparam.0 as *const RECT) };
             update(|app| {
-                app.scale = f32::from(wparam.0 as u16) / 96.0;
+                app.scale = dpi_scale(u32::from(wparam.0 as u16));
                 app.retheme();
             });
             // SAFETY: a window of this thread.
@@ -638,6 +690,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
     }
     // SAFETY: the arguments are the ones received.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn has_message(status: i32) -> Result<bool> {
+    match status {
+        -1 => Err(windows::core::Error::from_thread()),
+        0 => Ok(false),
+        _ => Ok(true),
+    }
 }
 
 pub fn run(theme: Theme) -> Result<()> {
@@ -669,6 +729,35 @@ pub fn run(theme: Theme) -> Result<()> {
             Some(instance),
             None,
         )?;
+        let app = build(hwnd, instance, theme).inspect_err(|_| {
+            let _ = DestroyWindow(hwnd);
+        })?;
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        with(|app| app.layout());
+        let mut message = MSG::default();
+        let result = loop {
+            match has_message(GetMessageW(&mut message, None, 0, 0).0) {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+            if !take_key(&message) {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        };
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+        APP.with(|a| a.borrow_mut().take());
+        result
+    }
+}
+
+fn build(hwnd: HWND, instance: HINSTANCE, theme: Theme) -> Result<App> {
+    // SAFETY: the parent owns both child windows; class names are static.
+    unsafe {
         let edit = |style: u32| {
             let style = WS_CHILD | WINDOW_STYLE(style | ES_AUTOHSCROLL as u32);
             let (class, parent) = (w!("EDIT"), Some(hwnd));
@@ -676,7 +765,7 @@ pub fn run(theme: Theme) -> Result<()> {
         };
         let (note, query) = (edit(0)?, edit(0)?);
         let renderer = Renderer::new()?;
-        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let scale = dpi_scale(GetDpiForWindow(hwnd));
         let style = renderer.edit_style(&theme, scale);
         let buttons = vec![Button::new("重新載入", ButtonKind::Primary), Button::new("保留我的版本", ButtonKind::Normal)];
         let card = Card::new(
@@ -729,17 +818,129 @@ pub fn run(theme: Theme) -> Result<()> {
             found: Sample(vec![]),
         };
         app.retheme();
-        APP.with(|a| *a.borrow_mut() = Some(app));
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        with(|app| app.layout());
-        let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            if !take_key(&message) {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
+        Ok(app)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Hidden(HWND);
+
+    #[test]
+    fn failed_message_read_does_not_dispatch_a_stale_message() {
+        assert!(has_message(1).unwrap());
+        assert!(!has_message(0).unwrap());
+        // SAFETY: this only sets the error on the current test thread.
+        unsafe { SetLastError(ERROR_INVALID_WINDOW_HANDLE) };
+        assert_eq!(has_message(-1).unwrap_err().code(), ERROR_INVALID_WINDOW_HANDLE.to_hresult());
+    }
+
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            // SAFETY: this test owns the hidden parent and both of its child edits.
+            let result = unsafe { DestroyWindow(self.0) };
+            if !std::thread::panicking() {
+                result.unwrap();
             }
         }
-        APP.with(|a| a.borrow_mut().take());
     }
-    Ok(())
+
+    fn gallery(check: impl FnOnce(&mut App)) {
+        // SAFETY: the test uses a standard window class and owns the window on this thread.
+        let (parent, instance) = unsafe {
+            let instance = HINSTANCE::from(GetModuleHandleW(None).unwrap());
+            let hwnd = CreateWindowExW(
+                Default::default(), w!("STATIC"), None, WS_POPUP, 0, 0, 800, 600,
+                None, None, Some(instance), None,
+            ).unwrap();
+            (Hidden(hwnd), instance)
+        };
+        let mut app = build(parent.0, instance, LIGHT).unwrap();
+        // The controls must go away before the style holding their font does.
+        let _controls = parent;
+        app.scale = 1.0;
+        app.retheme();
+        app.layout();
+        check(&mut app);
+    }
+
+    #[test]
+    fn a_mention_keeps_the_whole_note_including_a_surrogate_pair_across_the_old_limit() {
+        gallery(|app| {
+            let prefix = format!("{}📝{}", "a".repeat(254), "字".repeat(60));
+            let text: Vec<u16> = format!("{prefix}@王").encode_utf16().chain([0]).collect();
+            // SAFETY: text is terminated and alive during this synchronous call.
+            unsafe { SetWindowTextW(app.note, PCWSTR(text.as_ptr())) }.unwrap();
+            app.typed(app.note);
+            assert!(app.mention_open);
+            app.picked(false, 0);
+            assert_eq!(app.field.value, format!("{prefix}@{} ", people().0[0].1.text));
+            assert_eq!(text_of(app.note).as_ref(), Some(&app.field.value));
+            assert!(text_of(HWND::default()).is_none());
+
+            // If a notification has not been processed yet, a stale pick must not
+            // replace the newer edit text.
+            unsafe { SetWindowTextW(app.note, w!("A@王")) }.unwrap();
+            app.typed(app.note);
+            unsafe { SetWindowTextW(app.note, w!("B@王")) }.unwrap();
+            app.picked(false, 0);
+            assert_eq!(text_of(app.note).as_deref(), Some("B@王"));
+        });
+    }
+
+    #[test]
+    fn both_edits_use_a_live_font_after_every_scale_change() {
+        use windows::Win32::Graphics::Gdi::{GetObjectType, HGDIOBJ, OBJ_FONT};
+        gallery(|app| {
+            let font = |edit| {
+                // SAFETY: a live edit control, no pointers.
+                let handle = unsafe { SendMessageW(edit, WM_GETFONT, None, None) };
+                let object = HGDIOBJ(handle.0 as *mut _);
+                assert_eq!(unsafe { GetObjectType(object) }, OBJ_FONT.0 as u32);
+                object
+            };
+            let mut previous = font(app.note);
+            for dpi in [144, 96, 192, 0] {
+                app.scale = dpi_scale(dpi);
+                assert_eq!(app.scale, if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 });
+                app.dark = !app.dark;
+                app.retheme();
+                let next = font(app.note);
+                assert_eq!(next, font(app.query));
+                assert_ne!(next, previous);
+                previous = next;
+            }
+        });
+    }
+
+    #[test]
+    fn clicking_outside_a_list_only_dismisses_it_and_pointer_focus_clears_the_old_ring() {
+        gallery(|app| {
+            let delete = app.toolbar[DELETE].rect;
+            let (x, y) = (delete.x + 1.0, delete.y + 1.0);
+            let count = app.notes.0.len();
+            for press in [Event::Down(x, y), Event::DoubleClick(x, y)] {
+                // Opening with a shortcut can interrupt a pointer press underneath.
+                app.mouse(Event::Down(x, y));
+                app.open_palette();
+                assert!(!app.over_list(x, y));
+                app.mouse(press);
+                assert!(!app.palette_open && app.toolbar[DELETE].press.held.is_none());
+                app.mouse(Event::Up(x, y));
+                assert_eq!(app.notes.0.len(), count);
+            }
+            app.key(Key::Tab, false);
+            assert_eq!(app.toolbar[0].focus, Focus::Keyboard);
+            let r = app.card.buttons[0].rect;
+            app.mouse(Event::Down(r.x + 1.0, r.y + 1.0));
+            assert!(app.toolbar.iter().all(|b| b.focus == Focus::None));
+            app.mouse(Event::Up(r.x + 1.0, r.y + 1.0));
+            app.key(Key::Tab, false);
+            assert!(app.card.buttons.iter().any(|b| b.focus == Focus::Keyboard));
+            app.mouse(Event::Down(0.0, 0.0));
+            assert!(app.card.buttons.iter().all(|b| b.focus == Focus::None));
+        });
+    }
 }

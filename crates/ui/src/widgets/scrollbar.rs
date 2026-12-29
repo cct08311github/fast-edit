@@ -42,6 +42,9 @@ impl Scrollbar {
 
     /// The furthest it can scroll.
     pub fn max(&self) -> f64 {
+        if !self.content.is_finite() || !self.view.is_finite() || self.view < 0.0 {
+            return 0.0;
+        }
         (self.content - self.view).max(0.0)
     }
 
@@ -52,7 +55,11 @@ impl Scrollbar {
 
     /// Scrolls to an offset, kept within range.
     pub fn scroll_to(&mut self, offset: f64) {
-        self.offset = if offset.is_finite() { offset.clamp(0.0, self.max()) } else { 0.0 };
+        self.offset = self.bounded(offset);
+    }
+
+    fn bounded(&self, offset: f64) -> f64 {
+        if offset.is_finite() { offset.clamp(0.0, self.max()) } else { 0.0 }
     }
 
     /// Start and length of the track along the axis.
@@ -72,12 +79,12 @@ impl Scrollbar {
 
     /// The thumb; `None` if nothing is to be scrolled.
     pub fn thumb(&self) -> Option<Rect> {
-        if !self.needed() {
+        if !self.needed() || !self.rect.valid() {
             return None;
         }
         let (start, length) = self.track();
         let size = ((self.view / self.content) as f32 * length).max(SHORTEST).min(length);
-        let at = start + (self.offset / self.max()) as f32 * (length - size);
+        let at = start + (self.bounded(self.offset) / self.max()) as f32 * (length - size);
         let r = self.rect;
         Some(match self.axis {
             Axis::Vertical => Rect::new(r.x, at, r.w, size),
@@ -97,7 +104,7 @@ impl Scrollbar {
                         self.drag = Some(grab);
                     } else {
                         let page = if grab < 0.0 { -self.view } else { self.view };
-                        self.scroll_to(self.offset + page);
+                        self.scroll_to(self.bounded(self.offset) + page);
                     }
                 }
             }
@@ -177,6 +184,30 @@ mod tests {
             assert_eq!(b.offset, 200.0);
             assert!(b.event(&down(101.0)));
             assert_eq!(b.offset, 0.0);
+        }
+    }
+
+    #[test]
+    fn changing_public_amounts_cannot_move_the_thumb_off_the_track() {
+        for axis in [Axis::Vertical, Axis::Horizontal] {
+            let mut b = bar(axis, 800.0);
+            b.scroll_to(600.0);
+            b.content = 400.0;
+            let thumb = b.thumb().unwrap();
+            assert_eq!(b.along(thumb.right(), thumb.bottom()), 300.0);
+            assert!(b.event(&Event::Down(b.rect.x + 1.0, b.rect.y + 1.0)));
+            assert_eq!(b.offset, 0.0, "page up from the visible end of the track");
+            for offset in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                b.offset = offset;
+                let thumb = b.thumb().unwrap();
+                assert_eq!(b.along(thumb.x, thumb.y), 100.0);
+            }
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+                assert!(Scrollbar { content: bad, ..b }.thumb().is_none());
+                assert!(Scrollbar { view: bad, ..b }.thumb().is_none());
+                let rect = Rect { w: bad as f32, h: bad as f32, ..b.rect };
+                assert!(Scrollbar { rect, ..b }.thumb().is_none());
+            }
         }
     }
 

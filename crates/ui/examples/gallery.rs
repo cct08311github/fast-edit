@@ -10,24 +10,37 @@ mod scene;
 #[path = "gallery/window.rs"]
 mod window;
 
-#[cfg(windows)]
-fn main() -> windows::core::Result<()> {
-    use fast_ui::paint::{Painter, Shape};
+#[cfg(any(windows, test))]
+fn options(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<(Option<std::path::PathBuf>, fast_ui::theme::Theme, f32)> {
     use fast_ui::theme::{DARK, LIGHT};
     use std::path::PathBuf;
 
-    let mut args = std::env::args_os().skip(1);
     let (mut png, mut theme, mut scale) = (None, LIGHT, 1.0f32);
     while let Some(a) = args.next() {
-        let value = args.next().unwrap_or_default();
+        let value = args.next()?;
         match (a.to_str(), value.to_str()) {
-            (Some("--png"), _) => png = Some(PathBuf::from(&value)),
+            (Some("--png"), _) if !value.is_empty() && !value.as_encoded_bytes().starts_with(b"--") => {
+                png = Some(PathBuf::from(value));
+            }
             (Some("--theme"), Some("dark")) => theme = DARK,
             (Some("--theme"), Some("light")) => theme = LIGHT,
-            (Some("--scale"), Some(s)) => scale = s.parse().ok().filter(|s| (0.5..=4.0).contains(s)).unwrap_or(1.0),
-            _ => panic!("usage: gallery [--theme light|dark] [--scale 1.5] [--png out.png]"),
+            (Some("--scale"), Some(s)) => scale = s.parse().ok().filter(|s| (0.5..=4.0).contains(s))?,
+            _ => return None,
         }
     }
+    Some((png, theme, scale))
+}
+
+#[cfg(windows)]
+fn main() -> windows::core::Result<()> {
+    use fast_ui::paint::{Painter, Shape};
+
+    let Some((png, theme, scale)) = options(std::env::args_os().skip(1)) else {
+        eprintln!("usage: gallery [--theme light|dark] [--scale 0.5..4] [--png out.png]");
+        std::process::exit(2);
+    };
     let Some(path) = png else { return window::run(theme) };
 
     offscreen::com()?;
@@ -47,3 +60,32 @@ fn main() -> windows::core::Result<()> {
 
 #[cfg(not(windows))]
 fn main() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_invalid_arguments_are_rejected_before_rendering() {
+        for args in [
+            &["--png"][..], &["--png", ""], &["--png", "--theme"], &["--png", "--theme", "dark"],
+            &["--scale"], &["--scale", "0"], &["--scale", "abc"], &["--scale", "5.0"],
+            &["--scale", "inf"], &["--scale", "NaN"], &["--theme", "blue"], &["--unknown", "value"],
+        ] {
+            assert!(options(args.iter().map(std::ffi::OsString::from)).is_none(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn valid_scales_themes_and_paths_are_preserved() {
+        use fast_ui::theme::{DARK, LIGHT};
+        assert!(matches!(options(std::iter::empty()), Some((None, t, 1.0)) if t == LIGHT));
+        for scale in ["0.5", "1.5", "4.0"] {
+            let args = ["--theme", "dark", "--scale", scale, "--png", "圖 表.png"];
+            let (path, theme, value) = options(args.into_iter().map(Into::into)).unwrap();
+            assert_eq!(path.unwrap(), std::path::Path::new("圖 表.png"));
+            assert_eq!(theme, DARK);
+            assert_eq!(value, scale.parse::<f32>().unwrap());
+        }
+    }
+}

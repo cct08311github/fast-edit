@@ -68,7 +68,8 @@ impl Button {
     /// Returns true when the button is activated: clicked, or Enter or Space.
     pub fn event(&mut self, event: &Event) -> bool {
         if self.disabled {
-            self.press = Press { held: None, ..self.press };
+            self.press = Press::default();
+            return false;
         }
         let rect = self.rect;
         let hit = |x, y| rect.contains(x, y).then_some(());
@@ -82,7 +83,7 @@ impl Button {
         if keyed && self.focus == Focus::Pointer {
             self.focus = Focus::Keyboard;
         }
-        !self.disabled && (clicked || keyed)
+        clicked || keyed
     }
 
     /// Draws it.
@@ -132,5 +133,62 @@ impl Button {
         if self.focus == Focus::Keyboard && !self.disabled {
             p.focus_ring(r, RADIUS);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paint::Shape;
+    use crate::theme::LIGHT;
+
+    struct Fixed;
+    impl Measure for Fixed {
+        fn measure(&self, s: &str, font: Font, _: Option<f32>) -> (f32, f32) {
+            (s.chars().count() as f32 * 7.0, font.line())
+        }
+    }
+
+    #[test]
+    fn a_disabled_button_cannot_start_or_finish_a_press_or_change_focus() {
+        let mut b = Button::new("確定", ButtonKind::Primary);
+        b.rect = Rect::new(0.0, 0.0, 100.0, HEIGHT);
+        let events = [
+            Event::Down(1.0, 1.0), Event::DoubleClick(1.0, 1.0),
+            Event::Key(Key::Enter), Event::Key(Key::Space),
+        ];
+        for event in events {
+            b.disabled = false;
+            assert!(!b.event(&Event::Down(1.0, 1.0)));
+            b.disabled = true;
+            let focus = if matches!(event, Event::Key(_)) { Focus::Pointer } else { Focus::Keyboard };
+            b.focus = focus;
+            assert!(!b.event(&event));
+            assert_eq!(b.focus, focus);
+            assert_eq!(b.press, Press::default());
+            b.disabled = false;
+            assert!(!b.event(&Event::Up(1.0, 1.0)));
+        }
+    }
+
+    #[test]
+    fn icons_use_a_square_and_clicking_hides_the_keyboard_ring() {
+        let mut b = Button::icon_only(Icon::Close, "關閉");
+        assert_eq!(b.width(&Fixed), HEIGHT);
+        b.rect = Rect::new(0.0, 0.0, HEIGHT, HEIGHT);
+        let mut p = Painter::new(LIGHT, 1.0, &Fixed);
+        b.paint(&mut p);
+        assert!(matches!(p.finish().as_slice(), [Shape::Icon { icon: Icon::Close, .. }]));
+        b.focus = Focus::Keyboard;
+        assert!(!b.event(&Event::Down(1.0, 1.0)));
+        assert_eq!(b.focus, Focus::Pointer);
+        assert!(b.event(&Event::Up(1.0, 1.0)));
+        assert!(b.event(&Event::Key(Key::Space)));
+        assert_eq!(b.focus, Focus::Keyboard);
+        b.kind = ButtonKind::Normal;
+        b.label = "123456789".into();
+        assert_eq!(b.width(&Fixed), 108.0);
+        b.icon = None;
+        assert_eq!(b.width(&Fixed), 88.0);
     }
 }

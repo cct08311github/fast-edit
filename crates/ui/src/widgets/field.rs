@@ -15,7 +15,8 @@ pub enum FieldAction {
 
 /// The frame of a one line text field: label, box, hint and error message. Typing is
 /// left to a system edit control placed on [`Field::edit_rect`], so input methods work
-/// as usual. Show it only while [`Field::editing`]; otherwise the field draws the text.
+/// as usual. Show it only while [`Field::editing`]. The field still draws the text
+/// when disabled or unfocused, so static views need no edit control.
 #[derive(Clone, Debug, Default)]
 pub struct Field {
     /// Above the box; empty for none.
@@ -95,12 +96,19 @@ impl Field {
 
     /// Follows the mouse.
     pub fn event(&mut self, event: &Event) -> Option<FieldAction> {
+        if self.disabled {
+            self.hover = false;
+            if let Some(b) = &mut self.button {
+                b.press = Default::default();
+            }
+            return None;
+        }
         match *event {
             Event::Move(x, y) => self.hover = self.frame.contains(x, y),
             Event::Leave => self.hover = false,
             _ => {}
         }
-        if self.disabled || matches!(event, Event::Key(_)) {
+        if matches!(event, Event::Key(_)) {
             return None;
         }
         let mut on_button = false;
@@ -155,7 +163,7 @@ impl Field {
                 b.paint(p);
             }
         }
-        if !self.focused {
+        if self.disabled || !self.focused {
             let (words, ink) = if self.value.is_empty() { (&self.placeholder, dim) } else { (&self.value, ink) };
             p.text(Text::new(self.edit_rect(), words, Font::Body, ink));
         }
@@ -195,6 +203,44 @@ mod tests {
             f.place(0.0, 0.0, w, &Fixed);
             assert!(f.edit_rect().w >= 0.0);
         }
+    }
+
+    #[test]
+    fn disabling_the_field_cancels_its_button_immediately() {
+        let mut f = Field { button: Some(Button::icon_only(Icon::Close, "清除")), ..Field::new("") };
+        f.place(0.0, 0.0, 200.0, &Fixed);
+        let b = f.button.as_ref().unwrap().rect;
+        let (x, y) = (b.x + 1.0, b.y + 1.0);
+        for event in [Event::Up(x, y), Event::CaptureLost, Event::Leave, Event::Move(x, y)] {
+            assert_eq!(f.event(&Event::Down(x, y)), None);
+            f.disabled = true;
+            assert_eq!(f.event(&event), None);
+            assert_eq!(f.button.as_ref().unwrap().press, Default::default());
+            assert!(!f.hover);
+            f.disabled = false;
+            assert_eq!(f.event(&Event::Up(x, y)), None);
+        }
+    }
+
+    #[test]
+    fn a_disabled_field_still_draws_its_value_or_hint_while_focused() {
+        use crate::paint::Shape;
+        use crate::theme::LIGHT;
+        let mut f = Field { focused: true, disabled: true, ..Field::new("提示") };
+        f.place(0.0, 0.0, 200.0, &Fixed);
+        for (value, shown) in [("", "提示"), ("內容", "內容")] {
+            f.value = value.into();
+            assert!(!f.editing());
+            let mut p = Painter::new(LIGHT, 1.0, &Fixed);
+            f.paint(&mut p);
+            assert!(p.finish().iter().any(|s| {
+                matches!(s, Shape::Text(t) if t.text == shown && t.color == LIGHT.text_disabled)
+            }));
+        }
+        (f.focused, f.disabled) = (false, false);
+        let mut p = Painter::new(LIGHT, 1.0, &Fixed);
+        f.paint(&mut p);
+        assert!(p.finish().iter().any(|s| matches!(s, Shape::Text(t) if t.text == "內容")));
     }
 
     #[test]

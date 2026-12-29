@@ -164,6 +164,31 @@ fn stale_data_choose_nothing_else() {
 }
 
 #[test]
+fn navigation_before_update_never_indexes_rows_that_have_gone() {
+    let full = ids(50);
+    for k in [Key::Down, Key::Up, Key::Home, Key::End, Key::PageUp, Key::PageDown] {
+        for at in [0, 1, 49] {
+            for reduced in [ids(0), ids(2), Ids(vec![1000, 2, 3000])] {
+                let mut l = list(&full);
+                l.select(at, &full);
+                let moved = key(&mut l, &reduced, k);
+                if let Some(action) = moved {
+                    let ListAction::Selected(i) = action else { panic!("navigation activated a row") };
+                    assert!(i < reduced.count() && reduced.enabled(i));
+                    assert_eq!(l.selected(), Some(i));
+                }
+                if reduced.count() == 0 {
+                    assert_eq!(moved, None);
+                    assert_eq!(key(&mut l, &reduced, Key::Enter), None);
+                }
+            }
+        }
+    }
+    let mut l = list(&full);
+    assert_eq!(key(&mut l, &ids(2), Key::PageDown), Some(ListAction::Selected(1)));
+}
+
+#[test]
 fn moving_away_or_losing_the_capture_selects_nothing() {
     let items = ids(10);
     let mut l = list(&items);

@@ -75,7 +75,8 @@ impl Card {
             }
             at += HEIGHT + SPACE;
         }
-        self.rect = Rect::new(x, y, width, at - SPACE + PAD - y);
+        let height = (at - SPACE + PAD - y).max(2.0 * PAD + Font::Title.line());
+        self.rect = Rect::new(x, y, width, height);
         self.rect.h
     }
 
@@ -132,6 +133,12 @@ mod tests {
             let lines = wrap.map_or(1.0, |room| (w / room).ceil().max(1.0));
             (wrap.map_or(w, |room| w.min(room)), lines * f.line())
         }
+    }
+
+    #[test]
+    fn even_an_empty_card_has_room_for_its_icon() {
+        let mut c = Card::new(CardKind::Info, "", "", "", vec![]);
+        assert!(c.place(8.0, 36.0, 120.0, &Fixed) >= 2.0 * PAD + Font::Title.line());
     }
 
     #[test]

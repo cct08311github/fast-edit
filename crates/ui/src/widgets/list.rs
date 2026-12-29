@@ -184,10 +184,12 @@ impl List {
 
     /// The first enabled item from `from` on, or with `back` from there towards the start.
     fn scan(&self, items: &dyn Items, from: usize, back: bool) -> Option<usize> {
+        // The source may have shrunk since the last update.
+        let count = self.count.min(items.count());
         if back {
-            (0..self.count.min(from.saturating_add(1))).rev().find(|&i| items.enabled(i))
+            (0..count.min(from.saturating_add(1))).rev().find(|&i| items.enabled(i))
         } else {
-            (from..self.count).find(|&i| items.enabled(i))
+            (from..count).find(|&i| items.enabled(i))
         }
     }
 
@@ -239,14 +241,17 @@ impl List {
                 self.scan(items, i, true).or_else(|| self.scan(items, i, false))
             }
             Key::PageDown => {
-                let i = at.saturating_add(page).min(self.count.saturating_sub(1));
+                let last = self.count.min(items.count()).checked_sub(1)?;
+                let i = at.saturating_add(page).min(last);
                 self.scan(items, i, false).or_else(|| self.scan(items, i, true))
             }
             Key::Tab | Key::Space | Key::Escape => return None,
         };
         // At an end, stay, but bring the selection back into sight.
         let Some(to) = to.filter(|&to| to != at) else {
-            self.reveal(at);
+            if at < items.count() {
+                self.reveal(at);
+            }
             return None;
         };
         self.select(to, items);

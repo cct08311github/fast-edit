@@ -174,7 +174,11 @@ impl Gfx {
                     let kind = if self.on_card { self.card.kind } else { self.base };
                     match target(&self.d2d, self.hwnd, kind, size) {
                         Ok(t) => self.target = Some(t),
-                        Err(_) if self.on_card => {
+                        Err(_e) if self.on_card => {
+                            #[cfg(feature = "bench")]
+                            {
+                                self.card.log.error = Some(_e.code().0);
+                            }
                             self.leave_card();
                             continue;
                         }
@@ -708,19 +712,30 @@ impl Canvas<'_> {
             let stand_ins = marks.stand_ins[first..].iter().take_while(|r| r.start < p.end);
             let mut spaces = marks.spaces[spaces..].iter().take_while(|&&i| i < p.end).peekable();
             let mut runs = stand_ins.peekable();
-            let faint = (runs.peek().is_some() || spaces.peek().is_some())
+            let marked = runs.peek().is_some();
+            let faint = (marked || spaces.peek().is_some())
                 .then(|| self.faint.get_or_init(|| unsafe { self.rt.CreateSolidColorBrush(&rgb(COLOR.faint), None) }.ok()).as_ref())
                 .flatten();
-            if let Some(brush) = faint {
+            // Drawing effects retain the target's brush. Keep them on a temporary
+            // layout only for visible pieces with stand-ins. Even a failed effect
+            // leaves the shared layout intact and usable on the next device.
+            let decorated = faint.filter(|_| marked).and_then(|brush| {
+                let local = l.shaper.layout(&l.text[p.start..p.end]).ok()?;
                 for r in runs {
-                    let from = r.start.max(p.start);
-                    let range = DWRITE_TEXT_RANGE { startPosition: (from - p.start) as u32, length: (r.end.min(p.end) - from) as u32 };
-                    // SAFETY: the layout keeps its own hold on the brush, which is set
-                    // again before every draw, so never one of another target.
-                    let _ = unsafe { piece.SetDrawingEffect(brush, range) };
+                    let (start, end) = (r.start.max(p.start), r.end.min(p.end));
+                    if start >= end {
+                        continue;
+                    }
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: (start - p.start) as u32,
+                        length: (end - start) as u32,
+                    };
+                    // SAFETY: this layout and its brush are local to the current draw.
+                    unsafe { local.SetDrawingEffect(brush, range) }.ok()?;
                 }
-            }
-            self.draw_layout(x + at, y, piece);
+                Some(local)
+            });
+            self.draw_layout(x + at, y, decorated.as_ref().unwrap_or(piece));
             if let Some(brush) = faint {
                 for &i in spaces {
                     let mid = x + at + (x_of(piece, i - p.start) + x_of(piece, i + 1 - p.start)) / 2.0;
@@ -834,7 +849,6 @@ mod retained;
 mod tests {
     use super::*;
     use fastedit_core::pieces::WHOLE;
-    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
     fn gfx() -> Gfx {
         Gfx::new(HWND::default(), 15.0).unwrap()
@@ -911,7 +925,7 @@ mod tests {
 
     #[test]
     fn label_reuse_requires_equal_text_size_and_format_and_is_bounded() {
-        let hwnd = test_window(480, 120);
+        let (hwnd, _window) = owned_test_window(480, 120);
         let mut g = gfx();
         g.hwnd = hwnd;
         let draw = |g: &mut Gfx, text: &str, w: f32, h: f32| {
@@ -953,12 +967,11 @@ mod tests {
         assert_eq!(g.labels.len(), LABELS);
         assert!(g.frame((480, 120), 96.0, |c| c.clear(rgb(0xFFFFFF))));
         assert!(g.labels.is_empty());
-        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
     #[test]
     fn another_font_size_keeps_the_target() {
-        let hwnd = test_window(200, 100);
+        let (hwnd, _window) = owned_test_window(200, 100);
         let mut g = gfx();
         g.hwnd = hwnd;
         let draw = |g: &mut Gfx| assert!(g.frame((200, 100), 96.0, |c| c.clear(rgb(0xFFFFFF))));
@@ -969,12 +982,24 @@ mod tests {
         draw(&mut g);
         assert_eq!(kept(&g), was);
         assert!(g.line_height > height && g.font_size == 20.0);
-        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn failing_to_create_the_card_target_records_the_error_before_fallback() {
+        // Neither target can draw to a null window.
+        let mut g = gfx();
+        g.card.kind = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        g.on_card = true;
+        g.card.active();
+        assert!(!g.frame((200, 100), 96.0, |_| panic!("unexpected target")));
+        assert!(!g.on_card);
+        assert!(g.card.log.error.is_some_and(|e| e < 0));
     }
 
     #[test]
     fn a_frame_lost_on_the_card_is_drawn_again_in_software() {
-        let hwnd = test_window(200, 100);
+        let (hwnd, _window) = owned_test_window(200, 100);
         let mut g = gfx();
         g.hwnd = hwnd;
         // Stands for having moved to the card.
@@ -1006,8 +1031,6 @@ mod tests {
             assert!(c.retained);
             c.clear(rgb(0xFFFFFF));
         }));
-        drop(g);
-        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
     #[test]

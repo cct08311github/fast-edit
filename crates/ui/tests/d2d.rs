@@ -1,7 +1,7 @@
 //! The shapes reach the screen: drawn into a bitmap, and again on a new device.
 #![cfg(windows)]
 use fast_ui::d2d::Renderer;
-use fast_ui::paint::{Font, Measure, Painter, Rect, Shape};
+use fast_ui::paint::{Font, Measure, Painter, Rect, Shape, Text};
 use fast_ui::theme::{DARK, LIGHT};
 
 #[path = "../examples/gallery/offscreen.rs"]
@@ -44,6 +44,59 @@ fn unbalanced_clips_are_forgiven() {
     let fill = Shape::Fill { rect: r, radius: 0.0, color: 0xFF0000, mark: false };
     let out = draw(&renderer, &[Shape::Unclip, Shape::Clip(r), fill], (4, 4), 96.0);
     assert_eq!(out[..3], [0, 0, 255]);
+}
+
+#[test]
+fn a_failed_layout_pops_only_the_clips_it_pushed() {
+    use windows::Win32::Graphics::Direct2D::{Common::D2D_RECT_F, D2D1_ANTIALIAS_MODE_ALIASED};
+
+    offscreen::com().unwrap();
+    let renderer = Renderer::new().unwrap();
+    let inner = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let full = Rect::new(0.0, 0.0, 4.0, 4.0);
+    let fill = |color| Shape::Fill { rect: full, radius: 0.0, color, mark: false };
+    let image = offscreen::render((4, 4), 96.0, |t| {
+        renderer.draw(t, &[fill(0x0000FF)]).unwrap();
+        let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: 3.0, bottom: 4.0 };
+        // SAFETY: the caller's own clip stays in place across all three draws.
+        unsafe { t.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED) };
+        for width in [-1.0, f32::NAN, f32::INFINITY] {
+            let bad = Text::new(Rect { w: width, ..full }, "x", Font::Body, 0);
+            let shapes = [Shape::Clip(inner), Shape::Clip(inner), Shape::Text(bad), Shape::Unclip];
+            assert!(renderer.draw(t, &shapes).is_err());
+            let bad = Shape::Fill { rect: Rect { w: width, ..full }, radius: 1.0, color: 0, mark: false };
+            assert!(renderer.draw(t, &[bad]).is_err());
+        }
+        renderer.draw(t, &[Shape::Unclip, fill(0xFF0000)]).unwrap();
+        // SAFETY: paired with the push above. EndDraw must also succeed.
+        unsafe { t.PopAxisAlignedClip() };
+    }).unwrap();
+    let (pixels, _) = offscreen::pixels(&image).unwrap();
+    assert_eq!(&pixels[8..11], &[0, 0, 255]);
+    assert_eq!(&pixels[12..15], &[255, 0, 0]);
+}
+
+#[test]
+fn invalid_public_marks_are_ignored_but_valid_marks_still_draw() {
+    offscreen::com().unwrap();
+    let renderer = Renderer::new().unwrap();
+    let mut t = Text::new(Rect::new(0.0, 0.0, 120.0, 28.0), "甲📝乙", Font::Body, 0xFFFFFF);
+    let valid = 7..10;
+    let good = t.clone().marked(std::slice::from_ref(&valid));
+    t.marked = vec![1..3, 3..6, 3..3, 0..usize::MAX, 10..11, valid];
+    t.marked.push(std::ops::Range { start: 7, end: 3 });
+    let bg = Shape::Fill { rect: t.rect, radius: 0.0, color: 0, mark: false };
+    let expected = draw(&renderer, &[bg.clone(), Shape::Text(good)], (120, 28), 96.0);
+    assert_eq!(draw(&renderer, &[bg, Shape::Text(t)], (120, 28), 96.0), expected);
+}
+
+#[test]
+fn wic_stride_and_buffer_length_must_fit_the_api() {
+    assert_eq!(offscreen::pixel_size(4, 3).unwrap(), (16, 48));
+    assert_eq!(offscreen::pixel_size(u32::MAX / 4, 1).unwrap(), (u32::MAX - 3, u32::MAX - 3));
+    for (w, h) in [(0, 1), (1, 0), (1 << 30, 1), (1 << 29, 2), (4, u32::MAX)] {
+        assert!(offscreen::pixel_size(w, h).is_err());
+    }
 }
 
 #[test]

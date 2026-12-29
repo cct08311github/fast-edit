@@ -22,6 +22,10 @@ impl Rect {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect { x, y, w: w.max(0.0), h: h.max(0.0) }
     }
+    /// Also check directly populated fields before using them as device coordinates.
+    pub(crate) fn valid(&self) -> bool {
+        self.w >= 0.0 && self.h >= 0.0 && [self.x, self.y, self.right(), self.bottom()].into_iter().all(f32::is_finite)
+    }
     /// X of the right edge.
     pub fn right(&self) -> f32 {
         self.x + self.w
@@ -191,7 +195,8 @@ pub struct Painter<'a> {
 impl<'a> Painter<'a> {
     /// `scale` is device pixels per DIP: the window's DPI divided by 96.
     pub fn new(theme: Theme, scale: f32, measure: &'a dyn Measure) -> Painter<'a> {
-        Painter { theme, scale: if scale > 0.0 { scale } else { 1.0 }, measure, shapes: vec![] }
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        Painter { theme, scale, measure, shapes: vec![] }
     }
 
     /// The shapes collected, in drawing order.
@@ -212,6 +217,14 @@ impl<'a> Painter<'a> {
     pub fn snap(&self, r: Rect) -> Rect {
         let (x, y) = (self.at(r.x), self.at(r.y));
         Rect::new(x, y, self.at(r.right()) - x, self.at(r.bottom()) - y)
+    }
+
+    /// Whole device pixels contained in the given bounds, even at fractional DPI.
+    pub(crate) fn inside(&self, r: Rect) -> Rect {
+        let start = |v: f32| (v * self.scale).ceil() / self.scale;
+        let end = |v: f32| (v * self.scale).floor() / self.scale;
+        let (x, y) = (start(r.x), start(r.y));
+        Rect::new(x, y, end(r.right()) - x, end(r.bottom()) - y)
     }
 
     /// A line width of `dips` as whole device pixels, never none.
@@ -282,6 +295,17 @@ impl<'a> Painter<'a> {
 mod tests {
     use super::*;
     use crate::theme::LIGHT;
+
+    #[test]
+    fn unusable_scales_fall_back_to_one() {
+        let r = Rect::new(1.3, 2.8, 3.5, 4.9);
+        let at_one = Painter::new(LIGHT, 1.0, &Fixed).snap(r);
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let p = Painter::new(LIGHT, scale, &Fixed);
+            assert_eq!(p.snap(r), at_one);
+            assert_eq!(p.line_width(1.0), 1.0);
+        }
+    }
 
     struct Fixed;
     impl Measure for Fixed {

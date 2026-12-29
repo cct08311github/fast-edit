@@ -19,8 +19,9 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(target: Option<String>) -> Self {
-        Self { root: target.as_deref().map_or(Root::Unknown, device), target: target.map(Into::into) }
+    fn new(letter: u8, target: Option<String>) -> Self {
+        let root = target.as_deref().map_or(Root::Unknown, |name| device(name, Some(letter)));
+        Self { root, target: target.map(Into::into) }
     }
 }
 
@@ -116,13 +117,21 @@ impl Drives {
 
     /// For an unattended move, pin the direct local device instead of
     /// resolving a possibly reassigned drive letter for each component.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(super) fn local_device(&mut self, path: &str) -> Option<String> {
-        if self.remote(path).is_some() {
-            return None;
-        }
+        // Callers address the first component at byte 3. Never strip
+        // an extended path prefix here or resolve a SUBST on their behalf.
         let Root::Drive(letter, _) = drive(path) else { return None };
-        query(letter).filter(|s| direct_device(s))
+        let binding = self.binding(letter, query);
+        binding.target.as_deref().filter(|s| direct_device(s)).map(str::to_owned)
+    }
+
+    fn binding(&mut self, letter: u8, lookup: impl FnOnce(u8) -> Option<String>) -> &Binding {
+        self.0[usize::from(letter - b'A')].get_or_insert_with(|| Binding::new(letter, lookup(letter)))
+    }
+
+    fn letter_for(&mut self, device: &str, mut lookup: impl FnMut(u8) -> Option<String>) -> Option<u8> {
+        (b'A'..=b'Z').find(|&letter| self.binding(letter, &mut lookup).target.as_deref() == Some(device))
     }
 
     #[cfg(test)]
@@ -134,7 +143,7 @@ impl Drives {
 
     #[cfg(test)]
     pub(super) fn set(&mut self, letter: u8, target: &str) {
-        self.0[usize::from(letter - b'A')] = Some(Binding::new(Some(target.to_owned())));
+        self.0[usize::from(letter - b'A')] = Some(Binding::new(letter, Some(target.to_owned())));
     }
 
     fn resolve(&mut self, path: &str, mut lookup: impl FnMut(u8) -> Option<String>) -> Option<String> {
@@ -143,9 +152,7 @@ impl Drives {
         // After 26 letters we must have a cycle. Never recurse.
         for _ in 0..self.0.len() {
             let Root::Drive(letter, _) = root else { break };
-            root = self.0[usize::from(letter - b'A')]
-                .get_or_insert_with(|| Binding::new(lookup(letter)))
-                .root.clone();
+            root = self.binding(letter, &mut lookup).root.clone();
         }
         match root {
             Root::Local => None,
@@ -162,9 +169,8 @@ fn query(letter: u8) -> Option<String> {
 
 /// A drive letter that names the same device as this volume.
 #[cfg(windows)]
-pub(super) fn volume_letter(volume: &str) -> Option<u8> {
-    let device = target_of(volume)?;
-    (b'A'..=b'Z').find(|&letter| query(letter).as_ref() == Some(&device))
+pub(super) fn volume_letter(volume: &str, drives: &mut Drives) -> Option<u8> {
+    drives.letter_for(&target_of(volume)?, query)
 }
 
 #[cfg(windows)]
@@ -240,7 +246,7 @@ fn server(unc: &str) -> Root {
 }
 
 fn direct_device(name: &str) -> bool {
-    matches!(device(name), Root::Local) && name.matches('\\').count() == 2
+    matches!(device(name, None), Root::Local) && name.matches('\\').count() == 2
 }
 
 /// Only for NT names obtained from an open file, never a drive mapping.
@@ -253,7 +259,7 @@ pub(crate) fn local_disk_name(path: &std::path::Path) -> bool {
     std::str::from_utf8(&raw[..end]).is_ok_and(direct_device)
 }
 
-fn device(target: &str) -> Root {
+fn device(target: &str, letter: Option<u8>) -> Root {
     let lower = target.to_ascii_lowercase();
     if let Some(path) = target.strip_prefix(r"\??\") {
         return dos_root(path);
@@ -269,19 +275,31 @@ fn device(target: &str) -> Root {
     {
         return Root::Local;
     }
-    match name {
-        "mup" => path = path.strip_prefix(r"lanmanredirector\").unwrap_or(path),
-        "lanmanredirector" | "webdavredirector" | "rdpdr" => {}
-        _ => return Root::Unknown,
-    }
-    // A provider and a drive/session identifier can precede the UNC name.
-    // Never translate other providers (including WebDAV) into SMB.
-    let mut smb = matches!(name, "mup" | "lanmanredirector");
-    while path.starts_with(';') {
-        let Some((provider, rest)) = path.split_once('\\') else { return Root::Unknown };
-        if provider != ";lanmanredirector" && !matches!(provider.as_bytes(), [b';', letter, b':', ..] if letter.is_ascii_alphabetic()) {
-            smb = false;
+    // Accept at most one SMB provider followed by at most one drive
+    // and logon identifier. Other providers can name a host but cannot
+    // supply a UNC spelling that may be used after a drive is remapped.
+    let mut smb = match name {
+        "mup" if path.starts_with(r"webdavredirector\") || path.starts_with(r"rdpdr\") => false,
+        "mup" => {
+            path = path.strip_prefix(r"lanmanredirector\")
+                .or_else(|| path.strip_prefix(r";lanmanredirector\"))
+                .unwrap_or(path);
+            true
         }
+        "lanmanredirector" => true,
+        "webdavredirector" | "rdpdr" => false,
+        _ => return Root::Unknown,
+    };
+    if path.starts_with(';') {
+        let (identifier, rest) = path.split_once('\\').unwrap_or((path, ""));
+        smb &= matches!(identifier.as_bytes(), [b';', drive, b':', id @ ..]
+            if Some(drive.to_ascii_uppercase()) == letter && (1..=16).contains(&id.len())
+                && id.iter().all(u8::is_ascii_hexdigit));
+        path = rest;
+    }
+    while path.starts_with(';') {
+        smb = false;
+        let Some((_, rest)) = path.split_once('\\') else { return Root::Unknown };
         path = rest;
     }
     let mut root = server(&target[target.len() - path.len()..]);
@@ -365,6 +383,35 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_device_uses_the_requests_snapshot_and_only_plain_drive_paths() {
+        let disk = r"\Device\HarddiskVolume31415";
+        let mut drives = Drives::simulated(b'X', disk);
+        drives.set(b'S', r"\??\X:\folder");
+        drives.set(b'N', r"\Device\Mup\host\share");
+        assert_eq!(drives.remote(r"x:\file"), None);
+        assert_eq!(drives.local_device(r"X:\other").as_deref(), Some(disk));
+        for name in [r"\\?\X:\file", r"\\?\UNC\host\share", r"X:file", r"X:/file", r"S:\file", r"N:\file"] {
+            assert_eq!(drives.local_device(name), None, "{name}");
+        }
+        let mut failed = Drives::default();
+        assert_eq!(failed.resolve(r"X:\file", |_| None).as_deref(), Some(""));
+        assert_eq!(failed.local_device(r"X:\other"), None);
+    }
+
+    #[test]
+    fn a_volume_lookup_does_not_refresh_already_examined_drive_letters() {
+        let disk = r"\Device\HarddiskVolume31415";
+        let mut drives = Drives::simulated(b'A', r"\Device\HarddiskVolume2");
+        assert_eq!(drives.resolve(r"B:\file", |_| None).as_deref(), Some(""));
+        assert_eq!(drives.letter_for(disk, |letter| {
+            assert_eq!(letter, b'C');
+            Some(disk.to_owned())
+        }), Some(b'C'));
+        assert_eq!(drives.letter_for(disk, |_| panic!("repeated drive query")), Some(b'C'));
+        assert_eq!(drives.local_device(r"C:\file").as_deref(), Some(disk));
+    }
+
+    #[test]
     fn unattended_checks_require_the_exact_local_device() {
         assert!(direct_device(r"\Device\HarddiskVolume22"));
         for name in [r"\Device\HarddiskVolume22\other", r"\Device\Mup\server\share", r"\??\D:\", r"\Device\Unknown"] {
@@ -413,6 +460,7 @@ mod tests {
         for target in [
             r"\Device\Mup\Server\Team\Sub",
             r"\Device\Mup\;LanmanRedirector\;Z:12\Server\Team\Sub",
+            r"\Device\Mup\LanmanRedirector\;z:0123456789AbCdEf\Server\Team\Sub",
             r"\Device\LanmanRedirector\;Z:12\Server\Team\Sub",
             r"\??\UNC\Server\Team\Sub",
         ] {
@@ -423,7 +471,17 @@ mod tests {
         for target in [
             r"\Device\WebDavRedirector\;Z:1\Host\Share",
             r"\Device\Mup\;WebDavRedirector\;Z:1\Host\Share",
+            r"\Device\Mup\WebDavRedirector\Host\Share",
+            r"\Device\Mup\rdpdr\Host\Share",
             r"\Device\Mup\;unknown\Host\Share",
+            r"\Device\Mup\;Z:\Host\Share",
+            r"\Device\Mup\;Z:nothex\Host\Share",
+            r"\Device\Mup\;Z:0123456789abcdef0\Host\Share",
+            r"\Device\Mup\;Y:12\Host\Share",
+            r"\Device\Mup\;Z:1\;Z:2\Host\Share",
+            r"\Device\Mup\;Z:1\;LanmanRedirector\Host\Share",
+            r"\Device\Mup\;LanmanRedirector\;LanmanRedirector\Host\Share",
+            r"\Device\LanmanRedirector\;Z:nothex\Host\Share",
             r"\Device\rdpdr\Host\Share",
             r"\Device\Mup\Host\Share\..\outside",
             r"\Device\Mup\Host\Share\bad.",

@@ -106,7 +106,13 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
     // files. The window sets its usual no-session warning.
     let Some(request) = direct(&independent.files) else { return Some(independent) };
     let Ok(file) = std::env::current_exe() else { return Some(independent) };
-    match elect(&file, &request, Arc::new(Listener)) {
+    after_election(independent, elect(&file, &request, Arc::new(Listener)), |text| {
+        window::message(HWND::default(), text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+    })
+}
+
+fn after_election(independent: Start, election: Election, confirm: impl FnOnce(&str) -> bool) -> Option<Start> {
+    match election {
         Election::Owner(server) => Some(Start { server: Some(server), ..independent }),
         Election::Answer(answer) if answer.code == Code::TAKEN => None,
         Election::NotSent => Some(independent),
@@ -124,7 +130,7 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
                 }
                 _ => "無法交給另一個視窗。要改用新視窗嗎？".into(),
             };
-            (window::message(HWND::default(), &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(independent)
+            confirm(&text).then_some(independent)
         }
     }
 }
@@ -267,6 +273,10 @@ fn input() -> Result<Option<Start>, i32> {
 }
 
 fn prepare(request: Request, until: Instant, startup: &Startup) -> Answer {
+    prepare_with(request, until, startup, Pending::enqueue)
+}
+
+fn prepare_with(request: Request, until: Instant, startup: &Startup, enqueue: impl FnOnce(Pending) -> Answer) -> Answer {
     // Registered before the pipe is served: the sender may send it again there.
     let id = request.id;
     let serving = &startup.claimed;
@@ -302,7 +312,9 @@ fn prepare(request: Request, until: Instant, startup: &Startup) -> Answer {
                     if !startup.install(start, by) {
                         return Code::BUSY.into();
                     }
-                    pending.enqueue()
+                    // Other callers may already be using this listener.
+                    // A failed handoff refuses only the initial request.
+                    enqueue(pending)
                 }
             })
         }
@@ -482,6 +494,65 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_after_install_cannot_acknowledge_the_job_or_take_back_the_listener() {
+        use super::super::listener::{Permit, Reopen};
+
+        let _pipe = race::pipe();
+        let _one = window::posted_alone();
+        let startup = Startup::default();
+        let request = crate::instance::request(Action::Show {});
+        let until = Instant::now() + Duration::from_secs(30);
+        let answer = prepare_with(request.clone(), until, &startup, |pending| {
+            assert!(startup.receiver.0.load(Ordering::Acquire));
+            let _reopen = Reopen;
+            Listener::stop();
+            pending.enqueue()
+        });
+        assert_eq!(answer.code, Code::BUSY);
+        Permit::assert_empty();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (said, heard) = mpsc::channel();
+        tx.send((answer, move |a: &Answer| said.send(a.code).unwrap())).unwrap();
+        let start = settle(&rx, until, &startup).unwrap().unwrap();
+        assert!(start.primary());
+        assert_eq!(heard.try_recv(), Ok(Code::BUSY));
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(ask(EDITOR, &exe, &request).unwrap().code, Code::TAKEN);
+        let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
+        window::run_posted(&mut app, |a| a.front_requested);
+        Permit::assert_empty();
+    }
+
+    #[test]
+    fn a_pipe_repeat_during_cold_handoff_waits_for_the_first_post() {
+        use super::super::listener::Permit;
+
+        let _pipe = race::pipe();
+        let _one = window::posted_alone();
+        let startup = Startup::default();
+        let request = crate::instance::request(Action::Show {});
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut repeat = None;
+        let answer = prepare_with(request.clone(), until, &startup, |pending| {
+            let copy = request.clone();
+            let exe = std::env::current_exe().unwrap();
+            let worker = std::thread::spawn(move || ask(EDITOR, &exe, &copy).unwrap());
+            while !Listener::repeat_waiting(&request.id) {
+                assert!(!worker.is_finished() && Instant::now() < until);
+                std::thread::yield_now();
+            }
+            repeat = Some(worker);
+            pending.enqueue()
+        });
+        assert_eq!(answer.code, Code::TAKEN);
+        assert_eq!(repeat.unwrap().join().unwrap(), answer);
+        assert_eq!(Listener::queue_usage(), (1, 0, 0, 1));
+        let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
+        window::run_posted(&mut app, |a| a.front_requested);
+        Permit::assert_empty();
+    }
+
+    #[test]
     fn a_registered_listener_outlives_a_stalled_reply_worker() {
         use super::super::listener::Permit;
         let _pipe = race::pipe();
@@ -535,13 +606,7 @@ mod tests {
         let request = direct(&[PathBuf::from(r"C:\FastEdit-test\closing.txt")]).unwrap();
         let mut closing = Some(Server::start(EDITOR, Arc::new(Listener)).unwrap());
         Listener::stop();
-        struct Reopen;
-        impl Drop for Reopen {
-            fn drop(&mut self) {
-                Listener::reopen();
-            }
-        }
-        let _reset = Reopen;
+        let _reset = super::super::listener::Reopen;
         let mut tries = 0;
         let result = contest(|| {
             tries += 1;
@@ -611,11 +676,16 @@ mod tests {
         for code in [Code::TAKEN, Code::BUSY] {
             let (tx, rx) = mpsc::sync_channel(1);
             let (release, held) = mpsc::channel::<()>();
-            tx.send((code.into(), move |_: &Answer| { let _ = held.recv(); })).unwrap();
+            let (entered, started) = mpsc::channel();
+            tx.send((code.into(), move |answer: &Answer| {
+                entered.send(answer.code).unwrap();
+                let _ = held.recv();
+            })).unwrap();
             let from = Instant::now();
             // Long enough for "taken" to be begun.
             assert_eq!(settle(&rx, from + MARGIN + Duration::from_millis(300), &Startup::default()).map(|_| ()), Err(2));
             assert!(from.elapsed() < Duration::from_secs(10));
+            assert_eq!(started.try_recv(), Ok(code));
             drop(release);
         }
     }
@@ -813,6 +883,38 @@ mod tests {
         assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap(), format!("owner-{winner}").as_bytes());
         drop(results);
         Permit::assert_empty();
+    }
+
+    #[test]
+    fn only_explicit_consent_opens_an_independent_window_after_an_uncertain_reply_or_refusal() {
+        let files = vec![PathBuf::from(r"C:\FastEdit-test\sample.txt")];
+        let start = || Start { files: files.clone(), ..Start::default() };
+        for allow in [false, true] {
+            for (result, reason) in [
+                (Election::Closing, "正在關閉"),
+                (Election::NoAnswer, "可能已經開啟"),
+                (Election::Answer(Code::PATH.into()), "檔案路徑"),
+                (Election::Answer(Code::BUSY.into()), "正忙"),
+                (Election::Answer(Code::ACTION.into()), "不接受"),
+            ] {
+                let mut asked = false;
+                let choice = after_election(start(), result, |text| {
+                    assert!(text.contains(reason));
+                    asked = true;
+                    allow
+                });
+                assert!(asked);
+                assert_eq!(choice.is_some(), allow);
+                if let Some(window) = choice {
+                    assert!(!window.primary());
+                    assert_eq!(window.files, files);
+                }
+            }
+        }
+        let independent = after_election(start(), Election::NotSent, |_| panic!("not sent")).unwrap();
+        assert!(!independent.primary());
+        assert_eq!(independent.files, files);
+        assert!(after_election(start(), Election::Answer(Code::TAKEN.into()), |_| panic!("taken")).is_none());
     }
 
     #[test]

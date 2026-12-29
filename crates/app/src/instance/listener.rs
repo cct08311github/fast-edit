@@ -10,6 +10,16 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct Listener;
 
+#[cfg(test)]
+pub(super) struct Reopen;
+
+#[cfg(test)]
+impl Drop for Reopen {
+    fn drop(&mut self) {
+        Listener::reopen();
+    }
+}
+
 #[derive(Default)]
 struct Used {
     jobs: usize,
@@ -26,6 +36,8 @@ pub(super) struct Permit {
 }
 
 const BYTES: usize = 8 << 20;
+// Never admit new work against poisoned accounting. Existing owners
+// must still release their reservations and the window may shut down.
 static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, files: 0, bytes: 0, posted: 0, closed: false });
 
 impl Listener {
@@ -37,6 +49,11 @@ impl Listener {
     #[cfg(test)]
     pub(crate) fn queue_usage() -> (usize, usize, usize, usize) {
         Permit::counts()
+    }
+
+    #[cfg(test)]
+    pub(super) fn repeat_waiting(id: &str) -> bool {
+        SEEN.has_waiter(id)
     }
 
     /// Only the window thread may finish closing. A request that has
@@ -200,6 +217,8 @@ impl Receiver for Listener {
                     Action::Moved(moved) => super::movement::live(moved, until),
                     action => {
                         let mut answer = Pending::checked(action, until).map_or_else(Answer::from, Pending::enqueue);
+                        // A positive refusal and a closed listener at reply
+                        // time are both required to permit a new election.
                         if answer.code == Code::BUSY && USED.lock().is_ok_and(|used| used.closed) {
                             answer.result.insert("closing".into(), true.into());
                         }
@@ -298,6 +317,27 @@ mod tests {
         assert_eq!(crate::files::APP_DATA_LOOKUPS.get(), before);
         Permit::assert_empty();
         answer
+    }
+
+    #[test]
+    fn status_is_busy_during_session_startup_and_exit() {
+        let _one = posted_alone();
+        let area = crate::session::tests::Area::new();
+        // Hold only the fixture's lease to keep the session loader pending.
+        let lease = crate::files::store::Store::at(area.0.clone()).unwrap();
+        let mut app = App::new(Default::default(), 96.0).unwrap();
+        app.begin_session(Some(area.0.clone()));
+        let query = || Files { files: vec![FileRef::new(r"\\offline\share\file")] };
+        assert!(app.journal.starting());
+        let starting = query_window(&mut app, query());
+        assert!(app.journal.starting());
+        drop(lease);
+        run_posted(&mut app, |a| !a.journal.starting());
+        assert_eq!(starting.code, Code::BUSY);
+        assert_eq!(query_window(&mut app, query()).result["states"], serde_json::json!(["unknown"]));
+        app.quit = true;
+        assert_eq!(query_window(&mut app, query()).code, Code::BUSY);
+        assert!(app.requests.is_empty() && !app.front_requested && app.tab().buf.is_blank());
     }
 
     #[test]
@@ -518,6 +558,7 @@ mod tests {
 
         // Already validated when the user quits, not yet accepted.
         let late = Pending::checked(open(), Instant::now() + CHECK).ok().unwrap();
+        let reopen = Reopen;
         assert!(quit(&mut app));
         assert_eq!(late.enqueue().code, Code::BUSY);
         assert_eq!(Listener.take(request(open())).code, Code::BUSY);
@@ -530,9 +571,9 @@ mod tests {
         };
         assert_eq!(Listener.take(request(Action::Moved(moved))).code, Code::BUSY);
         let refused = request(Action::Show {});
-        assert_eq!(Listener.take(refused.clone()).code, Code::BUSY);
+        assert!(Listener::closing(&Listener.take(refused.clone())));
         Permit::assert_empty();
-        Listener::reopen();
+        drop(reopen);
         app.carry_on();
         // Refused while closing, so the same request is taken afterwards.
         assert_eq!(Listener.take(refused).code, Code::TAKEN);

@@ -149,6 +149,15 @@ pub(crate) fn pin(path: &Path) -> io::Result<Pinned> {
     acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, Links::Refused)
 }
 
+/// Hold a move target and all its ancestors without denying unrelated
+/// saves in the same directory. Pin the leaf first, then replace the last
+/// directory handle without ever sharing deletion.
+pub(super) fn pin_for_move(path: &Path) -> io::Result<Pinned> {
+    let mut held = pin(path)?;
+    held.parent.prepare_rename()?;
+    Ok(held)
+}
+
 /// Comparisons allow file replacement during the read and detect a
 /// change by checking the identity, size and time before and after.
 pub(super) fn open(path: &Path, read: bool) -> io::Result<File> {
@@ -336,14 +345,16 @@ fn inspect(file: &File, directory: bool, links: Links) -> io::Result<bool> {
     let attributes = meta.file_attributes();
     let recall = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
-    if meta.is_dir() != directory {
-        return Err(denied("路徑上的資料夾或檔案種類不符"));
-    }
     if links == Links::Refused && (reparse || attributes & recall.0 != 0) {
         return Err(denied("路徑上有重新導向點或需要下載的檔案"));
     }
     if classify_name(attributes, || tag(file))? {
         return Err(denied("路徑上有連接點或符號連結"));
+    }
+    // A directory junction can report is_dir() == false. State the
+    // redirection refusal above before checking the remaining types.
+    if meta.is_dir() != directory {
+        return Err(denied("路徑上的資料夾或檔案種類不符"));
     }
     Ok(reparse)
 }
@@ -1047,9 +1058,14 @@ mod tests {
         assert!(matches!(walk(path.to_str().unwrap(), &mut Drives::default(), soon()), Walk::Direct));
         let found = super::super::resolve::resolve(through, &mut Drives::default(), |p, d| walk(p, d, soon()), super::super::network::volume_letter);
         assert_eq!(found, super::super::resolve::Resolved::Local(path.to_str().unwrap().into()));
-        assert!(pin(&link.join("範例.txt")).is_err());
+        let through = &link.join("範例.txt");
+        let refused = pin(through).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(refused.to_string(), "路徑上有重新導向點或需要下載的檔案");
         for read in [false, true] {
-            assert!(shared(&link.join("範例.txt"), read).is_err());
+            let harmless = shared(through, read).unwrap_err();
+            assert_eq!(harmless.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(harmless.to_string(), "路徑上有連接點或符號連結");
             assert!(open(&dir, read).is_err());
             assert!(open(&link.join("範例.txt"), read).is_err());
             assert!(open(&area.join(r"missing\file"), read).is_err());

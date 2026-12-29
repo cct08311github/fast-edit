@@ -68,7 +68,11 @@ fn unknown_or_contradictory_identity_and_encryption_downgrades_do_not_pass() {
     let mut cross = s;
     other_volume(&mut cross);
     assert!(test(s, cross));
-    assert!(!test(s, Stamp { modified: 5, ..cross }));
+    // FILETIME uses 100 ns ticks. Even sub-second rounding on a new
+    // volume is not proof that the original bytes are still there.
+    for ticks in [1, 10_000_000, 30_000_000] {
+        assert!(!test(s, Stamp { modified: s.modified + ticks, ..cross }));
+    }
     assert!(!test(s, Stamp { len: 2, ..cross }));
     assert!(!test(s, Stamp { encrypted: false, ..cross }));
     assert!(!test(s, Stamp { encrypted: false, ..s }));
@@ -80,6 +84,56 @@ fn unknown_or_contradictory_identity_and_encryption_downgrades_do_not_pass() {
     req.to = req.from.clone();
     assert!(verify(&req, true, String::new(), s, s).is_some());
     assert!(verify(&req, true, String::new(), s, cross).is_none());
+}
+
+#[test]
+fn a_move_holds_the_target_and_ancestors_without_blocking_other_saves() -> std::io::Result<()> {
+    let area = Area::new();
+    let top = area.0.join("top");
+    let dir = top.join("folder");
+    fs::create_dir_all(&dir)?;
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    let (tmp, other) = (dir.join("temp"), dir.join("other"));
+    fs::write(&old, b"moved")?;
+    fs::write(&tmp, b"saved")?;
+    fs::write(&other, b"prior")?;
+    let row = Row {
+        id: 1, token: 1, name: old.to_str().unwrap().to_owned(), stamp: Some(Stamp::of_path(&old)?),
+    };
+    fs::rename(&old, &new)?;
+    let mut pins = Vec::new();
+    let checked = check(&request(&old, &new), vec![row], Instant::now() + WAIT, &mut pins).unwrap();
+    assert!(checked[0].target.is_some());
+    assert_eq!(pins.len(), 1);
+    fs::rename(&tmp, &other)?;
+    assert_eq!(fs::read(&other)?, b"saved");
+    assert!(fs::rename(&new, &old).is_err());
+    assert!(fs::OpenOptions::new().write(true).open(&new).is_err());
+    assert!(fs::rename(&dir, top.join("changed")).is_err());
+    assert!(fs::rename(&top, area.0.join("moved")).is_err());
+    assert_eq!(fs::read(&new)?, b"moved");
+    drop(pins);
+    fs::rename(&new, &old)?;
+    fs::rename(&dir, top.join("changed"))?;
+    fs::rename(&top, area.0.join("moved"))
+}
+
+#[test]
+fn a_swap_or_a_shared_identity_cannot_displace_another_tab() {
+    let stamp = |n| Stamp { id: (1, n as u64), identity: Some((1, [n; 16])), len: 4, modified: 8, encrypted: false };
+    let row = |id, name: &str, n| Row { id, token: 1, name: name.into(), stamp: Some(stamp(n)) };
+    let target = |path: &str, n| Target { path: path.into(), stamp: stamp(n), cross: false, changed: false };
+    let a = row(1, r"C:\a", 1);
+    let b = row(2, r"C:\b", 2);
+    let mut taken = Taken::default();
+    for entry in [&a, &b] {
+        taken.add(entry.id, Some(&entry.name), entry.stamp);
+    }
+    assert!(!taken.reserve(&a, &target(&b.name, 1), false));
+    assert!(!taken.reserve(&b, &target(&a.name, 2), false));
+    taken.add(3, Some(r"C:\alias"), a.stamp);
+    assert!(!taken.reserve(&a, &target(r"C:\new", 1), false));
+    assert!(taken.reserve(&b, &target(r"C:\new", 2), false));
 }
 
 #[test]
@@ -669,6 +723,7 @@ fn replacing_the_document_retires_its_comparison_and_waiting_save() {
     a.push(Cmd::Insert("x".into(), EditKind::Single));
     let stamp = Stamp::of_path(&path).unwrap();
     let token = a.tab().buf.token;
+    let retired = Arc::downgrade(&a.tab().buf.cancel);
     compare::begin(a.tab_mut(), path.clone(), stamp);
     assert!(a.tab().buf.comparing);
     a.save(a.id(), None, false);
@@ -679,6 +734,12 @@ fn replacing_the_document_retires_its_comparison_and_waiting_save() {
     let b = &a.tab().buf;
     assert_ne!(b.token, token);
     assert!(!b.comparing && !b.saving && b.saving_to.is_none());
+    // The comparison holds the retired cancellation flag through its
+    // final file check and the posting of the reply. Drain that reply too.
+    run_posted(&mut a, |_| retired.upgrade().is_none());
+    let (sent, seen) = mpsc::channel();
+    window::post(move |_| sent.send(()).unwrap());
+    run_posted(&mut a, |_| seen.try_recv().is_ok());
     a.receive(a.id(), crate::tab::Version::Content(token), |_, _| panic!("a replaced document received a stale result"));
     assert!(a.modals.is_empty());
     assert_eq!(fs::read(&path).unwrap(), b"saved");

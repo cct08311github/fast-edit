@@ -73,6 +73,8 @@ fn verify(request: &Moved, exact: bool, path: String, old: Stamp, new: Stamp) ->
         return None;
     }
     let cross = before.0 != after.0;
+    // On another volume even a rounded timestamp leaves the move
+    // unverified. Keep the old name instead of accepting a tolerance.
     let changed = (old.len, old.modified) != (new.len, new.modified);
     if (old.encrypted && !new.encrypted) || (cross && changed) || (!cross && before != after) {
         return None;
@@ -107,7 +109,7 @@ fn check(request: &Moved, rows: Vec<Row>, until: Instant, pins: &mut Vec<local::
             if handles == 0 {
                 return None;
             }
-            let pin = local::pin(Path::new(&path)).ok()?;
+            let pin = local::pin_for_move(Path::new(&path)).ok()?;
             let new = Stamp::of(pin.file()).ok()?;
             let t = verify(request, exact, path, old, new)?;
             handles = handles.checked_sub(pin.count())?;

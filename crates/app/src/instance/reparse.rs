@@ -122,6 +122,7 @@ mod tests {
             (SYMLINK, 1, r"\??\C:\a"),
             (SYMLINK, 1, r"C:\a"),
             (SYMLINK, 1, r"\top"),
+            (SYMLINK, 1, r"Volume{a}\data"),
             (SYMLINK, 1, r"\Device\HarddiskVolume2\top"),
             (SYMLINK, 1, r"\DosDevices\UNC\server\share"),
             (SYMLINK, 1, r"\\server\share"),

@@ -92,6 +92,14 @@ impl Replay {
     }
 
     #[cfg(all(windows, test))]
+    pub(super) fn has_waiter(&self, id: &str) -> bool {
+        // The entry and runner hold one reference each until completion.
+        self.lock().iter().any(|e| {
+            e.id == id && e.done.is_none() && e.outcome.as_ref().is_some_and(|o| Arc::strong_count(o) > 2)
+        })
+    }
+
+    #[cfg(all(windows, test))]
     pub(super) fn clear(&self) {
         self.lock().retain(|e| e.done.is_none());
     }
@@ -121,7 +129,9 @@ impl Drop for Running<'_> {
                 entries.push_back(entry);
                 let mut total: usize = entries.iter().filter_map(|e| e.done).map(|(_, len)| len).sum();
                 while total > self.replay.bytes {
-                    let Some(oldest) = entries.iter().position(|e| e.done.is_some()) else { break };
+                    // A marker without a payload protects an uncertain action.
+                    // Only age and entry count can evict it.
+                    let Some(oldest) = entries.iter().position(|e| e.done.is_some_and(|(_, len)| len > 0)) else { break };
                     total -= entries.remove(oldest).and_then(|e| e.done).map_or(0, |(_, len)| len);
                 }
             }
@@ -320,6 +330,36 @@ mod tests {
             });
         }
         fill(&replay(), 0);
+    }
+
+    #[test]
+    fn byte_pressure_does_not_forget_an_uncertain_action() {
+        let size = Answer::from(Code::TAKEN).to_text("a").len();
+        let r = Replay::new(KEEP, size);
+        let large = Answer { message: "x".repeat(size), ..Code::TAKEN.into() };
+        assert_eq!(r.run("u", A, soon(), || large).code, Code::NO_ANSWER);
+        for id in ["a", "b", "c"] {
+            assert_eq!(ask(&r, id, A, Code::TAKEN), (Code::TAKEN, true));
+        }
+        assert_eq!(ask(&r, "u", A, Code::TAKEN), (Code::NO_ANSWER, false));
+        assert_eq!(ask(&r, "u", B, Code::TAKEN), (Code::MALFORMED, false));
+        assert_eq!(ask(&r, "c", A, Code::TAKEN), (Code::TAKEN, false));
+        assert_eq!(r.lock().len(), 2);
+    }
+
+    #[test]
+    fn uncertain_markers_are_still_bounded_by_age_and_count() {
+        let expired = Replay::new(Duration::ZERO, 0);
+        for _ in 0..2 {
+            assert_eq!(ask(&expired, "u", A, Code::TAKEN), (Code::NO_ANSWER, true));
+        }
+        let limited = Replay::new(KEEP, 0);
+        for id in 0..=ENTRIES {
+            assert_eq!(ask(&limited, &id.to_string(), A, Code::TAKEN), (Code::NO_ANSWER, true));
+        }
+        assert_eq!(limited.lock().len(), ENTRIES);
+        assert_eq!(ask(&limited, "1", A, Code::TAKEN), (Code::NO_ANSWER, false));
+        assert_eq!(ask(&limited, "0", A, Code::TAKEN), (Code::NO_ANSWER, true));
     }
 
     #[test]

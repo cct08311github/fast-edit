@@ -229,6 +229,60 @@ fn status_times_out_after_one_second_without_resending() {
     assert_eq!(slow.calls.load(Ordering::Acquire), 1);
 }
 
+fn input_reply(request: &Request, args: [&str; 3], marker: &str) -> Vec<u8> {
+    std::thread::scope(|scope| {
+        // On failure reap the child before the scope joins the pipe reader.
+        let mut child = Contender(
+            Command::new(std::env::current_exe().unwrap())
+                .args(args)
+                .env(marker, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        let reader = scope.spawn(move || {
+            let mut reply = Vec::new();
+            stdout.take(4097).read_to_end(&mut reply).unwrap();
+            reply
+        });
+        child.0.stdin.take().unwrap().write_all(&request.to_text().unwrap()).unwrap();
+        let end = Instant::now() + Duration::from_secs(15);
+        while child.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "no answer to input");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reply = reader.join().unwrap();
+        assert!(reply.len() <= 4096, "oversized reply");
+        assert!(child.0.wait().unwrap().success());
+        reply
+    })
+}
+
+#[test]
+fn a_cold_input_installs_a_primary_and_acknowledges_one_post() {
+    const CHILD: &str = "FASTEDIT_TEST_COLD_INPUT";
+    const ARGS: [&str; 3] = [
+        "--exact", "instance::launch::race::a_cold_input_installs_a_primary_and_acknowledges_one_post", "--test-threads=1",
+    ];
+    if std::env::var_os(CHILD).is_some() {
+        assert!(std::env::args_os().skip(1).eq(ARGS));
+        io::stdout().write_all(&[0]).unwrap();
+        io::stdout().flush().unwrap();
+        let start = super::input().unwrap().unwrap();
+        assert!(start.primary());
+        assert_eq!(crate::instance::Listener::queue_usage(), (1, 0, 0, 1));
+        drop(start);
+        std::process::exit(0);
+    }
+    let _pipe = pipe();
+    let request = Request { id: "cold-show".into(), action: Action::Show {} };
+    let reply = input_reply(&request, ARGS, CHILD);
+    let start = reply.iter().position(|&b| b == 0).unwrap() + 1;
+    assert_eq!(Answer::read(&reply[start..], &request.id).unwrap().code, Code::TAKEN);
+}
+
 #[test]
 fn a_forwarded_input_without_an_answer_says_so_once() {
     const CHILD: &str = "FASTEDIT_TEST_SLOW_INPUT";
@@ -249,34 +303,7 @@ fn a_forwarded_input_without_an_answer_says_so_once() {
         // The server's 30 s watchdog outlasts both the 14 s startup guard
         // and the parent's 15 s wait for the child.
         let (server, release, slow) = Slow::start(DEADLINE);
-        let reply = std::thread::scope(|scope| {
-            // On failure reap the child before the scope joins the pipe reader.
-            let mut child = Contender(
-                Command::new(std::env::current_exe().unwrap())
-                    .args(ARGS)
-                    .env(CHILD, "1")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            );
-            let stdout = child.0.stdout.take().unwrap();
-            let reader = scope.spawn(move || {
-                let mut reply = Vec::new();
-                stdout.take(4097).read_to_end(&mut reply).unwrap();
-                reply
-            });
-            child.0.stdin.take().unwrap().write_all(&request.to_text().unwrap()).unwrap();
-            let end = Instant::now() + Duration::from_secs(15);
-            while child.0.try_wait().unwrap().is_none() {
-                assert!(Instant::now() < end, "no answer to forwarded input");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let reply = reader.join().unwrap();
-            assert!(reply.len() <= 4096, "oversized reply");
-            assert!(child.0.wait().unwrap().success());
-            reply
-        });
+        let reply = input_reply(&request, ARGS, CHILD);
         // The caller must have timed out, not received the server's own BUSY.
         assert_eq!(slow.calls.load(Ordering::Acquire), 1);
         assert!(!slow.finished.load(Ordering::Acquire));

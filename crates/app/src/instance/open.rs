@@ -235,17 +235,21 @@ impl Batch {
 /// keeps the same server name when the tab is eventually selected. Drive
 /// letters must resolve to a direct local device, both now and at each read.
 pub(crate) fn session_questions(s: &mut Session) -> io::Result<VecDeque<String>> {
-    let mut drives = Drives::default();
+    session_questions_with(s, Drives::default())
+}
+
+fn session_questions_with(s: &mut Session, mut drives: Drives) -> io::Result<VecDeque<String>> {
     let mut local = BTreeSet::new();
     let mut servers = BTreeSet::new();
-    for entry in &mut s.tabs {
+    let mut restrictions = Vec::with_capacity(s.tabs.len());
+    for entry in &s.tabs {
         let name = entry.path.as_deref().ok_or(io::ErrorKind::InvalidData)?;
         if !fast_protocol::is_path_accepted(name) || files::disk_path(Path::new(name))?.as_os_str() != name {
             return Err(io::Error::other("工作階段含有不支援的檔案路徑"));
         }
         // The file cannot grant consent or turn off local pinning.
-        entry.local_only = !name.starts_with(r"\\");
-        if entry.local_only {
+        let local_only = !name.starts_with(r"\\");
+        if local_only {
             if local.insert(name.as_bytes()[0].to_ascii_uppercase()) && drives.local_device(name).is_none() {
                 return Err(io::Error::other("無法確認工作階段的磁碟位置。網路檔案請改用完整的 UNC 路徑"));
             }
@@ -256,6 +260,11 @@ pub(crate) fn session_questions(s: &mut Session) -> io::Result<VecDeque<String>>
             }
             servers.insert(host);
         }
+        restrictions.push(local_only);
+    }
+    // The entire session must be valid before changing even the first tab.
+    for (entry, local_only) in s.tabs.iter_mut().zip(restrictions) {
+        entry.local_only = local_only;
     }
     Ok(questions(s.tabs.len(), servers, Vec::new()))
 }
@@ -329,6 +338,70 @@ fn session_paths_need_direct_local_disks_or_explicit_servers() {
     }
 }
 
+#[test]
+fn an_invalid_later_session_entry_leaves_all_restrictions_untouched() {
+    use fastedit_core::session::Entry;
+    for bad in [None, Some(r"C:\bad:stream"), Some(r"\\bad host\share\file")] {
+        let session = Session {
+            tabs: vec![
+                Entry { path: Some(r"\\host\share\file".into()), local_only: true, ..Entry::default() },
+                Entry { path: bad.map(str::to_owned), ..Entry::default() },
+            ],
+            ..Session::default()
+        };
+        let mut candidate = session.clone();
+        assert!(session_questions(&mut candidate).is_err(), "{bad:?}");
+        assert_eq!(candidate, session);
+    }
+}
+
+#[test]
+fn a_session_cannot_turn_a_substitution_or_mapping_into_a_direct_disk() {
+    use fastedit_core::session::Entry;
+    for target in [r"\??\C:\folder", r"\Device\Mup\host\share", r"\Device\Unknown"] {
+        let mut drives = Drives::simulated(b'C', r"\Device\HarddiskVolume1");
+        drives.set(b'X', target);
+        let mut session = Session {
+            tabs: vec![Entry { path: Some(r"X:\file".into()), ..Entry::default() }],
+            ..Session::default()
+        };
+        assert!(session_questions_with(&mut session, drives).is_err(), "{target}");
+        assert!(!session.tabs[0].local_only);
+    }
+}
+
+#[test]
+fn a_modal_during_dispatch_keeps_the_remaining_items_in_order() {
+    use crate::instance::listener::Pending;
+    use fast_protocol::{Action, FileRef, Place};
+
+    let _one = crate::window::posted_alone();
+    let mut app = App::new(Default::default(), 96.0).unwrap();
+    let files = [r"\\host\share\one", r"\\host\share\two"].map(|name| Place {
+        file: FileRef::new(name), line: None, column: None, page: None,
+    });
+    let action = Action::Open(Open { files: files.to_vec(), temporary: true });
+    let Pending::Open(mut batch) = Pending::checked(action, Instant::now() + Duration::from_secs(4)).ok().unwrap() else {
+        panic!("expected an open");
+    };
+    // A mapping that cannot be rechecked always fails before file I/O.
+    assert_eq!(batch.questions.len(), 1);
+    batch.questions.clear();
+    for item in &mut batch.pending {
+        item.seen = DriveCheck::Unavailable;
+    }
+    app.requests.push_back(batch);
+    assert!(app.open_requests(None));
+    assert!(app.requests_busy());
+    assert_eq!(app.requests[0].pending.len(), 1);
+    assert_eq!(app.requests[0].pending[0].path, Path::new(r"\\host\share\two"));
+    assert!(!app.open_requests(None));
+    app.modals.clear();
+    assert!(!app.open_requests(None));
+    assert!(app.requests.is_empty() && app.requests_busy() && app.tab().buf.is_blank());
+    Permit::assert_empty();
+}
+
 impl Buffer {
     pub(crate) fn temporary_file(&self) -> bool {
         self.temporary || (self.path.is_none() && self.wanted.is_some() && self.destination.temporary)
@@ -365,6 +438,10 @@ impl App {
         let start = Instant::now();
         let mut drives = Drives::default();
         for _ in 0..8 {
+            // A synchronous failure or tab switch can make the window busy.
+            if self.requests_busy() {
+                break;
+            }
             let Some(item) = batch.pending.pop_front() else { break };
             let destination = item.destination;
             match item.confirmed(&mut drives) {

@@ -449,6 +449,33 @@ fn unread_drafts_are_never_relabelled_and_a_late_efs_change_releases_the_save() 
 }
 
 #[test]
+fn a_live_move_of_a_shorter_dormant_file_round_trips_the_session() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    let mut entry = dir.entry(1);
+    let old = PathBuf::from(entry.path.as_ref().unwrap());
+    let new = dir.0.join("moved");
+    entry.top = entry.caret;
+    a.tabs.push(Tab::dormant(&entry));
+    fs::rename(&old, &new).unwrap();
+    fs::write(&new, b"x").unwrap();
+    counts(run(&mut a, request(&old, &new)), 1, 0);
+    assert!(a.tabs[1].buf.parked.is_some());
+    let saved = a.tabs[1].session_entry().unwrap().unwrap();
+    let session = Session { tabs: vec![saved], ..Session::default() };
+    dir.seed(&session);
+    let mut store = Store::at(dir.0.clone()).unwrap();
+    let loaded = store.load();
+    assert!(loaded.warning.is_empty());
+    assert_eq!(loaded.session.tabs.len(), 1);
+    let t = &loaded.session.tabs[0];
+    assert_eq!(t.path.as_deref(), new.to_str());
+    assert!(t.local_only && t.confirm_original && t.backup.is_none());
+    assert_eq!((t.top, t.caret, t.anchor), (1, 1, 1));
+}
+
+#[test]
 fn a_shrunk_file_cannot_invalidate_a_whole_folder_move() {
     let dir = Area::new();
     let session = Session { tabs: vec![dir.entry(1), dir.entry(2)], ..Default::default() };

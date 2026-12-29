@@ -13,9 +13,20 @@ enum Root {
 #[derive(Default)]
 pub(super) struct Drives([Option<Root>; 26]);
 
+// Bound each allocation while joining drive mappings. A UTF-16 unit
+// takes at most three UTF-8 bytes. Check the exact protocol limit on
+// the full name, including the drive or share, before using it.
+fn prepend(tail: &mut String, sub: &str) -> Option<()> {
+    if sub.len() + tail.len() > 3 * 32_000 {
+        return None;
+    }
+    tail.insert_str(0, sub);
+    Some(())
+}
+
 impl Drives {
     /// None means a local volume. An empty server name means that the
-    /// request cannot be tied to a location and must be rejected.
+    /// location is unknown and cannot be used unattended.
     pub(super) fn remote(&mut self, path: &str) -> Option<String> {
         self.resolve(path, query)
     }
@@ -31,10 +42,7 @@ impl Drives {
         for _ in 0..self.0.len() {
             match self.0[usize::from(letter - b'A')].as_ref()? {
                 Root::Drive(next, sub) => {
-                    if sub.len() + tail.len() > 3 * 32_000 {
-                        return None;
-                    }
-                    tail.insert_str(0, sub);
+                    prepend(&mut tail, sub)?;
                     letter = *next;
                 }
                 Root::Server { unc: Some(root), .. } => {
@@ -49,23 +57,29 @@ impl Drives {
 
     /// A local path with SUBST replaced by the folder it names, as `X:\…`.
     pub(super) fn actual(&mut self, path: &str) -> Option<String> {
-        if self.remote(path).is_some() {
+        // Internal paths may have an extended drive prefix. Don't fix
+        // slashes or trim an invalid name while expanding a mapping.
+        let plain = path.strip_prefix(r"\\?\").unwrap_or(path);
+        if !fast_protocol::is_path_accepted(plain) || self.remote(path).is_some() {
             return None;
         }
-        let Root::Drive(mut letter, mut tail) = path_root(&path.replace('/', r"\")) else { return None };
+        let Root::Drive(mut letter, mut tail) = drive(plain) else { return None };
         for step in 0..self.0.len() {
             match self.0[usize::from(letter - b'A')].as_ref()? {
                 Root::Drive(next, sub) => {
-                    tail.insert_str(0, sub);
+                    prepend(&mut tail, sub)?;
                     letter = *next;
                 }
                 Root::Local if step == 0 && !path.starts_with('\\') => return Some(path.to_owned()),
-                // drive() strips trailing separators to join SUBST targets.
+                // drive() strips the separator used to join SUBST targets.
                 // A bare drive letter would mean its current directory.
-                Root::Local if tail.is_empty() => {
-                    return Some(format!(r"{}:\", char::from(letter)))
+                Root::Local => {
+                    if tail.is_empty() {
+                        tail.push('\\');
+                    }
+                    let name = format!("{}:{tail}", char::from(letter));
+                    return fast_protocol::is_path_accepted(&name).then_some(name);
                 }
-                Root::Local => return Some(format!("{}:{tail}", char::from(letter))),
                 _ => return None,
             }
         }
@@ -170,9 +184,17 @@ fn dos_root(path: &str) -> Root {
     drive(path)
 }
 
+// A mapping may end with one separator. Preserve repeated separators
+// so the protocol check can reject an empty component, even at a root.
+fn without_separator(path: &str) -> &str {
+    path.strip_suffix('\\').filter(|p| !p.ends_with('\\')).unwrap_or(path)
+}
+
 fn drive(path: &str) -> Root {
     match path.as_bytes() {
-        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic() => Root::Drive(letter.to_ascii_uppercase(), path[2..].trim_end_matches('\\').to_owned()),
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic() => {
+            Root::Drive(letter.to_ascii_uppercase(), without_separator(&path[2..]).to_owned())
+        }
         _ => Root::Unknown,
     }
 }
@@ -186,7 +208,7 @@ fn server(unc: &str) -> Root {
         return Root::Unknown;
     }
     // Avoid merging distinct names through Unicode case folding.
-    Root::Server { host: host.to_ascii_lowercase(), unc: Some(unc.trim_end_matches('\\').to_owned()) }
+    Root::Server { host: host.to_ascii_lowercase(), unc: Some(without_separator(unc).to_owned()) }
 }
 
 fn direct_device(name: &str) -> bool {
@@ -210,11 +232,12 @@ fn device(target: &str) -> Root {
     }
     let Some(rest) = lower.strip_prefix(r"\device\") else { return Root::Unknown };
     let (name, mut path) = rest.split_once('\\').unwrap_or((rest, ""));
-    // Allow only known numbered disk devices. An unfamiliar provider,
-    // including one whose name merely starts like a disk, needs consent.
-    if ["harddiskvolume", "cdrom", "floppy"]
-        .iter()
-        .any(|prefix| name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    // A mapping below a numbered disk can conceal a reparse point in
+    // the omitted path. Only the exact device names a direct volume.
+    if rest == name
+        && ["harddiskvolume", "cdrom", "floppy"]
+            .iter()
+            .any(|prefix| name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
     {
         return Root::Local;
     }
@@ -293,6 +316,23 @@ mod tests {
         assert!(direct_device(r"\Device\HarddiskVolume22"));
         for name in [r"\Device\HarddiskVolume22\other", r"\Device\Mup\server\share", r"\??\D:\", r"\Device\Unknown"] {
             assert!(!direct_device(name));
+        }
+    }
+
+    #[test]
+    fn a_drive_mapped_below_a_device_is_not_a_direct_disk() {
+        for disk in [r"\Device\HarddiskVolume22", r"\DEVICE\CdRom0", r"\Device\Floppy1"] {
+            let mut drives = Drives::simulated(b'X', disk);
+            assert_eq!(drives.remote(r"X:\file"), None);
+            assert_eq!(drives.actual(r"X:\file").as_deref(), Some(r"X:\file"));
+            for suffix in [r"\", r"\folder", r"\folder\child"] {
+                let mut drives = Drives::simulated(b'X', &format!("{disk}{suffix}"));
+                drives.set(b'S', r"\??\X:\sub");
+                for name in [r"X:\file", r"S:\file"] {
+                    assert_eq!(drives.remote(name).as_deref(), Some(""), "{disk}{suffix}");
+                    assert_eq!(drives.actual(name), None);
+                }
+            }
         }
     }
 
@@ -459,6 +499,55 @@ mod tests {
         ] {
             assert!(!fast_protocol::is_path_accepted(name));
             assert!(d.mapped(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn local_expansion_cannot_repair_an_invalid_spelling() {
+        let mut drives = Drives::simulated(b'C', r"\Device\HarddiskVolume2");
+        drives.set(b'S', r"\??\C:\folder");
+        assert_eq!(drives.actual(r"c:\item").as_deref(), Some(r"c:\item"));
+        for name in [r"C:/item", r"C:\a/b", r"C:\item\", r"S:\item\", r"S:\\", r"C:\NUL", r"S:\item:stream"] {
+            assert_eq!(drives.actual(name), None, "{name}");
+        }
+        for part in ["..", ".", "folder.", "folder ", "aux.txt", "file:stream", "a/b", r"a\\b"] {
+            drives.set(b'S', &format!(r"\??\C:\{part}"));
+            assert_eq!(drives.actual(r"S:\item"), None, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_mapping_can_end_with_one_separator_but_cannot_hide_empty_parts() {
+        let mut drives = Drives::simulated(b'C', r"\Device\HarddiskVolume2");
+        for target in [r"\??\C:\", r"\??\C:\folder\", r"\Device\Mup\Host\Share\"] {
+            for name in [r"X:\", r"X:\item"] {
+                drives.set(b'X', target);
+                let expand = |d: &mut Drives| d.actual(name).or_else(|| d.mapped(name));
+                assert!(expand(&mut drives).is_some(), "{target}");
+                drives.set(b'X', &format!(r"{target}\"));
+                assert!(expand(&mut drives).is_none(), "{target}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_substitutions_obey_the_total_utf16_limit_for_local_and_mapped_names() {
+        // A slash and 249 three-byte characters per component. Both
+        // substitutions together leave room for two final components.
+        let piece = format!(r"\{}", "字".repeat(249)).repeat(63);
+        let mut drives = Drives::simulated(b'X', &format!(r"\??\Y:{piece}"));
+        drives.set(b'Y', &format!(r"\??\Z:{piece}"));
+        for (device, root) in [(r"\Device\HarddiskVolume8", "Z:"), (r"\Device\Mup\Host\Share", r"\\Host\Share")] {
+            drives.set(b'Z', device);
+            let prefix = format!(r"{root}{piece}{piece}\{}\", "字".repeat(249));
+            let end = "文".repeat(32_000 - prefix.encode_utf16().count());
+            let name = format!(r"X:\{}\{end}", "字".repeat(249));
+            let mut expanded = |path: &str| {
+                if root.starts_with('\\') { drives.mapped(path) } else { drives.actual(path) }
+            };
+            assert_eq!(expanded(&name), Some(format!("{prefix}{end}")));
+            assert!(expanded(&format!("{name}x")).is_none());
+            assert!(expanded(&format!(r"X:{piece}")).is_none());
         }
     }
 }

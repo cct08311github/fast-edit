@@ -75,8 +75,52 @@ fn a_mapping_must_still_have_the_confirmed_share_before_dispatch() {
     assert_eq!(wanted().confirmed(&mut drive(root)), Ok(PathBuf::from(r"\\host\share\base\File.txt")));
 }
 
+#[test]
+fn an_unknown_or_local_drive_cannot_silently_change_to_a_server() {
+    let path = r"X:\file.txt";
+    let wanted = |seen, local_only| Wanted {
+        path: path.into(),
+        mapped: None,
+        seen,
+        destination: Destination { local_only, ..Default::default() },
+    };
+    let mut remote = Drives::simulated(b'X', r"\Device\Mup\Host\Share");
+    for item in [wanted(Some(None), false), wanted(Some(Some(String::new())), false), wanted(None, true)] {
+        assert_eq!(item.confirmed(&mut remote), Err(path.into()));
+    }
+    let mut local = Drives::simulated(b'X', r"\Device\HarddiskVolume1");
+    assert_eq!(wanted(Some(None), false).confirmed(&mut local), Ok(path.into()));
+    assert_eq!(wanted(None, true).confirmed(&mut local), Ok(path.into()));
+    let mut unsure = Drives::simulated(b'X', r"\Device\Unknown");
+    assert_eq!(wanted(None, true).confirmed(&mut unsure), Err(path.into()));
+    assert_eq!(wanted(Some(Some(String::new())), false).confirmed(&mut unsure), Ok(path.into()));
+}
+
+#[test]
+fn only_unchanged_protocol_paths_can_be_queued() {
+    for path in [r"C:\folder\item", r"\\host\share\item"] {
+        assert_eq!(checked_path(path).unwrap().as_os_str(), path);
+    }
+    for path in [r"C:\folder\..\item", r"C:\file:stream", r"C:/item", r"C:\NUL.txt", r"\\host\share\file."] {
+        assert_eq!(checked_path(path), Err(Code::PATH), "{path}");
+    }
+}
+
 fn named_server(host: &str) -> bool {
     !host.is_empty() && !host.chars().any(char::is_whitespace) && plain(host) == host
+}
+
+// A mapping or link can add components not present in the request.
+// Reject any spelling that Windows would silently change.
+fn checked_path(name: &str) -> Result<PathBuf, Code> {
+    if !fast_protocol::is_path_accepted(name) {
+        return Err(Code::PATH);
+    }
+    let path = files::disk_path(Path::new(name)).map_err(|_| Code::PATH)?;
+    if path.as_os_str() != name {
+        return Err(Code::PATH);
+    }
+    Ok(path)
 }
 
 pub(crate) struct Batch {
@@ -97,10 +141,7 @@ impl Batch {
         for place in open.files {
             in_time()?;
             let name = &place.file.path;
-            let mut path = files::disk_path(Path::new(name)).map_err(|_| Code::PATH)?;
-            if path.as_os_str() != Path::new(name).as_os_str() {
-                return Err(Code::PATH);
-            }
+            let mut path = checked_path(name)?;
             let server = drives.remote(name);
             let (mut mapped, mut local_only, mut why) = (None, false, None);
             match &server {
@@ -112,9 +153,7 @@ impl Batch {
                     }
                     if !name.starts_with(r"\\") {
                         let unc = drives.mapped(name).ok_or(Code::PATH)?;
-                        if files::disk_path(Path::new(&unc)).map_err(|_| Code::PATH)?.as_os_str() != unc.as_str() {
-                            return Err(Code::PATH);
-                        }
+                        checked_path(&unc)?;
                         slot.reserve(unc.len())?;
                         mapped = Some(unc);
                     }
@@ -125,18 +164,19 @@ impl Batch {
                     Resolved::Local(actual) => {
                         local_only = true;
                         if actual != *name {
+                            path = checked_path(&actual)?;
                             slot.reserve(actual.len())?;
-                            path = actual.into();
                         }
                     }
                     Resolved::Network(unc) => match drives.remote(&unc).filter(|host| named_server(host)) {
-                        Some(host) if files::disk_path(Path::new(&unc)).is_ok_and(|p| p.as_os_str() == unc.as_str()) => {
+                        Some(host) if checked_path(&unc).is_ok() => {
                             slot.reserve(unc.len())?;
                             servers.insert(format!("{host}（由本機的連結指向）"));
                             path = unc.into();
                         }
                         _ => why = Some("連結指向無法確認的網路位置"),
                     },
+                    Resolved::Invalid => return Err(Code::PATH),
                     Resolved::Unsure(reason) => why = Some(reason),
                 },
             }
@@ -213,6 +253,43 @@ fn questions(count: usize, servers: BTreeSet<String>, unsure: Vec<String>) -> Ve
         questions.push_back(prompt + "是否開啟這批檔案？");
     }
     questions
+}
+
+#[test]
+fn mixed_questions_keep_each_warning_and_every_name_on_the_right_page() {
+    assert!(questions(ASK_ABOVE, BTreeSet::new(), Vec::new()).is_empty());
+    let servers = (0..9).map(|n| format!("host{n}")).collect();
+    let unsure = (0..9).map(|n| format!(r"X:\file{n}")).collect();
+    let pages = questions(ASK_ABOVE + 1, servers, unsure);
+    assert_eq!(pages.len(), 4);
+    for (i, page) in pages.iter().enumerate() {
+        assert_eq!(page.contains("要求一次開啟"), i == 0);
+        assert_eq!(page.contains("UNC"), i < 2);
+        assert_eq!(page.contains("無法確認下列檔案"), i >= 2);
+        assert!(page.contains(&format!("第 {}／2 組", i % 2 + 1)));
+        for n in 0..9 {
+            assert_eq!(page.contains(&format!("host{n}")), i == n / 8);
+            assert_eq!(page.contains(&format!(r"X:\file{n}")), i == 2 + n / 8);
+        }
+    }
+}
+
+#[test]
+fn session_paths_need_direct_local_disks_or_explicit_servers() {
+    use fastedit_core::session::Entry;
+    let system = std::env::var("SystemDrive").unwrap();
+    let entry = |path, local_only| Entry { path: Some(path), local_only, ..Entry::default() };
+    let mut session = Session::default();
+    session.tabs.push(entry(format!(r"{system}\file"), false));
+    session.tabs.push(entry(r"\\Host\Share\file".into(), true));
+    let pages = session_questions(&mut session).unwrap();
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].lines().any(|line| line == "host"));
+    assert!(session.tabs[0].local_only && !session.tabs[1].local_only);
+    if let Ok(drive) = std::env::var("FASTEDIT_TEST_DRIVE") {
+        session.tabs.push(entry(format!("{drive}file"), false));
+        assert!(session_questions(&mut session).is_err());
+    }
 }
 
 impl Buffer {

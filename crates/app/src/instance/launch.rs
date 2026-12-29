@@ -90,6 +90,9 @@ fn direct(paths: &[PathBuf]) -> Option<Request> {
 
 fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
     let independent = Start { files, ..Start::default() };
+    // As with NotSent, keep the entire batch in an independent window.
+    // Never repair a name for the pipe or send just the representable
+    // files. The window sets its usual no-session warning.
     let Some(request) = direct(&independent.files) else { return Some(independent) };
     let Ok(file) = std::env::current_exe() else { return Some(independent) };
     match elect(&file, &request, Arc::new(Listener)) {
@@ -114,10 +117,10 @@ fn ordinary(files: Vec<PathBuf>) -> Option<Start> {
     }
 }
 
-/// The result of `cold`. Without a listener, the reply is all that was done, and
-/// it has to reach the caller. A listener that was started may already have told
-/// others "taken", so its window opens whatever becomes of our own reply: a
-/// caller that got none does not know the result.
+/// Without a listener, propagate a failure to reply even if a move already
+/// committed. A listener may already have told others "taken", so its window
+/// opens whatever becomes of our own reply. A caller that got none does not
+/// know the result.
 ///
 /// The listener or a cold move must claim the request before we give
 /// up. A start or publication already under way gets a little longer.
@@ -138,13 +141,12 @@ fn settle<R: FnOnce(&Answer) + Send + 'static>(
     Ok(start)
 }
 
-/// Code 0 is only ever given in time: after the deadline this program ends,
-/// unless it has a window to open, and the caller must not have been told that a
-/// window took the request. So "taken" is begun with time to spare or not at
-/// all, and once begun is waited for until the deadline. Sending gives up only
-/// after `SEND`, which may be past the deadline, so it has a thread of its own.
-/// A "taken" that took that long to send may not have been written and does not
-/// count.
+/// Begin "taken" only with time to spare and wait up to the deadline. Sending
+/// can take up to `SEND` even when less time remains, so it has its own thread.
+/// `Reply::send` returns () on completion, write error and timeout alike.
+/// Conservatively reject a late "taken" even if scheduling delayed a successful
+/// writer's return. A fast return cannot prove delivery either. Callers must
+/// check the complete reply instead of inferring it from the exit code.
 fn tell<R: FnOnce(&Answer) + Send + 'static>(answer: Answer, reply: R, until: Instant) -> Result<(), i32> {
     let taken = answer.code == Code::TAKEN;
     let (done, written) = mpsc::sync_channel(1);
@@ -483,6 +485,19 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_test_restores_the_background_thread_setting() {
+        let before = background::FAIL.get();
+        let undo = std::panic::catch_unwind(|| {
+            crate::resources::starved(|| {
+                assert!(background::FAIL.get());
+                panic!("simulated assertion failure");
+            });
+        });
+        assert_eq!(undo.unwrap_err().downcast_ref::<&str>(), Some(&"simulated assertion failure"));
+        assert_eq!(background::FAIL.get(), before);
+    }
+
+    #[test]
     fn a_window_that_serves_opens_whatever_becomes_of_the_reply() {
         let run = |left: Duration, reply: Box<dyn FnOnce(&Answer) + Send>| {
             let (tx, rx) = mpsc::sync_channel(1);
@@ -498,10 +513,9 @@ mod tests {
         assert_eq!(run(MARGIN + Duration::from_millis(300), Box::new(move |_| { let _ = held.recv(); })), Ok(true));
         drop(release);
         // No thread to send it with.
-        background::FAIL.set(true);
-        let result = run(Duration::from_secs(30), Box::new(|_| {}));
-        background::FAIL.set(false);
-        assert_eq!(result, Ok(true));
+        crate::resources::starved(|| {
+            assert_eq!(run(Duration::from_secs(30), Box::new(|_| {})), Ok(true));
+        });
     }
 
     #[test]

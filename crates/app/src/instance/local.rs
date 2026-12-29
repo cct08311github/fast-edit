@@ -11,7 +11,8 @@ use std::time::Instant;
 use windows::core::PWSTR;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
+    NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS,
 };
 use windows::Win32::Foundation::{
     RtlNtStatusToDosError, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
@@ -31,6 +32,12 @@ const SURROGATE: u32 = 0x2000_0000;
 enum Links {
     Refused,
     Harmless,
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    Pin,
+    Observe,
 }
 
 /// A drive letter alone does not rule out a junction into another volume.
@@ -65,7 +72,7 @@ impl Parent {
     pub(crate) fn prepare_rename(&mut self) -> io::Result<()> {
         let end = self.path.rfind('\\').ok_or(io::ErrorKind::InvalidInput)?;
         let name = &self.path[..end + usize::from(self.parents.len() == 1)];
-        let dir = checked(name, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, true, self.links)?;
+        let dir = checked(Name::Fixed(name), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, true, self.links)?;
         *self.parents.last_mut().ok_or(io::ErrorKind::InvalidInput)? = dir;
         Ok(())
     }
@@ -94,7 +101,22 @@ impl Parent {
     }
 
     fn leaf(&self, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<File> {
-        files::regular(checked(&self.path, access, share, false, self.links)?)
+        files::regular(checked(Name::Fixed(&self.path), access, share, false, self.links)?)
+    }
+
+    // A read-only observer shares directory writes. Never resolve the
+    // full path again, even briefly, through a newly placed junction.
+    fn observe(&self, read: bool) -> io::Result<File> {
+        let dir = self.parents.last().ok_or(io::ErrorKind::InvalidInput)?;
+        let (_, part) = self.path.rsplit_once('\\').ok_or(io::ErrorKind::InvalidInput)?;
+        inspect(dir, true, self.links)?;
+        let access = if read { FILE_GENERIC_READ } else { FILE_READ_ATTRIBUTES };
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let file = checked(Name::Child(dir, part), access, share, false, self.links)?;
+        for parent in &self.parents {
+            inspect(parent, true, self.links)?;
+        }
+        files::regular(file)
     }
 }
 
@@ -127,39 +149,39 @@ pub(crate) fn pin(path: &Path) -> io::Result<Pinned> {
     acquire(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, Links::Refused)
 }
 
-/// A comparison reader locks nobody out: it detects a change by checking the
-/// identity, size and time before and after.
+/// Comparisons allow file replacement during the read and detect a
+/// change by checking the identity, size and time before and after.
 pub(super) fn open(path: &Path, read: bool) -> io::Result<File> {
     leaf(path, read, Links::Refused)
 }
 
-/// Watchers and reloads must not stop another program from updating the file.
+/// Watchers and reloads share directory writes. Reading a provider's
+/// placeholder still holds that leaf against replacement while reopening it.
 pub(crate) fn shared(path: &Path, read: bool) -> io::Result<File> {
     leaf(path, read, Links::Harmless)
 }
 
 // Only the pinned handoff retains the parent handles after opening the file.
 fn leaf(path: &Path, read: bool, links: Links) -> io::Result<File> {
-    let access = if read { FILE_GENERIC_READ } else { FILE_READ_ATTRIBUTES };
-    Ok(acquire(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, links)?.file)
+    parents_of(path, links, Purpose::Observe)?.observe(read)
 }
 
 fn acquire(path: &Path, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, links: Links) -> io::Result<Pinned> {
-    let parent = parents_of(path, links)?;
+    let parent = parents_of(path, links, Purpose::Pin)?;
     let file = parent.leaf(access, share)?;
     Ok(Pinned { file, parent })
 }
 
 pub(crate) fn pin_parent(path: &Path) -> io::Result<Parent> {
-    parents_of(path, Links::Refused)
+    parents_of(path, Links::Refused, Purpose::Pin)
 }
 
 /// For saving what `shared` opened.
 pub(crate) fn pin_for_save(path: &Path) -> io::Result<Parent> {
-    parents_of(path, Links::Harmless)
+    parents_of(path, Links::Harmless, Purpose::Pin)
 }
 
-fn parents_of(path: &Path, links: Links) -> io::Result<Parent> {
+fn parents_of(path: &Path, links: Links, purpose: Purpose) -> io::Result<Parent> {
     let name = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
     if !fast_protocol::is_path_accepted(name)
         || name.starts_with('\\')
@@ -179,13 +201,24 @@ fn parents_of(path: &Path, links: Links) -> io::Result<Parent> {
     let mut parts = name[3..].split('\\'); // The protocol accepts only X:\ here.
     let leaf = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
 
-    // Hold every directory without write or delete sharing until the file
-    // is open. Always inspect the last component itself, without a trailing slash.
-    let pin_dir = |dir: &str| checked(dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, true, links);
-    let mut parents = vec![pin_dir(&current)?];
+    // Attribute access alone doesn't participate in sharing checks.
+    // Keep the right to list every parent, even when only observing.
+    let share = match purpose {
+        Purpose::Pin => FILE_SHARE_READ,
+        Purpose::Observe => FILE_SHARE_READ | FILE_SHARE_WRITE,
+    };
+    let pin_dir = |dir: Name<'_>| {
+        checked(dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, share, true, links).map_err(directory_error)
+    };
+    let mut parents = vec![pin_dir(Name::Fixed(&current))?];
     for part in parts {
         current.push_str(part);
-        parents.push(pin_dir(&current)?);
+        let name = match purpose {
+            Purpose::Pin => Name::Fixed(&current),
+            Purpose::Observe => Name::Child(parents.last().ok_or(io::ErrorKind::InvalidInput)?, part),
+        };
+        let dir = pin_dir(name)?;
+        parents.push(dir);
         current.push('\\');
     }
     current.push_str(leaf);
@@ -194,6 +227,16 @@ fn parents_of(path: &Path, links: Links) -> io::Result<Parent> {
 
 fn denied(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, why)
+}
+
+const DIRECTORY_ACCESS: &str = "無法安全確認上層資料夾，需具備列出資料夾和讀取屬性的權限";
+
+fn directory_error(e: io::Error) -> io::Error {
+    if e.raw_os_error() == Some(5) {
+        io::Error::new(e.kind(), format!("{DIRECTORY_ACCESS}（{e}）"))
+    } else {
+        e
+    }
 }
 
 fn open_as(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, flags: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
@@ -220,17 +263,52 @@ pub(crate) fn names_another(file: &File) -> io::Result<bool> {
     Ok(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && info.ReparseTag & SURROGATE != 0)
 }
 
-fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, directory: bool, links: Links) -> io::Result<File> {
-    let strict = links == Links::Refused;
-    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
-    if directory {
-        flags |= FILE_FLAG_BACKUP_SEMANTICS;
+// A device root or a name under pinned directories may be
+// opened as a whole. Otherwise the name is ONE validated component and
+// every open, including the second open of a placeholder, is relative
+// to the same directory handle. The kernel refuses intermediate links.
+#[derive(Clone, Copy)]
+enum Name<'a> {
+    Fixed(&'a str),
+    Child(&'a File, &'a str),
+}
+
+impl Name<'_> {
+    fn probe(self, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, directory: bool, strict: bool) -> io::Result<File> {
+        match self {
+            Self::Fixed(name) => {
+                let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+                if directory {
+                    flags |= FILE_FLAG_BACKUP_SEMANTICS;
+                }
+                if strict {
+                    flags |= FILE_FLAG_OPEN_NO_RECALL;
+                }
+                open_as(name, access, share, flags)
+            }
+            Self::Child(parent, part) => {
+                let mut options = FILE_OPEN_REPARSE_POINT | if directory { FILE_DIRECTORY_FILE } else { FILE_NON_DIRECTORY_FILE };
+                if strict {
+                    options |= FILE_OPEN_NO_RECALL;
+                }
+                let wide: Vec<_> = part.encode_utf16().collect();
+                nt_open_with(Some(parent), &wide, access, share, FILE_OPEN, options)
+            }
+        }
     }
-    // A file that a provider has to fetch is fetched as in any other open.
-    if strict {
-        flags |= FILE_FLAG_OPEN_NO_RECALL;
+
+    fn unlinked(self, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<File> {
+        match self {
+            Self::Fixed(name) => open_unlinked(name, access, share),
+            Self::Child(parent, part) => {
+                let wide: Vec<_> = part.encode_utf16().collect();
+                nt_open(Some(parent), &wide, access, share, FILE_OPEN)
+            }
+        }
     }
-    let file = open_as(name, access, share, flags)?;
+}
+
+fn inspect(file: &File, directory: bool, links: Links) -> io::Result<bool> {
     let meta = file.metadata()?;
     let attributes = meta.file_attributes();
     let recall = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
@@ -238,20 +316,26 @@ fn checked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, direc
     if meta.is_dir() != directory {
         return Err(denied("路徑上的資料夾或檔案種類不符"));
     }
-    if strict && (reparse || attributes & recall.0 != 0) {
+    if links == Links::Refused && (reparse || attributes & recall.0 != 0) {
         return Err(denied("路徑上有重新導向點或需要下載的檔案"));
     }
-    if reparse && names_another(&file)? {
+    if reparse && names_another(file)? {
         return Err(denied("路徑上有連接點或符號連結"));
     }
+    Ok(reparse)
+}
+
+fn checked(name: Name<'_>, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE, directory: bool, links: Links) -> io::Result<File> {
+    let file = name.probe(access, share, directory, links == Links::Refused)?;
+    let reparse = inspect(&file, directory, links)?;
     // Asking about it needs no second open: this handle is the file itself.
     if !reparse || directory || !access.contains(FILE_READ_DATA) {
         return Ok(file);
     }
     // Read through it, and make sure that led to the very same file on a disk here.
     // Writers are let in, so this second open has the system refuse any link.
-    let held = hold(name, &file)?;
-    let through = open_unlinked(name, access, share)?;
+    let held = hold_at(name, &file)?;
+    let through = name.unlinked(access, share)?;
     if files::Stamp::of(&through)?.id != files::Stamp::of(&file)?.id || !local_disk_name(&files::real_path(&through)?) || names_another(&held)? {
         return Err(denied("無法確認重新導向點指向的是同一個檔案"));
     }
@@ -267,13 +351,25 @@ fn open_unlinked(name: &str, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE)
 }
 
 /// `NtCreateFile` for a file or one of its streams, refusing links as above.
-/// With `root`, the name is relative to that open file: `:stream:$DATA`.
+/// With a root handle, open one child of the directory or one named
+/// stream of the file, always relative to that handle.
 pub(crate) fn nt_open(
     root: Option<&File>,
     name: &[u16],
     access: FILE_ACCESS_RIGHTS,
     share: FILE_SHARE_MODE,
     disposition: NTCREATEFILE_CREATE_DISPOSITION,
+) -> io::Result<File> {
+    nt_open_with(root, name, access, share, disposition, FILE_NON_DIRECTORY_FILE)
+}
+
+fn nt_open_with(
+    root: Option<&File>,
+    name: &[u16],
+    access: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+    options: NTCREATEFILE_CREATE_OPTIONS,
 ) -> io::Result<File> {
     let mut wide = name.to_vec();
     let length = u16::try_from(wide.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -308,7 +404,7 @@ pub(crate) fn nt_open(
             FILE_FLAGS_AND_ATTRIBUTES(0),
             share,
             disposition,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
             0,
         )
@@ -328,8 +424,12 @@ pub(crate) fn nt_open(
 /// neither removed nor renamed away while it is opened again by that name. Others
 /// go on writing it. Whoever is removing or renaming it makes this fail.
 fn hold(name: &str, seen: &File) -> io::Result<File> {
+    hold_at(Name::Fixed(name), seen)
+}
+
+fn hold_at(name: Name<'_>, seen: &File) -> io::Result<File> {
     let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
-    let held = open_as(name, access, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_OPEN_REPARSE_POINT).map_err(|e| {
+    let held = name.probe(access, FILE_SHARE_READ | FILE_SHARE_WRITE, false, false).map_err(|e| {
         // A sharing violation.
         if e.raw_os_error() == Some(32) { denied("另一個程式正在刪除、改名或獨占這個檔案，無法安全確認重新導向點") } else { e }
     })?;
@@ -365,6 +465,7 @@ pub(super) fn walk(path: &str, drives: &mut Drives, until: Instant) -> Walk {
             Ok(file) => file,
             // The open that follows says so.
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Walk::Direct,
+            Err(e) if list == FILE_LIST_DIRECTORY && e.raw_os_error() == Some(5) => return Walk::Unsure(DIRECTORY_ACCESS),
             Err(_) => return Walk::Unsure("無法檢查路徑上的資料夾"),
         };
         match names_another(&file) {
@@ -384,6 +485,7 @@ pub(super) fn walk(path: &str, drives: &mut Drives, until: Instant) -> Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::tests::Area;
     use std::fs;
     use std::io::{Read, Write};
     use windows::core::{w, GUID, HSTRING};
@@ -398,6 +500,80 @@ mod tests {
     fn a_walk_that_is_out_of_time_tells_nothing() {
         let late = walk(r"C:\Windows", &mut Drives::default(), Instant::now());
         assert!(matches!(late, Walk::Unsure(_)));
+    }
+
+    #[test]
+    fn readers_allow_a_replacement_while_still_holding_the_directories() -> io::Result<()> {
+        let root = Area::new();
+        let dir = root.0.join("folder");
+        fs::create_dir(&dir)?;
+        let path = dir.join("file");
+        let replacement = dir.join("replacement");
+        for links in [Links::Refused, Links::Harmless] {
+            for read in [false, true] {
+                fs::write(&path, b"old")?;
+                fs::write(&replacement, b"new contents")?;
+                let expected = files::Stamp::of_path(&replacement)?;
+                let parent = parents_of(&path, links, Purpose::Observe)?;
+                assert!(fs::rename(&dir, root.0.join("moved")).is_err());
+                std::thread::scope(|s| s.spawn(|| fs::rename(&replacement, &path)).join().unwrap())?;
+                let mut file = parent.observe(read)?;
+                let actual = files::Stamp::of(&file)?;
+                assert!(expected.identity.is_some());
+                assert_eq!((actual.identity, actual.len), (expected.identity, expected.len));
+                let mut data = Vec::new();
+                assert_eq!(file.read_to_end(&mut data).is_ok(), read);
+                if read {
+                    assert_eq!(data, b"new contents");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_observer_does_not_follow_a_junction_in_a_held_directory() -> io::Result<()> {
+        let root = Area::new();
+        let real = root.0.join("real");
+        let link = root.0.join("junction");
+        fs::create_dir(&real)?;
+        let path = real.join("file");
+        fs::write(&path, b"original")?;
+        files::tests::junction(&link, &real);
+        let _busy = OpenOptions::new().read(true).share_mode(FILE_SHARE_NONE.0).open(&path)?;
+        for links in [Links::Refused, Links::Harmless] {
+            let mut parent = parents_of(&path, links, Purpose::Observe)?;
+            // Model the last directory acquiring a junction tag after
+            // the initial check. The target would fail with a sharing
+            // violation if the observer reached it.
+            *parent.parents.last_mut().unwrap() = open_as(
+                &device_name(&link),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )?;
+            for read in [false, true] {
+                assert_eq!(parent.observe(read).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            }
+            // Also cover a change just after the last metadata check:
+            // the relative open itself must not reach the busy target.
+            let child = Name::Child(parent.parents.last().unwrap(), "file");
+            let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+            let error = child.probe(FILE_GENERIC_READ, share, false, links == Links::Refused).unwrap_err();
+            assert_ne!(error.raw_os_error(), Some(32));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_directory_access_denial_explains_the_list_permission() {
+        let error = directory_error(io::Error::from_raw_os_error(5));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("列出資料夾"));
+        for code in [2, 32, 53] {
+            assert_eq!(directory_error(io::Error::from_raw_os_error(code)).raw_os_error(), Some(code));
+        }
+        assert_eq!(directory_error(denied("link")).to_string(), "link");
     }
 
     #[test]
@@ -448,17 +624,38 @@ mod tests {
             Ok(())
         })?;
         fs::remove_file(&path)?;
-        // Another file, and then a link, under the name: the call is not made.
+        // Another file under the name: the call is not made.
         let refused = || pin.while_held(&seen, || -> io::Result<()> { panic!("the call was made") });
         File::create_new(&path)?;
         assert!(refused().is_err());
         fs::remove_file(&path)?;
-        std::os::windows::fs::symlink_file(&other, &path)?;
-        assert!(refused().is_err());
         drop((seen, pin));
-        fs::remove_file(path)?;
         fs::remove_file(other)?;
         fs::remove_dir(root)
+    }
+
+    fn require_file_link(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link).map_err(|e| {
+            if e.raw_os_error() == Some(1314) {
+                denied("此測試需要 Windows 建立檔案符號連結的權限或開發人員模式")
+            } else {
+                e
+            }
+        })
+    }
+
+    #[test]
+    fn a_call_by_name_rejects_a_replaced_file_requires_symlink_privilege() -> io::Result<()> {
+        let root = Area::new();
+        let (path, other) = (root.0.join("file"), root.0.join("other"));
+        fs::write(&path, b"initial")?;
+        fs::write(&other, b"other")?;
+        let pin = pin_for_save(&path)?;
+        let seen = pin.shared()?;
+        fs::remove_file(&path)?;
+        require_file_link(&other, &path)?;
+        assert!(pin.while_held(&seen, || -> io::Result<()> { panic!("the call was made") }).is_err());
+        Ok(())
     }
 
     #[test]
@@ -558,25 +755,34 @@ mod tests {
         let win32 = path.to_str().unwrap();
         assert_eq!(open_unlinked(win32, FILE_GENERIC_READ, share).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
-        let (junction, symlink) = (root.join("junction"), root.join("symlink"));
+        let junction = root.join("junction");
         files::tests::junction(&junction, &dir);
-        std::os::windows::fs::symlink_file(&path, &symlink)?;
         // Nobody else can open the target now, so an open that reached it would
         // be a sharing violation.
         let busy = OpenOptions::new().read(true).share_mode(FILE_SHARE_NONE.0).open(&path)?;
         assert_eq!(open(&path).unwrap_err().raw_os_error(), Some(32));
-        for link in [junction.join("file"), symlink.clone()] {
-            let error = open(&link).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{}: {error}", link.display());
-        }
+        let error = open(&junction.join("file")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
         // A junction as the last part.
         assert!(open(&junction).is_err());
         drop(busy);
-        fs::remove_file(symlink)?;
         fs::remove_dir(junction)?;
         fs::remove_file(path)?;
         fs::remove_dir(dir)?;
         fs::remove_dir(root)
+    }
+
+    #[test]
+    fn an_unlinked_open_rejects_a_file_link_requires_symlink_privilege() -> io::Result<()> {
+        let root = Area::new();
+        let (path, link) = (root.0.join("file"), root.0.join("link"));
+        fs::write(&path, b"sample")?;
+        require_file_link(&path, &link)?;
+        let _busy = OpenOptions::new().read(true).share_mode(FILE_SHARE_NONE.0).open(&path)?;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let error = open_unlinked(&device_name(&link), FILE_GENERIC_READ, share).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        Ok(())
     }
 
     /// A folder registered with the cloud filter, as a sync client's is.

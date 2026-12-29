@@ -17,6 +17,9 @@ pub(super) enum Resolved {
     /// A direct local path with no link on the way.
     Local(String),
     Network(String),
+    /// A known drive expanded to a path outside the protocol. Consent
+    /// to an unknown location must not make that name usable.
+    Invalid,
     Unsure(&'static str),
 }
 
@@ -37,7 +40,7 @@ pub(super) fn resolve(
             None => {}
         }
         // SUBST first: it is another name for a folder.
-        let Some(actual) = drives.actual(&at) else { return Resolved::Unsure("無法確認磁碟位置") };
+        let Some(actual) = drives.actual(&at) else { return Resolved::Invalid };
         match walk(&actual, drives) {
             Walk::Direct => return Resolved::Local(actual),
             Walk::Unsure(why) => return Resolved::Unsure(why),
@@ -79,24 +82,10 @@ fn substitute(path: &str, end: usize, target: &str, volume: &impl Fn(&str) -> Op
         (format!(r"\\{host}\{share}"), parts.next().unwrap_or("").to_owned())
     } else if target.get(1..3) == Some(r":\") {
         (target[..2].to_owned(), target[3..].to_owned())
-    } else if target.contains(':') {
+    } else if target.contains(':') || target.starts_with('\\') {
+        // Match the handle reader: a relative substitute cannot be
+        // rooted. Never infer that an NT name is a local folder.
         return None;
-    } else if let Some(below) = target.strip_prefix('\\') {
-        let first = below.split('\\').next()?;
-        if [
-            "Device",
-            "DosDevices",
-            "GLOBAL??",
-            "??",
-            "SystemRoot",
-            "GLOBALROOT",
-        ]
-        .iter()
-        .any(|name| first.eq_ignore_ascii_case(name))
-        {
-            return None;
-        }
-        (drive.to_owned(), below.to_owned())
     } else {
         let parent = link.get(3..link.rfind('\\')?).unwrap_or("");
         (drive.to_owned(), format!(r"{parent}\{target}"))
@@ -152,7 +141,7 @@ mod tests {
             (r"Volume{a}\data", r"D:\data\x\file"),
             (r"..\other", r"C:\other\x\file"),
             ("next", r"C:\a\next\x\file"),
-            (r"\top", r"C:\top\x\file"),
+            (r"\??\C:\top", r"C:\top\x\file"),
             (r"S:\deeper", r"C:\sub\deeper\x\file"),
         ] {
             assert_eq!(follow(r"C:\a\link\x\file", &[(r"C:\a\link", target)]), local(actual), "{target}");
@@ -197,6 +186,8 @@ mod tests {
     #[test]
     fn dos_device_namespaces_do_not_refer_to_local_folders() {
         for target in [
+            r"\top",
+            r"\DosDevices2\file",
             r"\DosDevices\UNC\host\share",
             r"\dosdevices\Z:",
             r"\DoSdEvIcEs\name",
@@ -208,8 +199,18 @@ mod tests {
             );
         }
         assert_eq!(
-            follow(r"C:\a", &[(r"C:\a", r"\DosDevices2\file")]),
+            follow(r"C:\a", &[(r"C:\a", r"\??\C:\DosDevices2\file")]),
             Resolved::Local(r"C:\DosDevices2\file".into())
         );
+    }
+
+    #[test]
+    fn invalid_substitutions_stop_before_walking_any_component() {
+        let mut d = drives();
+        for dir in ["..", "bad.", "bad ", "file:stream", "COM1", &"a".repeat(256)] {
+            d.set(b'S', &format!(r"\??\C:\{dir}"));
+            let result = resolve(r"S:\file", &mut d, |_, _| panic!("walked {dir}"), |_| None);
+            assert_eq!(result, Resolved::Invalid);
+        }
     }
 }

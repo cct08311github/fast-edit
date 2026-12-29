@@ -195,6 +195,14 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_id_cannot_exclude_a_descendant_open_under_an_alias() {
+        let mut known = Inventory::default();
+        known.add(Some(r"C:\work\file"), Some((7, [1; 16])), true);
+        let folders = [alias(r"S:\work"), alias(r"C:\work")];
+        assert_eq!(known.answer_partial(&folders).result["states"], json!(["unknown", "dirty"]));
+    }
+
+    #[test]
     fn paths_and_aliases_compete_in_request_order_including_duplicates() {
         let mut inventory = Inventory::default();
         inventory.add(Some(r"C:\log"), Some(ID), false);

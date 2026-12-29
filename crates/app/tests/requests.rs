@@ -135,6 +135,18 @@ fn reply(input: &[u8], id: &str) -> Answer {
 }
 
 #[test]
+fn headless_switches_reject_extra_arguments_without_a_reply() {
+    for flag in ["--capabilities", "--request"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
+        command.args([flag, "extra"]);
+        // A closed, empty pipe would otherwise get a malformed request reply.
+        let (exit, output) = run(command, Some(Vec::new()));
+        assert_eq!(exit, 2, "{flag}");
+        assert!(output.is_empty(), "{flag}");
+    }
+}
+
+#[test]
 fn reports_only_implemented_actions_and_no_window_is_needed() {
     let (exit, output) = invoke("--capabilities", None);
     assert_eq!(exit, 0);
@@ -176,6 +188,28 @@ fn cold_status_is_independent_of_any_saved_session() {
     std::fs::write(state.join("session.0"), b"sample").unwrap();
     assert_eq!(states(), serde_json::json!(["unknown"]));
     assert_eq!(std::fs::read(state.join("session.0")).unwrap(), b"sample");
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_cold_move_without_a_session_answers_without_creating_one() {
+    let workspace = support::Workspace::new("move");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fastedit"));
+    command
+        .arg("--request")
+        .env("FASTEDIT_TEST_APPDATA", &workspace.0);
+    let data = serde_json::json!({
+        "version": 1, "request_id": "cold-move", "action": "moved",
+        "from": {"path": r"C:\synthetic\before"},
+        "to": {"path": r"C:\synthetic\after"}
+    });
+    let (exit, output) = run(command, Some(serde_json::to_vec(&data).unwrap()));
+    assert_eq!(exit, 0);
+    let answer = Answer::read(&output, "cold-move").unwrap();
+    assert_eq!(answer.code, Code::TAKEN);
+    assert_eq!(answer.result["followed"], 0);
+    assert_eq!(answer.result["kept"], 0);
+    assert!(!workspace.0.join("FastEdit").try_exists().unwrap());
 }
 
 #[test]

@@ -619,9 +619,11 @@ mod tests {
     #[test]
     fn a_path_through_a_junction_is_opened_where_it_leads() {
         let _one = posted_alone();
-        let dir = std::env::current_dir().unwrap().join(format!("through-{}", crate::files::unique()));
+        // Drop the test window (and its watches) before the area, also on panic.
+        let area = crate::session::tests::Area::new();
+        let dir = area.0.clone();
         let (real, link) = (dir.join("real"), dir.join("link"));
-        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir(&real).unwrap();
         std::fs::write(real.join("file.txt"), b"sample").unwrap();
         crate::files::tests::junction(&link, &real);
         let mut a = App::new(Default::default(), 96.0).unwrap();
@@ -633,8 +635,13 @@ mod tests {
         run_posted(&mut a, |a| a.tab().buf.state == crate::tab::State::Ready && a.tab().buf.path.is_some());
         assert_eq!(a.tab().buf.path.as_deref(), Some(real.join("file.txt").as_path()));
         assert!(a.tab().buf.local_only);
+        let (tab, token) = (a.id(), a.tab().buf.token);
+        assert!(crate::watch::registered(tab, token, &real.join("file.txt")));
+        drop(a);
+        assert!(!crate::watch::registered(tab, token, &real.join("file.txt")));
         std::fs::remove_dir(&link).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        drop(area);
+        assert!(!dir.try_exists().unwrap());
     }
 
     #[test]

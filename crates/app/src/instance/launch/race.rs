@@ -306,6 +306,80 @@ impl Receiver for Says {
 }
 
 #[test]
+fn unforwardable_batches_stay_together_in_an_independent_window() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let _pipe = PIPE.lock().unwrap();
+    let before = crate::files::APP_DATA_LOOKUPS.get();
+    let wide: Vec<_> = name(1).encode_utf16().chain([0xd800]).collect();
+    let check = || {
+        for path in [
+            PathBuf::from(OsString::from_wide(&wide)),
+            r"\\?\C:\FastEdit-test\long.txt".into(),
+            r"\\.\pipe\no".into(),
+            r"C:\notes:stream".into(),
+            r"C:\NUL.log".into(),
+            r"\\share\IPC$\no".into(),
+        ] {
+            let files = vec![name(0).into(), path, name(2).into()];
+            assert!(direct(&files).is_none());
+            let start = super::ordinary(files.clone()).unwrap();
+            assert!(!start.primary() && start.window_request.is_none());
+            assert_eq!(start.files, files);
+        }
+    };
+    check();
+    let says = Arc::new(Says(Code::TAKEN, 0.into()));
+    let _server = Server::start(EDITOR, says.clone()).unwrap();
+    check();
+    assert_eq!(says.1.load(Ordering::Relaxed), 0);
+    assert_eq!(crate::files::APP_DATA_LOOKUPS.get(), before);
+}
+
+#[test]
+fn ordinary_open_becomes_primary_or_forwards_a_valid_request_once() {
+    let _pipe = PIPE.lock().unwrap();
+    let files = vec![PathBuf::from(name(0))];
+    let owner = super::ordinary(files.clone()).unwrap();
+    assert!(owner.primary());
+    assert_eq!(owner.files, files);
+    drop(owner);
+
+    let says = Arc::new(Says(Code::TAKEN, 0.into()));
+    let _server = Server::start(EDITOR, says.clone()).unwrap();
+    assert!(super::ordinary(files).is_none());
+    assert_eq!(says.1.load(Ordering::Relaxed), 1);
+
+    // Each path is valid but the protocol cannot send this many at once.
+    let many = vec![PathBuf::from(name(1)); 10_001];
+    assert!(direct(&many).unwrap().to_text().is_err());
+    let start = super::ordinary(many.clone()).unwrap();
+    assert!(!start.primary() && start.window_request.is_none());
+    assert_eq!(start.files, many);
+    assert_eq!(says.1.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(feature = "bench")]
+mod bench {
+    use super::*;
+
+    #[test]
+    fn measurements_neither_own_nor_contact_the_editor() {
+        let _pipe = PIPE.lock().unwrap();
+        let check = || {
+            let start = super::super::launch().unwrap();
+            assert!(!start.primary() && start.files.is_empty() && start.window_request.is_none());
+        };
+        check();
+        let says = Arc::new(Says(Code::TAKEN, 0.into()));
+        let _server = Server::start(EDITOR, says.clone()).unwrap();
+        check();
+        assert_eq!(says.1.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
 fn an_answer_of_no_answer_is_not_a_refusal_and_is_not_sent_again() {
     let _pipe = PIPE.lock().unwrap();
     let says = Arc::new(Says(Code::NO_ANSWER, 0.into()));

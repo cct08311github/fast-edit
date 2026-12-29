@@ -83,7 +83,8 @@ fn entries(m: HMENU) -> Vec<(u32, String)> {
 
 #[test]
 fn the_menu_is_as_before_and_every_item_is_a_command() {
-    let bar = menus().unwrap();
+    let owner = menus().unwrap();
+    let bar = owner.raw();
     let got: Vec<(String, Vec<(u32, String)>)> = entries(bar).into_iter().enumerate().map(|(i, (_, title))| (title, entries(unsafe { GetSubMenu(bar, i as i32) }))).collect();
     // A menu within a menu has no number; its own entries are commands.
     let children: Vec<_> = (0..unsafe { GetMenuItemCount(Some(bar)) })
@@ -138,7 +139,8 @@ fn the_menu_is_as_before_and_every_item_is_a_command() {
     want.push(if cfg!(feature = "bench") { ("量測(&T)", vec!["執行速度量測…", line, "關於 FastEdit", "第三方授權"]) } else { ("說明(&H)", vec!["關於 FastEdit", "第三方授權"]) });
     let texts: Vec<(&str, Vec<&str>)> = got.iter().map(|(t, m)| (t.as_str(), m.iter().map(|e| e.1.as_str()).collect())).collect();
     assert_eq!(texts, want);
-    unsafe { DestroyMenu(bar) }.unwrap();
+    drop(owner);
+    assert!(!unsafe { IsMenu(bar) }.as_bool());
 }
 
 #[test]
@@ -146,4 +148,47 @@ fn about_shows_the_version_and_the_licence() {
     let t = about_text();
     assert!(t.contains(env!("CARGO_PKG_VERSION")) && t.contains("MIT License") && t.contains("WITHOUT WARRANTY"));
     assert!(NOTICES.1.starts_with("FastEdit 第三方授權") && NOTICES.1.contains("## 授權全文"));
+}
+
+#[test]
+fn a_failed_attachment_releases_only_the_unattached_popup() {
+    let child = recent_menu().unwrap();
+    let popup = child.raw();
+    let invalid = Menu(HMENU::default());
+    assert!(invalid.attach("recent", child).is_err());
+    assert!(!unsafe { IsMenu(popup) }.as_bool());
+
+    let outer = Menu::popup().unwrap();
+    let child = recent_menu().unwrap();
+    let popup = child.raw();
+    outer.attach("recent", child).unwrap();
+    assert_eq!(unsafe { GetSubMenu(outer.raw(), 0) }, popup);
+    drop(outer);
+    assert!(!unsafe { IsMenu(popup) }.as_bool());
+}
+
+#[test]
+fn a_window_owns_its_menu_tree_only_after_successful_creation() {
+    use windows::core::w;
+    for succeeds in [false, true] {
+        let menu = menus().unwrap();
+        let bar = menu.raw();
+        let first = unsafe { GetSubMenu(bar, 0) };
+        assert!(unsafe { IsMenu(first) }.as_bool());
+        let class = if succeeds { w!("STATIC") } else { w!("FastEditNoSuchWindowClass37") };
+        // SAFETY: a hidden, top-level test window created and destroyed on this thread.
+        let created = menu.into_window(|menu| unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, None, WS_OVERLAPPEDWINDOW, 0, 0, 200, 120, None, Some(menu), None, None)
+        });
+        if succeeds {
+            let h = created.unwrap();
+            let attached = unsafe { GetMenu(h) };
+            unsafe { DestroyWindow(h) }.unwrap();
+            assert_eq!(attached, bar);
+        } else {
+            assert!(created.is_err());
+        }
+        assert!(!unsafe { IsMenu(bar) }.as_bool());
+        assert!(!unsafe { IsMenu(first) }.as_bool());
+    }
 }

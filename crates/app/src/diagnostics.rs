@@ -43,6 +43,7 @@ fn unit(path: &str) -> &'static str {
         Some("main.rs") => "main",
         Some("window.rs") => "window",
         Some("app.rs") => "app",
+        Some("closing.rs") => "closing",
         Some("opening.rs") => "opening",
         Some("tab.rs") => "tab",
         Some("files.rs") => "files",
@@ -183,6 +184,31 @@ mod tests {
         assert_eq!(Stack::in_image(0, 400, [1]).len, 0);
         assert_eq!(Stack::in_image(usize::MAX, 2, [usize::MAX]).len, 0);
         assert_eq!(Stack::in_image(10, 100, 10..110).len, FRAMES);
+    }
+
+    #[test]
+    fn closing_is_a_known_unit_without_exposing_the_build_path() {
+        for path in [r"private\path\closing.rs", "private/path/closing.rs", "closing.rs"] {
+            let record = Record { source: unit(path), line: 321, ..example(true) };
+            assert_eq!(record.location(), "closing.rs:321");
+            let line = record.line();
+            assert!(line.contains("stage=Panic at=closing.rs:321 "));
+            assert!(!line.contains("private"));
+        }
+        for path in ["closing.rs\nsecond line", "untrusted-closing.rs", "closing.rs.old"] {
+            assert_eq!(unit(path), "other");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_panic_log_still_reports_only_the_code_location() {
+        // Without a synthetic log directory the test store refuses both writes.
+        // Tests that configure the process-wide directory run in isolated children.
+        assert!(crate::files::store::TEST_LOG_BASE.get().is_none());
+        let site = Location::caller();
+        assert_eq!(panic_report(Some(site)), (format!("diagnostics.rs:{}", site.line()), false));
+        assert_eq!(panic_report(None), ("other.rs:0".into(), false));
     }
 
     #[test]

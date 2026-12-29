@@ -296,12 +296,12 @@ fn on_screen(h: HWND, (x, y): (f32, f32), dpi: f32) -> (i32, i32) {
 }
 
 /// The list of all tabs as a menu, the one on screen ticked.
-fn list_menu(tabs: &[(u64, String, bool)]) -> Option<HMENU> {
-    let menu = unsafe { CreatePopupMenu() }.ok()?;
+fn list_menu(tabs: &[(u64, String, bool)]) -> Option<commands::Menu> {
+    let menu = commands::Menu::popup().ok()?;
     for (i, (_, text, shown)) in tabs.iter().enumerate() {
         let text = crate::files::wide(text);
         let tick = if *shown { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = unsafe { AppendMenuW(menu, MF_STRING | tick, LIST_ID + i, PCWSTR(text.as_ptr())) };
+        unsafe { AppendMenuW(menu.raw(), MF_STRING | tick, LIST_ID + i, PCWSTR(text.as_ptr())) }.ok()?;
     }
     Some(menu)
 }
@@ -324,11 +324,9 @@ pub fn list_tabs(h: HWND) {
     };
     let (x, y) = on_screen(h, at, dpi);
     let Some(menu) = list_menu(&tabs) else { return };
-    let chosen = unsafe {
-        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, h, None).0;
-        let _ = DestroyMenu(menu);
-        listed(id as usize, &tabs)
-    };
+    let id = unsafe { TrackPopupMenu(menu.raw(), TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, h, None) }.0;
+    drop(menu);
+    let chosen = listed(id as usize, &tabs);
     if let Some(tab) = chosen {
         act(h, |a| a.activate(tab));
     }
@@ -337,6 +335,9 @@ pub fn list_tabs(h: HWND) {
 /// The menu of a tab: at the pointer, or by keyboard under the tab on screen.
 pub fn context_menu(h: HWND, l: LPARAM) -> bool {
     let (at, on) = if l.0 == -1 {
+        if !finish_composition(h) {
+            return true;
+        }
         let Some(on) = with(|a| a.id()) else { return false };
         let Some((at, dpi)) = with(|a| {
             // The tab may have been scrolled out of sight; the menu belongs under it.
@@ -399,21 +400,16 @@ const MENU: [&str; 25] = [
 ];
 
 /// The menu of a tab, ready to show.
-fn tab_menu() -> Option<HMENU> {
-    let menu = unsafe { CreatePopupMenu() }.ok()?;
+fn tab_menu() -> Option<commands::Menu> {
+    let menu = commands::Menu::popup().ok()?;
     for entry in MENU {
         let sub = match entry.strip_prefix('>').and_then(|e| e.split_once(' ')) {
             Some((title, names)) => Some((title, commands::submenu(names.split(' ')))),
             None => (entry == RECENT).then(|| (commands::RECENT_MENU, commands::recent_menu())),
         };
         match sub {
-            Some((title, inner)) => {
-                let t = crate::files::wide(title);
-                let _ = unsafe { AppendMenuW(menu, MF_POPUP, inner.ok()?.0 as usize, PCWSTR(t.as_ptr())) };
-            }
-            None => {
-                let _ = commands::append(menu, entry);
-            }
+            Some((title, inner)) => menu.attach(title, inner.ok()?).ok()?,
+            None => commands::append(menu.raw(), entry).ok()?,
         }
     }
     Some(menu)
@@ -421,11 +417,8 @@ fn tab_menu() -> Option<HMENU> {
 
 fn choose(h: HWND, (x, y): (i32, i32)) -> Option<&'static str> {
     let menu = tab_menu()?;
-    unsafe {
-        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, h, None).0;
-        let _ = DestroyMenu(menu);
-        commands::by_id(id as usize).map(|c| c.name)
-    }
+    let id = unsafe { TrackPopupMenu(menu.raw(), TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, h, None) }.0;
+    commands::by_id(id as usize).map(|c| c.name)
 }
 
 #[cfg(test)]
@@ -444,15 +437,18 @@ mod tests {
             }
         }
         assert!(MENU.contains(&RECENT));
-        let menu = tab_menu().expect("a menu");
+        let owner = tab_menu().expect("a menu");
+        let menu = owner.raw();
         assert_eq!(unsafe { GetMenuItemCount(Some(menu)) }, MENU.len() as i32);
-        let _ = unsafe { DestroyMenu(menu) };
+        drop(owner);
+        assert!(!unsafe { IsMenu(menu) }.as_bool());
     }
 
     #[test]
     fn the_list_of_200_tabs_is_its_own() {
         let tabs: Vec<(u64, String, bool)> = (0..200).map(|i| (1000 + i, format!("{i}.txt"), i == 130)).collect();
-        let menu = list_menu(&tabs).expect("a menu");
+        let owner = list_menu(&tabs).expect("a menu");
+        let menu = owner.raw();
         // What Windows asks before showing it must leave it as it is.
         commands::about_to_show(menu);
         assert_eq!(unsafe { GetMenuItemCount(Some(menu)) }, 200);
@@ -465,7 +461,8 @@ mod tests {
             let n = unsafe { GetMenuStringW(menu, i as u32, Some(&mut text), MF_BYPOSITION) } as usize;
             assert_eq!(String::from_utf16_lossy(&text[..n]), t.1);
         }
-        let _ = unsafe { DestroyMenu(menu) };
+        drop(owner);
+        assert!(!unsafe { IsMenu(menu) }.as_bool());
     }
 
     #[test]

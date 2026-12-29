@@ -324,3 +324,58 @@ fn a_tab_scrolled_away_can_be_brought_back_into_sight() {
         assert!(a.strip.rect_of(a.id()).is_some());
     }
 }
+
+#[test]
+fn empty_and_stale_selections_can_be_laid_out_and_revealed_again() {
+    let mut a = app(8);
+    a.strip.update(&[], 0, 0.0, 0, &a.gfx);
+    assert_eq!(a.strip.rows(), 0);
+    assert_eq!(a.strip.hit(0.0, 0.0), None);
+    a.strip.update(&a.tabs, 7, 1.0, 1, &a.gfx);
+    assert_eq!(a.strip.first, 7);
+    a.strip.scroll(i64::MIN);
+    a.strip.update(&a.tabs, usize::MAX, 1.0, 1, &a.gfx);
+    assert_eq!(a.strip.first, 0);
+    a.strip.update(&a.tabs, 7, 1.0, 1, &a.gfx);
+    assert_eq!(a.strip.first, 7);
+}
+
+#[test]
+fn scrolling_by_extreme_steps_stops_at_either_end() {
+    let mut a = app(8);
+    a.strip.update(&a.tabs, 1, 1.0, 1, &a.gfx);
+    assert_eq!(a.strip.first, 1);
+    a.strip.scroll(i64::MAX);
+    assert_eq!(a.strip.first, 7);
+    a.strip.scroll(i64::MIN);
+    assert_eq!(a.strip.first, 0);
+}
+
+#[test]
+fn the_tip_tracks_the_file_status_and_draws_in_a_narrow_window() {
+    let (h, _window) = gfx::owned_test_window(320, 200);
+    let mut a = App::new(h, 96.0).unwrap();
+    a.size = (320, 200);
+    a.tab_mut().buf.opening = 1;
+    a.tab_mut().buf.path = Some(r"C:\FastEdit-test\example.txt".into());
+    a.strip.tip_for = Some(a.id());
+    a.lay_strip();
+    a.strip.update_tip(&a.tabs, &a.gfx);
+    let name = a.tab().full_name();
+    assert_eq!(a.strip.tip.as_ref().unwrap().text, name);
+    a.tab_mut().buf.external = Some("檔案已變更");
+    a.tab_mut().buf.locked = true;
+    for width in [128, 32, 1, 320] {
+        a.size.0 = width;
+        a.gfx.resize(width, a.size.1);
+        a.paint();
+        assert!(a.frame_complete, "width={width}");
+        let tip = a.strip.tip.as_ref().unwrap();
+        assert_eq!(tip.text, format!("{name}\n檔案已變更\n唯讀"));
+        assert_eq!(tip.room, (width as f32 - 24.0).max(80.0));
+        let (x, y, w, height) = a.strip.tip_rect().unwrap();
+        assert!(x >= 0.0 && y >= ROW && w > 0.0 && height > 0.0 && x + w <= width as f32);
+    }
+    a.strip.update_tip(&[], &a.gfx);
+    assert!(a.strip.tip.is_none() && a.strip.tip_rect().is_none());
+}

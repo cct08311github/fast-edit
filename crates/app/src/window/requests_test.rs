@@ -183,6 +183,11 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         }
 
         exercise_queue(h);
+        exercise_menus(h);
+        APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
+        exercise_dialogs(h);
+        exercise_conversion_commands(h);
+        APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
 
         // This isolated test window has no IME result to deliver. A
         // completion request alone must not be treated as committed text.
@@ -387,6 +392,9 @@ fn exercise_no_text(h: HWND) {
         assert_eq!((a.tabs.len(), a.tab().buf.wanted.is_none()), (1, true));
     }).unwrap();
     start();
+    assert!(mouse::context_menu(h, LPARAM(-1)));
+    told();
+    start();
     commands::invoke(h, commands::by_name("file.save").unwrap());
     told();
     start();
@@ -450,6 +458,39 @@ fn exercise_control_characters(h: HWND) {
     send(8);
     send(13);
     assert_eq!(text(), "ab\t\r\n");
+
+    let (high, low) = (0xD83D, 0xDE00);
+    send(high);
+    send(low);
+    assert_eq!(text(), "ab\t\r\n😀");
+    for c in [8, 13, 27, 127] {
+        send(high);
+        send(c);
+        let after = text();
+        send(low);
+        assert_eq!(text(), after, "orphaned low surrogate after {c}");
+    }
+    hold(&[VK_CONTROL]);
+    send(high);
+    send(9);
+    hold(&[]);
+    let after = text();
+    send(low);
+    assert_eq!(text(), after);
+    send(high);
+    assert_eq!(handle(h, WM_KILLFOCUS, WPARAM(0), LPARAM(0)), Some(0));
+    assert_eq!(handle(h, WM_SETFOCUS, WPARAM(0), LPARAM(0)), Some(0));
+    send(low);
+    assert_eq!(text(), after);
+    send(high);
+    assert_eq!(handle(h, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+    assert_eq!(handle(h, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
+    send(low);
+    assert_eq!(text(), after);
+    send(high);
+    with(App::new_tab).unwrap();
+    send(low);
+    assert!(text().is_empty());
 }
 
 // There is no periodic blink timer on this test window: the continuation
@@ -507,4 +548,126 @@ fn exercise_queue(h: HWND) {
         assert!(typed && painted);
     }
     assert_eq!(*seen.lock().unwrap(), (0..=n).collect::<Vec<_>>());
+}
+
+fn exercise_menus(h: HWND) {
+    let menu = commands::recent_menu().unwrap();
+    let state = |id| unsafe { GetMenuState(menu.raw(), id, MF_BYCOMMAND) };
+    commands::about_to_show(menu.raw());
+    assert_ne!(state(120) & MF_GRAYED.0, 0);
+    assert_eq!(state(122) & MF_CHECKED.0, 0);
+    let path = PathBuf::from(r"C:\FastEdit-test\a&b.txt");
+    with(|a| a.recent_files.add(&path)).unwrap();
+    commands::about_to_show(menu.raw());
+    assert_eq!(state(120) & MF_GRAYED.0, 0);
+    assert_eq!(unsafe { GetMenuItemID(menu.raw(), 0) }, 1001);
+    assert_eq!(with(|a| a.recent_shown.clone()), Some(vec![path]));
+    let mut text = [0u16; 128];
+    let n = unsafe { GetMenuStringW(menu.raw(), 1001, Some(&mut text), MF_BYCOMMAND) };
+    assert!(String::from_utf16_lossy(&text[..n as usize]).contains("a&&b.txt"));
+    with(|a| a.recent_files.set_on(false)).unwrap();
+    commands::about_to_show(menu.raw());
+    assert_ne!(state(122) & MF_CHECKED.0, 0);
+    assert_eq!(state(1001), u32::MAX);
+    assert_eq!(with(|a| a.recent_shown.is_empty()), Some(true));
+
+    // A tab changed while the menu was tracking. The original target is now disabled.
+    let target = with(|a| a.id()).unwrap();
+    assert_eq!(handle(h, WM_ENTERMENULOOP, WPARAM(0), LPARAM(0)), None);
+    with(|a| {
+        a.tab_mut().buf.fixed = Some("test");
+        a.new_tab();
+        assert_ne!(a.id(), target);
+    }).unwrap();
+    // SAFETY: the isolated window is owned by this thread.
+    assert!(unsafe { ValidateRect(Some(h), None) }.as_bool());
+    assert!(!unsafe { GetUpdateRect(h, None, false) }.as_bool());
+    assert_eq!(handle(h, WM_COMMAND, WPARAM(157), LPARAM(0)), Some(0));
+    assert_eq!(with(|a| (a.id(), a.tab().buf.read_only)), Some((target, false)));
+    assert!(unsafe { GetUpdateRect(h, None, false) }.as_bool());
+    let disabled = commands::Command {
+        run: |_| panic!("a disabled command ran"),
+        ..*commands::by_name("readonly.toggle").unwrap()
+    };
+    commands::invoke_on(h, &disabled, Some(target));
+}
+
+fn exercise_dialogs(h: HWND) {
+    let dispatch_wake = || {
+        let mut m = MSG::default();
+        // SAFETY: dispatch only wake-ups addressed to this thread's test window.
+        unsafe {
+            assert!(PeekMessageW(&mut m, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+            assert_eq!(m.message, WM_APP);
+            DispatchMessageW(&m);
+        }
+    };
+    assert!(!dialog_open());
+    let mut asked = false;
+    file_question(h, |_, _, _| {
+        asked = true;
+        assert!(dialog_open());
+        file_question(h, |_, _, _| -> Option<()> { panic!("nested prompt") }, |_, _| panic!("nested answer"));
+        assert!(pick_files(h).is_empty());
+        session_file(h, false);
+        session_file(h, true);
+        destination(h, false);
+        attribute(h);
+        assert_eq!(message(h, "busy", MB_OK), IDCANCEL);
+
+        // A background job still runs inside the nested pump. Its requests and
+        // questions must wait until the user has answered the original dialog.
+        post(|a| {
+            a.front_requested = true;
+            // Stale when not quitting, so presenting it later needs no real message box.
+            a.ask(a.id(), Ask::SessionError("stale".into()));
+        });
+        dispatch_wake();
+        assert!(dialog_open());
+        assert_eq!(with(|a| (a.front_requested, a.modals.len())), Some((true, 1)));
+        None::<()>
+    }, |_, _| panic!("cancelled prompt"));
+    assert!(asked && !dialog_open());
+    dispatch_wake();
+    assert_eq!(with(|a| (a.front_requested, a.modals.len())), Some((false, 0)));
+    assert!(!dialog_open());
+
+    let mut answered = false;
+    file_question(h, |_, _, _| Some(42), |_, answer| {
+        assert!(!dialog_open());
+        assert_eq!(answer, 42);
+        answered = true;
+    });
+    assert!(answered && !dialog_open());
+}
+
+fn exercise_conversion_commands(h: HWND) {
+    use fastedit_core::{Access, Document, Enc, Snapshot, Source};
+    let tab = with(|a| {
+        a.add_tab();
+        let src = Source::from_bytes(vec![0xa3, 0xe1], Enc::Big5);
+        a.tab_mut().reset(Document::new(Snapshot::from_source(src.clone(), Enc::Big5)), src);
+        a.id()
+    }).unwrap();
+    let invoke = |name| commands::invoke(h, commands::by_name(name).unwrap());
+    let check = || with(|a| {
+        let b = &a.tab().buf;
+        assert!(b.changing.is_some() && !b.read_only && !b.doc.dirty());
+        assert_eq!(b.doc.snapshot().read(0, 2, Access::Block).unwrap(), [0xa3, 0xe1]);
+    }).unwrap();
+    invoke("encoding.convert_utf16be");
+    invoke("readonly.toggle");
+    check();
+    let warning = with(|a| {
+        run_posted(a, |a| !a.modals.is_empty());
+        let Ask::Conversion(warning) = a.modals.pop_front().unwrap().ask else { panic!("expected a Big5 warning") };
+        warning
+    }).unwrap();
+    invoke("readonly.all");
+    check();
+    with(|a| {
+        assert!(a.tabs[1].buf.read_only, "other tabs remain eligible");
+        a.confirm_conversion(tab, *warning, false);
+        assert!(a.tab().buf.changing.is_none() && !a.tab().buf.doc.dirty());
+    }).unwrap();
 }

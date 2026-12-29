@@ -180,7 +180,11 @@ impl Strip {
         }
         self.first = tabstrip::clamp_scroll(self.first, self.rows(), self.shown());
         self.offset = tabstrip::clamp_offset(self.offset, self.total(), self.view());
-        let shown = (tabs[active].id, self.version, self.most);
+        let Some(tab) = tabs.get(active) else {
+            self.reveal_again();
+            return;
+        };
+        let shown = (tab.id, self.version, self.most);
         if self.revealed != shown {
             self.revealed = shown;
             if let Some(i) = self.items.get(active) {
@@ -284,7 +288,8 @@ impl Strip {
         if self.single {
             self.offset = tabstrip::clamp_offset(self.offset + by as f32 * STEP, self.total(), self.view());
         }
-        self.first = tabstrip::clamp_scroll((self.first as i64 + by).max(0) as usize, self.rows(), self.shown());
+        let first = (self.first as i64).saturating_add(by).clamp(0, isize::MAX as i64);
+        self.first = tabstrip::clamp_scroll(first as usize, self.rows(), self.shown());
     }
 
     /// Include labels outside the current viewport, which are reachable by scrolling.
@@ -476,14 +481,21 @@ impl Strip {
         }
     }
 
+    fn tip_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let tip = self.tip.as_ref()?;
+        let (x, y, _) = self.rect_of(self.tip_for?)?;
+        // A resized window can be narrower than the minimum text layout.
+        let w = (tip.size.0 + 16.0).min(self.width);
+        let margin = ((self.width - w) / 2.0).min(4.0);
+        let x = x.min(self.width - w - margin).max(margin);
+        (w > 0.0).then_some((x, y + ROW + 4.0, w, tip.size.1 + 8.0))
+    }
+
     /// Drawn after everything else, as it lies over the text.
     pub fn draw_tip(&self, c: &Canvas) {
-        let (Some(tip), Some((x, y, _))) = (&self.tip, self.tip_for.and_then(|t| self.rect_of(t))) else { return };
-        let (w, h) = (tip.size.0 + 16.0, tip.size.1 + 8.0);
-        let x = x.min(self.width - w - 4.0).max(4.0);
-        let y = y + ROW + 4.0;
+        let (Some(tip), Some((x, y, w, h))) = (&self.tip, self.tip_rect()) else { return };
         c.rect(x, y, w, h, rgb(COLOR.tip));
-        c.layout(x + 8.0, y + 4.0, &tip.layout, rgb(COLOR.tip_ink));
+        c.clip(x, y, w, h, || c.layout(x + 8.0, y + 4.0, &tip.layout, rgb(COLOR.tip_ink)));
     }
 }
 

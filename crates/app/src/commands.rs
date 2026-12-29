@@ -375,10 +375,12 @@ pub fn invoke_on(h: HWND, c: &Command, on: Option<u64>) {
         return;
     }
     // Not `act`: a waiting question must not come between choosing the tab and running.
-    if with(|a| a.aim(on) && (c.enabled)(a)) == Some(true) {
-        if on.is_some() {
-            invalidate(h);
-        }
+    let Some(Some(enabled)) = with(|a| a.aim(on).then(|| (c.enabled)(a))) else { return };
+    // Restoring the menu's target changes the screen even if its command is now disabled.
+    if on.is_some() {
+        invalidate(h);
+    }
+    if enabled {
         (c.run)(h);
     }
 }
@@ -453,34 +455,69 @@ pub fn append(menu: HMENU, name: &str) -> windows::core::Result<()> {
         }
     }
 }
+/// Owns the whole menu tree until Windows takes it. A borrowed HMENU from
+/// WM_INITMENUPOPUP must never be wrapped here.
+pub struct Menu(HMENU);
+
+impl Menu {
+    pub fn popup() -> windows::core::Result<Self> {
+        unsafe { CreatePopupMenu() }.map(Self)
+    }
+
+    pub fn raw(&self) -> HMENU {
+        self.0
+    }
+
+    pub fn attach(&self, title: &str, child: Menu) -> windows::core::Result<()> {
+        let title = wide(title);
+        // SAFETY: both menus are live, and the terminated title lasts through the call.
+        unsafe { AppendMenuW(self.0, MF_POPUP, child.0.0 as usize, PCWSTR(title.as_ptr()))? };
+        std::mem::forget(child); // DestroyMenu on the parent now destroys the child.
+        Ok(())
+    }
+
+    pub fn into_window(self, create: impl FnOnce(HMENU) -> windows::core::Result<HWND>) -> windows::core::Result<HWND> {
+        let h = create(self.0)?;
+        std::mem::forget(self); // DestroyWindow now destroys the tree.
+        Ok(h)
+    }
+}
+
+impl Drop for Menu {
+    fn drop(&mut self) {
+        // SAFETY: ownership has not passed to a parent menu or a window.
+        let _ = unsafe { DestroyMenu(self.0) };
+    }
+}
+
 /// A menu of the commands of the names given.
-pub fn submenu(names: impl Iterator<Item = &'static str>) -> windows::core::Result<HMENU> {
-    let m = unsafe { CreatePopupMenu()? };
+pub fn submenu(names: impl Iterator<Item = &'static str>) -> windows::core::Result<Menu> {
+    let m = Menu::popup()?;
     for name in names {
-        append(m, name)?;
+        append(m.raw(), name)?;
     }
     Ok(m)
 }
 /// The menu of recent files, marked as such; the files are written when it is shown.
-pub fn recent_menu() -> windows::core::Result<HMENU> {
+pub fn recent_menu() -> windows::core::Result<Menu> {
     let m = submenu(COMMANDS.iter().filter(|c| c.group == Group::Recent).map(|c| c.name))?;
     let info = MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_MENUDATA, dwMenuData: RECENT_MARK, ..Default::default() };
-    unsafe { SetMenuInfo(m, &info)? };
+    unsafe { SetMenuInfo(m.raw(), &info)? };
     Ok(m)
 }
 /// The title of the recent files' menu, and where it hangs.
 pub const RECENT_MENU: &str = "最近開啟";
-pub fn menus() -> windows::core::Result<HMENU> {
+pub fn menus() -> windows::core::Result<Menu> {
     unsafe {
-        let bar = CreateMenu()?;
+        let bar = Menu(CreateMenu()?);
         for (group, title) in MENUS {
-            let m = CreatePopupMenu()?;
+            let m = Menu::popup()?;
             for (i, c) in COMMANDS.iter().filter(|c| c.group == group).enumerate() {
                 if c.gap && i > 0 {
-                    AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null())?;
+                    AppendMenuW(m.raw(), MF_SEPARATOR, 0, PCWSTR::null())?;
                 }
                 let t = wide(label(c));
-                AppendMenuW(m, MF_STRING, c.id as usize, PCWSTR(t.as_ptr()))?;
+                AppendMenuW(m.raw(), MF_STRING, c.id as usize, PCWSTR(t.as_ptr()))?;
                 let extra = |which| submenu(COMMANDS.iter().filter(|c| c.group == which).map(|c| c.name));
                 let (inner, title) = match c.name {
                     "file.reopen" => (recent_menu()?, RECENT_MENU),
@@ -488,11 +525,9 @@ pub fn menus() -> windows::core::Result<HMENU> {
                     "encoding.convert_ansi" => (extra(Group::ConvertExtra)?, CONVERT_MORE),
                     _ => continue,
                 };
-                let t = wide(title);
-                AppendMenuW(m, MF_POPUP, inner.0 as usize, PCWSTR(t.as_ptr()))?;
+                m.attach(title, inner)?;
             }
-            let t = wide(title);
-            AppendMenuW(bar, MF_POPUP, m.0 as usize, PCWSTR(t.as_ptr()))?;
+            bar.attach(title, m)?;
         }
         Ok(bar)
     }

@@ -126,3 +126,67 @@ pub fn panic_report(site: Option<&Location<'_>>) -> (String, bool) {
     let _ = store::record_crash(&at);
     (at, logged)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::TryRecvError;
+
+    // A regression to blocking send or receive must fail the test even if
+    // no one at the other end of the simulated writer ever makes progress.
+    fn bounded_call(f: impl FnOnce() + Send + 'static) -> Duration {
+        let (done, rx) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let start = Instant::now();
+            f();
+            done.send(start.elapsed()).unwrap();
+        });
+        let elapsed = rx.recv_timeout(Duration::from_secs(5)).expect("diagnostics stalled");
+        worker.join().unwrap();
+        elapsed
+    }
+
+    #[test]
+    fn a_stalled_writer_never_blocks_reporting_or_shutdown() {
+        // WRITER, MISSED and the test log directory are process-wide.
+        const ARGS: [&str; 4] = [
+            "--exact", "diagnostics::platform::tests::a_stalled_writer_never_blocks_reporting_or_shutdown",
+            "--test-threads=1", "--nocapture",
+        ];
+        const DONE: &str = "stalled diagnostics verified";
+        if !std::env::args_os().skip(1).eq(ARGS) {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(ARGS).stderr(std::process::Stdio::inherit()).output().unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains(DONE));
+            return;
+        }
+
+        let area = crate::session::tests::Area::new();
+        store::TEST_LOG_BASE.set(area.0.clone()).unwrap();
+        let (tx, tasks) = sync_channel(32);
+        assert!(WRITER.set(tx).is_ok());
+        for code in 0..32 {
+            failure(Stage::Read, Some(code));
+        }
+        assert!(!missed());
+        bounded_call(|| failure(Stage::Save, None));
+        assert!(missed());
+
+        // No room even for the flush request. Keep the whole original queue.
+        let budget = Duration::from_secs(1);
+        assert!(bounded_call(finish) >= budget);
+        for code in 0..32 {
+            let Ok(Task::Write(record)) = tasks.try_recv() else { panic!("lost queued diagnostic") };
+            assert_eq!((record.stage, record.error), (Stage::Read, Some(code)));
+        }
+        assert!(matches!(tasks.try_recv(), Err(TryRecvError::Empty)));
+
+        // The next flush fits, but no acknowledgement arrives before its deadline.
+        assert!(bounded_call(finish) >= budget);
+        let Ok(Task::Flush(ack)) = tasks.try_recv() else { panic!("missing flush") };
+        assert!(matches!(ack.try_send(()), Err(TrySendError::Disconnected(()))));
+        assert!(missed());
+        assert_eq!(std::fs::read_dir(&area.0).unwrap().count(), 0);
+        println!("{DONE}");
+    }
+}

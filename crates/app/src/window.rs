@@ -16,13 +16,13 @@ use std::collections::VecDeque;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{s, w, BOOL, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::Dialogs::*;
@@ -43,7 +43,8 @@ thread_local! {
     static FIND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// The height of the tabs when the find box was last placed.
     static FIND_BELOW: Cell<i32> = const { Cell::new(0) };
-    static HIGH: Cell<u16> = const { Cell::new(0) };
+    /// A high surrogate belongs only to the tab and document that received it.
+    static HIGH: Cell<Option<(u64, u64, u16)>> = const { Cell::new(None) };
     #[cfg(feature = "bench")]
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     /// The latest keyboard, mouse or wheel message.
@@ -55,6 +56,8 @@ thread_local! {
     /// The right button cancelled a drag: its release must not open a menu.
     static QUIET_RIGHT: Cell<bool> = const { Cell::new(false) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    /// A nested pump consumed a wake intended for the outer loop.
+    static DEFERRED: Cell<bool> = const { Cell::new(false) };
     /// Whether the timer that waits for the graphics card runs.
     static CARD_WAIT: Cell<bool> = const { Cell::new(false) };
     static INTERNAL_PAINT: Cell<Option<HWND>> = const { Cell::new(None) };
@@ -330,16 +333,42 @@ pub fn act(h: HWND, f: impl FnOnce(&mut App)) {
     modals(h);
 }
 
+/// Native dialogs pump messages. Keep the guard while asking, without
+/// borrowing App, and let only the owner run its own follow-up prompts.
+struct DialogGuard;
+
+impl DialogGuard {
+    fn enter() -> Option<Self> {
+        if BUSY.replace(true) { None } else { Some(Self) }
+    }
+
+    fn message(&self, h: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+        let t = wide(text);
+        // SAFETY: the strings live until the synchronous call returns.
+        unsafe { MessageBoxW(Some(h), PCWSTR(t.as_ptr()), w!("FastEdit"), style) }
+    }
+}
+
+impl Drop for DialogGuard {
+    fn drop(&mut self) {
+        BUSY.set(false);
+        // Never process another request before the caller applies its answer.
+        if DEFERRED.take() {
+            wake();
+        }
+    }
+}
+
 pub fn message(h: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let t = wide(text);
-    unsafe { MessageBoxW(Some(h), PCWSTR(t.as_ptr()), w!("FastEdit"), style) }
+    let Some(dialog) = DialogGuard::enter() else { return IDCANCEL };
+    dialog.message(h, text, style)
 }
 
 fn modals(h: HWND) {
-    if BUSY.get() {
+    let Some(dialog) = DialogGuard::enter() else {
+        DEFERRED.set(true);
         return;
-    }
-    BUSY.set(true);
+    };
     loop {
         let m = match with(|a| a.next_question(KEY.get().map(|t| t.elapsed()))) {
             Some(Ok(m)) => m,
@@ -367,11 +396,11 @@ fn modals(h: HWND) {
         let note = with(|a| a.unrecoverable(tab)).flatten();
         match m.ask {
             Ask::Error(t) => {
-                message(h, &t, MB_ICONERROR);
+                dialog.message(h, &t, MB_ICONERROR);
             }
             Ask::SessionError(why) => {
                 let prompt = format!("{why}\n\n下次可能無法還原最新的頁籤與設定。仍要結束程式嗎？");
-                if message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                if dialog.message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
                     answer(|a| a.allow_failed_exit());
                 } else {
                     answer(|a| a.carry_on());
@@ -379,12 +408,12 @@ fn modals(h: HWND) {
             }
             Ask::Conversion(warning) => {
                 let prompt = format!("{}\n\n{}", name.unwrap_or_default(), warning.message());
-                let yes = message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                let yes = dialog.message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
                 answer(|a| a.confirm_conversion(tab, *warning, yes));
             }
             Ask::Copy => {
                 let t = format!("{}\n\n目前是唯讀檢視。要在這台電腦建立副本，並套用等待中的編輯嗎？原檔在存檔前不會變動。\n\n選「否」會放棄等待中的輸入。", name.unwrap_or_default());
-                match message(h, &t, MB_YESNO | MB_ICONQUESTION) {
+                match dialog.message(h, &t, MB_YESNO | MB_ICONQUESTION) {
                     IDYES => answer(|a| a.make_copy(tab)),
                     choice => answer(|a| {
                         if let Some(i) = a.at(tab) {
@@ -398,13 +427,13 @@ fn modals(h: HWND) {
             }
             Ask::Unrestorable { why, disabling } => {
                 let prompt = format!("{}\n\n{}", name.unwrap_or_default(), unrestorable_question(&why));
-                if message(h, &prompt, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK {
+                if dialog.message(h, &prompt, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK {
                     answer(|a| a.drop_unrestorable(tab, disabling));
                 } else {
                     answer(|_| {});
                 }
             }
-            Ask::Dirty(after) => match message(h, &dirty_question(name, note.filter(|_| matches!(after, After::Close))), MB_YESNOCANCEL | MB_ICONWARNING) {
+            Ask::Dirty(after) => match dialog.message(h, &dirty_question(name, note.filter(|_| matches!(after, After::Close))), MB_YESNOCANCEL | MB_ICONWARNING) {
                 IDYES => {
                     answer(|a| a.save_then(tab, after));
                 }
@@ -420,7 +449,7 @@ fn modals(h: HWND) {
                 let action = if approval.missing() { "原檔不在這個位置。要重新建立嗎？" }
                     else { "原檔已變更，或無法確認與原先內容相同。要取代目前的檔案嗎？" };
                 let t = format!("{path}\n\n{action}\n選「否」保留修改，之後可以另存新檔。");
-                if message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                if dialog.message(h, &t, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
                     answer(|a| a.replace_named_file(tab, *approval));
                 } else {
                     answer(|a| a.stay(tab));
@@ -428,32 +457,32 @@ fn modals(h: HWND) {
             }
             Ask::Owner(approval) => {
                 let path = plain(&approval.path.to_string_lossy());
-                let yes = owner_question(h, &path);
+                let yes = owner_question(&dialog, h, &path);
                 answer(|a| if yes { a.accept_owner(tab, *approval) } else { a.stay(tab) });
             }
             Ask::Replace(approval) => {
                 let name = plain(&approval.path.to_string_lossy());
                 let prompt = format!("{name}\n\n這個檔案已存在。要用目前的內容取代它嗎？");
-                let yes = message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                let yes = dialog.message(h, &prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
                 answer(|a| if yes { a.replace_named_file(tab, *approval) } else { a.stay(tab) });
             }
             Ask::Import(batch, text) => {
-                let yes = message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                let yes = dialog.message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
                 answer(|a| a.answer_import(batch, yes));
             }
             Ask::Requested(batch, text) => {
-                if message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                if dialog.message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
                     answer(|a| a.requests.push_front(batch));
                     post(|_| {});
                 }
             }
             Ask::ManyFiles(paths) => {
                 let t = format!("要一次開啟 {} 個檔案嗎？\n\n檔案很多時需要一些時間和記憶體。", paths.len());
-                if message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                if dialog.message(h, &t, MB_YESNO | MB_ICONQUESTION) == IDYES {
                     answer(|a| a.open_now(paths));
                 }
             }
-            Ask::SaveAs => match save_name(h, &name.unwrap_or_default()) {
+            Ask::SaveAs => match save_name(&dialog, h, &name.unwrap_or_default()) {
                 Some(p) => {
                     answer(|a| a.save(tab, Some(p), false));
                 }
@@ -467,7 +496,12 @@ fn modals(h: HWND) {
         invalidate(h);
     }
     if with(|a| a.may_quit()) == Some(true) {
-        if with(crate::instance::Listener::finish) == Some(true) {
+        if with(|a| a.gfx.card.ready_to_close()) != Some(true) {
+            // A driver may synchronously send messages to this window.
+            // Leave the pump and the inbox alive and recheck on wake-up.
+            // SAFETY: the timer belongs to this window and has no callback.
+            unsafe { SetTimer(Some(h), ASK_TIMER, 50, None) };
+        } else if with(crate::instance::Listener::finish) == Some(true) {
             // No queue lock or App borrow across synchronous destruction.
             // SAFETY: the window belongs to this thread. If it survived
             // an error it still needs a working inbox.
@@ -479,7 +513,6 @@ fn modals(h: HWND) {
             wake();
         }
     }
-    BUSY.set(false);
 }
 
 fn resume_after_failed_close(h: HWND) {
@@ -493,18 +526,38 @@ fn resume_after_failed_close(h: HWND) {
         invalidate(h);
     }
 }
+
+type TaskDialogFn = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
+
+#[cfg(test)]
+static DIALOG_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn task_dialog() -> Option<TaskDialogFn> {
+    // One reference for the lifetime of the cached function, including
+    // subsequent dialogs. Cache absence too on systems without v6 controls.
+    static FUNCTION: OnceLock<Option<TaskDialogFn>> = OnceLock::new();
+    *FUNCTION.get_or_init(|| unsafe {
+        #[cfg(test)]
+        DIALOG_LOADS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: only the system library or the active common controls assembly.
+        let library = LoadLibraryExW(w!("comctl32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let Some(proc) = GetProcAddress(library, s!("TaskDialogIndirect")) else {
+            let _ = FreeLibrary(library);
+            return None;
+        };
+        // SAFETY: the documented TaskDialogIndirect signature, with the
+        // library retained for the lifetime of the process.
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, TaskDialogFn>(proc))
+    })
+}
+
 /// Whether to go on although the file becomes the current user's. "Cancel" is
 /// the default. The task dialog is looked up at run time, so that a program
 /// without the v6 common controls still starts.
-fn owner_question(h: HWND, path: &str) -> bool {
+fn owner_question(guard: &DialogGuard, h: HWND, path: &str) -> bool {
     const GO: i32 = 100;
     let text = "這個檔案屬於其他使用者。存檔後，擁有者會變成您，其他存取權限不變。要繼續嗎？";
-    // SAFETY: a system library, found through the activation context.
-    let dialog = unsafe { LoadLibraryW(w!("comctl32.dll")).ok().and_then(|library| GetProcAddress(library, s!("TaskDialogIndirect"))) };
-    if let Some(dialog) = dialog {
-        type Dialog = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
-        // SAFETY: this is the documented signature of TaskDialogIndirect.
-        let dialog: Dialog = unsafe { std::mem::transmute(dialog) };
+    if let Some(dialog) = task_dialog() {
         let (content, main) = (wide(text), wide(path));
         let buttons = [
             TASKDIALOG_BUTTON { nButtonID: GO, pszButtonText: w!("繼續存檔") },
@@ -529,7 +582,7 @@ fn owner_question(h: HWND, path: &str) -> bool {
         }
     }
     let prompt = format!("{path}\n\n{text}\n按「確定」繼續存檔。");
-    message(h, &prompt, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK
+    guard.message(h, &prompt, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK
 }
 fn dirty_question(name: Option<String>, note: Option<&str>) -> String {
     let note = note.map(|n| format!("\n\n{n}")).unwrap_or_default();
@@ -546,7 +599,7 @@ fn answer(f: impl FnOnce(&mut App)) {
 /// Room for a few thousand names.
 const NAMES: usize = 1 << 18;
 
-fn file_dialog(h: HWND, save: bool, flags: OPEN_FILENAME_FLAGS, title: Option<&str>) -> Option<Vec<u16>> {
+fn file_dialog(dialog: &DialogGuard, h: HWND, save: bool, flags: OPEN_FILENAME_FLAGS, title: Option<&str>) -> Option<Vec<u16>> {
     let mut buf = vec![0u16; NAMES];
     let filter: Vec<u16> = "所有檔案\0*.*\0文字檔\0*.txt;*.log;*.sql;*.csv;*.json;*.xml\0\0".encode_utf16().collect();
     let title = title.map(wide);
@@ -563,7 +616,7 @@ fn file_dialog(h: HWND, save: bool, flags: OPEN_FILENAME_FLAGS, title: Option<&s
     let ok = unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } };
     if !ok.as_bool() {
         if unsafe { CommDlgExtendedError() } == FNERR_BUFFERTOOSMALL {
-            message(h, "一次選的檔案太多，請分批開啟。", MB_ICONWARNING);
+            dialog.message(h, "一次選的檔案太多，請分批開啟。", MB_ICONWARNING);
         }
         return None;
     }
@@ -577,23 +630,25 @@ fn path_of(units: &[u16]) -> PathBuf {
 /// One existing file.
 #[cfg(feature = "bench")]
 pub fn pick_file(h: HWND) -> Option<PathBuf> {
-    file_dialog(h, false, OFN_FILEMUSTEXIST, None).map(|b| path_of(&b))
+    let dialog = DialogGuard::enter()?;
+    file_dialog(&dialog, h, false, OFN_FILEMUSTEXIST, None).map(|b| path_of(&b))
 }
 /// Where to save the document called `name`.
-fn save_name(h: HWND, name: &str) -> Option<PathBuf> {
-    let title = format!("另存新檔：{name}");
-    file_dialog(h, true, OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(&title)).map(|b| path_of(&b))
+fn save_name(dialog: &DialogGuard, h: HWND, name: &str) -> Option<PathBuf> {
+    new_name(dialog, h, &format!("另存新檔：{name}"))
 }
 /// A system dialog pumps messages. A name selected for one document
 /// must not apply to a different revision or path by the time it returns.
-fn file_question<T>(h: HWND, prompt: impl FnOnce(&str, bool) -> Option<T>, run: impl FnOnce(&mut App, T)) {
+fn file_question<T>(h: HWND, prompt: impl FnOnce(&DialogGuard, &str, bool) -> Option<T>, run: impl FnOnce(&mut App, T)) {
+    let Some(dialog) = DialogGuard::enter() else { return };
     let Some((id, version, name, path, stamp, locked)) = with(|a| {
         let t = a.tab();
         let b = &t.buf;
         let v = crate::tab::Version::Revision(b.token, b.doc.revision());
         (t.id, v, t.full_name(), b.path.clone(), b.stamp, b.locked)
     }) else { return };
-    let Some(answer) = prompt(&name, locked) else { return };
+    let Some(answer) = prompt(&dialog, &name, locked) else { return };
+    drop(dialog);
     act(h, |a| {
         let t = a.tab();
         if t.id == id && t.is(version) && t.buf.path == path && t.buf.stamp == stamp && t.buf.locked == locked {
@@ -604,13 +659,13 @@ fn file_question<T>(h: HWND, prompt: impl FnOnce(&str, bool) -> Option<T>, run: 
     });
 }
 
-fn new_name(h: HWND, title: &str) -> Option<PathBuf> {
-    file_dialog(h, true, OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(title)).map(|b| path_of(&b))
+fn new_name(dialog: &DialogGuard, h: HWND, title: &str) -> Option<PathBuf> {
+    file_dialog(dialog, h, true, OFN_NOTESTFILECREATE | OFN_PATHMUSTEXIST, Some(title)).map(|b| path_of(&b))
 }
 
 pub fn destination(h: HWND, rename: bool) {
     let label = if rename { "在原資料夾重新命名" } else { "另存複本" };
-    file_question(h, |name, _| new_name(h, &format!("{label}（請用新檔名）　{name}")), |a, path| {
+    file_question(h, |dialog, name, _| new_name(dialog, h, &format!("{label}（請用新檔名）　{name}")), |a, path| {
         if rename {
             a.change_file(Some(path));
         } else {
@@ -620,34 +675,39 @@ pub fn destination(h: HWND, rename: bool) {
 }
 
 pub fn attribute(h: HWND) {
-    file_question(h, |name, locked| {
+    file_question(h, |dialog, name, locked| {
         let action = if locked { "取消" } else { "設定" };
         let text = format!("{name}\n\n要{action}這個檔案的 Windows 唯讀屬性嗎？這會影響其他程式。");
-        (message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(())
+        (dialog.message(h, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES).then_some(())
     }, |a, ()| a.change_file(None));
 }
 
 pub fn session_file(h: HWND, save: bool) {
-    if save {
-        if let Some(path) = new_name(h, "儲存工作階段（僅檔案清單與檢視位置，請用新檔名）") {
-            act(h, |a| a.save_session_file(path));
-        }
-    } else if let Some(buf) = file_dialog(h, false, OFN_FILEMUSTEXIST, Some("載入 FastEdit 工作階段")) {
-        act(h, |a| a.load_session_file(path_of(&buf)));
+    let Some(dialog) = DialogGuard::enter() else { return };
+    let path = if save {
+        new_name(&dialog, h, "儲存工作階段（僅檔案清單與檢視位置，請用新檔名）")
+    } else {
+        file_dialog(&dialog, h, false, OFN_FILEMUSTEXIST, Some("載入 FastEdit 工作階段")).map(|buf| path_of(&buf))
+    };
+    drop(dialog);
+    if let Some(path) = path {
+        act(h, |a| if save { a.save_session_file(path) } else { a.load_session_file(path) });
     }
 }
 /// The files to open; several may be chosen.
 pub fn pick_files(h: HWND) -> Vec<PathBuf> {
-    let Some(buf) = file_dialog(h, false, OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT, None) else { return vec![] };
+    let Some(dialog) = DialogGuard::enter() else { return vec![] };
+    let Some(buf) = file_dialog(&dialog, h, false, OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT, None) else { return vec![] };
     let chosen = fastedit_core::filelist::chosen(&buf).into_iter();
     chosen.map(|(first, name)| name.map_or_else(|| path_of(first), |n| path_of(first).join(path_of(n)))).collect()
 }
 
 #[cfg(feature = "bench")]
 pub fn pick_folder(h: HWND) -> Option<PathBuf> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+    let _dialog = DialogGuard::enter()?;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let b = BROWSEINFOW {
             hwndOwner: h,
             lpszTitle: w!("選擇要量測的位置"),
@@ -655,49 +715,96 @@ pub fn pick_folder(h: HWND) -> Option<PathBuf> {
             ..Default::default()
         };
         let id = SHBrowseForFolderW(&b);
-        if id.is_null() {
-            return None;
-        }
         let mut p = [0u16; 32768];
-        let ok = SHGetPathFromIDListEx(id, &mut p, GPFIDL_DEFAULT).as_bool();
+        let ok = !id.is_null() && SHGetPathFromIDListEx(id, &mut p, GPFIDL_DEFAULT).as_bool();
         CoTaskMemFree(Some(id as _));
-        let n = p.iter().position(|&c| c == 0)?;
-        ok.then(|| PathBuf::from(String::from_utf16_lossy(&p[..n])))
+        if initialized {
+            CoUninitialize();
+        }
+        ok.then(|| path_of(&p))
     }
 }
 
+const UNICODE_TEXT: u32 = windows::Win32::System::Ole::CF_UNICODETEXT.0 as u32;
+
 pub fn set_clipboard(h: HWND, text: &[u16]) -> bool {
-    let copied = offer_text(h, text);
+    let copied = offer_text(text, |m| unsafe {
+        // SAFETY: the block is unlocked and belongs to us until SetClipboardData succeeds.
+        if OpenClipboard(Some(h)).is_err() {
+            return false;
+        }
+        let ok = EmptyClipboard().is_ok() && SetClipboardData(UNICODE_TEXT, Some(HANDLE(m.0))).is_ok();
+        let _ = CloseClipboard();
+        ok
+    });
     if !copied {
         crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
     }
     copied
 }
 
-fn offer_text(h: HWND, text: &[u16]) -> bool {
+/// The receiver owns the memory only after accepting it.
+fn offer_text(text: &[u16], offer: impl FnOnce(HGLOBAL) -> bool) -> bool {
+    let Some(bytes) = std::mem::size_of_val(text).checked_add(size_of::<u16>()) else { return false };
+    // SAFETY: GHND is movable, zeroed storage. The allocation includes a terminating
+    // NUL and is kept locked for the copy, never through the receiving call.
     unsafe {
-        let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, (text.len() + 1) * 2) else { return false };
+        let Ok(m) = GlobalAlloc(GHND, bytes) else { return false };
         let p = GlobalLock(m) as *mut u16;
-        if p.is_null() {
-            let _ = GlobalFree(Some(m));
-            return false;
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
+            let _ = GlobalUnlock(m);
+            if offer(m) {
+                return true;
+            }
         }
-        std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
-        *p.add(text.len()) = 0;
-        let _ = GlobalUnlock(m);
-        let mut ok = false;
-        if OpenClipboard(Some(h)).is_ok() {
-            // Windows owns the memory once it has taken it.
-            ok = EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(m.0))).is_ok();
-            let _ = CloseClipboard();
-        }
-        if !ok {
-            let _ = GlobalFree(Some(m));
-        }
-        ok
+        let _ = GlobalFree(Some(m));
+        false
     }
 }
+
 const PASTE_MAX: usize = 200 * 1024 * 1024;
+
+fn paste_capacity(bytes: usize) -> Option<usize> {
+    if bytes > PASTE_MAX {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+        with(|a| a.tab_mut().buf.message = "剪貼簿內容超過 200 MB，無法貼上".into());
+        return None;
+    }
+    let units = bytes / size_of::<u16>();
+    (units > 0).then_some(units)
+}
+
+/// SAFETY: m is a live CF_UNICODETEXT block, held by the caller throughout the read.
+unsafe fn paste_block(m: HGLOBAL) -> Option<Vec<u16>> {
+    let capacity = paste_capacity(unsafe { GlobalSize(m) })?;
+    let p = unsafe { GlobalLock(m) } as *const u16;
+    if p.is_null() {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+        return None;
+    }
+    // SAFETY: inspect complete UTF-16 units only, while locked. Do not form
+    // a slice over possibly uninitialized padding after the first terminator.
+    let Some(len) = (0..capacity).find(|&i| unsafe { *p.add(i) } == 0) else {
+        let _ = unsafe { GlobalUnlock(m) };
+        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+        with(|a| a.tab_mut().buf.message = "剪貼簿文字不完整，未貼上".into());
+        return None;
+    };
+    let mut units = Vec::new();
+    let room = units.try_reserve_exact(len).is_ok();
+    if room {
+        units.extend_from_slice(unsafe { std::slice::from_raw_parts(p, len) });
+    }
+    let _ = unsafe { GlobalUnlock(m) };
+    if !room {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
+        with(|a| a.tab_mut().buf.message = "記憶體不足，無法貼上".into());
+        return None;
+    }
+    Some(units)
+}
+
 /// The clipboard's UTF-16 units as they are; only copied here, on the screen's thread.
 pub fn clipboard(h: HWND) -> Option<Vec<u16>> {
     unsafe {
@@ -705,32 +812,8 @@ pub fn clipboard(h: HWND) -> Option<Vec<u16>> {
             crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
             return None;
         }
-        let s = GetClipboardData(13).ok().and_then(|d| {
-            let m = HGLOBAL(d.0);
-            if GlobalSize(m) > PASTE_MAX {
-                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
-                with(|a| a.tab_mut().buf.message = "剪貼簿內容超過 200 MB，無法貼上".into());
-                return None;
-            }
-            let p = GlobalLock(m) as *const u16;
-            if p.is_null() {
-                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
-                return None;
-            }
-            let all = std::slice::from_raw_parts(p, GlobalSize(m) / 2);
-            let mut units = Vec::new();
-            let room = units.try_reserve_exact(all.len()).is_ok();
-            if room {
-                units.extend_from_slice(all);
-            }
-            let _ = GlobalUnlock(m);
-            if !room {
-                crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
-                with(|a| a.tab_mut().buf.message = "記憶體不足，無法貼上".into());
-                return None;
-            }
-            Some(units)
-        });
+        // SAFETY: the clipboard owns this block until closed.
+        let s = GetClipboardData(UNICODE_TEXT).ok().and_then(|d| paste_block(HGLOBAL(d.0)));
         let _ = CloseClipboard();
         s
     }
@@ -959,11 +1042,11 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
     };
     // A dialog must not take focus from inside the IME callback. An
     // invalidation schedules any queued questions after the call.
-    let busy = BUSY.replace(true);
+    let guard = DialogGuard::enter();
     COMPLETION.set(Completion::Waiting);
     notify();
     let outcome = COMPLETION.replace(Completion::Idle);
-    BUSY.set(busy);
+    drop(guard);
     let done = with(|a| {
         if (a.id(), a.tab().buf.token) != target {
             return false;
@@ -1061,6 +1144,7 @@ pub(crate) fn dialog_open() -> bool {
 
 fn requests() -> bool {
     if BUSY.get() {
+        DEFERRED.set(true);
         return false;
     }
     // Restoring sends WM_SIZE and WM_SETFOCUS synchronously. Release
@@ -1086,7 +1170,27 @@ fn requests() -> bool {
     with(|a| a.open_requests(KEY.get().map(|t| t.elapsed()))) == Some(true)
 }
 
+/// The initial length excludes the terminator. A failed, partial, or
+/// unterminated second read must not reuse the previous path in the buffer.
+fn dropped_paths(count: u32, mut query: impl FnMut(u32, Option<&mut [u16]>) -> u32) -> Vec<PathBuf> {
+    let mut buf = vec![0u16; 32768];
+    (0..count).filter_map(|i| {
+        let n = query(i, None) as usize;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        buf[n] = u16::MAX;
+        if query(i, Some(&mut buf[..=n])) as usize != n || buf[n] != 0 || buf[..n].contains(&0) {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
+    }).collect()
+}
+
 fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
+    if is_composition(m) || matches!(m, WM_SETFOCUS | WM_KILLFOCUS | WM_SYSCHAR | WM_DESTROY) {
+        HIGH.set(None);
+    }
     let shift = || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     match m {
         WM_APP | WM_TIMER if m == WM_APP || w.0 == JOB_TIMER => {
@@ -1107,6 +1211,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         // Lets a measurement make the window larger than the build machine's screen.
         #[cfg(feature = "bench")]
         WM_GETMINMAXINFO => {
+            if l.0 == 0 {
+                return Some(0);
+            }
+            // SAFETY: WM_GETMINMAXINFO supplies a writable structure for this call.
             let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
             info.ptMaxTrackSize = POINT { x: 8192, y: 8192 };
         }
@@ -1120,10 +1228,14 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             invalidate(h);
         }
         WM_DPICHANGED => {
-            with(|a| a.dpi = (w.0 & 0xFFFF).clamp(48, 960) as f32);
+            if l.0 == 0 {
+                return Some(0);
+            }
+            // SAFETY: copy the suggested rectangle before SetWindowPos can reenter.
             let r = unsafe { *(l.0 as *const RECT) };
+            with(|a| a.dpi = (w.0 & 0xFFFF).clamp(48, 960) as f32);
             let f = SWP_NOZORDER | SWP_NOACTIVATE;
-            let _ = unsafe { SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, f) };
+            let _ = unsafe { SetWindowPos(h, None, r.left, r.top, r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top), f) };
             place_find(h);
             invalidate(h);
         }
@@ -1221,6 +1333,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         // The character of Alt+Backspace, which would only beep.
         WM_SYSCHAR if w.0 == 8 => {}
         WM_CHAR => {
+            let high = HIGH.take();
             let c = w.0 as u16;
             // Ctrl+H, Ctrl+I, Ctrl+M and Ctrl+Tab arrive as these too, and are not
             // typing. AltGr is Ctrl+Alt and is.
@@ -1231,10 +1344,20 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             match c {
                 8 => act(h, |a| a.push(Cmd::Backspace)),
                 13 => act(h, |a| a.push(Cmd::Insert("\n".into(), EditKind::Single))),
+                0xD800..=0xDBFF => HIGH.set(with(|a| (a.id(), a.tab().buf.token, c))),
+                0xDC00..=0xDFFF => {
+                    if let Some((tab, token, first)) = high {
+                        if let Ok(s) = String::from_utf16(&[first, c]) {
+                            act(h, |a| {
+                                if (a.id(), a.tab().buf.token) == (tab, token) {
+                                    a.push(Cmd::Insert(s, EditKind::Typing));
+                                }
+                            });
+                        }
+                    }
+                }
                 9 | 32.. if c != 127 => {
-                    let high = HIGH.replace(if (0xD800..0xDC00).contains(&c) { c } else { 0 });
-                    let units = if (0xDC00..0xE000).contains(&c) { vec![high, c] } else { vec![c] };
-                    if let Ok(s) = String::from_utf16(&units) {
+                    if let Ok(s) = String::from_utf16(&[c]) {
                         act(h, |a| a.push(Cmd::Insert(s, EditKind::Typing)));
                     }
                 }
@@ -1363,16 +1486,15 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_IME_ENDCOMPOSITION => act(h, |a| a.tab_mut().view.comp = None),
         WM_DROPFILES => {
             let d = HDROP(w.0 as _);
-            let mut b = vec![0u16; 32768];
+            if d.is_invalid() {
+                return Some(0);
+            }
+            // SAFETY: WM_DROPFILES transfers this HDROP to us. Read it before
+            // releasing it exactly once, including when all the reads failed.
             let count = unsafe { DragQueryFileW(d, u32::MAX, None) };
-            let files = (0..count)
-                .map(|i| {
-                    let n = unsafe { DragQueryFileW(d, i, Some(&mut b)) } as usize;
-                    path_of(&b[..n])
-                })
-                .collect();
+            let files = dropped_paths(count, |i, buf| unsafe { DragQueryFileW(d, i, buf) });
             unsafe { DragFinish(d) };
-            if finish_composition(h) {
+            if !files.is_empty() && finish_composition(h) {
                 act(h, |a| a.open_files(files));
             }
         }
@@ -1395,6 +1517,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let _ = unsafe { ShutdownBlockReasonDestroy(h) };
         }
         WM_DESTROY => {
+            // A forced close can skip the normal preparation above.
+            with(|a| a.gfx.card.ready_to_close());
             detach();
             unsafe { PostQuitMessage(0) };
         }
@@ -1685,6 +1809,15 @@ pub fn run(mut startup: crate::instance::Start) {
     }
 }
 
+/// GetMessageW uses -1 for failure, even though BOOL treats it as true.
+fn should_dispatch(result: BOOL) -> windows::core::Result<bool> {
+    match result.0 {
+        ..0 => Err(windows::core::Error::from_thread()),
+        0 => Ok(false),
+        _ => Ok(true),
+    }
+}
+
 fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -1703,7 +1836,9 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
         let style = WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN;
         let (d, menu) = (CW_USEDEFAULT, commands::menus()?);
         // Takes dropped files without DragAcceptFiles, which would load shell32 now.
-        let h = CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("FastEdit"), style, d, d, d, d, None, Some(menu), Some(inst), None)?;
+        let h = menu.into_window(|bar| {
+            CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("FastEdit"), style, d, d, d, d, None, Some(bar), Some(inst), None)
+        })?;
         #[cfg(feature = "bench")]
         crate::boot::mark(crate::boot::At::Window);
         let edit = CreateWindowExW(WS_EX_CLIENTEDGE, w!("EDIT"), None, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(h), None, Some(inst), None)?;
@@ -1764,7 +1899,7 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
         });
 
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+        while should_dispatch(GetMessageW(&mut m, None, 0, 0))? {
             // The find box gets its input here and nowhere else.
             if ENDING.load(Ordering::Relaxed) && is_input(m.message) {
                 continue;
@@ -1808,6 +1943,117 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_positive_get_message_results_dispatch_a_message() {
+        assert!(should_dispatch(BOOL(1)).unwrap());
+        assert!(!should_dispatch(BOOL(0)).unwrap());
+        // SAFETY: GetMessageW would set this thread's own last error.
+        unsafe { SetLastError(ERROR_INVALID_WINDOW_HANDLE) };
+        assert_eq!(should_dispatch(BOOL(-1)).unwrap_err().code(), ERROR_INVALID_WINDOW_HANDLE.to_hresult());
+    }
+
+    #[test]
+    fn resolving_the_optional_owner_dialog_loads_the_system_library_once() {
+        let first = task_dialog().map(|f| f as usize);
+        assert_eq!(task_dialog().map(|f| f as usize), first);
+        assert_eq!(DIALOG_LOADS.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn a_benchmark_picker_does_not_nest_inside_a_dialog() {
+        let _dialog = DialogGuard::enter().unwrap();
+        assert!(pick_file(HWND::default()).is_none());
+        assert!(pick_folder(HWND::default()).is_none());
+        assert!(dialog_open());
+    }
+
+    #[test]
+    fn missing_window_message_arguments_are_ignored() {
+        let h = HWND::default();
+        assert_eq!(handle(h, WM_DPICHANGED, WPARAM(144), LPARAM(0)), Some(0));
+        #[cfg(feature = "bench")]
+        assert_eq!(handle(h, WM_GETMINMAXINFO, WPARAM(0), LPARAM(0)), Some(0));
+    }
+
+    #[test]
+    fn clipboard_capacity_counts_bytes_before_copying_complete_units() {
+        assert_eq!(paste_capacity(0), None);
+        assert_eq!(paste_capacity(1), None);
+        assert_eq!(paste_capacity(2), Some(1));
+        assert_eq!(paste_capacity(PASTE_MAX), Some(PASTE_MAX / 2));
+        assert_eq!(paste_capacity(PASTE_MAX + 1), None);
+        assert_eq!(paste_capacity(usize::MAX), None);
+    }
+
+    #[test]
+    fn clipboard_text_without_a_terminator_is_rejected_and_unlocked() {
+        // SAFETY: this test owns the whole movable block. Fill every byte,
+        // including any alignment padding. No system clipboard calls.
+        unsafe {
+            let block = GlobalAlloc(GHND, 16).unwrap();
+            let address = GlobalLock(block);
+            assert!(!address.is_null());
+            std::ptr::write_bytes(address.cast::<u8>(), 0x41, GlobalSize(block));
+            let _ = GlobalUnlock(block);
+            let contents = paste_block(block);
+            let locks = GlobalFlags(block) & 0xff;
+            let _ = GlobalFree(Some(block));
+            assert_eq!(GlobalFlags(block), 0x8000);
+            assert_eq!(locks, 0);
+            assert!(contents.is_none());
+        }
+    }
+
+    #[test]
+    fn clipboard_failure_frees_the_block_and_paste_stops_at_nul() {
+        // Synthetic HGLOBAL only. Never open or replace the real clipboard.
+        let mut block = HGLOBAL::default();
+        let text: Vec<u16> = "甲😀\0tail".encode_utf16().collect();
+        let accepted = offer_text(&text, |m| {
+            block = m;
+            // SAFETY: the callback receives the live, unlocked block to inspect.
+            unsafe {
+                assert_eq!(GlobalFlags(m) & 0xff, 0);
+                assert!(GlobalSize(m) >= (text.len() + 1) * 2);
+                assert_eq!(paste_block(m).unwrap(), "甲😀".encode_utf16().collect::<Vec<_>>());
+                assert_eq!(GlobalFlags(m) & 0xff, 0);
+            }
+            false
+        });
+        assert!(!accepted && !block.is_invalid());
+        // SAFETY: GlobalFlags reports GMEM_INVALID_HANDLE for a freed handle.
+        assert_eq!(unsafe { GlobalFlags(block) }, 0x8000);
+    }
+
+    #[test]
+    fn a_drop_ignores_failed_and_incomplete_reads_but_keeps_the_other_paths() {
+        let good: Vec<u16> = r"C:\FastEdit-test\甲.txt".encode_utf16().collect();
+        let paths = dropped_paths(6, |index, buf| {
+            let len = good.len() as u32;
+            match (index, buf) {
+                (0, None) => 0,
+                (1, None) => u32::MAX,
+                (_, None) => len,
+                (2, Some(_)) => 0,
+                (3, Some(_)) => len - 1,
+                (4, Some(buf)) => {
+                    buf[..good.len()].copy_from_slice(&good);
+                    buf[0] = 0;
+                    buf[good.len()] = 0;
+                    len
+                }
+                (5, Some(buf)) => {
+                    buf[..good.len()].copy_from_slice(&good);
+                    buf[good.len()] = 0;
+                    len
+                }
+                _ => panic!("invalid length should not be fetched"),
+            }
+        });
+        assert_eq!(paths, vec![path_of(&good)]);
+    }
 
     // The flag itself is never set here: tests run side by side.
     #[test]

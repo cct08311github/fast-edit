@@ -59,6 +59,64 @@ fn finish(a: &mut App, count: usize) {
 }
 
 #[test]
+fn late_clipboard_replies_leave_parked_replaced_and_closed_tabs_alone() {
+    use crate::memory::Parked;
+    use crate::tab::State;
+
+    let _one = posted_alone();
+    for cut in [false, true] {
+        for change in 0..3 {
+            let mut a = large();
+            CONTENTS.replace(vec![88]);
+            copy(&mut a, cut);
+            let id = a.id();
+            let token = a.tab().buf.token;
+            match change {
+                0 => {
+                    let src = Source::from_bytes(Vec::new(), Enc::Utf8);
+                    let t = a.tab_mut();
+                    t.replace_bytes(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
+                    t.buf.parked = Some(Parked::Verified([0; 32]));
+                    t.buf.state = State::Loading;
+                }
+                1 => {
+                    // A replacement can have the same revision and selection.
+                    let src = Source::from_bytes(vec![b'b'; LARGE], Enc::Utf8);
+                    a.tab_mut().reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
+                    a.push(Cmd::SelectAll);
+                }
+                _ => a.remove_tabs(&[id], id),
+            }
+            assert!(a.id() != id || a.tab().buf.token != token);
+            a.tab_mut().buf.message = "new notice".into();
+            let before = a.tab().buf.doc.snapshot().clone();
+            finish(&mut a, 1);
+            assert!(a.tab().buf.doc.snapshot().same_as(&before));
+            assert_eq!(a.tab().buf.message, "new notice");
+            assert_eq!(CONTENTS.take(), [88]);
+            assert_eq!(SEQUENCE.get(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_late_read_error_does_not_overwrite_a_new_documents_notice() {
+    let _one = posted_alone();
+    let area = Area::new();
+    let path = area.0.join("truncated");
+    std::fs::write(&path, b"short").unwrap();
+    let source = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), LARGE as u64, Arc::new(|| {}));
+    let mut a = document(source);
+    copy(&mut a, true);
+    let src = Source::from_bytes(b"replacement".to_vec(), Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
+    a.tab_mut().buf.message = "new notice".into();
+    finish(&mut a, 1);
+    assert_eq!(a.tab().buf.message, "new notice");
+    assert!(CONTENTS.take().is_empty() && !a.tab().buf.doc.dirty());
+}
+
+#[test]
 fn a_smaller_copy_supersedes_a_background_cut() {
     let _one = posted_alone();
     let mut a = large();

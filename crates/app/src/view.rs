@@ -609,6 +609,33 @@ mod tests {
     use fastedit_core::{Document, Source};
 
     #[test]
+    fn row_changes_compare_shapes_and_refresh_hit_positions_even_when_text_is_the_same() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let source = Source::from_bytes(b"aa\naa\nbb".to_vec(), Enc::Utf8);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let mut p = app.here();
+        let mut first = p.row(0).unwrap();
+        let mut second = p.row(3).unwrap();
+        let mut last = p.row(6).unwrap();
+        assert!(Rc::ptr_eq(&first.text, &second.text));
+        assert!(matches!(p.view.visible_rows(96.0, [(&mut first, 28.0)].into_iter()), RowChanges::Resized));
+        assert!(matches!(p.view.visible_rows(96.0, [(&mut second, 32.0)].into_iter()), RowChanges::Same));
+        // Scroll and scale are compared separately by the painter.
+        assert_eq!(p.view.rows, [(3, 32.0)]);
+        assert_eq!((p.view.previous[0].from, p.view.previous[0].y), (3, 32.0));
+        let hit = p.hit(58, 32).unwrap();
+        assert_eq!(p.hit_byte(&hit), Some(3));
+        let RowChanges::Edited(changed) = p.view.visible_rows(96.0, [(&mut last, 32.0)].into_iter()) else {
+            panic!("a different text should be repainted");
+        };
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, 0);
+        assert!(changed[0].1.ptr_eq(&Rc::downgrade(&second.text)));
+        assert!(matches!(p.view.visible_rows(96.0, std::iter::empty()), RowChanges::Resized));
+        assert!(p.hit(58, 32).is_none());
+    }
+
+    #[test]
     fn trim_reports_only_removed_rows_and_initialized_slots() {
         use crate::key_timing::take_layouts;
         let mut app = App::new(HWND::default(), 96.0).unwrap();

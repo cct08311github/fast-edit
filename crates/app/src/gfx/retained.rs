@@ -67,6 +67,50 @@ fn a_failed_resize_rejects_the_prepared_target_or_retires_the_active_one() {
 }
 
 #[test]
+fn interface_layouts_measure_empty_text_and_wrap_long_names_only_at_valid_widths() {
+    let g = Gfx::new(HWND::default(), 15.0).unwrap();
+    assert_eq!(width(&g.ui_layout("").unwrap()), 0.0);
+    let (_, (w, h)) = g.wrapped("", 80.0).unwrap();
+    assert!(w == 0.0 && h.is_finite() && h >= 0.0);
+    let name = "abcdefghijklmno";
+    let single = width(&g.ui_layout(name).unwrap());
+    let (_, (wide, height)) = g.wrapped(name, 640.0).unwrap();
+    assert!(single > 0.0 && (wide - single).abs() < 0.01 && height > 0.0);
+    for room in [0.5, single / 3.0] {
+        let (layout, (w, h)) = g.wrapped(name, room).unwrap();
+        assert!(w.is_finite() && w > 0.0 && w < single);
+        assert!(h.is_finite() && h > height);
+        assert_eq!(width(&layout), w);
+    }
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(g.wrapped(name, invalid).is_none());
+    }
+    assert_eq!(width(&g.ui_layout(name).unwrap()), single);
+}
+
+#[test]
+fn failed_layout_never_splits_a_pair_at_a_piece_boundary() {
+    let g = Gfx::new(HWND::default(), 15.0).unwrap();
+    let _fail = fail_layout_on(0xd83d);
+    let mut text = vec![b'a' as u16; 1024];
+    let at = fastedit_core::pieces::TARGET - 1;
+    '😀'.encode_utf16(&mut text[at..at + 2]);
+    let line = g.line(text);
+    assert!(line.pieces.len() > 1 && line.pieces[0].end > at + 2);
+    assert_eq!(line.cluster(at + 1), (at, 2));
+    assert!(line.layout_failed());
+    let (left, right) = (line.x_of(at), line.x_of(at + 2));
+    assert_eq!(line.x_of(at + 1), left);
+    assert!(right > left);
+    assert_eq!(line.unit_at(left + (right - left) * 0.25), at);
+    assert_eq!(line.unit_at(left + (right - left) * 0.75), at + 2);
+    let edge = line.pieces[0].end;
+    assert_eq!(line.unit_at(line.x_of(edge) - 0.01), edge);
+    assert_eq!(line.unit_at(line.x_of(edge)), edge);
+    assert_eq!(line.unit_at(line.x_of(line.text.len()) + 2.0), line.text.len());
+}
+
+#[test]
 fn a_failed_layout_still_hits_whole_surrogate_pairs_at_the_nearest_edge() {
     let g = Gfx::new(HWND::default(), 15.0).unwrap();
     let _fail = fail_layout_on(0xd83d);
@@ -1046,6 +1090,58 @@ fn reusing_a_marked_piece_on_a_new_target_keeps_no_brush_or_old_marks() {
     }
     old.marks.stand_ins.clear();
     assert!(paint(&mut g, &old) == normal);
+}
+
+fn mark_pixels(g: &mut Gfx, size: (u32, u32), line: &Line, origin: f32) -> Vec<u32> {
+    assert!(g.frame(size, 96.0, |c| {
+        c.clear(rgb(0xFFFFFF));
+        c.line(origin, 0.0, line, rgb(0), (0.0, size.0 as f32));
+    }));
+    read_pixels(g)
+}
+
+#[test]
+fn a_space_dot_follows_its_own_cluster_across_direction_changes() {
+    let size = (240, 48);
+    let (hwnd, _window) = owned_test_window(size.0 as i32, size.1 as i32);
+    let mut g = Gfx::new(hwnd, 18.0).unwrap();
+    readable_target(&mut g, size);
+    for text in ["abc\u{a0}אבג", "אבג\u{a0}xyz", "a אב\u{a0}גד z", "x\u{a0}"] {
+        let mut line = g.line(text.encode_utf16().collect());
+        let unit = line.text.iter().position(|&c| c == 0xa0).unwrap();
+        let (mut x, mut y, mut hit) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        // SAFETY: this unit is in the single layout and all results are local.
+        unsafe { line.layout(0).unwrap().HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut hit) }.unwrap();
+        assert!(hit.width > 0.0);
+        let plain = mark_pixels(&mut g, size, &line, 8.0);
+        line.marks.spaces.push(unit);
+        let marked = mark_pixels(&mut g, size, &line, 8.0);
+        let columns: Vec<_> = plain.iter().zip(marked).enumerate().filter_map(|(i, (&a, b))| {
+            (a != b).then_some(i % size.0 as usize)
+        }).collect();
+        assert!(!columns.is_empty(), "{text:?}");
+        let centre = (columns.iter().min().unwrap() + columns.iter().max().unwrap() + 1) as f32 / 2.0 - 8.0;
+        assert!((centre - (hit.left + hit.width / 2.0)).abs() <= 1.0, "{text:?} {centre}");
+    }
+}
+
+#[test]
+fn marking_across_a_piece_boundary_clips_to_both_visible_pieces() {
+    let size = (280, 60);
+    let (hwnd, _window) = owned_test_window(size.0 as i32, size.1 as i32);
+    let mut g = Gfx::new(hwnd, 15.0).unwrap();
+    readable_target(&mut g, size);
+    let mut line = g.line(vec![b'W' as u16; 1024]);
+    let cut = line.pieces[1].end;
+    let origin = 140.0 - line.x_of(cut);
+    let plain = mark_pixels(&mut g, size, &line, origin);
+    line.marks.stand_ins.push(cut - 2..cut + 2);
+    let marked = mark_pixels(&mut g, size, &line, origin);
+    for columns in [0..140, 140..280] {
+        assert!(plain.iter().zip(&marked).enumerate().any(|(i, (a, b))| a != b && columns.contains(&(i % 280))));
+    }
+    line.marks.stand_ins = vec![cut - 2..cut, cut..cut + 2];
+    assert!(mark_pixels(&mut g, size, &line, origin) == marked);
 }
 
 #[test]

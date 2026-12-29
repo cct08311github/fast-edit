@@ -87,6 +87,9 @@ impl Gfx {
 
     /// Interface text wrapped to `width`, with the size it takes.
     pub fn wrapped(&self, s: &str, width: f32) -> Option<(IDWriteTextLayout, (f32, f32))> {
+        if !width.is_finite() || width <= 0.0 {
+            return None;
+        }
         let t: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let l = self.shaper.dw.CreateTextLayout(&t, &self.ui, width, 1.0e4).ok()?;
@@ -416,9 +419,14 @@ fn cluster_metrics(metrics: &[DWRITE_CLUSTER_METRICS], n: u32) -> Vec<(usize, us
         })
         .collect()
 }
-fn locate(l: &IDWriteTextLayout, unit: usize) -> (f32, usize, usize) {
+fn hit_position(l: &IDWriteTextLayout, unit: usize) -> Option<(f32, DWRITE_HIT_TEST_METRICS)> {
     let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
-    if unsafe { l.HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut m) }.is_ok() {
+    // SAFETY: the layout is live and the three outputs are local to this call.
+    unsafe { l.HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut m) }.ok()?;
+    Some((x, m))
+}
+fn locate(l: &IDWriteTextLayout, unit: usize) -> (f32, usize, usize) {
+    if let Some((x, m)) = hit_position(l, unit) {
         return (x, m.textPosition as usize, (m.length as usize).max(1));
     }
     let all = clusters(l);
@@ -802,7 +810,13 @@ impl Canvas<'_> {
             self.draw_layout(x + at, y, decorated.as_ref().unwrap_or(piece));
             if let Some(brush) = faint {
                 for &i in spaces {
-                    let mid = x + at + (x_of(piece, i - p.start) + x_of(piece, i + 1 - p.start)) / 2.0;
+                    // The next character's leading edge can be at the far
+                    // end of a right-to-left run, or in another piece.
+                    let Some((_, hit)) = hit_position(piece, i - p.start) else {
+                        self.marks_complete.set(false);
+                        continue;
+                    };
+                    let mid = x + at + hit.left + hit.width / 2.0;
                     let point = Vector2 { X: mid, Y: y + l.shaper.line_height / 2.0 };
                     // SAFETY: a live brush of this target.
                     unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: 1.2, radiusY: 1.2 }, brush) };

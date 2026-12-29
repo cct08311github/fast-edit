@@ -67,7 +67,7 @@ mod system {
     use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::OsStringExt;
     use windows::core::{Interface, IUnknown, IUnknown_Vtbl, Result, BOOL, GUID, HRESULT};
-    use windows::Win32::Foundation::{E_NOINTERFACE, S_OK};
+    use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, S_OK};
     use windows::Win32::Graphics::DirectWrite::*;
 
     /// What the window draws: names, rows and its own words.
@@ -143,6 +143,28 @@ mod system {
         Ok(faces)
     }
 
+    // Warming the font cache is optional. Do not spend more than the
+    // entire read budget on pointers for one face.
+    fn file_slots(count: u32) -> Result<Vec<Option<IDWriteFontFile>>> {
+        let count = count as usize;
+        if count > LIMIT as usize / size_of::<Option<IDWriteFontFile>>() {
+            return Err(E_INVALIDARG.into());
+        }
+        let mut files = Vec::new();
+        files.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+        files.resize_with(count, || None);
+        Ok(files)
+    }
+
+    // The loader's length excludes the terminator. Use the same buffer
+    // limit as other Windows paths, and never pass a wrapped count.
+    fn path_capacity(length: u32) -> Result<usize> {
+        match length.checked_add(1) {
+            Some(n @ 2..=32_768) => Ok(n as usize),
+            _ => Err(E_INVALIDARG.into()),
+        }
+    }
+
     /// Where the files of a face are, for those that are files.
     fn files_of(face: &IDWriteFontFace) -> Result<Vec<PathBuf>> {
         let mut paths = vec![];
@@ -151,16 +173,25 @@ mod system {
         unsafe {
             let mut count = 0;
             face.GetFiles(&mut count, None)?;
-            let mut files: Vec<Option<IDWriteFontFile>> = vec![None; count as usize];
+            let mut files = file_slots(count)?;
+            if files.is_empty() {
+                return Ok(paths);
+            }
             face.GetFiles(&mut count, Some(files.as_mut_ptr()))?;
+            if count as usize != files.len() {
+                return Err(E_INVALIDARG.into());
+            }
             for file in files.into_iter().flatten() {
                 let (mut key, mut size) = (std::ptr::null_mut(), 0);
                 file.GetReferenceKey(&mut key, &mut size)?;
+                if key.is_null() || size == 0 {
+                    continue;
+                }
                 let Ok(local) = file.GetLoader()?.cast::<IDWriteLocalFontFileLoader>() else { continue };
-                let length = local.GetFilePathLengthFromKey(key, size)? as usize;
-                let mut path = vec![0; length + 1];
+                let capacity = path_capacity(local.GetFilePathLengthFromKey(key, size)?)?;
+                let mut path = vec![0; capacity];
                 local.GetFilePathFromKey(key, size, &mut path)?;
-                paths.push(OsString::from_wide(&path[..length]).into());
+                paths.push(OsString::from_wide(&path[..capacity - 1]).into());
             }
         }
         Ok(paths)
@@ -183,8 +214,13 @@ mod system {
     };
 
     unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
-        // SAFETY: COM passes a readable IID and a writable result.
+        if out.is_null() { return E_POINTER }
+        // SAFETY: COM supplies writable output and a readable IID when non-null.
         unsafe {
+            if iid.is_null() || this.is_null() {
+                *out = std::ptr::null_mut();
+                return E_POINTER;
+            }
             let known = [IUnknown::IID, IDWritePixelSnapping::IID, IDWriteTextRenderer::IID].contains(&*iid);
             *out = if known { this } else { std::ptr::null_mut() };
             if known { S_OK } else { E_NOINTERFACE }
@@ -195,16 +231,19 @@ mod system {
         1
     }
     unsafe extern "system" fn snapping_disabled(_: *mut c_void, _: *const c_void, out: *mut BOOL) -> HRESULT {
+        if out.is_null() { return E_POINTER }
         // SAFETY: a writable result of the type asked for.
         unsafe { *out = false.into() };
         S_OK
     }
     unsafe extern "system" fn transform(_: *mut c_void, _: *const c_void, out: *mut DWRITE_MATRIX) -> HRESULT {
+        if out.is_null() { return E_POINTER }
         // SAFETY: a writable result of the type asked for.
         unsafe { *out = DWRITE_MATRIX { m11: 1.0, m22: 1.0, ..Default::default() } };
         S_OK
     }
     unsafe extern "system" fn pixels_per_dip(_: *mut c_void, _: *const c_void, out: *mut f32) -> HRESULT {
+        if out.is_null() { return E_POINTER }
         // SAFETY: a writable result of the type asked for.
         unsafe { *out = 1.0 };
         S_OK
@@ -220,6 +259,7 @@ mod system {
         _: *const DWRITE_GLYPH_RUN_DESCRIPTION,
         _: *mut c_void,
     ) -> HRESULT {
+        if context.is_null() || run.is_null() { return E_POINTER }
         // SAFETY: the context is the `Vec` that `faces` gave to Draw and does not touch
         // meanwhile; the run is valid for this call.
         unsafe {
@@ -266,6 +306,53 @@ mod system {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn font_buffers_handle_empty_and_unrepresentable_lengths_before_allocation() {
+            assert!(file_slots(0).unwrap().is_empty());
+            assert_eq!(file_slots(2).unwrap().len(), 2);
+            assert!(file_slots(u32::MAX).is_err());
+            assert_eq!(path_capacity(1).unwrap(), 2);
+            assert_eq!(path_capacity(32_767).unwrap(), 32_768);
+            for length in [0, 32_768, u32::MAX] {
+                assert!(path_capacity(length).is_err());
+            }
+        }
+
+        #[test]
+        fn renderer_checks_iids_output_pointers_and_glyph_arguments() {
+            use std::ptr::{null, null_mut};
+
+            let object: *const IDWriteTextRenderer_Vtbl = &RENDERER;
+            let this = (&raw const object).cast_mut().cast();
+            let mut out = this;
+            let mut faces: Vec<IDWriteFontFace> = vec![];
+            let context = (&raw mut faces).cast_const().cast();
+            let run = DWRITE_GLYPH_RUN::default();
+            // SAFETY: all non-null arguments are live local values of the required types.
+            // Missing inputs and outputs are rejected without reading or writing them.
+            unsafe {
+                assert_eq!(query(this, &IUnknown::IID, null_mut()), E_POINTER);
+                assert_eq!(query(this, null(), &mut out), E_POINTER);
+                assert!(out.is_null());
+                assert_eq!(query(null_mut(), &IUnknown::IID, &mut out), E_POINTER);
+                for iid in [IUnknown::IID, IDWritePixelSnapping::IID, IDWriteTextRenderer::IID] {
+                    out = null_mut();
+                    assert_eq!(query(this, &iid, &mut out), S_OK);
+                    assert_eq!(out, this);
+                }
+                assert_eq!(query(this, &GUID::default(), &mut out), E_NOINTERFACE);
+                assert!(out.is_null());
+                assert_eq!(snapping_disabled(this, context, null_mut()), E_POINTER);
+                assert_eq!(transform(this, context, null_mut()), E_POINTER);
+                assert_eq!(pixels_per_dip(this, context, null_mut()), E_POINTER);
+                let glyph = |ctx, data| glyph_run(this, ctx, 0.0, 0.0, DWRITE_MEASURING_MODE_NATURAL, data, null(), null_mut());
+                assert_eq!(glyph(null(), &run), E_POINTER);
+                assert_eq!(glyph(context, null()), E_POINTER);
+                assert_eq!(glyph(context, &run), S_OK);
+                assert!(faces.is_empty());
+            }
+        }
 
         /// The files of the font a family name stands for.
         fn installed(dw: &IDWriteFactory, family: &str) -> Vec<PathBuf> {

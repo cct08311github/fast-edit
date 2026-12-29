@@ -53,8 +53,13 @@ fn query(block: &[u8], key: &str, unit: usize) -> Option<Vec<u16>> {
     if !ok.as_bool() || p.is_null() {
         return None;
     }
+    version_field(block, p.cast(), len as usize, unit)
+}
+
+// Only read the original allocation. The returned pointer supplies an offset.
+fn version_field(block: &[u8], p: *const u8, len: usize, unit: usize) -> Option<Vec<u16>> {
     let at = (p as usize).checked_sub(block.as_ptr() as usize)?;
-    let end = at.checked_add((len as usize).checked_mul(unit)?)?;
+    let end = at.checked_add(len.checked_mul(unit)?)?;
     Some(block.get(at..end)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
 }
 /// The company a file says made it.
@@ -133,6 +138,32 @@ pub fn report(main: Option<f64>, frame: Option<f64>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_fields_must_fit_in_the_returned_block() {
+        let block = [0, 0, 0x09, 0x04, 0xb0, 0x04];
+        let p = block.as_ptr();
+        let field = |address, len, unit| version_field(&block, address, len, unit);
+        assert_eq!(field(p.wrapping_add(2), 4, 1), Some(vec![0x409, 1200]));
+        assert_eq!(field(p.wrapping_add(2), 2, 2), Some(vec![0x409, 1200]));
+        assert_eq!(field(p.wrapping_add(6), 0, 2), Some(vec![]));
+        assert!(field(p.wrapping_sub(1), 1, 2).is_none());
+        assert!(field(p.wrapping_add(7), 0, 1).is_none());
+        assert!(field(p.wrapping_add(3), 2, 2).is_none());
+        assert!(field(p, usize::MAX, 2).is_none());
+        assert!(field(p.wrapping_add(2), usize::MAX, 1).is_none());
+    }
+
+    #[test]
+    fn wrapping_keeps_whole_names_and_indents_each_new_line() {
+        assert!(wrap(&[]).is_empty());
+        let long = "a".repeat(90);
+        assert_eq!(wrap(&[long.clone(), "b.dll".into()]), [format!("    {long}, b.dll")]);
+        assert_eq!(wrap(&[long.clone(), "bb.dll".into(), "cc.dll".into()]),
+            [format!("    {long}"), "    bb.dll, cc.dll".into()]);
+        let single = "字".repeat(101);
+        assert_eq!(wrap(std::slice::from_ref(&single)), [format!("    {single}")]);
+    }
 
     #[test]
     fn the_first_snapshot_survives_unloading_and_address_reuse() {

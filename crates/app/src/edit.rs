@@ -660,10 +660,8 @@ impl Pane<'_> {
                 let t = &r.text.dec.text;
                 if !t.is_empty() {
                     let u = r.unit(at).min(t.len() - 1);
-                    let k = class(t[u]);
-                    let from = t[..u].iter().rposition(|&c| class(c) != k).map_or(0, |i| i + 1);
-                    let to = t[u..].iter().position(|&c| class(c) != k).map_or(t.len(), |i| u + i);
-                    (self.view.anchor, self.view.caret) = (r.offset(from), r.offset(to));
+                    let word = text::word(t, u);
+                    (self.view.anchor, self.view.caret) = (r.offset(word.start), r.offset(word.end));
                 }
             }
             Cmd::Scroll(n) => self.scroll(n)?,
@@ -719,9 +717,9 @@ impl Pane<'_> {
                             let checked = !cut || snap.can_splice(a, b, b"", fastedit_core::Access::Block) == Some(true);
                             put(v, checked)
                         });
-                        deliver(tab, Version::Any, move |app, i| {
-                            #[cfg(test)]
-                            copying::FINISHED.set(copying::FINISHED.get() + 1);
+                        // A parked or replaced document no longer owns even the
+                        // progress notice. Discard its success and errors alike.
+                        deliver(tab, Version::Content(request.token), move |app, i| {
                             let mut p = app.pane(i);
                             let (latest, owner) = LAST_COPY.get();
                             if latest != ticket {
@@ -738,6 +736,10 @@ impl Pane<'_> {
                                 }
                             }
                         });
+                        // A stale reply never runs the closure above. In tests,
+                        // wait until the window has consumed it either way.
+                        #[cfg(test)]
+                        crate::window::post(|_| copying::FINISHED.set(copying::FINISHED.get() + 1));
                     });
                     if let Err(e) = started {
                         crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
@@ -873,23 +875,16 @@ impl Pane<'_> {
             Move::WordLeft | Move::WordRight => {
                 let r = self.row(self.snap().row_start(self.view.caret, UI)?)?;
                 let (t, u) = (&r.text.dec.text, r.unit(self.view.caret));
-                let blank = |c: &u16| class(*c) == 0;
-                if m == Move::WordLeft {
-                    let end = t[..u].iter().rposition(|c| !blank(c)).map(|i| i + 1);
-                    match end {
-                        None if u > 0 => r.from,
-                        None => self.left(self.view.caret)?,
-                        Some(e) => {
-                            let k = class(t[e - 1]);
-                            r.offset(t[..e].iter().rposition(|&c| class(c) != k).map_or(0, |i| i + 1))
-                        }
-                    }
+                if m == Move::WordLeft && u == 0 {
+                    self.left(self.view.caret)?
+                } else if m == Move::WordLeft {
+                    let start = text::word(t, u - 1).start;
+                    r.offset(if start > 0 && class(t[start]) == 0 { text::word(t, start - 1).start } else { start })
                 } else if u >= t.len() {
                     self.right(self.view.caret)?
                 } else {
-                    let k = class(t[u]);
-                    let e = t[u..].iter().position(|&c| class(c) != k).map_or(t.len(), |i| u + i);
-                    r.offset(t[e..].iter().position(|c| !blank(c)).map_or(t.len(), |i| e + i))
+                    let end = text::word(t, u).end;
+                    r.offset(if end < t.len() && class(t[end]) == 0 { text::word(t, end).end } else { end })
                 }
             }
             Move::Home => {

@@ -36,6 +36,27 @@ fn bytes(a: &App, i: usize) -> Vec<u8> {
 }
 
 #[test]
+fn queued_edits_exclude_attribute_changes_until_they_finish() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let src = Source::from_bytes(b"abc".to_vec(), Enc::Utf8);
+    let t = a.tab_mut();
+    t.reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
+    t.buf.path = Some("sample.txt".into());
+    t.buf.stamp = Some(fastedit_core::session::FileState::default().into());
+    assert!(a.can_manage_file());
+    for cmd in [
+        Cmd::Insert("x".into(), EditKind::Single), Cmd::Paste(Arc::new(vec![65])),
+        Cmd::Copy { cut: true }, Cmd::Undo, Cmd::Redo,
+    ] {
+        a.tab_mut().view.queue.push_back(cmd);
+        assert!(!a.can_manage_file());
+        a.tab_mut().view.queue.clear();
+    }
+    a.tab_mut().view.queue.push_back(Cmd::Copy { cut: false });
+    assert!(a.can_manage_file());
+}
+
+#[test]
 fn a_failed_line_count_does_not_promise_a_later_jump() {
     let _one = posted_alone();
     let area = Area::new();

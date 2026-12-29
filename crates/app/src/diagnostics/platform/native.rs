@@ -121,31 +121,35 @@ impl Signals {
     }
 }
 
+// SetUnhandledExceptionFilter makes our filter live before returning the
+// previous one. Reserve part of the logging budget for that short gap.
+fn registration_budget(previous: &OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER>, wait: impl FnOnce(u32) -> bool) -> u32 {
+    if previous.get().is_some() { 1000 } else if wait(250) { 750 } else { 0 }
+}
+
+/// The original exception argument must remain valid for the prior filter.
+unsafe fn delegate(previous: &OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER>, info: *const EXCEPTION_POINTERS) -> i32 {
+    // Re-read after the wait, even if logging timed out.
+    if let Some(Some(filter)) = previous.get() {
+        // SAFETY: the prior filter receives Windows' original argument.
+        return unsafe { filter(info) };
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
 unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows supplies the two exception structures for this call
     // only. Never keep their pointers or read registers, arguments or memory.
     let record = unsafe { info.as_ref().and_then(|p| p.ExceptionRecord.as_ref()) };
     if let Some(s) = SIGNALS.get() {
-        // SetUnhandledExceptionFilter returns the old function only after
-        // ours is live. A concurrent fault can arrive in that short gap.
-        let budget = if PREVIOUS.get().is_some() {
-            1000
-        } else if s.registered.wait(250) {
-            750
-        } else {
-            0
-        };
+        let budget = registration_budget(&PREVIOUS, |ms| s.registered.wait(ms));
         let logged = record.is_some_and(|r| {
             budget != 0 && s.notify(r.ExceptionCode.0, r.ExceptionAddress as usize, budget)
         });
         if !logged { super::MISSED.store(true, Ordering::Relaxed) }
     }
-    // Never mask the fault or resume execution. Keep the existing policy.
-    if let Some(Some(previous)) = PREVIOUS.get() {
-        // SAFETY: chain the system-provided prior filter with its original argument.
-        return unsafe { previous(info) };
-    }
-    EXCEPTION_CONTINUE_SEARCH
+    // SAFETY: the original exception argument is valid until this filter returns.
+    unsafe { delegate(&PREVIOUS, info) }
 }
 
 /// Called once, for the editor process only. A failed setup leaves the
@@ -159,6 +163,31 @@ pub fn install() -> io::Result<()> {
     let _ = PREVIOUS.set(previous);
     s.registered.signal();
     Ok(())
+}
+
+#[test]
+fn registration_only_waits_for_the_gap_before_the_previous_filter_is_known() {
+    // Local registration state only. Never install a process filter or raise an exception.
+    unsafe extern "system" fn previous(info: *const EXCEPTION_POINTERS) -> i32 {
+        if info.is_null() { 11 } else { 12 }
+    }
+    let slot = OnceLock::<LPTOP_LEVEL_EXCEPTION_FILTER>::new();
+    let info = EXCEPTION_POINTERS::default();
+    assert_eq!(registration_budget(&slot, |ms| { assert_eq!(ms, 250); false }), 0);
+    // SAFETY: the local filter only examines whether the supplied pointer is null.
+    assert_eq!(unsafe { delegate(&slot, &info) }, EXCEPTION_CONTINUE_SEARCH);
+    assert_eq!(registration_budget(&slot, |ms| {
+        assert_eq!(ms, 250);
+        slot.set(Some(previous)).unwrap();
+        true
+    }), 750);
+    assert_eq!(unsafe { delegate(&slot, &info) }, 12);
+    assert_eq!(registration_budget(&slot, |_| panic!("already registered")), 1000);
+    assert_eq!(unsafe { delegate(&slot, std::ptr::null()) }, 11);
+    let none = OnceLock::new();
+    none.set(None).unwrap();
+    assert_eq!(registration_budget(&none, |_| panic!("registered without a predecessor")), 1000);
+    assert_eq!(unsafe { delegate(&none, &info) }, EXCEPTION_CONTINUE_SEARCH);
 }
 
 #[test]

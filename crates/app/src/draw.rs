@@ -111,6 +111,48 @@ fn repaint_bands(old: &Body, new: &Body, changes: &RowChanges, lines: &[Line], w
 }
 
 #[test]
+fn moving_cuts_merge_neighbouring_rows_but_leave_distant_bands_separate() {
+    use fastedit_core::{rows::CUT, Document, Enc, Snapshot, Source};
+    use windows::Win32::Foundation::HWND;
+
+    let mut app = App::new(HWND::default(), 96.0).unwrap();
+    let mut bytes = vec![b'W'; 18 * CUT as usize];
+    bytes[17 * CUT as usize..].fill(b'x');
+    let source = Source::from_bytes(bytes, Enc::Utf8);
+    app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    let mut p = app.here();
+    let replacement = p.row(17 * CUT).unwrap();
+    let mut lines: Vec<_> = (0..17).map(|i| {
+        let row = p.row(i * CUT).unwrap();
+        assert_eq!(row.next, Some(row.to));
+        Line { y: 40.0 + 20.0 * i as f32, number: None, row }
+    }).collect();
+    let mut paint = |lines: &mut [Line]| p.view.visible_rows(96.0, lines.iter_mut().map(|l| (&mut l.row, l.y)));
+    assert!(matches!(paint(&mut lines), RowChanges::Resized));
+    for i in [0, 1, 8, 16] {
+        lines[i].row.text = replacement.text.clone();
+    }
+    let changes = paint(&mut lines);
+    let body = |revision| Body {
+        page: Page {
+            tab: 1, document: 1, scroll: 0, size: (300, 400), dpi: 96.0, gutter: 24.0,
+            tx: 28.0, top: 40.0, height: 340.0, line_height: 20.0, continued: true, numbers: vec![],
+        },
+        revision, caret: None,
+    };
+    let (mut old, mut new) = (body(1), body(2));
+    let bands = repaint_bands(&old, &new, &changes, &lines, 300.0).unwrap();
+    let extents: Vec<_> = bands.iter().map(|b| (b.first, b.end, b.top, b.bottom)).collect();
+    assert_eq!(extents, [(0, 12, 40.0, 240.0), (13, 17, 340.0, 380.0)]);
+    new.page.scroll = 1;
+    assert!(repaint_bands(&old, &new, &changes, &lines, 300.0).is_none());
+    new.page.scroll = 0;
+    old.page.continued = false;
+    new.page.continued = false;
+    assert!(repaint_bands(&old, &new, &changes, &lines, 300.0).is_none());
+}
+
+#[test]
 fn a_missing_edited_row_requires_a_full_paint() {
     let changes = RowChanges::Edited(vec![(1, std::rc::Weak::new())]);
     for caret in [None, Some((32.0, 40.0))] {

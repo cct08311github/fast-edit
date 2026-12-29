@@ -103,17 +103,24 @@ impl App {
             p.view.find_note = "仍有待處理的操作，請稍後再搜尋".into();
             return;
         }
-        p.view.find_note = match hit {
+        match hit {
             Ok(Some(at)) => {
-                if matches!(p.submit(Cmd::Select(at, at + n)), crate::edit::Input::Rescue) {
-                    p.view.invalidate_find();
-                    return self.rescue_typing(i);
-                }
-                "計算筆數…".into()
+                let result = p.submit(Cmd::Select(at, at + n));
+                self.match_selected(i, result);
             }
-            Err(_) => "讀取失敗".into(),
-            Ok(None) => "找不到".into(),
-        };
+            Err(_) => p.view.find_note = "讀取失敗".into(),
+            Ok(None) => p.view.find_note = "找不到".into(),
+        }
+    }
+
+    fn match_selected(&mut self, i: usize, result: crate::edit::Input) {
+        match result {
+            crate::edit::Input::Normal => self.tabs[i].view.find_note = "計算筆數…".into(),
+            crate::edit::Input::Rescue => {
+                self.tabs[i].view.invalidate_find();
+                self.rescue_typing(i);
+            }
+        }
     }
 
     fn counted(&mut self, i: usize, total: std::io::Result<Option<u64>>, secs: f32) {
@@ -154,6 +161,48 @@ fn only_an_uncancelled_miss_wraps_the_search() {
     let mut calls = 0;
     assert_eq!(wrapped(0, 0, &cancel, |_| { calls += 1; Ok(None) }).unwrap(), None);
     assert_eq!(calls, 1);
+}
+
+#[test]
+fn an_unencodable_query_stops_before_starting_a_worker() {
+    use fastedit_core::{Document, Enc, Snapshot, Source};
+    use windows::Win32::Foundation::HWND;
+
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let src = Source::from_bytes(b"abc".to_vec(), Enc::Big5);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(src.clone(), Enc::Big5)), src);
+    a.push(Cmd::Select(1, 3));
+    a.tab_mut().view.find_cancel = Default::default();
+    let previous = a.tab().view.find_cancel.clone();
+    assert!(!previous.load(Ordering::Relaxed));
+    // A worker attempt would instead report a resource failure.
+    crate::resources::starved(|| a.find("😀".into(), false));
+    assert!(previous.load(Ordering::Relaxed));
+    assert_eq!(a.tab().view.find_note, format!("{} 沒有「😀」這個字", Enc::Big5.name()));
+    assert_eq!(a.tab().view.selection(), (1, 3));
+    assert!(a.tab().view.queue.is_empty());
+}
+
+#[test]
+fn a_selection_that_needs_rescue_cancels_the_count_and_preserves_pending_typing() {
+    use windows::Win32::Foundation::HWND;
+
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let id = a.id();
+    let cancel = a.tab().view.find_cancel.clone();
+    assert!(!cancel.load(Ordering::Relaxed));
+    a.tab_mut().view.find_note = "搜尋中…".into();
+    a.tab_mut().view.queue.push_back(Cmd::Insert("keep".into(), fastedit_core::EditKind::Single));
+    // A nonempty queue normally blocks the hit before submitting Select.
+    // Exercise the defensive result handling independently of that guard.
+    a.match_selected(0, crate::edit::Input::Rescue);
+    assert!(cancel.load(Ordering::Relaxed));
+    assert_eq!(a.tabs.len(), 2);
+    let original = &a.tabs[a.at(id).unwrap()];
+    assert!(original.view.find_note.is_empty() && original.view.queue.is_empty());
+    assert!(!original.buf.doc.dirty());
+    assert_ne!(a.id(), id);
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, crate::view::UI).unwrap(), b"keep");
 }
 
 #[test]

@@ -11,6 +11,39 @@ fn bytes(a: &App) -> Vec<u8> {
 }
 
 #[test]
+fn double_click_and_word_moves_use_the_same_accent_and_space_boundaries() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        for (first, separator, second) in [
+            ("café", "\u{a0}", "naïve"), ("cafe\u{301}", "\u{202f}", "Müller"),
+            ("中", "\u{2003}", "文"), ("a", "×", "b"), ("é", "÷", "x"),
+        ] {
+            let first_end = enc.encode(first).unwrap().len() as u64;
+            let next = first_end + enc.encode(separator).unwrap().len() as u64;
+            let content = enc.encode(&format!("{first}{separator}{second}")).unwrap();
+            let last = content.len() as u64;
+            let source = Source::from_bytes(content, enc);
+            a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), enc)), source);
+            a.push(Cmd::Word(Point::tracked(0)));
+            assert_eq!(a.tab().view.selection(), (0, first_end));
+            a.push(Cmd::Word(Point::tracked(next)));
+            assert_eq!(a.tab().view.selection(), (next, last));
+            a.push(Cmd::Move(Move::WordLeft, false));
+            assert_eq!(a.tab().view.caret, next);
+            let spaced = separator.chars().next().unwrap().is_whitespace();
+            if !spaced {
+                a.push(Cmd::Move(Move::WordLeft, false));
+                assert_eq!(a.tab().view.caret, first_end);
+            }
+            a.push(Cmd::Move(Move::WordLeft, false));
+            assert_eq!(a.tab().view.caret, 0);
+            a.push(Cmd::Move(Move::WordRight, true));
+            assert_eq!(a.tab().view.selection(), (0, if spaced { next } else { first_end }));
+        }
+    }
+}
+
+#[test]
 fn a_rejected_edit_does_not_move_the_caret_or_destroy_redo() {
     use fastedit_core::EditKind;
     let mut a = App::new(HWND::default(), 96.0).unwrap();
@@ -20,14 +53,43 @@ fn a_rejected_edit_does_not_move_the_caret_or_destroy_redo() {
     assert_eq!(bytes(&a), "中b".as_bytes());
     let revision = a.tab().buf.doc.revision();
     let pos = (a.tab().view.anchor, a.tab().view.caret);
+    let mut row = a.here().row(0).unwrap();
+    let v = &mut a.tab_mut().view;
+    v.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+    v.queue.push_back(Cmd::Click { point: Point::tracked(4), extend: false });
     for (from, to) in [(2, 2), (4, 1), (0, 5), (u64::MAX, u64::MAX)] {
         assert_eq!(a.here().edit(from, to, b"x", EditKind::Single), Some(false));
         assert_eq!(a.tab().buf.doc.revision(), revision);
         assert_eq!((a.tab().view.anchor, a.tab().view.caret), pos);
         assert!(a.tab().buf.message.contains("保留原文"));
+        let v = &mut a.tab_mut().view;
+        assert_eq!(v.rows, [(0, 28.0)]);
+        assert_eq!(v.queue.front_mut().unwrap().point().unwrap().offset(revision), Some(4));
     }
+    a.here().pump();
+    assert_eq!(a.tab().view.selection(), (4, 4));
     a.push(Cmd::Redo);
     assert_eq!(bytes(&a), "中b!".as_bytes());
+}
+
+#[test]
+fn a_rejected_line_break_leaves_the_queued_click_in_the_painted_row() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let source = Source::from_bytes(b"a\rb\rc".to_vec(), Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+    let mut p = a.here();
+    assert!(p.snap().cr_only());
+    let mut row = p.row(2).unwrap();
+    p.view.visible_rows(96.0, [(&mut row, 28.0)].into_iter());
+    let point = p.hit(58, 28).unwrap();
+    p.view.queue.push_back(Cmd::Click { point, extend: false });
+    assert_eq!(p.edit(0, 0, b"\n", fastedit_core::EditKind::Single), Some(false));
+    assert!(p.buf.message.contains("純 CR"));
+    assert!(matches!(p.view.queue.front(), Some(Cmd::Click { point: Point::Row { start: 2, .. }, .. })));
+    assert_eq!(p.view.rows, [(2, 28.0)]);
+    p.pump();
+    assert_eq!(p.view.selection(), (2, 2));
+    assert!(!p.buf.doc.dirty());
 }
 
 #[test]
@@ -425,6 +487,29 @@ fn an_immediately_unmappable_history_click_does_not_cancel_conversion() {
 }
 
 #[test]
+fn a_tracked_click_without_revision_hints_maps_across_a_conversion() {
+    use fastedit_core::{convert::Eol, tree::Format};
+
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    let source = |enc: Enc| Source::from_bytes(enc.encode("a中b").unwrap(), enc);
+    let src = source(Enc::Utf8);
+    a.tab_mut().reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
+    let current = a.here().snap().clone();
+    let next = Snapshot::from_source(source(Enc::Utf16Le), Enc::Utf16Le);
+    let format = Format { start: 0, eol: Eol::Lf };
+    let t = a.tab_mut();
+    t.buf.doc.converted(&current, next, format, format, 0).unwrap();
+    t.buf.follow_format(&mut t.view);
+    for (cmd, at, expected) in [(Cmd::Undo, 2, 1), (Cmd::Redo, 1, 2)] {
+        let click = Cmd::Click { point: Point::tracked(at), extend: false };
+        a.tab_mut().view.queue.extend([cmd, click]);
+        a.here().pump();
+        assert!(a.tab().view.queue.is_empty());
+        assert_eq!(a.tab().view.selection(), (expected, expected));
+    }
+}
+
+#[test]
 fn a_conversion_waits_for_each_target_page_only_once() {
     use crate::conversion::Action;
     use fastedit_core::{convert::{Eol, Target}, source::PAGE, tree::Format};
@@ -498,6 +583,9 @@ fn the_next_paint_restores_hits_after_many_unpainted_edits() {
     let p = a.here().hit(58, 30).unwrap();
     assert_eq!(a.here().hit_byte(&p), Some(1024));
     a.here().push(Cmd::Insert("b".into(), EditKind::Typing));
+    assert!(a.here().hit(58, 30).is_none());
+    // A later edit cannot revive discarded geometry before a new paint.
+    a.here().push(Cmd::Insert("c".into(), EditKind::Typing));
     assert!(a.here().hit(58, 30).is_none());
     let mut row = a.here().row(0).unwrap();
     a.tab_mut().view.visible_rows(96.0, [(&mut row, 28.0)].into_iter());

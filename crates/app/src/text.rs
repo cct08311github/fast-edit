@@ -59,6 +59,10 @@ pub struct Marks {
     pub spaces: Vec<usize>,
 }
 
+fn marked_space(c: u16) -> bool {
+    matches!(c, 0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F)
+}
+
 pub fn marks(raw: &[u16], shown: &[u16]) -> Marks {
     let mut m = Marks::default();
     // As in `shown`: a long printable row has neither.
@@ -71,7 +75,7 @@ pub fn marks(raw: &[u16], shown: &[u16]) -> Marks {
                 Some(run) if run.end == i => run.end += 1,
                 _ => m.stand_ins.push(i..i + 1),
             }
-        } else if matches!(r, 0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F) {
+        } else if marked_space(r) {
             m.spaces.push(i);
         }
     }
@@ -119,7 +123,10 @@ pub fn after_cluster(offsets: &[u32], at: usize, end: usize) -> usize {
 /// 0 blank, 1 word, 2 punctuation, 3 other scripts such as Chinese.
 pub fn class(c: u16) -> u8 {
     match c {
-        0..=32 | 0x3000 | 0xA0 => 0,
+        0..=32 | 0x3000 => 0,
+        c if marked_space(c) => 0,
+        0x00D7 | 0x00F7 => 2,
+        0x00C0..=0x024F | 0x1E00..=0x1EFF => 1,
         c if c < 128 && ((c as u8).is_ascii_alphanumeric() || c as u8 == b'_') => 1,
         // Keep iteration marks, ideographic zero and the fullwidth low
         // line with their script, even between neighbouring punctuation.
@@ -130,6 +137,26 @@ pub fn class(c: u16) -> u8 {
         _ => 3,
     }
 }
+
+/// A combining accent belongs to its base even when the base has a
+/// different script than its neighbour. Walk each run of marks only once
+/// per direction, including when the selected unit is itself a mark.
+pub(crate) fn word(text: &[u16], at: usize) -> Range<usize> {
+    let accent = |c| matches!(c, 0x0300..=0x034E | 0x0350..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF);
+    let base = |i| text[..=i].iter().rposition(|&c| !accent(c)).unwrap_or(0);
+    let mut start = base(at);
+    let k = class(text[start]);
+    while start > 0 {
+        let prev = base(start - 1);
+        if class(text[prev]) != k {
+            break;
+        }
+        start = prev;
+    }
+    let end = text[at..].iter().position(|&c| !accent(c) && class(c) != k).map_or(text.len(), |i| at + i);
+    start..end
+}
+
 pub fn commas(n: u64) -> String {
     let s = n.to_string();
     let mut o = String::new();
@@ -195,6 +222,36 @@ mod tests {
         assert_eq!(size(2 << 30), "2.00 GB");
         assert_eq!(size(513 << 20), "513.0 MB");
         assert_eq!(" 1,字".encode_utf16().map(class).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn combining_accents_follow_their_base_without_crossing_a_word_boundary() {
+        let t: Vec<_> = "e\u{301}te\u{302}\u{301}中\u{301}a×b".encode_utf16().collect();
+        for i in 0..6 {
+            assert_eq!(word(&t, i), 0..6);
+        }
+        assert_eq!(word(&t, 6), 6..8);
+        assert_eq!(word(&t, 7), 6..8);
+        assert_eq!(word(&t, 8), 8..9);
+        assert_eq!(word(&t, 9), 9..10);
+        assert_eq!(word(&t, 10), 10..11);
+    }
+
+    #[test]
+    fn marked_spaces_always_separate_words() {
+        let spaces: Vec<u16> = [0xa0, 0x1680, 0x202f, 0x205f].into_iter().chain(0x2000..=0x200a).collect();
+        assert_eq!(marks(&spaces, &shown(&spaces)).spaces, (0..spaces.len()).collect::<Vec<_>>());
+        for space in spaces {
+            assert_eq!(class(space), 0, "{space:04x}");
+        }
+    }
+
+    #[test]
+    fn extended_latin_letters_stay_in_words_and_arithmetic_signs_separate_them() {
+        for word in ["café", "Müller", "naïve", "Łódź", "Việt", "Ångström"] {
+            assert!(word.encode_utf16().all(|c| class(c) == 1), "{word}");
+        }
+        assert_eq!("a×b÷é".encode_utf16().map(class).collect::<Vec<_>>(), [1, 2, 1, 2, 1]);
     }
 
     #[test]

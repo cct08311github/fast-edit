@@ -779,34 +779,48 @@ impl App {
         t.buf.owner_consent = None;
         let original = t.buf.path.clone();
         let local = t.buf.restrict_destination(&path);
-        t.buf.saving = true;
-        t.buf.saving_to = Some(path.clone());
+        let op = t.buf.begin_checking(path.clone());
         t.buf.message = "正在核對目標檔案…".into();
         let started = background::spawn(move || {
             let observed = file_read(|| files::FileVersion::capture(&path, local));
             deliver(tab, Version::Any, move |a, i| match observed {
-                Ok(target) => a.offer_replacement(i, Replacement { path, target, owner: None, original, version }, true),
-                Err(e) => a.cannot_confirm(i, e),
+                Ok(target) => a.offer_replacement(i, op, Replacement { path, target, owner: None, original, version }),
+                Err(e) => a.cannot_confirm(i, op, e),
             });
         });
         if let Err(e) = started {
-            self.cannot_confirm(i, e);
+            self.cannot_confirm(i, op, e);
         }
     }
 
-    fn cannot_confirm(&mut self, i: usize, e: io::Error) {
+    fn cannot_confirm(&mut self, i: usize, op: Op, e: io::Error) {
         let t = &mut self.tabs[i];
-        (t.buf.saving, t.buf.saving_to) = (false, None);
+        if !t.buf.settle_checking(op) {
+            return;
+        }
         t.buf.message.clear();
         let tab = t.id;
         self.give_up_saving(tab, format!("無法核對檔案，未寫入。請重新儲存或另存新檔。\n\n{e}"));
     }
 
-    fn offer_replacement(&mut self, i: usize, request: Replacement, changed: bool) {
+    /// The target that was looked at had changed.
+    fn offer_replacement(&mut self, i: usize, op: Op, request: Replacement) {
+        if self.tabs[i].buf.settle_checking(op) {
+            self.ask_replacement(i, request, true);
+        }
+    }
+
+    /// The save found a file at the name it was given.
+    fn offer_new_name(&mut self, i: usize, request: Replacement) {
         let t = &mut self.tabs[i];
-        let tab = t.id;
         t.buf.end_publication();
         (t.buf.saving, t.buf.saving_to) = (false, None);
+        self.ask_replacement(i, request, false);
+    }
+
+    fn ask_replacement(&mut self, i: usize, request: Replacement, changed: bool) {
+        let t = &mut self.tabs[i];
+        let tab = t.id;
         t.buf.message.clear();
         if !t.is(request.version) || t.buf.path != request.original {
             return self.give_up_saving(tab, "核對時文件或位置已變更，未取代檔案。".into());
@@ -993,7 +1007,7 @@ impl App {
                 match files::FileVersion::capture(&path, false) {
                     Ok(Some(target)) => {
                         let request = Replacement { path, target: Some(target), owner: None, original: own, version: Version::Revision(token, id) };
-                        deliver(tab, Version::Any, move |a, i| a.offer_replacement(i, request, false));
+                        deliver(tab, Version::Any, move |a, i| a.offer_new_name(i, request));
                         return;
                     }
                     Ok(None) => {}

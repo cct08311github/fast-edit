@@ -16,6 +16,8 @@ pub(crate) enum Doing {
     CopyFirst { to: PathBuf, copy: bool },
     /// A save that starts once the moved file has been compared.
     CompareFirst { path: PathBuf, to: Option<PathBuf>, revision: u64 },
+    /// Looking at the target before asking whether to replace it.
+    CheckingTarget { op: Op, to: PathBuf },
     /// A rename or an attribute change.
     FileAction { op: Op, change: Change, omit_recent: bool },
 }
@@ -24,7 +26,7 @@ impl Doing {
     fn op(&self) -> Option<Op> {
         match self {
             Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => None,
-            Doing::FileAction { op, .. } => Some(*op),
+            Doing::CheckingTarget { op, .. } | Doing::FileAction { op, .. } => Some(*op),
         }
     }
 }
@@ -35,7 +37,10 @@ impl Buffer {
         self.saving
             || match self.doing {
                 Doing::Idle => false,
-                Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. } => true,
+                Doing::CopyFirst { .. }
+                | Doing::CompareFirst { .. }
+                | Doing::CheckingTarget { .. }
+                | Doing::FileAction { .. } => true,
             }
     }
 
@@ -45,6 +50,7 @@ impl Buffer {
             Doing::Idle => self.saving_to.as_ref(),
             Doing::CopyFirst { to, .. } => Some(to),
             Doing::CompareFirst { path, .. } => Some(path),
+            Doing::CheckingTarget { to, .. } => Some(to),
             Doing::FileAction { change: Change::Rename(to), .. } => Some(to),
             Doing::FileAction { change: Change::ReadOnly(_), .. } => None,
         }
@@ -52,7 +58,7 @@ impl Buffer {
 
     pub(crate) fn changing_attribute(&self) -> bool {
         match &self.doing {
-            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => false,
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => false,
             Doing::FileAction { change: Change::ReadOnly(_), .. } => true,
             Doing::FileAction { change: Change::Rename(_), .. } => false,
         }
@@ -78,11 +84,25 @@ impl Buffer {
         self.doing = Doing::CompareFirst { path, to, revision };
     }
 
+    pub(super) fn begin_checking(&mut self, to: PathBuf) -> Op {
+        let op = self.next_op();
+        self.doing = Doing::CheckingTarget { op, to };
+        op
+    }
+
+    /// Ends the look at a target; false for the reply of an earlier one.
+    pub(super) fn settle_checking(&mut self, op: Op) -> bool {
+        match self.settle(op) {
+            Some(Doing::CheckingTarget { .. }) => true,
+            None | Some(Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. }) => false,
+        }
+    }
+
     /// The save that waits for a private copy, which is now over.
     pub(super) fn take_copy_first(&mut self) -> Option<(PathBuf, bool)> {
         match std::mem::take(&mut self.doing) {
             Doing::CopyFirst { to, copy } => Some((to, copy)),
-            other @ (Doing::Idle | Doing::CompareFirst { .. } | Doing::FileAction { .. }) => {
+            other @ (Doing::Idle | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } | Doing::FileAction { .. }) => {
                 self.doing = other;
                 None
             }
@@ -94,7 +114,7 @@ impl Buffer {
     pub(super) fn take_compare_first(&mut self) -> Option<(Option<PathBuf>, u64)> {
         match std::mem::take(&mut self.doing) {
             Doing::CompareFirst { to, revision, .. } => Some((to, revision)),
-            other @ (Doing::Idle | Doing::CopyFirst { .. } | Doing::FileAction { .. }) => {
+            other @ (Doing::Idle | Doing::CopyFirst { .. } | Doing::CheckingTarget { .. } | Doing::FileAction { .. }) => {
                 self.doing = other;
                 None
             }
@@ -111,7 +131,7 @@ impl Buffer {
     pub(crate) fn settle_file_action(&mut self, op: Op) -> Option<bool> {
         match self.settle(op)? {
             Doing::FileAction { omit_recent, .. } => Some(omit_recent),
-            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => None,
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => None,
         }
     }
 
@@ -120,7 +140,7 @@ impl Buffer {
         self.omit_save |= self.saving;
         match &mut self.doing {
             // The save they lead to starts over with the list.
-            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => {}
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => {}
             Doing::FileAction { omit_recent, .. } => *omit_recent = true,
         }
     }
@@ -128,7 +148,8 @@ impl Buffer {
     /// Ends what was meant for the bytes that are being replaced.
     pub(super) fn end_for_new_bytes(&mut self) {
         match self.doing {
-            Doing::Idle => {}
+            // The look at the target reports back and finds the document changed.
+            Doing::Idle | Doing::CheckingTarget { .. } => {}
             Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. } => self.doing = Doing::Idle,
         }
     }
@@ -158,16 +179,21 @@ impl Buffer {
         self.begin_compare_first(path, to);
     }
 
+    pub(crate) fn pretend_checking(&mut self, to: PathBuf) -> Op {
+        self.pretend_idle();
+        self.begin_checking(to)
+    }
+
     pub(crate) fn copy_waits(&self) -> bool {
         match self.doing {
             Doing::CopyFirst { .. } => true,
-            Doing::Idle | Doing::CompareFirst { .. } | Doing::FileAction { .. } => false,
+            Doing::Idle | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } | Doing::FileAction { .. } => false,
         }
     }
 
     pub(crate) fn file_action(&self) -> Option<&Change> {
         match &self.doing {
-            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => None,
+            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => None,
             Doing::FileAction { change, .. } => Some(change),
         }
     }

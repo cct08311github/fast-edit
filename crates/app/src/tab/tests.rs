@@ -331,9 +331,9 @@ fn an_interrupted_copy_or_probe_releases_its_reservation_for_retry() {
             b.pretend_copy_first("target".into(), false);
             a.copy_ended(0, file_read(|| panic!("copy interrupted")), false);
         } else {
-            b.pretend_writing(Some("target".into()));
+            let op = b.pretend_checking("target".into());
             let err = file_read::<()>(|| panic!("probe interrupted")).unwrap_err();
-            a.cannot_confirm(0, err);
+            a.cannot_confirm(0, op, err);
         }
         let b = &a.tabs[0].buf;
         assert!(b.can_save() && b.after.is_none() && b.saving_to().is_none() && !b.copy_waits());

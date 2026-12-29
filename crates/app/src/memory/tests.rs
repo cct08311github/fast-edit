@@ -283,21 +283,26 @@ fn repeated_readiness_does_not_resubmit_or_consume_a_newer_position() {
     let f = TestFile::new(b"first\nsecond\nthird");
     let mut a = f.open();
     a.request_position(0, Some((2, 3)));
-    let pending = a.tab().buf.location_pending.unwrap();
+    // The scan produced the digest. Its line counts still have to reach the
+    // document via lines_counted, which dispatches the waiting position.
+    assert_eq!(a.tab().buf.doc.snapshot().newlines(), None);
+    assert_eq!(a.tab().buf.destination.at, Some((2, 3)));
+    assert!(a.tab().buf.location_pending.is_none());
+    run_posted(&mut a, |a| a.tab().buf.doc.snapshot().newlines().is_some());
+    assert_eq!(a.tab().buf.doc.snapshot().newlines(), Some(2));
+    let pending = a.tab().buf.location_pending.expect("counting starts the waiting request");
     // A duplicate dispatch would fail here and clear the pending request.
-    crate::background::FAIL.set(true);
-    a.position_if_ready(0);
-    crate::background::FAIL.set(false);
+    crate::resources::starved(|| a.position_if_ready(0));
     assert_eq!(a.tab().buf.destination.at, Some((2, 3)));
     assert_eq!(a.tab().buf.location_pending, Some(pending));
     a.request_position(0, Some((3, 2)));
+    assert_eq!(a.tab().buf.destination.at, Some((3, 2)));
+    assert!(a.tab().buf.location_pending.is_some());
     assert_ne!(a.tab().buf.location_pending, Some(pending));
     run_posted(&mut a, |a| a.tab().buf.destination.at.is_none());
     assert_eq!(a.tab().view.selection(), (14, 14));
     assert!(a.tab().buf.location_pending.is_none());
-    crate::background::FAIL.set(true);
-    a.request_position(0, Some((1, 1)));
-    crate::background::FAIL.set(false);
+    crate::resources::starved(|| a.request_position(0, Some((1, 1))));
     assert!(a.tab().buf.destination.at.is_none() && a.tab().buf.location_pending.is_none());
     assert_eq!(a.tab().view.caret, 14);
 }

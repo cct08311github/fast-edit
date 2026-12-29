@@ -404,6 +404,12 @@ impl App {
         self.pane(self.active)
     }
     pub fn push(&mut self, c: Cmd) {
+        self.push_with_result(c);
+    }
+    /// The insertion outcome belongs to this command, even if earlier
+    /// commands are processed or the pending text is rescued elsewhere.
+    pub(crate) fn push_with_result(&mut self, c: Cmd) -> crate::edit::Insertion {
+        use crate::edit::Insertion;
         // Manual navigation changes the search origin, even without an edit.
         // A search selecting its own match calls Pane::submit directly.
         if matches!(c, Cmd::Move(..) | Cmd::Click { .. } | Cmd::Word(_) | Cmd::GotoLine(_) | Cmd::Select(..) | Cmd::SelectAll) {
@@ -418,15 +424,18 @@ impl App {
         }
         if b.state == State::Incomplete && matches!(c, Cmd::Insert(..) | Cmd::Paste(_)) {
             self.tab_mut().view.queue.push_back(c);
-            return self.rescue_typing(self.active);
+            self.rescue_typing(self.active);
+            return Insertion::Queued;
         }
-        let input = self.here().submit(c);
+        let mut result = Insertion::Rejected;
+        let input = self.here().submit_tracking(c, &mut result);
         if matches!(input, Input::Rescue)
             || (self.tab().buf.parked.is_some() && self.tab().buf.wanted.is_none() && !self.tab().buf.restoring) {
             self.rescue_typing(self.active);
         }
         self.trim_undo();
         self.count_lines();
+        result
     }
     pub fn pump(&mut self) {
         if !self.tab().view.queue.is_empty() {

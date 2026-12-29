@@ -3,7 +3,7 @@ use crate::app::{App, Ask};
 use crate::background;
 use crate::commands;
 use crate::card::Card;
-use crate::edit::{editing_key, Cmd};
+use crate::edit::{editing_key, Cmd, Insertion};
 use crate::files::wide;
 use crate::mouse::{self, point, TIP_TIMER};
 use crate::tab::After;
@@ -60,6 +60,11 @@ thread_local! {
     static MENU_ON: Cell<Option<u64>> = const { Cell::new(None) };
     /// The right button cancelled a drag: its release must not open a menu.
     static QUIET_RIGHT: Cell<bool> = const { Cell::new(false) };
+    /// A bound system key already consumed this Alt press.
+    static ALT_COMMAND: Cell<bool> = const { Cell::new(false) };
+    /// Latest values owned by this window, including nested driver callbacks.
+    static PENDING_SIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    static PENDING_DPI: Cell<Option<u32>> = const { Cell::new(None) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
     /// A nested pump consumed a wake intended for the outer loop.
     static DEFERRED: Cell<bool> = const { Cell::new(false) };
@@ -141,19 +146,26 @@ fn carry_on() {
     with(|a| a.carry_on());
 }
 
+/// Remember only timers Windows has actually installed. A failed start
+/// must be retried, but restarting a live timer postpones its next tick.
+pub(crate) fn track_timer(running: &Cell<bool>, on: bool, start: impl FnOnce() -> bool, stop: impl FnOnce()) {
+    if on && !running.get() {
+        running.set(start());
+    } else if !on && running.replace(false) {
+        stop();
+    }
+}
+
 /// Moves to the graphics card when it is ready and the person pauses.
 fn card(h: HWND) {
     let quiet = INPUT.get().map_or(Duration::MAX, |t| t.elapsed());
     // Something holds the mouse: text being selected, or the scroll bar being dragged.
     let dragging = !unsafe { GetCapture() }.is_invalid();
     let Some((moved, waiting)) = with(|a| a.card_tick(quiet, dragging)) else { return };
-    if CARD_WAIT.replace(waiting) != waiting {
-        if waiting {
-            unsafe { SetTimer(Some(h), CARD_TIMER, 100, None) };
-        } else {
-            let _ = unsafe { KillTimer(Some(h), CARD_TIMER) };
-        }
-    }
+    CARD_WAIT.with(|running| track_timer(running, waiting,
+        || unsafe { SetTimer(Some(h), CARD_TIMER, 100, None) != 0 },
+        || { let _ = unsafe { KillTimer(Some(h), CARD_TIMER) }; },
+    ));
     if moved {
         #[cfg(feature = "bench")]
         let from = Instant::now();
@@ -437,6 +449,7 @@ fn modals(h: HWND) {
                             a.tabs[i].buf.copy_asked = false;
                             if choice == IDNO {
                                 a.tabs[i].view.queue.clear();
+                                a.tabs[i].buf.message = "已放棄等待中的輸入".into();
                             }
                         }
                     }),
@@ -770,18 +783,28 @@ pub(crate) fn write_if_current(expected: Option<u32>, current: impl FnOnce() -> 
     }
 }
 
+fn write_with_retry(
+    expected: Option<u32>, open: impl FnMut() -> windows::core::Result<()>, pause: impl FnMut(Duration),
+    current: impl FnOnce() -> u32, write: impl FnOnce() -> bool, close: impl FnOnce(),
+) -> ClipboardWrite {
+    if open_clipboard(open, pause).is_err() {
+        return ClipboardWrite::Failed;
+    }
+    // Check the sequence while we own the clipboard, after any contention.
+    // Never retry EmptyClipboard or a transfer of ownership.
+    let result = write_if_current(expected, current, write);
+    close();
+    result
+}
+
 pub(crate) fn set_clipboard_if(h: HWND, text: &[u16], expected: Option<u32>) -> ClipboardWrite {
     let mut result = ClipboardWrite::Failed;
     offer_text(text, |m| unsafe {
         // SAFETY: the block is unlocked and belongs to us until SetClipboardData succeeds.
-        if OpenClipboard(Some(h)).is_err() {
-            return false;
-        }
-        // Check while we own the clipboard, before erasing any newer data.
-        result = write_if_current(expected, clipboard_sequence, || {
-            EmptyClipboard().is_ok() && SetClipboardData(UNICODE_TEXT, Some(HANDLE(m.0))).is_ok()
-        });
-        let _ = CloseClipboard();
+        result = write_with_retry(expected, || OpenClipboard(Some(h)), std::thread::sleep, clipboard_sequence,
+            || EmptyClipboard().is_ok() && SetClipboardData(UNICODE_TEXT, Some(HANDLE(m.0))).is_ok(),
+            || { let _ = CloseClipboard(); },
+        );
         result == ClipboardWrite::Done
     });
     if result == ClipboardWrite::Failed {
@@ -864,20 +887,25 @@ unsafe fn paste_block(m: HGLOBAL) -> Option<Vec<u16>> {
     Some(units)
 }
 
-fn open_for_paste(
-    h: HWND, mut open: impl FnMut() -> windows::core::Result<()>, mut pause: impl FnMut(Duration),
-) -> bool {
+fn open_clipboard(mut open: impl FnMut() -> windows::core::Result<()>, mut pause: impl FnMut(Duration)) -> windows::core::Result<()> {
     let mut retries = 2;
     while let Err(e) = open() {
         let busy = e.code() == ERROR_ACCESS_DENIED.to_hresult() || e.code() == ERROR_BUSY.to_hresult();
         if retries == 0 || !busy {
-            crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
-            with(|a| a.tab_mut().buf.message = "無法開啟剪貼簿，請稍後再貼上".into());
-            invalidate(h);
-            return false;
+            return Err(e);
         }
         retries -= 1;
         pause(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn open_for_paste(h: HWND, open: impl FnMut() -> windows::core::Result<()>, pause: impl FnMut(Duration)) -> bool {
+    if let Err(e) = open_clipboard(open, pause) {
+        crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, Some(e.code().0));
+        with(|a| a.tab_mut().buf.message = "無法開啟剪貼簿，請稍後再貼上".into());
+        invalidate(h);
+        return false;
     }
     true
 }
@@ -1122,7 +1150,7 @@ fn route_message(h: HWND, m: &MSG, translate: impl FnOnce(&MSG), dispatch: impl 
     dispatch(m);
 }
 
-fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
+fn key(h: HWND, vk: VIRTUAL_KEY, system: bool) -> bool {
     match key_action(vk) {
         Some(KeyAction::Editing(c)) => {
             if with(|a| a.tab().view.comp.is_some()) == Some(true) {
@@ -1130,7 +1158,13 @@ fn key(h: HWND, vk: VIRTUAL_KEY) -> bool {
             }
             act(h, |a| a.push(c));
         }
-        Some(KeyAction::Command(c)) => commands::invoke(h, c),
+        Some(KeyAction::Command(c)) => {
+            if system {
+                // A command may open its own message loop before returning.
+                ALT_COMMAND.set(true);
+            }
+            commands::invoke(h, c);
+        }
         None => return false,
     }
     true
@@ -1184,6 +1218,8 @@ enum Completion {
     WaitingEmpty,
     EndedEmpty,
     Inserted,
+    Queued,
+    Cancelling,
     Failed,
 }
 
@@ -1219,6 +1255,7 @@ fn end_composition(a: &mut App) {
     let Some((text, _)) = &a.tab().view.comp else { return };
     match COMPLETION.get() {
         Completion::Idle if !unresolved(a) => {} // ordinary IME cancellation
+        Completion::Cancelling => return, // the caller rechecks the target after notification
         Completion::WaitingEmpty if text.is_empty() && !unresolved(a) => {
             COMPLETION.set(Completion::EndedEmpty);
         }
@@ -1272,36 +1309,38 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
     let previous = if result.is_some() { a.tab_mut().view.comp.take() } else { None };
     // A single notification may commit several results, with no START
     // or composition text for the second one. Keep it if insertion fails.
-    let fallback = if protected && previous.is_none() {
-        result.as_ref().map(|s| (s.encode_utf16().collect(), 0))
+    let fallback = if previous.as_ref().is_none_or(|(text, _)| text.is_empty()) {
+        result.as_ref().map(|s| {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let cursor = units.len();
+            (units, cursor)
+        })
     } else {
         None
     };
+    let nonempty = result.as_ref().is_some_and(|s| !s.is_empty());
     let inserted = result.map(|text| {
         if text.is_empty() {
-            return false;
+            return Insertion::Rejected;
         }
-        // push may also run earlier commands or rescue input in a new
-        // tab. Only this result changing this document counts as success.
-        let t = a.tab();
-        let (tab, token, revision) = (t.id, t.buf.token, t.buf.doc.revision());
-        let alone = t.view.queue.is_empty();
-        a.push(Cmd::Insert(text, EditKind::Single));
-        let t = a.tab();
-        alone && t.id == tab && t.buf.token == token && t.buf.doc.revision() != revision
+        a.push_with_result(Cmd::Insert(text, EditKind::Single))
     });
-    if protected && inserted.is_some() && ime_target(a) == target
-        && (inserted == Some(false) || COMPLETION.get() == Completion::Failed)
-    {
-        a.tab_mut().view.comp = previous.or(fallback);
+    let failed = inserted == Some(Insertion::Rejected) && (protected || nonempty);
+    // Only an actual failure retains preedit. An earlier unresolved
+    // result in the same notification still needs the user's decision.
+    let earlier_failure = COMPLETION.get() == Completion::Failed && unresolved(a) && previous.is_some();
+    if ime_target(a) == target && (failed || earlier_failure) {
+        // The fallback belongs to this result. Never restore a later,
+        // accepted result in place of an earlier failed one.
+        a.tab_mut().view.comp = if earlier_failure { previous } else { fallback.or(previous) };
         UNRESOLVED.set(Some(target));
-    } else if inserted == Some(true) {
+    } else if matches!(inserted, Some(Insertion::Applied | Insertion::Queued)) {
         UNRESOLVED.set(None);
     }
     if let Some((text, cur)) = next {
         if !text.is_empty() {
             a.tab_mut().view.comp = Some((text, cur));
-        } else if !protected && !missing_result {
+        } else if !protected && !missing_result && !failed {
             a.tab_mut().view.comp = None;
         }
     } else if flags == 0 && !protected {
@@ -1318,16 +1357,23 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
         a.call_off();
         a.ask(a.id(), Ask::error(crate::diagnostics::Stage::Input, None, "無法完整讀取輸入法送出的文字，請重新輸入".into()));
     }
-    if !matches!(COMPLETION.get(), Completion::Idle | Completion::Failed) {
-        if missing_result || missing_next || inserted == Some(false) || flags == 0 {
+    if unresolved(a) && a.tab().view.comp.is_some() {
+        explain_cancel(a);
+    }
+    if !matches!(COMPLETION.get(), Completion::Idle | Completion::Failed | Completion::Cancelling) {
+        if missing_result || missing_next || failed || flags == 0 {
             // A subsequent success or END must not mask a lost result.
             COMPLETION.set(Completion::Failed);
-        } else if a.tab().view.comp.is_some() {
-            if COMPLETION.get() != Completion::WaitingEmpty || a.tab().view.comp.as_ref().is_some_and(|(t, _)| !t.is_empty()) {
-                COMPLETION.set(Completion::Waiting);
+        } else if inserted == Some(Insertion::Queued) {
+            COMPLETION.set(Completion::Queued);
+        } else if COMPLETION.get() != Completion::Queued {
+            if a.tab().view.comp.is_some() {
+                if COMPLETION.get() != Completion::WaitingEmpty || a.tab().view.comp.as_ref().is_some_and(|(t, _)| !t.is_empty()) {
+                    COMPLETION.set(Completion::Waiting);
+                }
+            } else if inserted == Some(Insertion::Applied) {
+                COMPLETION.set(Completion::Inserted);
             }
-        } else if inserted == Some(true) {
-            COMPLETION.set(Completion::Inserted);
         }
     }
 }
@@ -1336,26 +1382,67 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
 /// result is delivered. Never move the insertion point in either case.
 #[must_use]
 pub fn finish_composition(h: HWND) -> bool {
-    request_completion(h, || {
-        #[cfg(test)]
-        if let Some(ime) = TEST_IME.get() {
-            return ime(h);
-        }
-        // SAFETY: release the window's input context after the synchronous
-        // call, with no borrow of App across the IME callback.
-        unsafe {
-            let c = ImmGetContext(h);
-            if !c.is_invalid() {
-                let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-                let _ = ImmReleaseContext(h, c);
-            }
-        }
-    })
+    request_completion(h, || notify_ime(h, CPS_COMPLETE))
 }
-// Stands in for an input method's answer to a completion request.
+
+fn notify_ime(h: HWND, action: NOTIFY_IME_INDEX) {
+    #[cfg(test)]
+    if let Some(ime) = if action == CPS_CANCEL { TEST_CANCEL.get() } else { TEST_IME.get() } {
+        return ime(h);
+    }
+    // SAFETY: release the window's input context after the synchronous
+    // call, with no borrow of App across the IME callback.
+    unsafe {
+        let c = ImmGetContext(h);
+        if !c.is_invalid() {
+            let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, action, 0);
+            let _ = ImmReleaseContext(h, c);
+        }
+    }
+}
+
+// Stand in for the input method's synchronous answers.
 #[cfg(test)]
-thread_local!(static TEST_IME: Cell<Option<fn(HWND)>> = const { Cell::new(None) });
-const NOT_SENT: &str = "輸入法沒有送出文字，操作未執行，請再試一次";
+thread_local! {
+    static TEST_IME: Cell<Option<fn(HWND)>> = const { Cell::new(None) };
+    static TEST_CANCEL: Cell<Option<fn(HWND)>> = const { Cell::new(None) };
+}
+const NOT_SENT: &str = "輸入法沒有送出文字，操作未執行。請重試或按 Esc 取消組字";
+
+fn explain_cancel(a: &mut App) {
+    let message = &mut a.tab_mut().buf.message;
+    if message.is_empty() {
+        *message = NOT_SENT.into();
+    } else if !message.contains("Esc 取消組字") {
+        message.push_str("。可按 Esc 取消組字");
+    }
+}
+
+// Only explicit Escape can abandon a failed composition during editing.
+// A native cancellation may report new input before it returns.
+fn cancel_unresolved(h: HWND) -> bool {
+    if COMPLETION.get() != Completion::Idle {
+        return false;
+    }
+    let Some(Some(target)) = with(|a| (unresolved(a) && a.tab().view.comp.is_some()).then(|| ime_target(a))) else {
+        return false;
+    };
+    let _dialog = DialogGuard::enter();
+    let before = INPUT_CHANGE.get();
+    COMPLETION.set(Completion::Cancelling);
+    notify_ime(h, CPS_CANCEL);
+    COMPLETION.set(Completion::Idle);
+    with(|a| {
+        if before == INPUT_CHANGE.get() && ime_target(a) == target && unresolved(a) {
+            a.tab_mut().view.comp = None;
+            UNRESOLVED.set(None);
+            INPUT_CHANGE.set(before.wrapping_add(1));
+            a.tab_mut().buf.message = "已取消尚未送出的組字".into();
+        }
+    });
+    invalidate(h);
+    true
+}
 
 fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
     if COMPLETION.get() != Completion::Idle {
@@ -1385,8 +1472,15 @@ fn request_completion(h: HWND, notify: impl FnOnce()) -> bool {
                 a.tab_mut().buf.message = if outcome == Completion::Failed {
                     NOT_SENT
                 } else {
-                    "輸入法仍在組字，請完成選字或取消後再試"
+                    "輸入法仍在組字，請完成選字或按 Esc 取消組字"
                 }.into();
+            }
+            explain_cancel(a);
+            return false;
+        }
+        if outcome == Completion::Queued {
+            if a.tab().buf.message.is_empty() || seen(a) == before {
+                a.tab_mut().buf.message = "輸入的文字正在等候套用，請稍後再操作".into();
             }
             return false;
         }
@@ -1578,11 +1672,64 @@ fn dropped_paths(count: u32, mut query: impl FnMut(u32, Option<&mut [u16]>) -> u
     }).collect()
 }
 
+fn accept_drop(h: HWND, count: u32, files: Vec<PathBuf>) {
+    let unread = count.saturating_sub(files.len() as u32);
+    let open = !files.is_empty() && finish_composition(h);
+    if !open && unread == 0 && count != 0 {
+        return;
+    }
+    act(h, |a| {
+        if unread != 0 || count == 0 {
+            let why = if count == 0 {
+                "無法讀取拖放的檔案清單，沒有開啟檔案".into()
+            } else {
+                format!("有 {unread} 個拖放檔案無法讀取名稱，未開啟這些檔案")
+            };
+            a.ask(a.id(), Ask::error(crate::diagnostics::Stage::Open, None, why));
+        }
+        if open {
+            a.open_files(files);
+        }
+    });
+}
+
+// A driver or SetWindowPos may reenter while App is borrowed. Consume
+// each value only after acquiring App, before resizing can reenter again.
+fn apply_geometry(h: HWND, received: bool) {
+    if PENDING_SIZE.get().is_none() && PENDING_DPI.get().is_none() {
+        return;
+    }
+    let reposition = with(|a| {
+        let dpi = PENDING_DPI.take();
+        if let Some(dpi) = dpi {
+            a.dpi = dpi as f32;
+        }
+        if let Some((x, y)) = PENDING_SIZE.take() {
+            a.size = (x, y);
+            a.gfx.resize(x, y);
+        }
+        a.lay_strip();
+        dpi.is_some() || (a.find_open.is_some() && a.strip.height() as i32 != FIND_BELOW.get())
+    });
+    if reposition == Some(true) && !FIND.get().is_invalid() {
+        place_find(h);
+    }
+    // Wake once on receipt, even inside paint. If a nested loop is
+    // still busy do not keep invalidating until the resize can run.
+    if received || reposition.is_some() {
+        invalidate(h);
+    }
+}
+
 pub(crate) fn sign_out_request() -> std::sync::Weak<()> {
     SIGN_OUT.with_borrow(std::sync::Arc::downgrade)
 }
 
 fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
+    mouse::finish_loss(h);
+    if !matches!(m, WM_SIZE | WM_DPICHANGED | WM_DESTROY) {
+        apply_geometry(h, false);
+    }
     if is_composition(m) || matches!(m, WM_SETFOCUS | WM_KILLFOCUS | WM_SYSCHAR | WM_DESTROY) {
         HIGH.set(None);
     }
@@ -1615,12 +1762,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_SIZE => {
             let (x, y) = ((l.0 & 0xFFFF) as u32, (l.0 >> 16 & 0xFFFF) as u32);
-            with(|a| {
-                a.size = (x, y);
-                a.gfx.resize(x, y);
-                a.lay_strip();
-            })?;
-            invalidate(h);
+            PENDING_SIZE.set(Some((x, y)));
+            apply_geometry(h, true);
         }
         WM_DPICHANGED => {
             if l.0 == 0 {
@@ -1629,12 +1772,11 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             // SAFETY: copy the suggested rectangle before SetWindowPos can reenter.
             let r = unsafe { *(l.0 as *const RECT) };
             let dpi = (w.0 & 0xFFFF).clamp(48, 960) as u32;
-            with(|a| a.dpi = dpi as f32);
+            PENDING_DPI.set(Some(dpi));
             update_find_font(dpi);
             let f = SWP_NOZORDER | SWP_NOACTIVATE;
             let _ = unsafe { SetWindowPos(h, None, r.left, r.top, r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top), f) };
-            place_find(h);
-            invalidate(h);
+            apply_geometry(h, true);
         }
         WM_TIMER if w.0 == CARD_TIMER => card(h),
         WM_TIMER if w.0 == REDRAW_TIMER => {
@@ -1678,7 +1820,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 }
             }
             if !on {
-                mouse::cancel_drag(h);
+                ALT_COMMAND.set(false);
+                mouse::abandon(h);
             }
             with(|a| {
                 a.focused = on;
@@ -1709,11 +1852,15 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             with(|a| a.recent.release());
             return None;
         }
+        WM_KEYUP | WM_SYSKEYUP if VIRTUAL_KEY(w.0 as u16) == VK_MENU && ALT_COMMAND.replace(false) => {}
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             mouse::hide_tip(h);
             let vk = VIRTUAL_KEY(w.0 as u16);
             // Any key ends a drag; Escape does nothing else.
             if mouse::cancel_drag(h) && vk == VK_ESCAPE {
+                return Some(0);
+            }
+            if vk == VK_ESCAPE && cancel_unresolved(h) {
                 return Some(0);
             }
             if vk == VK_ESCAPE && with(|a| a.tab_mut().buf.cancel_change()) == Some(true) {
@@ -1724,8 +1871,12 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 invalidate(h);
                 return Some(0);
             }
-            // Windows has to hear of Alt+Backspace too, or letting go of Alt opens the menu.
-            if !key(h, vk) || (m == WM_SYSKEYDOWN && vk == VK_BACK) {
+            if vk == VK_MENU && l.0 & (1 << 30) == 0 {
+                ALT_COMMAND.set(false);
+            }
+            // Suppress the matching Alt release instead of also passing a
+            // bound key such as F6 to the system. Other shortcuts stay native.
+            if !key(h, vk, m == WM_SYSKEYDOWN) {
                 return None;
             }
         }
@@ -1764,7 +1915,13 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_MOUSEWHEEL => {
             let d = (w.0 >> 16) as i16;
             if w.0 & 8 != 0 {
-                zoom(h, d.signum() as f32);
+                thread_local!(static ZOOM_REST: Cell<i32> = const { Cell::new(0) });
+                let total = ZOOM_REST.get() + d as i32;
+                ZOOM_REST.set(total % 120);
+                let steps = total / 120;
+                if steps != 0 {
+                    zoom(h, steps as f32);
+                }
             } else {
                 thread_local!(static REST: Cell<i32> = const { Cell::new(0) });
                 // Fine-grained wheels and touchpads send parts of a step.
@@ -1799,13 +1956,16 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 return Some(0);
             }
             let (x, y) = point(l);
+            // The find bar lies over no text.
+            if with(|a| (y as f32 * 96.0 / a.dpi) < a.head()) != Some(false) {
+                return Some(0);
+            }
             unsafe {
                 let _ = SetFocus(Some(h));
                 SetCapture(h);
-            }
-            // The find bar lies over no text.
-            if with(|a| (y as f32 * 96.0 / a.dpi) < a.head()) == Some(true) {
-                return Some(0);
+                if GetCapture() != h {
+                    return Some(0);
+                }
             }
             act(h, |a| {
                 a.selecting = Some(a.id());
@@ -1834,6 +1994,10 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
         WM_MOUSELEAVE => mouse::left(h),
         WM_CAPTURECHANGED => mouse::lost(h),
+        WM_CANCELMODE => {
+            mouse::abandon(h);
+            return None;
+        }
         // Another button ends a drag, and does nothing else.
         WM_RBUTTONDOWN | WM_MBUTTONDOWN if mouse::cancel_drag(h) => QUIET_RIGHT.set(m == WM_RBUTTONDOWN),
         WM_RBUTTONDOWN => {
@@ -1846,12 +2010,15 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         WM_MBUTTONUP => mouse::middle_up(h, l),
         WM_CONTEXTMENU if mouse::context_menu(h, l) => {}
         WM_LBUTTONUP => {
+            if unsafe { GetCapture() } != h || with(|a| a.strip.middle.held().is_none()) != Some(true) {
+                return Some(0);
+            }
             with(|a| a.selecting = None);
             // Read before the release, which counts as losing the hold; released before
             // the click acts, which may ask something.
             let done = mouse::let_go(l);
             let drop = mouse::take_drop(h, l);
-            let _ = unsafe { ReleaseCapture() };
+            mouse::release(h);
             mouse::up(h, l, done, drop);
         }
         WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && w.0 == h.0 as usize => {
@@ -1887,9 +2054,7 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let count = unsafe { DragQueryFileW(d, u32::MAX, None) };
             let files = dropped_paths(count, |i, buf| unsafe { DragQueryFileW(d, i, buf) });
             unsafe { DragFinish(d) };
-            if !files.is_empty() && finish_composition(h) {
-                act(h, |a| a.open_files(files));
-            }
+            accept_drop(h, count, files);
         }
         WM_CLOSE => {
             if finish_before_close(h) {
@@ -1922,6 +2087,8 @@ fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             let _ = unsafe { ShutdownBlockReasonDestroy(h) };
         }
         WM_DESTROY => {
+            PENDING_SIZE.set(None);
+            PENDING_DPI.set(None);
             release_find_font();
             FIND.set(HWND::default());
             // A forced close can skip the normal preparation above.
@@ -2275,6 +2442,9 @@ fn start(startup: &mut crate::instance::Start) -> windows::core::Result<()> {
         let mut r = RECT::default();
         GetClientRect(h, &mut r)?;
         app.size = (r.right as u32, r.bottom as u32);
+        // The query supersedes any early messages before App was installed.
+        PENDING_SIZE.set(None);
+        PENDING_DPI.set(None);
         APP.with(|a| *a.borrow_mut() = Some(app));
         SetTimer(Some(h), 1, 530, None);
 

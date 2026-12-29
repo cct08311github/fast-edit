@@ -71,13 +71,10 @@ thread_local!(static SCROLLING: Cell<bool> = const { Cell::new(false) });
 /// Starts or stops the timer that scrolls under a drag. It is not restarted while it
 /// runs, or a moving pointer would never let it ring.
 fn scroll_while(h: HWND, on: bool) {
-    if SCROLLING.replace(on) != on {
-        if on {
-            unsafe { SetTimer(Some(h), DRAG_TIMER, DRAG_EVERY_MS, None) };
-        } else {
-            let _ = unsafe { KillTimer(Some(h), DRAG_TIMER) };
-        }
-    }
+    SCROLLING.with(|running| crate::window::track_timer(running, on,
+        || unsafe { SetTimer(Some(h), DRAG_TIMER, DRAG_EVERY_MS, None) != 0 },
+        || { let _ = unsafe { KillTimer(Some(h), DRAG_TIMER) }; },
+    ));
 }
 /// Moves a drag along. False if no tab is being dragged.
 fn drag_to(h: HWND, keys: usize, p: (i32, i32)) -> bool {
@@ -124,9 +121,7 @@ pub fn cancel_drag(h: HWND) -> bool {
     let dragged = with(|a| a.strip.cancel_drag()) == Some(true);
     scroll_while(h, false);
     if dragged {
-        if unsafe { GetCapture() } == h {
-            let _ = unsafe { ReleaseCapture() };
-        }
+        release(h);
         invalidate(h);
     }
     dragged
@@ -157,24 +152,31 @@ pub fn tip_due(h: HWND) {
 
 /// True if the press was on the row of tabs.
 pub fn down(h: HWND, l: LPARAM, double: bool) -> bool {
+    if with(|a| a.strip.middle.held().is_some()) == Some(true) {
+        abandon(h);
+    }
     let Some(on) = hit(point(l)) else {
         // Pressed somewhere else: nothing on the tabs is held any more.
-        lost(h);
+        abandon(h);
         return false;
     };
     hide_tip(h);
     if !finish_composition(h) {
-        lost(h);
+        abandon(h);
         return true;
     }
     if on == Hit::List {
-        lost(h);
+        abandon(h);
         list_tabs(h);
         return true;
     }
     unsafe {
         let _ = SetFocus(Some(h));
         SetCapture(h);
+        if GetCapture() != h {
+            lost(h);
+            return true;
+        }
     }
     let p = point(l);
     act(h, |a| {
@@ -200,13 +202,39 @@ pub fn let_go(l: LPARAM) -> Option<Hit> {
     let on = hit(point(l));
     with(|a| a.strip.pressed.up(on)).flatten()
 }
-/// The pointer was taken away while a button was held.
+/// ReleaseCapture applies to the thread, not a specific window.
+pub fn release(h: HWND) {
+    if unsafe { GetCapture() } == h {
+        let _ = unsafe { ReleaseCapture() };
+    }
+}
+pub fn abandon(h: HWND) {
+    lost(h);
+    release(h);
+}
+thread_local!(static LOST: Cell<bool> = const { Cell::new(false) });
+
+/// Capture can be transferred inside a native call while App is borrowed.
 pub fn lost(h: HWND) {
-    with(|a| {
+    scroll_while(h, false);
+    LOST.set(true);
+    finish_loss(h);
+}
+
+pub fn finish_loss(h: HWND) {
+    if !LOST.get() {
+        return;
+    }
+    let Some(dragged) = with(|a| {
+        LOST.set(false);
+        a.selecting = None;
         a.strip.pressed.lost();
         a.strip.middle.lost();
-    });
-    cancel_drag(h);
+        a.strip.cancel_drag()
+    }) else { return };
+    if dragged {
+        invalidate(h);
+    }
 }
 pub fn up(h: HWND, l: LPARAM, done: Option<Hit>, drop: Option<(u64, usize)>) {
     if let Some((tab, gap)) = drop {
@@ -227,20 +255,29 @@ fn rest(h: HWND, p: (i32, i32)) {
     hover(h, Some(p));
 }
 pub fn middle_down(h: HWND, l: LPARAM) {
-    let on = hit(point(l)).and_then(Hit::tab);
-    if on.is_some() {
-        hide_tip(h);
+    let Some(tab) = hit(point(l)).and_then(Hit::tab) else { return };
+    hide_tip(h);
+    if !finish_composition(h) || !unsafe { GetCapture() }.is_invalid() {
+        return;
     }
-    let pressed = on.filter(|_| finish_composition(h));
-    with(|a| a.strip.middle.down(pressed));
+    // Only arm the close after acquiring the release, even outside the window.
+    unsafe { SetCapture(h) };
+    if unsafe { GetCapture() } == h && with(|a| a.strip.middle.down(Some(tab))).is_none() {
+        release(h);
+    }
 }
 pub fn middle_up(h: HWND, l: LPARAM) {
     let on = hit(point(l)).and_then(Hit::tab);
-    act(h, |a| {
-        if let Some(t) = a.strip.middle.up(on) {
-            a.middle_close(t);
-        }
-    });
+    let Some((true, done)) = with(|a| (a.strip.middle.held().is_some(), a.strip.middle.up(on))) else { return };
+    if unsafe { GetCapture() } != h {
+        return;
+    }
+    // Releasing synchronously sends WM_CAPTURECHANGED. Take the result
+    // first and give up the capture before a close prompt can open.
+    release(h);
+    if let Some(t) = done {
+        act(h, |a| a.middle_close(t));
+    }
     rest(h, point(l));
 }
 
@@ -424,6 +461,27 @@ fn choose(h: HWND, (x, y): (i32, i32)) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_drag_timer_is_retried_without_restarting_a_running_one() {
+        let running = Cell::new(false);
+        let attempts = Cell::new(0);
+        let stopped = Cell::new(0);
+        let change = |on| crate::window::track_timer(&running, on, || {
+            attempts.set(attempts.get() + 1);
+            attempts.get() == 2
+        }, || stopped.set(stopped.get() + 1));
+        change(true);
+        assert!(!running.get());
+        change(true);
+        change(true);
+        assert!(running.get());
+        assert_eq!(attempts.get(), 2);
+        change(false);
+        change(false);
+        assert!(!running.get());
+        assert_eq!(stopped.get(), 1);
+    }
 
     #[test]
     fn every_entry_of_the_tab_menu_is_a_command() {

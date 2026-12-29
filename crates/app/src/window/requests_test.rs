@@ -41,6 +41,8 @@ const CLASS: PCWSTR = w!("FastEditShowRequestTest");
 extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_APP | WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS | WM_CHAR | WM_DESTROY => wndproc(h, m, w, l),
+        WM_MBUTTONDOWN | WM_MBUTTONUP | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE
+            | WM_COMMAND | WM_ENTERMENULOOP => wndproc(h, m, w, l),
         WM_TIMER if w.0 == JOB_TIMER => wndproc(h, m, w, l),
         // SAFETY: forward the original parameters of this window's message.
         _ => unsafe { DefWindowProcW(h, m, w, l) },
@@ -232,6 +234,8 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         exercise_queue(h);
         exercise_menus(h);
         APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
+        exercise_capture(h);
+        APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
         exercise_dialogs(h);
         exercise_conversion_commands(h);
         APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
@@ -241,7 +245,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         let old = ImmAssociateContext(h, HIMC::default());
         assert_eq!(handle(h, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
         assert_eq!(with(|a| a.tab().view.pending_edits()), Some(true));
-        assert!(!key(h, VK_RIGHT));
+        assert!(!key(h, VK_RIGHT, false));
         assert_eq!(handle(h, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)), Some(0));
         assert_eq!(with(|a| a.tab().view.comp.is_none()), Some(true));
         let tab = with(|a| {
@@ -455,6 +459,17 @@ fn exercise_no_text(h: HWND) {
     start();
     assert_eq!(handle(h, WM_DROPFILES, WPARAM(dropped().0 as usize), LPARAM(0)), Some(0));
     told();
+    // The IME has already sent END and there is no context left to cancel.
+    // Explicit Escape releases the stale preedit and a real click works again.
+    assert_eq!(handle(h, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0)), Some(0));
+    assert_eq!(with(|a| a.tab().view.comp.is_none() && !unresolved(a)), Some(true));
+    with(|a| { a.size = (800, 600); a.lay_strip(); }).unwrap();
+    let point = LPARAM((300 << 16) | 90);
+    // SAFETY: only coordinates sent to the owned test window.
+    unsafe { SendMessageW(h, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(point)) };
+    assert_eq!(with(|a| a.selecting == Some(a.id())), Some(true));
+    unsafe { SendMessageW(h, WM_LBUTTONUP, Some(WPARAM(0)), Some(point)) };
+    assert_eq!(with(|a| a.selecting), Some(None));
     TEST_IME.set(None);
 }
 
@@ -586,6 +601,12 @@ fn exercise_control_characters(h: HWND) {
             assert!(dispatched);
             assert_eq!(translated, alt == VK_RMENU);
             if translated {
+                let system = MSG { message: WM_SYSKEYDOWN, lParam: LPARAM(1 << 29), ..m };
+                let mut translated_system = false;
+                route_message(h, &system, |_| translated_system = true, |m| {
+                    assert_eq!(handle(h, m.message, m.wParam, m.lParam), None);
+                });
+                assert!(translated_system && !ALT_COMMAND.get());
                 send(c as u16);
                 expected.push(c);
             }
@@ -604,7 +625,25 @@ fn exercise_control_characters(h: HWND) {
             }
         }
     }
+    // On this untitled document the command can only explain why a file is required.
+    // Neither the F6 key nor releasing Alt may invoke Windows' menu or window switch.
+    hold(&[VK_MENU, VK_LMENU]);
+    let f6 = MSG { hwnd: h, message: WM_SYSKEYDOWN, wParam: WPARAM(VK_F6.0 as usize), lParam: LPARAM(1 << 29), ..Default::default() };
+    with(|a| a.tab_mut().buf.message.clear()).unwrap();
+    route_message(h, &f6, |_| panic!("translated Alt+F6"), |m| {
+        assert_eq!(handle(h, m.message, m.wParam, m.lParam), Some(0));
+    });
+    assert_eq!(with(|a| !a.tab().buf.message.is_empty()), Some(true));
     hold(&[]);
+    let alt_up = || handle(h, WM_SYSKEYUP, WPARAM(VK_MENU.0 as usize), LPARAM(0));
+    assert_eq!(alt_up(), Some(0));
+    assert_eq!(alt_up(), None);
+    hold(&[VK_MENU, VK_LMENU]);
+    assert_eq!(handle(h, WM_SYSKEYDOWN, WPARAM(VK_F4.0 as usize), LPARAM(1 << 29)), None);
+    assert_eq!(handle(h, WM_SYSKEYDOWN, f6.wParam, f6.lParam), Some(0));
+    handle(h, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+    hold(&[]);
+    assert_eq!(alt_up(), None);
 }
 
 // There is no periodic blink timer on this test window: the continuation
@@ -664,6 +703,86 @@ fn exercise_queue(h: HWND) {
     assert_eq!(*seen.lock().unwrap(), (0..=n).collect::<Vec<_>>());
 }
 
+// Use real capture and its synchronous WM_CAPTURECHANGED notification.
+// An unpaired release, even back on the original tab, must never close it.
+fn exercise_capture(h: HWND) {
+    let target = with(|a| {
+        let id = a.id();
+        a.new_tab();
+        a.activate(id);
+        a.size = (800, 600);
+        a.lay_strip();
+        id
+    }).unwrap();
+    let tab = LPARAM((8 << 16) | 8);
+    let second = with(|a| {
+        let (x, y, _) = a.strip.rect_of(a.tabs[1].id).unwrap();
+        let pixel = |v: f32| ((v + 8.0) * a.dpi / 96.0) as isize;
+        LPARAM(pixel(x) | (pixel(y) << 16))
+    }).unwrap();
+    let outside = LPARAM(-2);
+    let send = |msg, at| {
+        // SAFETY: coordinates, no pointers, sent only to this process's test window.
+        unsafe { SendMessageW(h, msg, Some(WPARAM(0)), Some(at)) };
+    };
+    let capture = || unsafe { GetCapture() };
+    let down = || {
+        send(WM_MBUTTONDOWN, tab);
+        assert_eq!(capture(), h);
+        assert_eq!(with(|a| a.strip.middle.held()), Some(Some(target)));
+    };
+    let kept = || {
+        assert!(capture().is_invalid());
+        with(|a| {
+            assert!(a.strip.middle.held().is_none() && a.selecting.is_none());
+            assert_eq!(a.id(), target);
+            assert_eq!(a.tabs.len(), 2);
+        }).unwrap();
+    };
+
+    down();
+    send(WM_MBUTTONUP, second);
+    kept();
+    down();
+    send(WM_MBUTTONUP, outside);
+    send(WM_MBUTTONUP, tab);
+    kept();
+    down();
+    // SAFETY: release the test window's own capture without a button-up.
+    unsafe { ReleaseCapture().unwrap() };
+    send(WM_MBUTTONUP, tab);
+    kept();
+    for m in [WM_CANCELMODE, WM_KILLFOCUS] {
+        down();
+        send(m, LPARAM(0));
+        send(WM_MBUTTONUP, tab);
+        kept();
+    }
+
+    // A lost text selection and an unrelated middle release cannot
+    // release another window's capture or resume the selection.
+    let (other, _window) = crate::gfx::owned_test_window(64, 64);
+    with(|a| {
+        a.selecting = Some(a.id());
+        // SetCapture synchronously reenters while App is borrowed.
+        unsafe {
+            SetCapture(h);
+            SetCapture(other);
+        }
+    }).unwrap();
+    assert_eq!(capture(), other);
+    send(WM_MBUTTONUP, tab);
+    send(WM_LBUTTONUP, tab);
+    assert_eq!(capture(), other);
+    unsafe { ReleaseCapture().unwrap() };
+    kept();
+
+    down();
+    send(WM_MBUTTONUP, tab);
+    assert!(capture().is_invalid());
+    assert_eq!(with(|a| a.tabs.len() == 1 && a.at(target).is_none()), Some(true));
+}
+
 fn exercise_menus(h: HWND) {
     let menu = commands::recent_menu().unwrap();
     let state = |id| unsafe { GetMenuState(menu.raw(), id, MF_BYCOMMAND) };
@@ -679,6 +798,26 @@ fn exercise_menus(h: HWND) {
     let mut text = [0u16; 128];
     let n = unsafe { GetMenuStringW(menu.raw(), 1001, Some(&mut text), MF_BYCOMMAND) };
     assert!(String::from_utf16_lossy(&text[..n as usize]).contains("a&&b.txt"));
+    // Overflow by one. Inspect native item IDs, menu accelerators, and the
+    // snapshot used by the command after the menu has been displayed.
+    let limit = fastedit_core::shelf::RECENT;
+    let names = (1..=limit).map(|i| PathBuf::from(format!(r"C:\FastEdit-test\file-{i}.txt"))).collect::<Vec<_>>();
+    with(|a| {
+        for path in &names {
+            a.recent_files.add(path);
+        }
+    }).unwrap();
+    commands::about_to_show(menu.raw());
+    assert_eq!(unsafe { GetMenuItemCount(Some(menu.raw())) } as usize, limit + 4);
+    let shown = with(|a| a.recent_shown.clone()).unwrap();
+    assert_eq!(shown, names.iter().rev().cloned().collect::<Vec<_>>());
+    for (i, path) in shown.iter().enumerate() {
+        let id = unsafe { GetMenuItemID(menu.raw(), i as i32) };
+        assert_eq!(id, 1001 + i as u32);
+        assert_eq!(state(id) & MF_GRAYED.0, 0);
+        let n = unsafe { GetMenuStringW(menu.raw(), id, Some(&mut text), MF_BYCOMMAND) };
+        assert_eq!(String::from_utf16_lossy(&text[..n as usize]), format!("&{} {}", (i + 1) % 10, path.display()));
+    }
     with(|a| a.recent_files.set_on(false)).unwrap();
     commands::about_to_show(menu.raw());
     assert_ne!(state(122) & MF_CHECKED.0, 0);
@@ -704,6 +843,26 @@ fn exercise_menus(h: HWND) {
         ..*commands::by_name("readonly.toggle").unwrap()
     };
     commands::invoke_on(h, &disabled, Some(target));
+
+    // A fresh enabled tab must not receive the command after the original
+    // target was closed while the native menu tracked the pointer.
+    let (survivor, gone) = with(|a| {
+        a.new_tab();
+        let survivor = a.id();
+        a.new_tab();
+        (survivor, a.id())
+    }).unwrap();
+    // SAFETY: menu messages carry no pointers, sent to this owned window.
+    unsafe { SendMessageW(h, WM_ENTERMENULOOP, Some(WPARAM(0)), Some(LPARAM(0))) };
+    assert_eq!(MENU_ON.get(), Some(gone));
+    with(|a| {
+        a.close_tab(gone);
+        a.activate(survivor);
+        assert!(a.at(gone).is_none() && a.tab().buf.fixed.is_none() && !a.tab().buf.read_only);
+    }).unwrap();
+    unsafe { SendMessageW(h, WM_COMMAND, Some(WPARAM(157)), Some(LPARAM(0))) };
+    assert!(MENU_ON.get().is_none());
+    assert_eq!(with(|a| (a.id(), a.tab().buf.read_only)), Some((survivor, false)));
 }
 
 fn exercise_dialogs(h: HWND) {

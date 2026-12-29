@@ -29,6 +29,9 @@ fn with_find(check: impl FnOnce(HWND, HWND)) {
             release_find_font();
             FIND.set(HWND::default());
             LAST_FIND.take();
+            TEST_IME.set(None);
+            TEST_CANCEL.set(None);
+            UNRESOLVED.set(None);
             drop(APP.take());
         }
     }
@@ -162,7 +165,14 @@ fn cancelled_sign_out_leaves_the_window_editable_and_skips_a_queued_request() {
         send(WM_ENDSESSION);
         with(|a| a.push(Cmd::Insert("first".into(), EditKind::Typing))).unwrap();
         assert_eq!(send(WM_QUERYENDSESSION), Some(0));
+        let prior = sign_out_request();
+        let dialog = DialogGuard::enter().unwrap();
+        with(|_| assert_eq!(send(WM_QUERYENDSESSION), Some(0))).unwrap();
+        assert!(prior.upgrade().is_none());
+        let repeated = sign_out_request();
         send(WM_ENDSESSION);
+        assert!(repeated.upgrade().is_none());
+        drop(dialog);
         let seen = Arc::new(AtomicBool::new(false));
         let done = seen.clone();
         post(move |_| done.store(true, Ordering::Relaxed));
@@ -233,6 +243,8 @@ fn posting_across_attach_and_detach_never_runs_an_abandoned_job() {
             .unwrap();
         let (status, output) = requests_test::window_result(&mut child, Duration::from_secs(60)).unwrap();
         assert!(status.success() && String::from_utf8_lossy(&output).contains(DONE));
+        // The failed startup permanently closed only the child process's queue.
+        assert!(JOBS.lock().unwrap().is_some());
         return;
     }
     let (h, _window) = crate::gfx::owned_test_window(320, 128);
@@ -251,7 +263,7 @@ fn posting_across_attach_and_detach_never_runs_an_abandoned_job() {
         ready.wait();
         attach(h);
         assert!(pending_jobs());
-        detach();
+        failed_startup();
     });
     assert!(!pending_jobs() && !try_post(|_| panic!("after detach")));
     assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Disconnected));
@@ -323,6 +335,248 @@ fn find_font_follows_dpi_and_survives_a_failed_replacement() {
         // SAFETY: restoring a stock font lets us free the last owned one.
         assert_eq!(font(), unsafe { GetStockObject(DEFAULT_GUI_FONT) });
     });
+}
+
+#[test]
+fn a_queued_ime_result_belongs_only_to_the_copy_and_runs_once() {
+    use crate::tab::State;
+
+    with_find(|h, _| {
+        with(|a| {
+            a.tab_mut().buf.state = State::ReadOnly;
+            start_composition(a);
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        }).unwrap();
+        TEST_IME.set(Some(|_| with(|a| {
+            apply_composition(a, GCS_RESULTSTR.0, Some("八".into()), None);
+            end_composition(a);
+        }).unwrap()));
+        assert!(!finish_composition(h));
+        TEST_IME.set(None);
+        with(|a| {
+            assert!(!unresolved(a) && a.tab().view.comp.is_none());
+            assert_eq!(a.tab().view.queue.len(), 1);
+            assert!(a.tab().view.pending_edits());
+            assert_eq!(a.tab().buf.doc.snapshot().len(), 0);
+            let Ok(question) = a.next_question(None) else { panic!("missing copy question") };
+            assert!(matches!(question.ask, Ask::Copy));
+            assert!(a.present(question.tab, &question.ask));
+            a.answer(|a| a.make_copy(question.tab));
+            run_posted(a, |a| a.tab().buf.state != State::Copying);
+            assert_eq!(a.tab().buf.state, State::Ready);
+            pump_queued(a);
+            a.pump();
+            let snap = a.tab().buf.doc.snapshot();
+            assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap(), "八".as_bytes());
+            assert!(!a.tab().view.pending_edits() && a.modals.is_empty());
+        }).unwrap();
+    });
+}
+
+#[test]
+fn a_prior_edit_cannot_claim_the_ime_result_or_make_it_fail() {
+    with_find(|h, _| {
+        with(|a| {
+            a.tab_mut().set_encoding(fastedit_core::Enc::Big5);
+            start_composition(a);
+            a.tab_mut().view.queue.push_back(Cmd::Insert("先".into(), EditKind::Single));
+        }).unwrap();
+        assert!(request_completion(h, || {
+            with(|a| apply_composition(a, GCS_RESULTSTR.0, Some("後".into()), None)).unwrap();
+        }));
+        with(|a| {
+            assert!(a.tab().view.comp.is_none() && !unresolved(a));
+            let snap = a.tab().buf.doc.snapshot();
+            assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap(), fastedit_core::Enc::Big5.encode("先後").unwrap());
+            start_composition(a);
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+            a.tab_mut().view.queue.push_back(Cmd::Insert("三".into(), EditKind::Single));
+        }).unwrap();
+        assert!(!request_completion(h, || {
+            with(|a| apply_composition(a, GCS_RESULTSTR.0, Some("🙂".into()), None)).unwrap();
+        }));
+        with(|a| {
+            let snap = a.tab().buf.doc.snapshot();
+            assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap(), fastedit_core::Enc::Big5.encode("先後三").unwrap());
+            assert!(unresolved(a) && a.tab().view.comp.is_some());
+            assert!(!a.tab().buf.message.is_empty());
+        }).unwrap();
+    });
+}
+
+#[test]
+fn a_rejected_result_without_preedit_survives_empty_composition_and_end() {
+    with_find(|h, _| {
+        with(|a| {
+            a.tab_mut().buf.read_only = true;
+            start_composition(a);
+            apply_composition(a, GCS_RESULTSTR.0 | GCS_COMPSTR.0, Some("候".into()), Some((vec![], 0)));
+            end_composition(a);
+            assert!(unresolved(a));
+            assert_eq!(a.tab().view.comp.as_ref().unwrap().0, "候".encode_utf16().collect::<Vec<_>>());
+            assert!(a.tab().buf.message.contains("唯讀") && a.tab().buf.message.contains("Esc"));
+        }).unwrap();
+        TEST_CANCEL.set(Some(|_| {}));
+        assert_eq!(handle(h, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0)), Some(0));
+        with(|a| {
+            assert!(!a.tab().view.pending_edits() && !unresolved(a));
+            assert_eq!(a.tab().buf.doc.snapshot().len(), 0);
+        }).unwrap();
+    });
+}
+
+#[test]
+fn escape_cancels_only_the_failed_composition_and_never_a_new_result() {
+    with_find(|h, _| {
+        let failed = || {
+            with(|a| {
+                start_composition(a);
+                a.tab_mut().view.comp = Some((vec![0x3105], 1));
+            }).unwrap();
+            assert!(!request_completion(h, || with(end_composition).unwrap()));
+            assert_eq!(with(|a| unresolved(a) && a.tab().buf.message.contains("Esc")), Some(true));
+        };
+        let escape = || handle(h, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+        failed();
+        TEST_CANCEL.set(Some(|_| {
+            with(|a| {
+                apply_composition(a, 0, None, None);
+                end_composition(a);
+            }).unwrap();
+        }));
+        assert_eq!(escape(), Some(0));
+        assert_eq!(with(|a| !unresolved(a) && !a.tab().view.pending_edits() && a.tab().buf.message.contains("取消")), Some(true));
+        assert!(key(h, VK_RIGHT, false) && finish_composition(h));
+
+        // Cancellation may synchronously report a result or begin another composition.
+        failed();
+        TEST_CANCEL.set(Some(|_| with(|a| {
+            apply_composition(a, GCS_RESULTSTR.0 | GCS_COMPSTR.0, Some("八".into()), Some((vec![0x3106], 1)));
+        }).unwrap()));
+        assert_eq!(escape(), Some(0));
+        TEST_CANCEL.set(None);
+        with(|a| {
+            let snap = a.tab().buf.doc.snapshot();
+            assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap(), "八".as_bytes());
+            assert_eq!(a.tab().view.comp, Some((vec![0x3106], 1)));
+        }).unwrap();
+    });
+}
+
+#[test]
+fn a_nested_resize_uses_the_latest_size_and_dpi_before_the_next_message() {
+    with_find(|h, edit| {
+        let send_size = |x: isize, y: isize| handle(h, WM_SIZE, WPARAM(0), LPARAM(x | y << 16));
+        let mut rect = RECT::default();
+        // SAFETY: the suggested rectangle is a valid copy on the caller's stack.
+        unsafe { GetWindowRect(h, &mut rect).unwrap() };
+        let send_dpi = |dpi| handle(h, WM_DPICHANGED, WPARAM(dpi), LPARAM(std::ptr::from_ref(&rect) as isize));
+        with(|_| {
+            assert_eq!(send_size(80, 60), Some(0));
+            assert_eq!(send_dpi(120), Some(0));
+            assert_eq!(send_dpi(144), Some(0));
+            assert_eq!(send_size(707, 405), Some(0));
+        }).unwrap();
+        assert_eq!(handle(h, WM_ERASEBKGND, WPARAM(0), LPARAM(0)), Some(1));
+        assert_eq!(with(|a| (a.size, a.dpi)), Some(((707, 405), 144.0)));
+        let mut control = RECT::default();
+        // SAFETY: this is the owned child and its current position.
+        unsafe { GetWindowRect(edit, &mut control).unwrap() };
+        assert_eq!(control.right - control.left, 465);
+        assert_eq!(with(|a| a.strip.height() as i32), Some(FIND_BELOW.get()));
+        with(|_| { send_size(1, 2); }).unwrap();
+        send_size(800, 600);
+        assert_eq!(with(|a| a.size), Some((800, 600)));
+    });
+}
+
+#[test]
+fn wheel_zoom_accumulates_fractional_steps_separately_from_scroll() {
+    with_find(|h, _| {
+        let size = || with(|a| a.gfx.font_size).unwrap();
+        let start = size();
+        // Screen position outside the tab strip.
+        let mut p = POINT { x: 20, y: 450 };
+        assert!(unsafe { ClientToScreen(h, &mut p) }.as_bool());
+        let point = LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize);
+        let turn = |delta: i16, control: bool| {
+            let keys = if control { 8 } else { 0 };
+            handle(h, WM_MOUSEWHEEL, WPARAM((delta as u16 as usize) << 16 | keys), point)
+        };
+        for d in [30, 30, -15, 45] {
+            assert_eq!(turn(d, true), Some(0));
+            assert_eq!(size(), start);
+        }
+        turn(10, false);
+        assert_eq!(size(), start);
+        turn(30, true);
+        assert_eq!(size(), start + 1.0);
+        turn(-240, true);
+        assert_eq!(size(), start - 1.0);
+        turn(120, true);
+        assert_eq!(size(), start);
+    });
+}
+
+#[test]
+fn a_partial_drop_reports_unread_names_and_still_offers_the_readable_files() {
+    with_find(|h, _| {
+        let _guard = DialogGuard::enter().unwrap();
+        let paths = vec![PathBuf::from(r"C:\FastEdit-test\drop.txt"); fastedit_core::tabs::ASK_ABOVE + 1];
+        accept_drop(h, paths.len() as u32 + 3, paths.clone());
+        with(|a| {
+            let questions = &mut a.modals;
+            assert_eq!(questions.len(), 2);
+            assert!(questions.iter().any(|m| matches!(&m.ask, Ask::ManyFiles(p) if *p == paths)));
+            assert!(questions.iter().any(|m| matches!(&m.ask, Ask::Error(msg) if msg.contains("3 個") && msg.contains("拖放"))));
+            questions.clear();
+        }).unwrap();
+        accept_drop(h, 2, vec![]);
+        with(|a| {
+            assert_eq!(a.modals.len(), 1);
+            assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(msg) if msg.contains("2 個")));
+            assert_eq!(a.tabs.len(), 1);
+        }).unwrap();
+    });
+}
+
+#[test]
+fn write_retries_only_open_and_checks_the_sequence_once_after_acquisition() {
+    for (busy, current, expected, attempts) in [
+        (2, 9, ClipboardWrite::Done, 3),
+        (2, 10, ClipboardWrite::Changed, 3),
+        (3, 9, ClipboardWrite::Failed, 3),
+        (0, 9, ClipboardWrite::Done, 1),
+    ] {
+        let (mut tries, mut pauses, mut writes, mut reads, mut closes) = (0, 0, 0, 0, 0);
+        let held = Cell::new(false);
+        let result = write_with_retry(Some(9), || {
+            tries += 1;
+            if tries <= busy {
+                Err(windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult()))
+            } else {
+                held.set(true);
+                Ok(())
+            }
+        }, |d| {
+            assert_eq!(d, Duration::from_millis(1));
+            pauses += 1;
+        }, || {
+            assert!(held.get());
+            reads += 1;
+            current
+        }, || {
+            assert!(held.get());
+            writes += 1;
+            true
+        }, || {
+            assert!(held.replace(false));
+            closes += 1;
+        });
+        assert_eq!((result, tries, pauses), (expected, attempts, attempts - 1));
+        assert_eq!((reads, writes, closes), (i32::from(busy < 3), i32::from(expected == ClipboardWrite::Done), i32::from(busy < 3)));
+        assert!(!held.get());
+    }
 }
 
 #[test]

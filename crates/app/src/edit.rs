@@ -221,6 +221,15 @@ pub(crate) enum Input {
     Rescue,
 }
 
+/// A queued insertion already owns the text. An IME must not retain a
+/// second copy of it as preedit just because the revision has not changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Insertion {
+    Rejected,
+    Queued,
+    Applied,
+}
+
 impl App {
     /// The text of a large paste has been converted. The command it belongs to is gone
     /// if the paste was cancelled or the document replaced.
@@ -265,6 +274,10 @@ impl Pane<'_> {
     }
 
     pub(crate) fn submit(&mut self, c: Cmd) -> Input {
+        self.submit_tracking(c, &mut Insertion::Rejected)
+    }
+
+    pub(crate) fn submit_tracking(&mut self, c: Cmd, result: &mut Insertion) -> Input {
         if self.buf.changing_attribute() && c.changes_text() {
             self.buf.message = "正在切換 Windows 唯讀屬性，暫時不能編輯".into();
             return Input::Normal;
@@ -310,19 +323,30 @@ impl Pane<'_> {
             return self.drain();
         }
         self.view.queue.push_back(c);
-        self.drain()
+        *result = Insertion::Queued;
+        self.drain_tracking(result)
     }
     /// Runs queued commands until one needs a page that is still being read.
     pub(crate) fn drain(&mut self) -> Input {
+        self.drain_tracking(&mut Insertion::Queued)
+    }
+
+    fn drain_tracking(&mut self, result: &mut Insertion) -> Input {
         self.clicks = None;
         if self.buf.parked.is_some() {
             return Input::Normal;
         }
         while let Some(mut c) = self.view.queue.pop_front() {
-            let Some(done) = self.run(&mut c) else {
+            let mut inserted = false;
+            let Some(done) = self.run(&mut c, &mut inserted) else {
                 self.view.queue.push_front(c);
                 break;
             };
+            // A newly submitted insertion is always the last item. Only
+            // consuming it can replace Queued, never an earlier revision.
+            if self.view.queue.is_empty() {
+                *result = if inserted { Insertion::Applied } else { Insertion::Rejected };
+            }
             // A move to the first byte still overrides the old reload
             // position, even after a paint and further queued typing.
             if !c.changes_text() && !matches!(c, Cmd::Copy { .. }) {
@@ -483,7 +507,7 @@ impl Pane<'_> {
         self.view.shrunk(len);
     }
 
-    fn run(&mut self, c: &mut Cmd) -> Option<Input> {
+    fn run(&mut self, c: &mut Cmd, inserted: &mut bool) -> Option<Input> {
         if !matches!(c, Cmd::Move(Move::Up | Move::Down | Move::PageUp | Move::PageDown, _)
             | Cmd::Repeat(Move::Up | Move::Down | Move::PageUp | Move::PageDown, ..)
             | Cmd::StopAfter(_) | Cmd::Scroll(_) | Cmd::ScrollTo(_)) {
@@ -499,7 +523,7 @@ impl Pane<'_> {
                 }
             }
             Cmd::StopAfter(last) => {
-                if matches!(self.run(last)?, Input::Normal) && self.buf.message.is_empty() {
+                if matches!(self.run(last, inserted)?, Input::Normal) && self.buf.message.is_empty() {
                     self.buf.message = "等待載入期間的操作過多，後續操作已停止".into();
                 }
                 return Some(Input::Rescue);
@@ -510,7 +534,7 @@ impl Pane<'_> {
                 }
                 match encoded(self.enc(), self.eol(), s) {
                     Ok(t) => {
-                        self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?;
+                        *inserted = self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?;
                     }
                     Err(why) => self.buf.message = format!("{why}，未輸入"),
                 }
@@ -523,7 +547,7 @@ impl Pane<'_> {
                     self.prepare_paste(units.clone());
                 } else {
                     match text::pasted(units) {
-                        Some(s) => return self.run(&mut Cmd::Insert(s, EditKind::Single)),
+                        Some(s) => return self.run(&mut Cmd::Insert(s, EditKind::Single), inserted),
                         None => self.buf.message = UNPAIRED.into(),
                     }
                 }

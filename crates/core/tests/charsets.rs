@@ -273,8 +273,7 @@ fn unbroken_ambiguous_runs_keep_alignment_across_parallel_search_chunks() {
 
 #[test]
 fn session_and_backup_ids_are_stable_and_unknown_codes_are_rejected() {
-    fn invalidate(data: &mut [u8], index: usize) {
-        data[index] = 32;
+    fn recompute_checksum(data: &mut [u8]) {
         let (prefix, crc) = data.split_at_mut(data.len() - 4);
         let mut sum = Checksum::default();
         sum.update(prefix);
@@ -285,19 +284,36 @@ fn session_and_backup_ids_are_stable_and_unknown_codes_are_rejected() {
         let session = Session { tabs: vec![entry], ..Session::default() };
         let mut bytes = session.encode().unwrap();
         assert_eq!((&bytes[..8], bytes[33]), (&b"FEDIT-S\x01"[..], i as u8 + 1));
+        let original = bytes.clone();
+        recompute_checksum(&mut bytes);
+        assert_eq!(bytes, original);
         assert_eq!(Session::decode(&bytes).unwrap(), session);
-        invalidate(&mut bytes, 33);
-        assert!(Session::decode(&bytes).is_err());
+        // Only a session entry may have no encoding yet.
+        bytes[33] = 0;
+        recompute_checksum(&mut bytes);
+        assert_eq!(Session::decode(&bytes).unwrap().tabs[0].enc, None);
+        for id in [32, 255] {
+            bytes[33] = id;
+            recompute_checksum(&mut bytes);
+            assert!(Session::decode(&bytes).is_err());
+        }
         let source = Source::from_bytes(enc.encode("ab\r\n").unwrap(), enc);
         let s = Snapshot::from_source(source.clone(), enc);
         for base in [None, Some(source.clone())] {
             let mut data = vec![];
             backup::write(&mut data, &s, base.as_deref()).unwrap();
             assert_eq!((&data[..8], data[8]), (&b"FEDIT-P\x01"[..], i as u8 + 1));
+            let original = data.clone();
+            recompute_checksum(&mut data);
+            assert_eq!(data, original);
             let (restored, _) = backup::read(&data[..], data.len() as u64, base.clone()).unwrap();
             assert_eq!(restored.enc, enc);
-            invalidate(&mut data, 8);
-            assert!(backup::read(&data[..], data.len() as u64, base).is_err());
+            // 32 is a flag with no encoding, 128 is an unassigned bit.
+            for code in [0, 32, 128, 255] {
+                data[8] = code;
+                recompute_checksum(&mut data);
+                assert!(backup::read(&data[..], data.len() as u64, base.clone()).is_err());
+            }
         }
     }
 }

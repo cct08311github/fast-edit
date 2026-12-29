@@ -56,5 +56,5 @@ pub fn longer(wait: Duration) -> Duration {
 /// Windows error numbers that mean the drive or server is away, not that the file is.
 pub fn unreachable(code: i32) -> bool {
     // Not ready, network path or name gone or bad, time-out, network down or unreachable.
-    matches!(code, 21 | 51 | 53 | 54 | 59 | 64 | 67 | 121 | 1203 | 1222 | 1231 | 1232 | 1256)
+    matches!(code, 21 | 51 | 53 | 54 | 55 | 59 | 64 | 67 | 121 | 1167 | 1203 | 1222 | 1231 | 1232 | 1256)
 }

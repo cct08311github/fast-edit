@@ -28,31 +28,44 @@ fn encoded(enc: Enc, bom: bool, text: &str) -> Vec<u8> {
 
 #[test]
 fn every_encoding_and_signature_combination() {
-    for from in Enc::ALL {
+    for from in Enc::ALL.into_iter().chain(Enc::EXTRA) {
         for sig in [false, true] {
-            if sig && matches!(from, Enc::Big5 | Enc::Gb18030) {
+            if sig && from.is_legacy() {
                 continue;
             }
-            for text in ["", "abc", "甲\r\n乙\n丙\r丁\0"] {
+            let mixed = match from {
+                Enc::ShiftJis => "あ\r\nい\nう\rえ\0",
+                Enc::EucKr => "가\r\n나\n다\r라\0",
+                Enc::Windows1252 => "é\r\nñ\nç\rà\0",
+                _ if Enc::ALL.contains(&from) => "甲\r\n乙\n丙\r丁\0",
+                _ => "a\r\nb\nc\rd\0",
+            };
+            for text in ["", "abc", mixed] {
                 let original = encoded(from, sig, text);
                 let s = snapshot(from, original.clone());
-                for enc in Enc::ALL {
+                for enc in Enc::ALL.into_iter().chain(Enc::EXTRA) {
                     for bom in [false, true] {
                         let target = Target::Encoding { enc, bom };
                         let cancel = AtomicBool::new(false);
                         let check = convert(&s, target, [0; 3], &mut io::sink(), &cancel);
-                        if bom && matches!(enc, Enc::Big5 | Enc::Gb18030) {
+                        if bom && enc.is_legacy() {
                             assert_eq!(check.unwrap_err().kind(), io::ErrorKind::InvalidInput);
                             continue;
                         }
                         let (r, out) = run(&s, target, [0; 3]);
                         assert_eq!(r, check.unwrap());
-                        assert_eq!((r.errors, r.warnings), (0, 0));
+                        if (Enc::EXTRA.contains(&from) || Enc::EXTRA.contains(&enc)) && enc.encode(text).is_err() {
+                            assert!(r.errors > 0, "{from:?} to {enc:?}");
+                            continue;
+                        }
+                        // All four hiragana in this sample use the Big5 extension plane.
+                        let warnings = if from == Enc::ShiftJis && enc == Enc::Big5 && text == mixed { 4 } else { 0 };
+                        assert_eq!((r.errors, r.warnings), (0, warnings), "{from:?} to {enc:?}");
                         assert_eq!(r.changed, from != enc || sig != bom);
                         assert_eq!(r.positions, [enc.bom(&out) as u64; 3]);
                         assert_eq!(out, encoded(enc, bom, text));
                         let (r, back) = run(&snapshot(enc, out), Target::Encoding { enc: from, bom: sig }, [0; 3]);
-                        assert_eq!(r.errors, 0);
+                        assert_eq!((r.errors, r.warnings), (0, warnings));
                         assert_eq!(back, original);
                     }
                 }
@@ -133,9 +146,16 @@ fn aggregate_every_problem_kind_even_when_samples_fill_up() {
 
 #[test]
 fn newline_edits_preserve_raw_bytes_and_signatures() {
-    for enc in Enc::ALL {
-        let bom = !matches!(enc, Enc::Big5 | Enc::Gb18030);
-        let prefix = if enc.unit() == 2 { "\u{0a0d}\u{0d0a}" } else { "中" };
+    for enc in Enc::ALL.into_iter().chain(Enc::EXTRA) {
+        let bom = !enc.is_legacy();
+        let prefix = match enc {
+            Enc::Utf16Le | Enc::Utf16Be => "\u{0a0d}\u{0d0a}",
+            Enc::ShiftJis => "あ",
+            Enc::EucKr => "가",
+            Enc::Windows1252 => "é",
+            _ if Enc::ALL.contains(&enc) => "中",
+            _ => "x",
+        };
         let source = format!("{prefix}\r\r\nA\nB\r\n\r");
         let s = snapshot(enc, encoded(enc, bom, &source));
         for (eol, separator) in [(Eol::CrLf, "\r\n"), (Eol::Lf, "\n"), (Eol::Cr, "\r")] {
@@ -263,8 +283,14 @@ fn aliases_and_unintended_signatures_cannot_silently_change_text() {
 
 #[test]
 fn block_and_piece_edges_do_not_split_a_character_or_crlf() {
-    for enc in Enc::ALL {
-        let symbol = if enc == Enc::Big5 { "許" } else { "😀" };
+    for enc in Enc::ALL.into_iter().chain([Enc::ShiftJis, Enc::EucKr, Enc::Windows1252]) {
+        let symbol = match enc {
+            Enc::Big5 => "許",
+            Enc::ShiftJis => "あ",
+            Enc::EucKr => "가",
+            Enc::Windows1252 => "é",
+            _ => "😀",
+        };
         for split in [symbol, "\r\n"] {
             let bytes = enc.encode(split).unwrap();
             for overlap in (enc.unit()..bytes.len()).step_by(enc.unit()) {

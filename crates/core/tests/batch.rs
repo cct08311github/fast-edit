@@ -117,22 +117,28 @@ fn blank_documents_do_not_accept_stale_batches_from_other_bases() {
 
 #[test]
 fn all_offsets_use_the_input_and_undo_redo_are_single_steps() {
-    for enc in Enc::ALL {
-        let raw = enc.encode("ab中文\r\ncd").unwrap();
+    for enc in Enc::ALL.into_iter().chain([Enc::ShiftJis, Enc::EucKr, Enc::Windows1252]) {
+        let (old, new) = match enc {
+            Enc::ShiftJis => ("日本", "あ"),
+            Enc::EucKr => ("한글", "가"),
+            Enc::Windows1252 => ("éñ", "ç"),
+            _ => ("中文", "漢"),
+        };
+        let raw = enc.encode(&format!("ab{old}\r\ncd")).unwrap();
         let mut doc = document(enc, &raw);
         let offset = |s| enc.encode(s).unwrap().len() as u64;
         let start = offset("ab");
-        let end = offset("ab中文");
-        let tail = offset("ab中文\r\n");
+        let end = start + offset(old);
+        let tail = end + offset("\r\n");
         let edits = [
             change(0, start, "first"),
-            change(start, end, "漢"),
+            change(start, end, new),
             change(tail, tail, "1"),
             change(tail, tail, "2"),
             change(tail, tail + offset("c"), ""),
         ];
         assert!(doc.edit_many(&edits, end).unwrap());
-        let expected = enc.encode("first漢\r\n12d").unwrap();
+        let expected = enc.encode(&format!("first{new}\r\n12d")).unwrap();
         assert_eq!(bytes(&doc), expected);
         assert!(doc.dirty());
         assert_eq!(doc.undo(0), Some(end));
@@ -189,11 +195,18 @@ fn stale_results_cannot_replace_new_typing_or_merge_two_typing_groups() {
 
 #[test]
 fn no_splitting_boms_surrogates_crlf_or_trail_bytes_even_across_blocks() {
-    for enc in Enc::ALL {
+    for enc in Enc::ALL.into_iter().chain([Enc::ShiftJis, Enc::EucKr]) {
         let u = enc.unit();
         let prefix = 64 * 1024 - u;
         let mut raw = enc.encode(&"x".repeat(prefix / u)).unwrap();
-        let wide = enc.encode(if enc == Enc::Big5 { "許" } else { "😀" }).unwrap();
+        let symbol = match enc {
+            Enc::Big5 => "許",
+            Enc::ShiftJis => "あ",
+            Enc::EucKr => "가",
+            _ => "😀",
+        };
+        let wide = enc.encode(symbol).unwrap();
+        assert!(wide.len() > u);
         raw.extend(&wide);
         raw.extend(enc.encode("\r\ntail").unwrap());
         let mut d = document(enc, &raw);
@@ -205,7 +218,7 @@ fn no_splitting_boms_surrogates_crlf_or_trail_bytes_even_across_blocks() {
         assert!(d.edit_many(&[change(crlf, crlf, "")], 0).is_err());
         assert_eq!(bytes(&d), raw);
         assert!(d.edit_many(&[change(prefix as u64, crlf - u as u64, "a")], 0).unwrap());
-        if !matches!(enc, Enc::Big5 | Enc::Gb18030) {
+        if !enc.is_legacy() {
             let mut bom = document(enc, &enc.encode("\u{feff}x").unwrap());
             assert!(bom.edit_many(&[change(0, 0, "before")], 0).is_err());
         }

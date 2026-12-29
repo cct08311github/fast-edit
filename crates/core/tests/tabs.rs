@@ -145,6 +145,9 @@ fn waiting_for_a_server_grows_up_to_half_a_minute() {
     assert_eq!(wait, LONGEST);
     assert_eq!(longer(std::time::Duration::MAX), LONGEST);
     assert!(unreachable(53) && unreachable(121) && !unreachable(2) && !unreachable(3) && !unreachable(5));
+    for code in [55, 1167] {
+        assert!(unreachable(code), "disconnected device {code}");
+    }
 }
 
 #[test]

@@ -33,18 +33,21 @@ fn garbage(r: &mut Rng, len: usize) -> Vec<u8> {
         .collect()
 }
 fn rounds(n: u64) -> u64 {
-    std::env::var("FASTEDIT_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(n)
+    std::env::var("FASTEDIT_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(n).max(1)
 }
 
 #[test]
 fn garbage_in_every_encoding() {
     let mut r = Rng(0x1234_5678_9ABC_DEF1);
+    // Keep the original byte corpus stable when adding manual encodings.
+    let mut extra = Rng(0xABC1_2345_6789_DEF1);
     let no = AtomicBool::new(false);
     for round in 0..rounds(600) {
         let len = [0, 1, 2, 3, 7, 300, 5000, 13000][r.below(8) as usize] as usize;
         let b = garbage(&mut r, len);
         detect(&b);
-        for enc in Enc::ALL {
+        for enc in Enc::ALL.into_iter().chain(Enc::EXTRA) {
+            let r = if Enc::ALL.contains(&enc) { &mut r } else { &mut extra };
             let d = enc.decode(&b);
             assert_eq!(d.text.len() + 1, d.offsets.len(), "{enc:?} round {round}");
             assert!(d.offsets.windows(2).all(|w| w[0] <= w[1]) && *d.offsets.last().unwrap() as usize == len);
@@ -141,8 +144,9 @@ fn hostile_queries_are_plain_text() {
 #[test]
 fn stale_positions() {
     let mut r = Rng(77);
-    for round in 0..200 {
-        let enc = Enc::ALL[round % Enc::ALL.len()];
+    let automatic = Enc::ALL.into_iter().cycle().take(40 * Enc::ALL.len());
+    let manual = Enc::EXTRA.into_iter().cycle().take(40 * Enc::EXTRA.len());
+    for enc in automatic.chain(manual) {
         let b = garbage(&mut r, 30_000);
         let mut doc = Document::new(Snapshot::from_source(Source::from_bytes(b, enc), enc));
         for _ in 0..6 {
@@ -173,7 +177,10 @@ fn a_file_rewritten_after_indexing() {
         let p = support::TempFile::new("rewrite", before.repeat(700_000).as_bytes());
         let src = Source::from_file(&p, open_shared(&p).unwrap(), 1_400_000, Arc::new(|| {}));
         assert!(src.build_index(Enc::Utf8, 2, &AtomicBool::new(false), &|_| {}));
+        assert_eq!(&src.chunk(0, B).unwrap()[..2], before.as_bytes());
         std::fs::write(&p, after.repeat(700_000)).unwrap();
+        src.drop_pages();
+        assert_eq!(&src.chunk(0, B).unwrap()[..2], after.as_bytes());
         let mut doc = Document::new(Snapshot::from_source(src, Enc::Utf8));
         for i in 0..300 {
             let s = doc.snapshot().clone();

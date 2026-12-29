@@ -96,8 +96,15 @@ fn recovery_preserves_a_leading_text_feff_and_cr_preference_without_a_break() {
 
 #[test]
 fn edits_keep_bytes_index_and_undo_for_all_encodings() {
-    for enc in Enc::ALL {
-        let mut bytes = enc.encode("中文\r\na\nbc\n").unwrap();
+    for enc in Enc::ALL.into_iter().chain(Enc::EXTRA) {
+        let head = match enc {
+            Enc::ShiftJis => "日本",
+            Enc::EucKr => "한글",
+            Enc::Windows1252 => "éñ",
+            _ if Enc::ALL.contains(&enc) => "中文",
+            _ => "ab",
+        };
+        let mut bytes = enc.encode(&format!("{head}\r\na\nbc\n")).unwrap();
         bytes.push(0xff); // Preserve even an incomplete final unit.
         let base = Source::from_bytes(bytes, enc);
         let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
@@ -111,6 +118,25 @@ fn edits_keep_bytes_index_and_undo_for_all_encodings() {
         doc.edit(0, doc.snapshot().len(), b"", 0, EditKind::Single);
         round_trip(doc.snapshot(), None);
         round_trip(doc.snapshot(), Some(&base));
+    }
+}
+
+#[test]
+fn double_byte_batch_at_a_block_boundary_survives_both_backup_formats() {
+    use fastedit_core::batch::Change;
+    for (enc, before, after) in [(Enc::ShiftJis, "あ", "い"), (Enc::EucKr, "가", "나")] {
+        let head = "x".repeat(65535);
+        let raw = enc.encode(&format!("{head}{before}\r\nend")).unwrap();
+        let base = Source::from_bytes(raw.clone(), enc);
+        let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
+        let changes = [Change { start: 65535, end: 65537, text: after }];
+        assert!(doc.edit_many(&changes, 65535).unwrap());
+        let expected = enc.encode(&format!("{head}{after}\r\nend")).unwrap();
+        assert_eq!(doc.snapshot().read(0, expected.len() as u64, Access::Block).unwrap(), expected);
+        round_trip(doc.snapshot(), None);
+        round_trip(doc.snapshot(), Some(&base));
+        assert_eq!(doc.undo(0), Some(65535));
+        assert_eq!(doc.snapshot().read(0, raw.len() as u64, Access::Block).unwrap(), raw);
     }
 }
 

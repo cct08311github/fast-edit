@@ -23,16 +23,24 @@ fn all(s: &Snapshot) -> Vec<u8> {
     s.read_into(0, s.len(), &mut v).unwrap();
     v
 }
+fn words(enc: Enc) -> [&'static str; 11] {
+    match enc {
+        Enc::ShiftJis => ["日本", "番号", "abc", " ", "=", "完了", "ERROR", "あいう", "12", "，", "一"],
+        Enc::EucKr => ["한국", "번호", "abc", " ", "=", "완료", "ERROR", "가나다", "12", ",", "한"],
+        Enc::Windows1252 => ["déjà", "prix", "abc", " ", "=", "terminé", "ERROR", "éñç", "12", ",", "à"],
+        _ => ["交易", "編號", "abc", " ", "=", "處理完成", "ERROR", "許功蓋", "12", "，", "一"],
+    }
+}
 /// Text with newlines, CJK, astral characters and a few very long lines.
 fn sample(enc: Enc, r: &mut Rng, target: usize) -> Vec<u8> {
-    let words = ["交易", "編號", "abc", " ", "=", "處理完成", "ERROR", "許功蓋", "12", "，", "一"];
+    let words = words(enc);
     let mut s = String::new();
     while s.len() < target {
         let n = if r.below(40) == 0 { 6000 } else { r.below(20) };
         for _ in 0..n {
             s += words[r.below(words.len() as u64) as usize];
         }
-        if enc != Enc::Big5 && r.below(9) == 0 {
+        if (!enc.is_legacy() || enc == Enc::Gb18030) && r.below(9) == 0 {
             s.push('😀');
         }
         s += if r.below(3) == 0 { "\r\n" } else { "\n" };
@@ -73,8 +81,12 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
     let mut doc = Document::new(Snapshot::from_source(src.clone(), enc));
     let mut history: Vec<Vec<u8>> = vec![];
     let u = enc.unit() as u64;
+    // Even a short run needs an edit on both sides of indexing.
+    let edits = edits.max(2);
+    let index_at = 50.min(edits - 1);
+    let mut checked_indexed_edit = false;
     for i in 0..edits {
-        if i == 50 {
+        if i == index_at {
             assert!(src.build_index(enc, 3, &no(), &|_| {}));
             assert_eq!(all(doc.snapshot()), m);
             resolve(&mut doc);
@@ -93,8 +105,19 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
         if i % 5000 < 20 {
             history.push(m.clone());
         }
+        let before = (i == index_at).then(|| m.clone());
         doc.edit(a, b, &text, a, EditKind::Single);
         m.splice(a as usize..b as usize, text);
+        if let Some(before) = before {
+            assert_eq!(all(doc.snapshot()), m);
+            resolve(&mut doc);
+            check(doc.snapshot(), &m, &mut Rng(seed));
+            doc.undo(0).unwrap();
+            assert_eq!(all(doc.snapshot()), before);
+            doc.redo(0).unwrap();
+            assert_eq!(all(doc.snapshot()), m);
+            checked_indexed_edit = true;
+        }
         if i % 5000 < 20 && i % 5000 > 0 && i > 50 {
             // Before counting, which the content must not depend on.
             assert_eq!(all(doc.snapshot()), m);
@@ -114,6 +137,7 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
             history.clear();
         }
     }
+    assert!(checked_indexed_edit);
     assert_eq!(all(doc.snapshot()), m);
     resolve(&mut doc);
     check(doc.snapshot(), &m, &mut r);
@@ -142,13 +166,14 @@ fn random_edits_utf16() {
 
 #[test]
 fn rows_agree_in_both_directions() {
-    for enc in Enc::ALL {
+    for enc in Enc::ALL.into_iter().chain([Enc::ShiftJis, Enc::EucKr, Enc::Windows1252]) {
         for seed in 1..4 {
             let mut r = Rng(seed * 77);
             let mut m = sample(enc, &mut r, 300_000);
             if seed == 3 {
                 // One line, no newline and no ASCII at all.
-                m = enc.encode(&"許功蓋一".repeat(20_000)).unwrap();
+                let words = words(enc);
+                m = enc.encode(&[words[7], words[10]].concat().repeat(20_000)).unwrap();
             }
             let s = Snapshot::from_source(Source::from_bytes(m.clone(), enc), enc);
             let mut rows = vec![0];
@@ -245,18 +270,22 @@ fn row_lookup_matches_walking_past_utf8_words_breaks_and_invalid_bytes() {
 #[test]
 fn search_matches_a_simple_scan() {
     let mut r = Rng(9);
-    for enc in Enc::ALL {
+    for enc in Enc::ALL.into_iter().chain([Enc::ShiftJis, Enc::EucKr, Enc::Windows1252]) {
         let m = sample(enc, &mut r, 9_000_000);
         let (_path, src) = paged(&format!("s{enc:?}"), &m);
         let s = Snapshot::from_source(src, enc);
         let text = String::from_utf16(&enc.decode(&m).text).unwrap();
-        for (q, case) in [("處理完成", true), ("error", false), ("ERROR", true), ("error", true), ("功", true), ("2\n", true), ("一a", false)] {
+        let words = words(enc);
+        let middle = words[7].chars().nth(1).unwrap().to_string();
+        let suffix = format!("{}a", words[10]);
+        for (q, case) in [(words[5], true), ("error", false), ("ERROR", true), ("error", true), (&middle, true), ("2\n", true), (&suffix, false)] {
             let hay = if case { text.clone() } else { text.to_ascii_lowercase() };
             let want = hay.matches(q).count() as u64;
             let query = Query::new(q, enc, case).unwrap();
             assert_eq!(query.count(&s, 4, &no()).unwrap(), Some(want), "{enc:?} {q}");
         }
-        let q = Query::new("蓋ab", enc, true).unwrap();
+        let pattern = format!("{}ab", words[7].chars().last().unwrap());
+        let q = Query::new(&pattern, enc, true).unwrap();
         let (mut at, mut fwd) = (0, vec![]);
         while let Some(i) = q.next(&s, at, &no()).unwrap() {
             fwd.push(i);
@@ -511,12 +540,14 @@ fn a_missing_page_never_blocks_the_ui() {
     let m = vec![b'a'; 3 * PAGE];
     let (_path, src) = paged("ui", &m);
     let s = Snapshot::from_source(src, Enc::Utf8);
-    assert!(s.read(10, 20, Access::Cached).is_none());
     let t = std::time::Instant::now();
+    assert!(s.read(10, 20, Access::Cached).is_none());
     while s.read(10, 20, Access::Cached).is_none() {
         assert!(t.elapsed().as_secs() < 5);
         std::thread::yield_now();
     }
+    assert!(t.elapsed().as_secs() < 5);
+    assert_eq!(s.read(10, 20, Access::Cached).unwrap(), m[10..20]);
 }
 
 #[test]

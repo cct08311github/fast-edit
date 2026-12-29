@@ -2,7 +2,6 @@
 //! nodes with the old one, so undo and background snapshots cost next to nothing.
 use crate::encoding::{Enc, Eol};
 use crate::source::{Access, CharacterMap, Source};
-use std::cell::Cell;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -43,7 +42,7 @@ pub(crate) struct Node {
     left: Link,
     right: Link,
     piece: Piece,
-    prio: u64,
+    height: u32,
     len: u64,
     /// Count a removed subtree without visiting all its pieces.
     pieces: u64,
@@ -66,50 +65,116 @@ fn added(n: &Link) -> u64 {
 fn newlines(n: &Link) -> Option<u64> {
     n.as_ref().map_or(Some(0), |n| n.newlines)
 }
-fn rand() -> u64 {
-    thread_local!(static S: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) });
-    S.with(|s| {
-        let mut x = s.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        s.set(x);
-        x
-    })
+fn height(n: &Link) -> u32 {
+    n.as_ref().map_or(0, |n| n.height)
 }
-fn node(left: Link, piece: Piece, right: Link, prio: u64) -> Link {
+fn node(left: Link, piece: Piece, right: Link) -> Link {
+    debug_assert!(height(&left).abs_diff(height(&right)) <= 1);
+    let height = 1 + height(&left).max(height(&right));
     let total = len(&left) + piece.len + len(&right);
     let pieces = pieces(&left) + 1 + pieces(&right);
     let backing = piece.text.retained();
     let added = added(&left).saturating_add(backing).saturating_add(added(&right));
     let nl = (|| Some(newlines(&left)? + piece.newlines? + newlines(&right)?))();
-    Some(Arc::new(Node { left, right, piece, prio, len: total, pieces, added, newlines: nl }))
+    Some(Arc::new(Node { left, right, piece, height, len: total, pieces, added, newlines: nl }))
 }
-fn join(a: Link, b: Link, copied: &mut u64) -> Link {
-    if a.is_some() && b.is_some() {
+
+// Persistent AVL rotations. One child grew or shrank by at most one.
+// The caller charged for the parent. Charge the other rebuilt nodes here.
+fn balance(left: Link, piece: Piece, right: Link, copied: &mut u64) -> Link {
+    let (l, r) = (height(&left), height(&right));
+    debug_assert!(l.abs_diff(r) <= 2);
+    if l > r + 1 {
+        let a = left.as_deref().unwrap();
         *copied += 1;
-    }
-    match (a, b) {
-        (None, x) | (x, None) => x,
-        (Some(a), Some(b)) if a.prio >= b.prio => {
-            node(a.left.clone(), a.piece.clone(), join(a.right.clone(), Some(b), copied), a.prio)
+        if height(&a.left) >= height(&a.right) {
+            return node(a.left.clone(), a.piece.clone(), node(a.right.clone(), piece, right));
         }
-        (a, Some(b)) => node(join(a, b.left.clone(), copied), b.piece.clone(), b.right.clone(), b.prio),
+        let b = a.right.as_deref().unwrap();
+        *copied += 1;
+        return node(
+            node(a.left.clone(), a.piece.clone(), b.left.clone()),
+            b.piece.clone(),
+            node(b.right.clone(), piece, right),
+        );
+    }
+    if r > l + 1 {
+        let a = right.as_deref().unwrap();
+        *copied += 1;
+        if height(&a.right) >= height(&a.left) {
+            return node(node(left, piece, a.left.clone()), a.piece.clone(), a.right.clone());
+        }
+        let b = a.left.as_deref().unwrap();
+        *copied += 1;
+        return node(
+            node(left, piece, b.left.clone()),
+            b.piece.clone(),
+            node(b.right.clone(), a.piece.clone(), a.right.clone()),
+        );
+    }
+    node(left, piece, right)
+}
+
+// A split may leave arbitrarily different heights. Descend only the
+// taller spine, inserting the middle piece at a compatible height.
+fn around(left: Link, piece: Piece, right: Link, copied: &mut u64) -> Link {
+    let (l, r) = (height(&left), height(&right));
+    if l > r + 1 {
+        let a = left.as_deref().unwrap();
+        *copied += 1;
+        let child = around(a.right.clone(), piece, right, copied);
+        balance(a.left.clone(), a.piece.clone(), child, copied)
+    } else if r > l + 1 {
+        let b = right.as_deref().unwrap();
+        *copied += 1;
+        let child = around(left, piece, b.left.clone(), copied);
+        balance(child, b.piece.clone(), b.right.clone(), copied)
+    } else {
+        node(left, piece, right)
     }
 }
+
+fn take_first(n: &Node, copied: &mut u64) -> (Piece, Link) {
+    *copied += 1;
+    let Some(child) = n.left.as_deref() else { return (n.piece.clone(), n.right.clone()) };
+    let (first, left) = take_first(child, copied);
+    (first, balance(left, n.piece.clone(), n.right.clone(), copied))
+}
+
+fn join(a: Link, b: Link, copied: &mut u64) -> Link {
+    let Some(left) = a else { return b };
+    let Some(right) = b else { return Some(left) };
+    // In particular, deleting matches from the end of one source leaves
+    // a single prefix. Use it directly instead of unpacking the suffix.
+    if left.pieces == 1 {
+        *copied += 1;
+        return around(None, left.piece.clone(), Some(right), copied);
+    }
+    let (first, rest) = take_first(&right, copied);
+    around(Some(left), first, rest, copied)
+}
+
 fn split(n: &Link, at: u64, enc: Enc, copied: &mut u64) -> (Link, Link) {
     let Some(n) = n else { return (None, None) };
+    // Even a cut exactly at an edge can leave this root reachable
+    // only from undo, for example when replacing a whole document.
     *copied += 1;
+    if at == 0 {
+        return (None, Some(n.clone()));
+    }
+    if at == n.len {
+        return (Some(n.clone()), None);
+    }
     let l = len(&n.left);
     if at <= l {
         let (a, b) = split(&n.left, at, enc, copied);
-        (a, node(b, n.piece.clone(), n.right.clone(), n.prio))
+        (a, around(b, n.piece.clone(), n.right.clone(), copied))
     } else if at >= l + n.piece.len {
         let (a, b) = split(&n.right, at - l - n.piece.len, enc, copied);
-        (node(n.left.clone(), n.piece.clone(), a, n.prio), b)
+        (around(n.left.clone(), n.piece.clone(), a, copied), b)
     } else {
         let (a, b) = n.piece.split(at - l, enc);
-        (node(n.left.clone(), a, None, n.prio), node(None, b, n.right.clone(), n.prio))
+        (around(n.left.clone(), a, None, copied), around(None, b, n.right.clone(), copied))
     }
 }
 
@@ -299,7 +364,7 @@ impl Snapshot {
         if piece.newlines.is_none() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        self.root = join(self.root.take(), node(None, piece, None, rand()), &mut 0);
+        self.root = around(self.root.take(), piece, None, &mut 0);
         self.added_bound = added(&self.root);
         Ok(())
     }
@@ -309,7 +374,7 @@ impl Snapshot {
         let root = if len == 0 {
             None
         } else {
-            node(None, Piece { text: Text::File(src.clone()), off: 0, len, newlines }, None, rand())
+            node(None, Piece { text: Text::File(src.clone()), off: 0, len, newlines }, None)
         };
         Snapshot { root, enc, base: Some(src), format: None, added_bound: 0 }
     }
@@ -338,8 +403,10 @@ impl Snapshot {
 
     pub(crate) fn replace(&self, start: u64, end: u64, text: &[u8]) -> (Snapshot, EditCost) {
         let mut copied = 0;
-        let (a, rest) = split(&self.root, start, self.enc, &mut copied);
-        let (_, b) = split(&rest, end - start, self.enc, &mut copied);
+        // Batches run right to left. Detach the growing suffix first so
+        // the second split does not copy its paths into the undo budget.
+        let (before, b) = split(&self.root, end, self.enc, &mut copied);
+        let (a, _) = split(&before, start, self.enc, &mut copied);
         let (a, bytes) = match (text.is_empty(), last_added(&a)) {
             // Keep typing in one small piece instead of one piece per key.
             (false, Some(prev)) if prev.len() + text.len() <= 1024 => {
@@ -356,10 +423,13 @@ impl Snapshot {
             let cr = self.cr_mode();
             let newlines = cr.map(|mode| self.enc.count_breaks(&bytes, mode));
             let text = Text::added(bytes.into(), cr, self.enc);
-            node(None, Piece { text, off: 0, len: allocated, newlines }, None, rand())
+            Some(Piece { text, off: 0, len: allocated, newlines })
         };
-        let retained = added(&mid);
-        let root = join(join(a, mid, &mut copied), b, &mut copied);
+        let retained = mid.as_ref().map_or(0, |p| p.text.retained());
+        let root = match mid {
+            Some(piece) => around(a, piece, b, &mut copied),
+            None => join(a, b, &mut copied),
+        };
         const ARC: u64 = 2 * size_of::<usize>() as u64;
         const NODE: u64 = size_of::<Node>() as u64 + ARC;
         let delta = pieces(&self.root).abs_diff(pieces(&root));
@@ -401,7 +471,7 @@ impl Snapshot {
                     return Err(io::Error::other("無法讀取檔案以計算行號"));
                 }
             }
-            Ok(node(go(&x.left, enc, cr, cancel)?, p, go(&x.right, enc, cr, cancel)?, x.prio))
+            Ok(node(go(&x.left, enc, cr, cancel)?, p, go(&x.right, enc, cr, cancel)?))
         }
         Ok(Snapshot { root: go(&self.root, self.enc, self.cr_mode(), cancel)?, ..self.clone() })
     }
@@ -581,6 +651,86 @@ fn last_added(n: &Link) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Measure independently of the implementation and without recursing
+    // through a malformed tree if balancing regresses.
+    fn depth(s: &Snapshot) -> u32 {
+        let mut pending = vec![(&s.root, 0)];
+        let mut max = 0;
+        while let Some((link, d)) = pending.pop() {
+            if let Some(node) = link {
+                assert!(height(&node.left).abs_diff(height(&node.right)) <= 1);
+                max = max.max(d + 1);
+                pending.extend([(&node.left, d + 1), (&node.right, d + 1)]);
+            }
+        }
+        assert_eq!(max, height(&s.root));
+        max
+    }
+
+    #[test]
+    fn deleting_separated_ranges_of_one_piece_keeps_logarithmic_depth() {
+        let count = 96;
+        for order in 0..3 {
+            let bytes = [b"a-".repeat(count), vec![b'a']].concat();
+            let mut snap = Snapshot::from_source(Source::from_bytes(bytes, Enc::Utf8), Enc::Utf8);
+            let mut pending: Vec<_> = (0..count).collect();
+            let mut seed = 1234_u64;
+            while !pending.is_empty() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let rank = match order {
+                    0 => 0,
+                    1 => pending.len() - 1,
+                    _ => (seed >> 32) as usize % pending.len(),
+                };
+                // Every preceding pair still has its 'a', only rank
+                // preceding pairs also have a hyphen left.
+                let offset = (pending.remove(rank) + 1 + rank) as u64;
+                snap = snap.replace(offset, offset + 1, b"").0;
+            }
+            let n = pieces(&snap.root);
+            assert_eq!(n, count as u64 + 1);
+            let d = depth(&snap);
+            assert!(d <= 2 * (1 + n.ilog2()), "order {order}, {n} pieces, depth {d}");
+            assert_eq!(snap.read(0, snap.len(), Access::Block).unwrap(), vec![b'a'; count + 1]);
+        }
+    }
+
+    #[test]
+    fn a_batch_of_deletions_keeps_the_original_snapshot_and_one_undo_step() {
+        use crate::batch::Change;
+        use crate::source::{open_shared, support::TempFile};
+        use crate::Document;
+        let count = 96;
+        let bytes = [b"a-".repeat(count), b"\n".to_vec()].concat();
+        let path = TempFile::new("batch-delete", &bytes);
+        let src = Source::from_file(&path, open_shared(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+        // Build the index but leave the snapshot's counts pending.
+        let original = Snapshot::from_source(src.clone(), Enc::Utf8);
+        assert!(src.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|_| {}));
+        let mut doc = Document::new(original.clone());
+        let changes: Vec<_> = (0..count as u64)
+            .map(|i| Change { start: 2 * i + 1, end: 2 * i + 2, text: "" })
+            .collect();
+        assert!(doc.edit_many(&changes, 3).unwrap());
+        let edited = doc.snapshot().clone();
+        assert!(depth(&edited) <= 2 * (1 + pieces(&edited.root).ilog2()));
+        assert_eq!(edited.newlines(), None);
+        assert_eq!(edited.resolve(&AtomicBool::new(true)).err().unwrap().kind(), io::ErrorKind::Interrupted);
+        let resolved = edited.resolve(&AtomicBool::new(false)).unwrap();
+        assert_eq!(depth(&resolved), depth(&edited));
+        let mut output = vec![];
+        resolved.read_into(0, resolved.len(), &mut output).unwrap();
+        assert_eq!(output, [vec![b'a'; count], b"\n".to_vec()].concat());
+        assert_eq!(resolved.newlines(), Some(1));
+        assert_eq!(original.read(0, original.len(), Access::Block).unwrap(), bytes);
+        assert!(doc.history_bytes() < crate::document::HISTORY_BYTES);
+        assert_eq!(doc.undo(0), Some(3));
+        assert!(doc.snapshot().same_as(&original));
+        assert!(doc.undo(0).is_none());
+        assert_eq!(doc.redo(3), Some(0));
+        assert!(doc.snapshot().same_as(&edited));
+    }
 
     #[test]
     fn format_is_part_of_the_identity_even_without_a_base_or_with_a_shared_root() {

@@ -50,7 +50,7 @@ fn unit(path: &str) -> &'static str {
     known!(
         "access", "app", "background", "backup", "batch", "bench", "boot", "button", "card",
         "characters", "checkpoint", "closing", "command", "commands", "compare", "conversion",
-        "convert", "copying", "crash", "d2d", "diagnostics", "document", "draft", "drag", "draw", "edit",
+        "convert", "copying", "crash", "d2d", "diagnostics", "document", "doing", "draft", "drag", "draw", "edit",
         "efs", "encoding", "field", "file_actions", "filelist", "files", "find", "font_files",
         "gfx", "icons", "input", "instance", "interruption", "key_timing", "keys", "launch",
         "lib", "list", "listener", "local", "location", "main", "manual", "memory", "mod",

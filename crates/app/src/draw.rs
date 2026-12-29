@@ -420,6 +420,33 @@ impl App {
     }
 }
 
+#[test]
+fn a_column_waits_for_the_page_and_counts_code_points_after_the_signature() {
+    use fastedit_core::{Access, Document, Enc, Snapshot, Source};
+    use std::sync::Arc;
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("position.txt");
+    let data = "\u{feff}A😀".as_bytes();
+    std::fs::write(&path, data).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let source = Source::from_pinned(&path, file, data.len() as u64, Arc::new(|| {}));
+    assert!(source.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    let t = a.tab_mut();
+    t.reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source.clone());
+    t.buf.start = 3;
+    t.view.caret = data.len() as u64;
+    t.view.anchor = t.view.caret;
+    source.drop_pages();
+    let pending = a.here().status(None, None, false).1;
+    assert!(pending.starts_with("第 1 行　"), "{pending}");
+    source.chunk(0, Access::Block).unwrap();
+    let ready = a.here().status(None, None, false).1;
+    assert!(ready.starts_with("第 1 行，第 3 字　"), "{ready}");
+    a.tab_mut().view.caret = 3;
+    assert!(a.here().status(None, None, false).1.starts_with("第 1 行，第 1 字"));
+}
+
 impl Pane<'_> {
     fn status(&self, notice: Option<&str>, kept: Option<&str>, closing: bool) -> (String, String) {
         let pct = || {
@@ -472,13 +499,19 @@ impl Pane<'_> {
             return (left.join("　"), self.enc().name().to_string());
         }
         let line = self.snap().line_of(self.view.caret, UI);
-        let col = line.and_then(|n| self.snap().line_start(n, UI)).map(|s| self.view.caret.saturating_sub(s) / self.enc().unit() as u64);
-        let col = match (line, col) {
-            // Columns count characters; far into a huge line only the byte position is cheap.
-            (Some(n), Some(c)) if c < 1 << 16 => {
-                let b = self.snap().read(self.view.caret - c * self.enc().unit() as u64, self.view.caret, UI).unwrap_or_default();
-                format!("第 {} 行，第 {} 字", commas(n + 1), commas(self.enc().decode(&b).text.len() as u64 + 1))
+        // Match open requests: one-based Unicode code points after the BOM.
+        // Keep the status bar cheap on huge lines. A cache miss is not column 1.
+        let col = line.and_then(|n| {
+            let start = self.snap().line_start(n, UI)?.max(self.buf.start);
+            let bytes = self.view.caret.checked_sub(start)?;
+            if bytes / self.enc().unit() as u64 >= 1 << 16 {
+                return None;
             }
+            let b = self.snap().read(start, self.view.caret, UI)?;
+            Some(char::decode_utf16(self.enc().decode(&b).text).count() as u64)
+        });
+        let col = match (line, col) {
+            (Some(n), Some(c)) => format!("第 {} 行，第 {} 字", commas(n + 1), commas(c + 1)),
             (Some(n), _) => format!("第 {} 行", commas(n + 1)),
             _ => format!("位置 {}", commas(self.view.caret)),
         };

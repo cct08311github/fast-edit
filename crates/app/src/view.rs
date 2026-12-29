@@ -81,11 +81,16 @@ pub struct Text {
 }
 
 impl Text {
-    fn at_x(&self, from: u64, cut: bool, x: f32) -> u64 {
+    /// A cut ends at the next row's first caret stop. The last position
+    /// still on this row is the start of its last shaped cluster.
+    fn last_unit(&self, cut: bool) -> usize {
         let n = self.dec.text.len();
-        // The end of a cut row is drawn on the next row, so stay before it.
-        let last = if cut { n.saturating_sub(1) } else { n };
-        from + self.dec.offsets[self.line.unit_at(x).min(last)] as u64
+        if cut && n > 0 { self.line.cluster(n - 1).0.min(n - 1) } else { n }
+    }
+    fn at_x(&self, from: u64, cut: bool, x: f32) -> u64 {
+        let unit = self.line.unit_at(x);
+        let at = if unit >= self.dec.text.len().saturating_sub(1) { unit.min(self.last_unit(cut)) } else { unit };
+        from + self.dec.offsets[at] as u64
     }
 }
 
@@ -119,13 +124,16 @@ impl Row {
         self.text.line.x_of(self.unit(off))
     }
     pub fn unit(&self, off: u64) -> usize {
-        self.text.dec.unit_at(off.clamp(self.from, self.to) as usize - self.from as usize)
+        self.text.dec.unit_at((off.clamp(self.from, self.to) - self.from) as usize)
     }
     pub fn offset(&self, unit: usize) -> u64 {
         self.from + self.text.dec.offsets[unit.min(self.text.dec.text.len())] as u64
     }
     pub fn at_x(&self, x: f32) -> u64 {
         self.text.at_x(self.from, self.next == Some(self.to), x)
+    }
+    pub fn end(&self) -> u64 {
+        if self.next == Some(self.to) { self.offset(self.text.last_unit(true)) } else { self.to }
     }
 }
 
@@ -541,7 +549,7 @@ impl Pane<'_> {
             }
         }
         let x = self.row(row)?.x(self.view.caret);
-        let w = self.dip(self.size.0) - self.view.gutter - 2.0 * PAD;
+        let w = (self.dip(self.size.0) - self.view.gutter - 2.0 * PAD).max(0.0);
         let margin = (self.gfx.char_width * 4.0).min(w / 4.0);
         if x - self.view.x < 0.0 {
             self.view.x = (x - margin).max(0.0);

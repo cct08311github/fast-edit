@@ -480,8 +480,12 @@ impl Pane<'_> {
                 }
             }
             Cmd::Undo | Cmd::Redo => {
-                if self.buf.read_only || self.buf.locked {
+                if self.buf.read_only || self.buf.locked || self.buf.fixed.is_some() || self.buf.state == State::ReadOnly {
                     self.buf.message = "唯讀文件不能復原或重做".into();
+                    return Some(Input::Normal);
+                }
+                if self.buf.state != State::Ready {
+                    self.buf.message = "文件尚未就緒，不能復原或重做".into();
                     return Some(Input::Normal);
                 }
                 self.buf.cancel_change();
@@ -668,12 +672,7 @@ impl Pane<'_> {
             return Some(r.offset(r.text.line.cluster(previous).0.min(previous)));
         }
         let Some(prev) = self.snap().prev_row(r.start, UI)? else { return Some(p) };
-        let r2 = self.row(prev)?;
-        if r2.to < r.start || r2.to == r2.from {
-            return Some(r2.to);
-        }
-        let last = r2.text.dec.text.len() - 1;
-        Some(r2.offset(r2.text.line.cluster(last).0.min(last)))
+        Some(self.row(prev)?.end())
     }
     fn right(&mut self, p: u64) -> Option<u64> {
         let r = self.row(self.snap().row_start(p, UI)?)?;
@@ -721,10 +720,7 @@ impl Pane<'_> {
                 let first = r.offset(indent);
                 if self.view.caret == first { r.from } else { first }
             }
-            Move::End => {
-                let r = self.row(self.snap().row_start(self.view.caret, UI)?)?;
-                if r.next == Some(r.to) && r.to > r.from { r.offset(r.text.dec.text.len() - 1) } else { r.to }
-            }
+            Move::End => self.row(self.snap().row_start(self.view.caret, UI)?)?.end(),
             Move::DocHome => self.buf.start,
             Move::DocEnd => self.snap().len(),
             Move::Up | Move::Down | Move::PageUp | Move::PageDown => {

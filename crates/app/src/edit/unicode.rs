@@ -11,6 +11,79 @@ fn bytes(a: &App) -> Vec<u8> {
 }
 
 #[test]
+fn end_and_far_right_click_stop_on_the_last_whole_cluster_of_a_cut_row() {
+    use fastedit_core::rows::CUT;
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        for cluster in ["e\u{301}", "😀"] {
+            let bytes = enc.encode(cluster).unwrap();
+            let prefix = CUT as usize - bytes.len();
+            let mut data = enc.encode(&"x".repeat(prefix / enc.unit())).unwrap();
+            data.extend(bytes);
+            data.extend(enc.encode("z\r\nend").unwrap());
+            let src = Source::from_bytes(data, enc);
+            a.tab_mut().reset(Document::new(Snapshot::from_source(src.clone(), enc)), src);
+            let row = a.here().row(0).unwrap();
+            assert_eq!(row.next, Some(CUT));
+            assert_eq!(row.to, CUT);
+            let expected = prefix as u64;
+            a.here().push(Cmd::Move(Move::End, false));
+            assert_eq!(a.tab().view.caret, expected, "{enc:?}, {cluster}");
+            assert_eq!(row.at_x(1e6), expected);
+            a.here().push(Cmd::Move(Move::Right, false));
+            assert_eq!(a.tab().view.caret, CUT);
+            a.here().push(Cmd::Move(Move::Left, false));
+            assert_eq!(a.tab().view.caret, expected);
+            a.here().push(Cmd::Move(Move::DocEnd, false));
+            let end = a.tab().view.caret;
+            a.here().push(Cmd::Move(Move::End, false));
+            assert_eq!(a.tab().view.caret, end);
+        }
+    }
+}
+
+#[test]
+fn zero_width_does_not_scroll_beyond_the_caret() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.here().push(Cmd::Insert("abc".into(), fastedit_core::EditKind::Single));
+    a.tab_mut().view.gutter = 42.0;
+    for width in [0, 1, 42, 200] {
+        a.size = (width, 192);
+        for at in [0, 2, 0] {
+            a.here().push(Cmd::Select(at, at));
+            let x = a.here().row(0).unwrap().x(at);
+            a.here().show_caret().unwrap();
+            let offset = a.tab().view.x;
+            assert!(offset >= 0.0 && offset <= x);
+            a.here().show_caret().unwrap();
+            assert_eq!(a.tab().view.x, offset);
+        }
+    }
+}
+
+#[test]
+fn history_never_changes_an_unavailable_document_or_requests_a_copy() {
+    use crate::tab::State;
+    for state in [State::Loading, State::Copying, State::Incomplete, State::ReadOnly] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        a.here().push(Cmd::Insert("abc".into(), fastedit_core::EditKind::Single));
+        a.tab_mut().buf.state = state;
+        a.here().push(Cmd::Undo);
+        assert_eq!(bytes(&a), b"abc");
+        a.tab_mut().buf.state = State::Ready;
+        a.here().push(Cmd::Undo);
+        assert!(bytes(&a).is_empty());
+        a.tab_mut().buf.state = state;
+        a.here().push(Cmd::Redo);
+        assert!(bytes(&a).is_empty());
+        assert!(a.modals.is_empty() && !a.tab().buf.copy_asked && a.tab().view.queue.is_empty());
+        a.tab_mut().buf.state = State::Ready;
+        a.here().push(Cmd::Redo);
+        assert_eq!(bytes(&a), b"abc");
+    }
+}
+
+#[test]
 fn mouse_commands_before_paint_keep_a_real_row_at_the_top() {
     use fastedit_core::{rows::CUT, EditKind};
 

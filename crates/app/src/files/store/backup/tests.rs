@@ -924,6 +924,38 @@ fn a_damaged_archived_draft_defers_copy_collection_but_not_other_drafts() {
 }
 
 #[test]
+fn losing_both_session_records_keeps_their_drafts_through_cleanup_and_restart() {
+    let b = Sandbox::new();
+    let mut s = b.store();
+    let old = [save(&s, b"first", false).unwrap(), save(&s, b"second", false).unwrap()];
+    for item in old {
+        s.write_session(&session(item)).unwrap();
+    }
+    let drafts = old.map(|item| path(&s, Key::Draft(item.id)));
+    let snapshot = || drafts.each_ref().map(|p| fs::read(p).unwrap());
+    let before = snapshot();
+    for name in SLOTS {
+        fs::write(s.folder.path.join(name), b"damaged").unwrap();
+    }
+    drop(s);
+    let mut s = b.store();
+    let loaded = s.load();
+    assert!(SLOTS.iter().all(|name| loaded.warning.contains(name)));
+    for content in [&b"third"[..], b"fourth"] {
+        let saved = save(&s, content, false).unwrap();
+        s.write_session(&session(saved)).unwrap();
+    }
+    s.clean_backups().unwrap();
+    assert_eq!(snapshot(), before);
+    drop(s);
+    let mut s = b.store();
+    assert!(!s.load().notice.is_empty());
+    assert_eq!(s.set_aside().unwrap().len(), 2);
+    s.clean_backups().unwrap();
+    assert_eq!(snapshot(), before);
+}
+
+#[test]
 fn an_unreadable_set_aside_record_leaves_only_later_files_of_this_run_collectable() {
     let b = Sandbox::new();
     let mut s = b.store();

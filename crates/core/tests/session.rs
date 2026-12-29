@@ -233,6 +233,28 @@ fn preferences_are_versioned_utf8_with_optional_bom_and_comments() {
 }
 
 #[test]
+fn stored_preferences_cannot_default_either_retention_choice_after_truncation() {
+    let off = Settings { recent: false, backup: false, ..Default::default() };
+    let bytes = off.encode();
+    let end = bytes.windows(b"backup=false".len()).position(|w| w == b"backup=false").unwrap()
+        + b"backup=false".len();
+    for n in 0..end {
+        assert!(Settings::decode_persisted(&bytes[..n]).is_err(), "{n}");
+    }
+    for bad in [
+        &b"version=1\nbackup=false\n# recent=true\n"[..],
+        b"version=1\nrecent=false\nbackup=true\nrecent=false",
+        b"version=1\nrecent=false\nbackup=false\n\xff",
+    ] {
+        assert!(Settings::decode_persisted(bad).is_err());
+    }
+    assert_eq!(Settings::decode_persisted(b"version=1\n backup = false # x\nrecent=false").unwrap(), off);
+    for choice in [off, Settings::default(), Settings { backup: true, ..off }, Settings { recent: true, ..off }] {
+        assert_eq!(Settings::decode_persisted(&choice.encode()).unwrap(), choice);
+    }
+}
+
+#[test]
 fn checked_preferences_keep_privacy_flags_and_refuse_invalid_font_sizes() {
     for font_size in [0, 7, 8, 40, 41, u32::MAX] {
         let value = Settings { recent: false, single_row: true, backup: false, font_size };

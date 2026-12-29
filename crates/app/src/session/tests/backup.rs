@@ -1985,6 +1985,94 @@ fn an_unanswered_probe_falls_back_only_where_nothing_can_encrypt() {
 }
 
 #[test]
+fn blocked_settings_do_not_enable_history_after_activity_during_startup() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let off = Settings { recent: false, backup: false, ..Default::default() };
+    let dir = d.0.join("FastEdit").join(files::store::FOLDER);
+    let prefs = dir.join(files::store::SETTINGS);
+    let mut store = Store::at(d.0.clone()).unwrap();
+    store.load();
+    store.write_settings(&off).unwrap();
+    drop(store);
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&prefs).unwrap();
+    let mut a = app();
+    a.begin_session(Some(d.0.clone()));
+    a.toggle_recent();
+    a.toggle_recent();
+    a.recent_files.add(Path::new("early.txt"));
+    assert!(!a.recent_files.files.is_empty());
+    run_posted(&mut a, |a| a.journal.loading.is_none());
+    assert!(a.journal.notice().is_some_and(|s| s.contains("沒有備份")));
+    assert!(!a.backup_enabled() && !a.recent_files.on && a.recent_files.files.is_empty());
+    drop(held);
+    insert(&mut a, "do not record");
+    durable(&mut a);
+    assert!(files::store::SLOTS.iter().all(|name| !dir.join(name).try_exists().unwrap()));
+    assert!(!draft_dir(&d).try_exists().unwrap() || fs::read_dir(draft_dir(&d)).unwrap().next().is_none());
+    assert_eq!(fs::read(prefs).unwrap(), off.encode());
+    assert!(Store::at(d.0.clone()).is_err());
+    drop(a);
+    let a = start(&d);
+    assert!(a.can_change_backup() && !a.backup_enabled() && !a.recent_files.on);
+}
+
+#[test]
+fn unreadable_settings_at_start_allow_recovery_without_writing_new_history() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    assert!(a.backup_enabled() && a.recent_files.on);
+    insert(&mut a, "kept");
+    for n in 0..2 {
+        a.recent_files.add(Path::new(&d.entry(n).path.unwrap()));
+        durable(&mut a);
+    }
+    drop(a);
+    let dir = d.0.join("FastEdit").join(files::store::FOLDER);
+    let prefs = dir.join(files::store::SETTINGS);
+    let original = fs::read(&prefs).unwrap();
+    let snapshot = || {
+        let records = files::store::SLOTS.map(|name| fs::read(dir.join(name)).unwrap());
+        let drafts = fs::read_dir(draft_dir(&d)).unwrap().map(|entry| {
+            let p = entry.unwrap().path();
+            let data = fs::read(&p).unwrap();
+            (p, data)
+        }).collect::<std::collections::BTreeMap<_, _>>();
+        assert!(!drafts.is_empty());
+        (records, drafts)
+    };
+    let before = snapshot();
+    for bad in [&b"broken"[..], b"version=1\nrecent=false\n", b"version=1\nbackup=false\n"] {
+        fs::write(&prefs, bad).unwrap();
+        let mut a = start(&d);
+        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        assert_eq!(bytes(&a), b"kept");
+        assert!(a.kept.as_deref().is_some_and(|s| s.contains("最近") && s.contains("備份")));
+        assert!(!a.can_change_backup() && !a.backup_enabled());
+        assert!(!a.recent_files.on && a.recent_files.files.is_empty());
+        a.toggle_recent();
+        a.set_backup(true);
+        a.recent_files.add(Path::new("ignored.txt"));
+        assert!(!a.backup_enabled() && !a.recent_files.on && a.recent_files.files.is_empty());
+        a.forget();
+        insert(&mut a, " new");
+        durable(&mut a);
+        assert!(!a.tab().buf.protected() && !a.finish_sign_out(Duration::from_secs(2)));
+        a.quit_asked();
+        assert!(!a.quit && matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Dirty(After::Close))));
+        drop(a);
+        assert_eq!(fs::read(&prefs).unwrap(), bad);
+        assert_eq!(snapshot(), before);
+    }
+    fs::write(&prefs, original).unwrap();
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert!(a.backup_enabled() && a.recent_files.on);
+    assert_eq!(bytes(&a), b"kept");
+}
+
+#[test]
 fn a_broken_preferences_file_does_not_unprotect_anything() {
     let _one = posted_alone();
     let d = Area::new();

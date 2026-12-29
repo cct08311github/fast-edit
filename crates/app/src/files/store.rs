@@ -40,6 +40,7 @@ pub struct Store {
 pub struct Loaded {
     pub session: Session,
     pub settings: Settings,
+    pub settings_unavailable: bool,
     pub warning: String,
     /// Set-aside records that someone should look at.
     pub notice: String,
@@ -114,7 +115,12 @@ impl Store {
                 out.settings = settings;
             }
             Ok(None) => self.settings_missing = true,
-            Err(e) => warnings.push(format!("{e}。已使用預設值，請檢查 {SETTINGS}，原檔已保留。")),
+            Err(e) => {
+                out.settings_unavailable = true;
+                warnings.push(format!(
+                    "暫停備份、最近檔案紀錄及工作階段寫入。{e}。原檔已保留，請修復 {SETTINGS} 後重新啟動。"
+                ));
+            }
         }
         self.generation = None;
         self.attempt = None;
@@ -412,7 +418,7 @@ impl Store {
     fn preferences(&self) -> io::Result<Option<(File, Vec<u8>, Settings)>> {
         let Some(file) = self.open(SETTINGS, false)? else { return Ok(None) };
         let bytes = read_bounded(&file, settings::MAX_BYTES)?;
-        let settings = Settings::decode(&bytes)?;
+        let settings = Settings::decode_persisted(&bytes)?;
         Ok(Some((file, bytes, settings)))
     }
 

@@ -70,7 +70,7 @@ impl App {
     }
 
     pub(crate) fn resume_draft(&mut self, id: Id) {
-        let Some(store) = self.journal.store.clone() else { return };
+        let Some(store) = self.journal.store.as_ref().or(self.journal.recovery.as_ref()).cloned() else { return };
         let t = self.tab_mut();
         let b = &mut t.buf;
         if b.restoring {

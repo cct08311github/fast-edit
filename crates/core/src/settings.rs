@@ -47,6 +47,16 @@ impl Settings {
     /// An optional UTF-8 BOM, blank lines and # comments are accepted. Only the
     /// version is required. Unknown keys and conflicting copies are errors.
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        Self::parse(bytes, false)
+    }
+
+    /// A file truncated between lines must not turn either kind of
+    /// history back on. The caller handles a wholly absent file separately.
+    pub fn decode_persisted(bytes: &[u8]) -> io::Result<Self> {
+        Self::parse(bytes, true)
+    }
+
+    fn parse(bytes: &[u8], persisted: bool) -> io::Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(invalid(line_at(bytes, MAX_BYTES), "檔案超過 64 KiB"));
         }
@@ -87,6 +97,9 @@ impl Settings {
         }
         if !seen.contains("version") {
             return Err(invalid(1, "請加入 version=1"));
+        }
+        if persisted && !(seen.contains("recent") && seen.contains("backup")) {
+            return Err(invalid(text.lines().count() + 1, "請明確指定 recent 和 backup"));
         }
         Ok(settings)
     }

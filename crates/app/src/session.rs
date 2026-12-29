@@ -56,6 +56,9 @@ pub(crate) const DELAYED_CLEAR: &str = "備份仍保留，清除最近檔案會�
 pub struct Journal {
     /// None in a separate window, during startup and outside a normal run.
     store: Option<Arc<Mutex<Store>>>,
+    /// With unreadable preferences we still hold the lease to read old
+    /// drafts. No checkpoint or settings writer is given this handle.
+    recovery: Option<Arc<Mutex<Store>>>,
     loading: Option<u64>,
     initial: Vec<PathBuf>,
     /// Files of the command line that were opened before the session was read.
@@ -225,7 +228,7 @@ impl App {
     }
 
     pub fn begin_session(&mut self, base: Option<PathBuf>) {
-        if self.journal.loading.is_some() || self.journal.store.is_some() {
+        if self.journal.loading.is_some() || self.journal.store.is_some() || self.journal.recovery.is_some() {
             return;
         }
         let token = self.id();
@@ -339,28 +342,41 @@ impl App {
                 return;
             }
         };
-        let Loaded { session, settings, warning, notice } = loaded;
+        let Loaded { session, mut settings, settings_unavailable, warning, notice } = loaded;
         if !warning.is_empty() {
             crate::diagnostics::failure(crate::diagnostics::Stage::Session, None);
         }
-        let said = [warning, notice].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        let unreadable_draft = session.tabs.iter().any(|t| t.backup.is_some() && t.enc.is_none());
+        let mut said = [warning, notice].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        if unreadable_draft {
+            crate::diagnostics::failure(crate::diagnostics::Stage::Restore, None);
+            said.insert_str(0, "工作階段含有無法還原的備份，已保留原檔並停止更新。");
+        }
         if !said.is_empty() {
             self.kept = Some(said);
         }
-        if session.tabs.iter().any(|t| t.backup.is_some() && t.enc.is_none()) {
-            // Do not overwrite a session containing drafts we could not read.
-            crate::diagnostics::failure(crate::diagnostics::Stage::Restore, None);
-            self.kept = Some("工作階段含有無法還原的備份，已保留原檔並停止更新".into());
-            return;
+        if settings_unavailable {
+            settings.recent = false;
+            settings.backup = false;
+            self.recent_shown.clear();
+            self.recent_files.set_on(false);
+            self.journal.backup_off = true;
+            self.journal.recovery = Some(Arc::new(Mutex::new(store)));
+        } else if !unreadable_draft {
+            if !store.needs_settings() {
+                self.journal.settings = Some(settings);
+            }
+            if !cfg!(feature = "bench") || cfg!(test) {
+                self.journal.store = Some(Arc::new(Mutex::new(store)));
+            }
         }
-        let missing = store.needs_settings();
-        if !cfg!(feature = "bench") || cfg!(test) {
-            self.journal.store = Some(Arc::new(Mutex::new(store)));
+        if unreadable_draft {
+            // Do not overwrite a session containing drafts we could not read.
+            return;
         }
         self.journal.backup_off = !settings.backup;
         self.apply_session(&session, settings);
         self.journal.last = Some(session);
-        self.journal.settings = (!missing).then_some(settings);
     }
 
     pub fn clear_recent(&mut self) {
@@ -374,12 +390,20 @@ impl App {
                 t.buf.omit_save = true;
             }
         }
+        if self.journal.recovery.is_some() {
+            self.kept = Some("設定無法讀取，未清除磁碟上的最近檔案紀錄，也未寫入新備份。".into());
+            return;
+        }
         self.journal.purge_recent = true;
         self.journal.checked = None;
         self.journal.retry.asked();
     }
 
     pub fn toggle_recent(&mut self) {
+        if self.journal.recovery.is_some() {
+            self.kept = Some("設定無法讀取，請修復設定後重新啟動，才能變更最近檔案紀錄。".into());
+            return;
+        }
         self.recent_shown.clear();
         self.journal.recent_changed = true;
         self.recent_files.set_on(!self.recent_files.on);
@@ -407,7 +431,7 @@ impl App {
         if !self.journal.recent_changed {
             self.recent_files.set_on(settings.recent);
         }
-        if !self.recent_files.on && !s.recent.is_empty() {
+        if !self.recent_files.on && !s.recent.is_empty() && self.journal.recovery.is_none() {
             self.clear_recent();
         }
         if self.recent_files.on && !self.journal.purge_recent {

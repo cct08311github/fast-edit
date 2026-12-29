@@ -6,7 +6,7 @@ use crate::instance::local::nt_open;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::mem::offset_of;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -24,16 +24,19 @@ const LONGEST_LIST: usize = 1 << 17;
 
 /// For a restricted save: no file name is used, only the two open files.
 /// `before` runs ahead of each stream that is created.
-pub(super) fn copy_held(original: &File, to: &File, before: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+pub(super) fn copy_held(
+    original: &File, to: &File, before: &dyn Fn() -> io::Result<()>, check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
     // Each named stream has its own sharing checks. Hold off writers for
     // the whole read, including changes that would not alter its size.
     let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
     for (name, size) in list(original)? {
+        check()?;
         if !is_named(&name)? {
             continue;
         }
         let from = nt_open(Some(original), &name, FILE_GENERIC_READ, share, FILE_OPEN)?;
-        copy(from, size, before, || nt_open(Some(to), &name, FILE_GENERIC_WRITE, share, FILE_CREATE))?;
+        copy(from, size, before, check, || nt_open(Some(to), &name, FILE_GENERIC_WRITE, share, FILE_CREATE))?;
     }
     Ok(())
 }
@@ -59,36 +62,49 @@ fn stream_options() -> OpenOptions {
 /// A normal save can still use the handles on a local disk. Some file
 /// servers require names when opening individual streams.
 pub(super) fn copy_named(
-    original: &File, from: &Path, target: &File, to: &Path, before: &dyn Fn() -> io::Result<()>,
+    original: &File, from: &Path, target: &File, to: &Path,
+    before: &dyn Fn() -> io::Result<()>, check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     if local(original) {
-        return copy_held(original, target, before);
+        return copy_held(original, target, before, check);
     }
-    copy_by_name(original, from, target, to, before)
+    copy_by_name(original, from, target, to, before, check)
 }
 
 fn copy_by_name(
-    original: &File, from: &Path, target: &File, to: &Path, before: &dyn Fn() -> io::Result<()>,
+    original: &File, from: &Path, target: &File, to: &Path,
+    before: &dyn Fn() -> io::Result<()>, check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     // Enumerate the open file even if the name has been reused by a file
     // with fewer streams. A stream handle must refer to that same file.
     for (name, size) in list(original)? {
+        check()?;
         if !is_named(&name)? {
             continue;
         }
         let src = reader(original, Some(from), &name)?;
-        copy(src, size, before, || {
+        copy(src, size, before, check, || {
             // The caller only just cleared the temporary file's deletion
             // mark. Check its name before creating anything through it.
             let observed = super::attribute_options().custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(to)?;
             require_file(target, &observed)?;
-            let dst = stream_options().access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES).0)
-                .create_new(true).write(true).open(named(to, &name))?;
-            require_file(target, &dst)?;
-            Ok(dst)
+            create_stream(target, to, &name)
         })?;
     }
     Ok(())
+}
+
+/// CREATE_NEW proves ownership of this stream only. If the base name
+/// changed before creation, undo that empty stream through its own handle.
+/// Never reopen the path for cleanup or touch a pre-existing stream.
+fn create_stream(target: &File, to: &Path, name: &[u16]) -> io::Result<File> {
+    let dst = stream_options().access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0)
+        .create_new(true).write(true).open(named(to, name))?;
+    if let Err(error) = require_file(target, &dst) {
+        super::delete(&dst)?;
+        return Err(error);
+    }
+    Ok(dst)
 }
 
 fn reader(file: &File, path: Option<&Path>, name: &[u16]) -> io::Result<File> {
@@ -130,13 +146,14 @@ impl Verified {
 pub(super) fn verify(
     original: &File, target: &File, paths: Option<(&Path, &Path)>, check: impl Fn() -> io::Result<()>,
 ) -> io::Result<Option<Verified>> {
+    check()?;
     let names = catalog(original)?;
     let mut held = Verified { names, readers: Vec::new() };
-    if held.names.is_empty() {
-        return Ok(Some(held));
-    }
     if held.names != catalog(target)? {
         return Ok(None);
+    }
+    if held.names.is_empty() {
+        return Ok(Some(held));
     }
     let mut a = vec![0; 64 * 1024];
     let mut b = vec![0; a.len()];
@@ -176,25 +193,57 @@ fn require_file(base: &File, candidate: &File) -> io::Result<()> {
     }
     let a = real_path(base)?;
     let b = real_path(candidate)?;
-    let same = fastedit_core::filelist::one_file(
-        Some(true), a.to_str().ok_or_else(invalid)?, b.to_str().ok_or_else(invalid)?,
-    );
-    if same != Some(true) {
+    if !same_stream_volume(&a, &b) {
         return Err(invalid());
     }
     Ok(())
 }
 
-fn copy(mut from: File, size: i64, before: &dyn Fn() -> io::Result<()>, to: impl FnOnce() -> io::Result<File>) -> io::Result<()> {
-    let size = u64::try_from(size).map_err(|_| io::ErrorKind::InvalidData)?;
-    before()?;
-    let mut to = to()?;
-    if io::copy(&mut (&mut from).take(size), &mut to)? != size {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+/// The file IDs have already matched. Keep the same device/server/share
+/// rules for native names. Escape both inputs reversibly so a surrogate
+/// cannot alias a literal escape or a Unicode replacement character.
+fn same_stream_volume(a: &Path, b: &Path) -> bool {
+    use fastedit_core::filelist::one_file;
+    if let (Some(a), Some(b)) = (a.to_str(), b.to_str()) {
+        return one_file(Some(true), a, b) == Some(true);
     }
+    let escaped = |path: &Path| {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for unit in char::decode_utf16(path.as_os_str().encode_wide()) {
+            match unit {
+                Ok('%') => text.push_str("%%"),
+                Ok(ch) => text.push(ch),
+                Err(e) => write!(text, "%{:04x}", e.unpaired_surrogate()).unwrap(),
+            }
+        }
+        text
+    };
+    one_file(Some(true), &escaped(a), &escaped(b)) == Some(true)
+}
+
+fn copy(
+    mut from: File, size: i64, before: &dyn Fn() -> io::Result<()>, check: &dyn Fn() -> io::Result<()>,
+    to: impl FnOnce() -> io::Result<File>,
+) -> io::Result<()> {
+    let mut left = u64::try_from(size).map_err(|_| io::ErrorKind::InvalidData)?;
+    check()?;
+    before()?;
+    check()?;
+    let mut to = to()?;
+    while left > 0 {
+        check()?;
+        let block = left.min(1 << 20);
+        if io::copy(&mut (&mut from).take(block), &mut to)? != block {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        left -= block;
+    }
+    check()?;
     if from.read(&mut [0])? != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    check()?;
     to.sync_all()
 }
 
@@ -203,7 +252,9 @@ fn is_named(name: &[u16]) -> io::Result<bool> {
     if name.iter().copied().eq("::$DATA".encode_utf16()) {
         return Ok(false);
     }
-    if name.first() != Some(&58) || name.iter().any(|&c| matches!(c, 0 | 47 | 92)) {
+    if name.first() != Some(&58) || name.get(1).is_none_or(|&unit| unit == 58)
+        || name.iter().any(|&c| matches!(c, 0 | 47 | 92))
+    {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(true)
@@ -366,9 +417,9 @@ pub(super) mod tests {
                 Ok(())
             };
             if by_name {
-                copy_by_name(&original, &from, &pending.file, &to, &before).unwrap();
+                copy_by_name(&original, &from, &pending.file, &to, &before, &|| Ok(())).unwrap();
             } else {
-                copy_held(&original, &pending.file, &before).unwrap();
+                copy_held(&original, &pending.file, &before, &|| Ok(())).unwrap();
             }
             assert_eq!(seen.get(), 2);
             pending.cleanup = false;
@@ -411,6 +462,104 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn both_routes_reject_one_sided_streams_and_propagate_cancellation() {
+        use std::fs;
+        let area = crate::session::tests::Area::new();
+        let from = area.0.join("from");
+        let to = area.0.join("to");
+        let a = File::create_new(&from).unwrap();
+        let b = File::create_new(&to).unwrap();
+        let extra = stream(&to, "extra");
+        for by_name in [false, true] {
+            let paths = by_name.then_some((from.as_path(), to.as_path()));
+            assert!(verify(&a, &b, paths, || Ok(())).unwrap().is_some());
+            let stopped = verify(&a, &b, paths, || Err(io::ErrorKind::Interrupted.into()));
+            assert!(stopped.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+            fs::write(&extra, b"").unwrap();
+            assert!(verify(&a, &b, paths, || Ok(())).unwrap().is_none());
+            let swapped = by_name.then_some((to.as_path(), from.as_path()));
+            assert!(verify(&b, &a, swapped, || Ok(())).unwrap().is_none());
+            let input = stream(&from, "extra");
+            fs::write(&input, b"").unwrap();
+            let started = std::cell::Cell::new(false);
+            let error = verify(&a, &b, paths, || {
+                if started.replace(true) { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }
+            });
+            assert!(error.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+            fs::remove_file(&input).unwrap();
+            fs::remove_file(&extra).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cancelled_stream_copy_stops_partway_and_before_sync() {
+        let area = crate::session::tests::Area::new();
+        let from = area.0.join("input");
+        let to = area.0.join("partial");
+        for size in [1, 2 << 20] {
+            std::fs::write(&from, vec![b'x'; size]).unwrap();
+            let output = File::create(&to).unwrap();
+            let check = || {
+                if output.metadata()?.len() > 0 {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            };
+            let result = copy(File::open(&from).unwrap(), size as i64, &|| Ok(()), &check, || output.try_clone());
+            assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+            let got = output.metadata().unwrap().len();
+            drop(output);
+            assert!(got > 0 && (size == 1 || got < size as u64));
+            std::fs::remove_file(&to).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_stream_on_the_wrong_file_is_undone_by_handle_only() {
+        use std::fs;
+        let area = crate::session::tests::Area::new();
+        let desired = File::create_new(area.0.join("destination")).unwrap();
+        let other = area.0.join("other");
+        fs::write(&other, b"unrelated").unwrap();
+        let name = utf16(":extra:$DATA");
+        let path = stream(&other, "extra");
+        let rejected = create_stream(&desired, &other, &name).unwrap_err();
+        assert!(rejected.to_string().contains("附加資料流"), "{rejected}");
+        assert!(File::open(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+        fs::write(&path, b"keep").unwrap();
+        assert!(create_stream(&desired, &other, &name).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        assert_eq!(fs::read(other).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn a_native_stream_path_still_requires_a_known_volume_or_share() {
+        let raw = |root: &str, unit, suffix: &str| {
+            let words: Vec<_> = root.encode_utf16().chain([unit]).chain(suffix.encode_utf16()).collect();
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&words))
+        };
+        for (volume, other) in [
+            (r"\Device\HarddiskVolume7\", r"\Device\HarddiskVolume8\"),
+            (r"\Device\Mup\server\one\", r"\Device\Mup\server\two\"),
+        ] {
+            let base = raw(volume, 0xd800, "");
+            let companion = raw(volume, 0xd800, ":extra:$DATA");
+            assert!(same_stream_volume(&base, &companion));
+            assert!(!same_stream_volume(&base, &raw(other, 0xd800, ":extra:$DATA")));
+            assert!(!same_stream_volume(&base, &raw(r"\other\", 0xd800, ":extra:$DATA")));
+        }
+        let first = raw(r"\Device\Mup\server\", 0xd800, r"\file");
+        for other in [
+            raw(r"\Device\Mup\server\", 0xd801, r"\file:extra"),
+            raw(r"\Device\Mup\server\", 0xfffd, r"\file:extra"),
+            r"\Device\Mup\server\%d800\file:extra".into(),
+        ] {
+            assert!(!same_stream_volume(&first, &other));
+        }
+    }
+
+    #[test]
     fn enumeration_grows_until_one_mib_but_never_accepts_a_partial_reply() {
         let area = crate::session::tests::Area::new();
         let original = File::create_new(area.0.join("list")).unwrap();
@@ -440,9 +589,9 @@ pub(super) mod tests {
         for by_name in [false, true] {
             let attempt = |before: &dyn Fn() -> io::Result<()>| {
                 if by_name {
-                    copy_by_name(&original, &from, &target, &to, before)
+                    copy_by_name(&original, &from, &target, &to, before, &|| Ok(()))
                 } else {
-                    copy_held(&original, &target, before)
+                    copy_held(&original, &target, before, &|| Ok(()))
                 }
             };
             let writer = OpenOptions::new().write(true).open(&input).unwrap();
@@ -472,12 +621,12 @@ pub(super) mod tests {
         let original = File::open(&from).unwrap();
         let target = File::create_new(&to).unwrap();
         fs::write(&other, b"foreign").unwrap();
-        assert!(copy_by_name(&original, &from, &target, &other, &|| Ok(())).is_err());
+        assert!(copy_by_name(&original, &from, &target, &other, &|| Ok(()), &|| Ok(())).is_err());
         assert!(File::open(stream(&other, "note")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
         fs::rename(&from, area.0.join("former")).unwrap();
         fs::write(&from, b"source").unwrap();
         fs::write(stream(&from, "note"), b"fake").unwrap();
-        assert!(copy_by_name(&original, &from, &target, &to, &|| panic!("wrong source")).is_err());
+        assert!(copy_by_name(&original, &from, &target, &to, &|| panic!("wrong source"), &|| Ok(())).is_err());
         assert!(File::open(stream(&to, "note")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
         assert_eq!(fs::read(other).unwrap(), b"foreign");
     }
@@ -497,7 +646,7 @@ pub(super) mod tests {
         let original = area.0.join("original");
         let target = area.0.join("new");
         std::fs::write(&original, b"abc").unwrap();
-        let result = copy(File::open(&original).unwrap(), -1, &|| panic!("made persistent"), || panic!("created"));
+        let result = copy(File::open(&original).unwrap(), -1, &|| panic!("made persistent"), &|| Ok(()), || panic!("created"));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         for (size, expected, bytes) in [
             (0, Some(io::ErrorKind::InvalidData), &b""[..]),
@@ -505,7 +654,7 @@ pub(super) mod tests {
             (3, None, b"abc"),
             (4, Some(io::ErrorKind::UnexpectedEof), b"abc"),
         ] {
-            let result = copy(File::open(&original).unwrap(), size, &|| Ok(()), || File::create(&target));
+            let result = copy(File::open(&original).unwrap(), size, &|| Ok(()), &|| Ok(()), || File::create(&target));
             assert_eq!(result.err().map(|e| e.kind()), expected);
             assert_eq!(std::fs::read(&target).unwrap(), bytes);
         }
@@ -558,7 +707,7 @@ pub(super) mod tests {
         ] {
             assert!(parse(&padded(next, length)).is_err(), "{next}, {length}");
         }
-        for name in ["", "a", ":a/b", r":a\b", ":a\0"] {
+        for name in ["", ":", "::", "::$data", "a", ":a/b", r":a\b", ":a\0"] {
             assert!(is_named(&utf16(name)).is_err(), "{name:?}");
         }
         assert!(!is_named(&utf16("::$DATA")).unwrap() && is_named(&utf16(":a:$DATA")).unwrap());

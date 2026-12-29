@@ -1,9 +1,5 @@
 //! Background copies and conversions. Only a complete, indexed source escapes.
-use super::{copy_name, create_private, index_threads};
-#[cfg(not(test))]
-use super::local_app_data;
-#[cfg(test)]
-use tests::copy_base as local_app_data;
+use super::{copy_name, create_private, index_threads, local_app_data};
 use fastedit_core::convert::{convert, Report, Target};
 use fastedit_core::{Enc, Snapshot, Source, SMALL_FILE};
 use std::fs::{File, OpenOptions};
@@ -209,14 +205,6 @@ mod tests {
     const TARGET: Target = Target::Encoding { enc: Enc::Utf16Be, bom: true };
     const POS: [u64; 3] = [0, 1, 5];
 
-    thread_local! {
-        static COPY_BASE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-    }
-
-    pub(super) fn copy_base() -> io::Result<PathBuf> {
-        COPY_BASE.with_borrow(Clone::clone).map_or_else(crate::files::local_app_data, Ok)
-    }
-
     struct Sandbox(PathBuf);
 
     impl Sandbox {
@@ -230,14 +218,7 @@ mod tests {
         }
 
         fn with_copy_base<T>(&self, run: impl FnOnce() -> T) -> T {
-            struct Restore(Option<PathBuf>);
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    COPY_BASE.set(self.0.take());
-                }
-            }
-            let _restore = Restore(COPY_BASE.replace(Some(self.0.clone())));
-            run()
+            crate::files::with_test_data(&self.0, run)
         }
 
         fn copies(&self) -> Vec<PathBuf> {
@@ -296,6 +277,21 @@ mod tests {
                 assert!(b.copies().is_empty());
             }
         });
+    }
+
+    #[test]
+    fn cancellation_precedes_conversion_and_creation_of_a_large_output() {
+        let b = Sandbox::new();
+        let s = snapshot(b"input");
+        let mut report = inspect(&s, TARGET);
+        for size in [report.bytes, SMALL_FILE + 1] {
+            report.bytes = size;
+            let stopped = b.with_copy_base(|| {
+                converted(&s, TARGET, POS, &report, &AtomicBool::new(true), Arc::new(|| panic!()), true)
+            });
+            assert!(stopped.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+            assert!(!b.0.join("FastEdit").try_exists().unwrap());
+        }
     }
 
     #[test]
@@ -392,21 +388,27 @@ mod tests {
             .open(&probe)
             .is_ok_and(|file| is_encrypted(&file.metadata().unwrap()));
         for ignored in [false, true] {
-            IGNORE_ENCRYPTION.set(ignored);
-            let result = b.convert(&s, &r, true);
-            IGNORE_ENCRYPTION.set(false);
-            match result {
-                Err(e) if ignored => assert!(e.to_string().contains("無法建立加密的檔案")),
-                Err(e) => assert!(!available, "{e}"),
-                Ok(copy) => {
-                    // Even a file created without the flag can inherit encryption.
-                    let paths = b.copies();
-                    assert_eq!(paths.len(), 1);
-                    assert!(is_encrypted(&fs::metadata(&paths[0]).unwrap()));
-                    drop(copy);
+            let _ignore = crate::files::tests::scoped(&IGNORE_ENCRYPTION, ignored);
+            for direct_copy in [false, true] {
+                let result = if direct_copy {
+                    let src = Source::from_bytes(b"private".to_vec(), Enc::Utf8);
+                    b.with_copy_base(|| local_copy(&src, Enc::Utf8, &AtomicBool::new(false), &|_| {}, Arc::new(|| {}), true))
+                } else {
+                    b.convert(&s, &r, true)
+                };
+                match result {
+                    Err(e) if ignored => assert!(e.to_string().contains("無法建立加密的檔案")),
+                    Err(e) => assert!(!available, "{e}"),
+                    Ok(copy) => {
+                        // Even a file created without the flag can inherit encryption.
+                        let paths = b.copies();
+                        assert_eq!(paths.len(), 1);
+                        assert!(is_encrypted(&fs::metadata(&paths[0]).unwrap()));
+                        drop(copy);
+                    }
                 }
+                assert!(b.copies().is_empty());
             }
-            assert!(b.copies().is_empty());
         }
     }
 

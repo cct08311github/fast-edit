@@ -6,9 +6,7 @@ use fastedit_core::session::Entry;
 struct Sandbox(PathBuf);
 impl Sandbox {
     fn new() -> Self {
-        let project = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-        let target = project.join("target");
-        fs::create_dir_all(&target).unwrap();
+        let target = crate::session::tests::test_root();
         let root = target.join(format!("store-{}", unique()));
         fs::create_dir(&root).unwrap();
         Self(root)
@@ -63,8 +61,7 @@ fn native_fault_is_logged_by_a_worker_then_chains_to_the_prior_filter() {
     if let Some(name) = std::env::var_os(CHILD).filter(|_| std::env::args_os().skip(1).eq(ARGS)) {
         let name = name.to_str().unwrap();
         assert!(name.strip_prefix("store-").is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')));
-        let project = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-        TEST_LOG_BASE.set(project.join("target").join(name)).unwrap();
+        TEST_LOG_BASE.set(crate::session::tests::test_root().join(name)).unwrap();
         // SAFETY: throw two application-defined exceptions in the isolated
         // test process. No invalid memory access or document is involved.
         unsafe {

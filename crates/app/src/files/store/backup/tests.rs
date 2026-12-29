@@ -8,9 +8,7 @@ struct Sandbox(PathBuf);
 
 impl Sandbox {
     fn new() -> Self {
-        let project = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-        let target = project.join("target");
-        fs::create_dir_all(&target).unwrap();
+        let target = crate::session::tests::test_root();
         let root = target.join(format!("backup-{}", unique()));
         fs::create_dir(&root).unwrap();
         Self(root)
@@ -323,7 +321,7 @@ fn no_downgrade_when_encryption_is_ignored_or_requested_late() {
     let b = Sandbox::new();
     let s = b.store();
     let dir = Backups::at(&s, true).unwrap();
-    IGNORE_ENCRYPTION.set(true);
+    let ignored = crate::files::tests::scoped(&IGNORE_ENCRYPTION, true);
     let plain = save(&s, b"ordinary", false).unwrap();
     assert!(!plain.encrypted);
     assert!(read(&s, plain.id, true).is_err());
@@ -336,7 +334,7 @@ fn no_downgrade_when_encryption_is_ignored_or_requested_late() {
     let copy = dir.save_base(&src, true, Some(base), &mut BatchFiles::default());
     let probed: io::Result<()> = dir
         .publish(Key::Draft(new_id().unwrap()), true, |_, _| panic!("must verify EFS before passing the handle to the writer"));
-    IGNORE_ENCRYPTION.set(false);
+    drop(ignored);
     assert!(draft.is_err() && copy.is_err() && probed.is_err());
     assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
     assert!(read(&s, plain.id, false).is_ok());

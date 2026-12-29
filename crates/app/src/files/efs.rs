@@ -1,7 +1,7 @@
 //! Keep the destination's existing EFS grants across an atomic save.
 //! Only Windows handles key material. Never log names or certificate hashes.
 use super::{access::Descriptor, information, is_encrypted, long_id, regular, wide, PendingFile, Stamp};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -16,6 +16,75 @@ pub(super) struct Grants {
 
 fn refused() -> io::Error {
     io::Error::other("無法確認原檔的 EFS 授權完整保留，已停止存檔。請另存新檔並確認加密授權。")
+}
+
+/// Bind a name-only operation to a live file, including its volume. A
+/// repeated identifier from another disk cannot verify a different name.
+pub(super) fn require_name(path: &Path, seen: &File) -> io::Result<()> {
+    let named = super::attribute_options()
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+        .open(path)?;
+    require_same_file(&named, seen)
+}
+
+fn require_same_file(candidate: &File, seen: &File) -> io::Result<()> {
+    if !super::disk_handle(candidate) || !candidate.metadata()?.is_file()
+        || crate::instance::local::names_another(candidate)?
+        || long_id(candidate) != Some(long_id(seen).ok_or_else(refused)?)
+        || super::real_path(candidate)?.as_os_str() != super::real_path(seen)?.as_os_str()
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+/// Ordinary saves may come through a junction. Only the resolved Win32
+/// path, obtained from the open file, is used for EFS queries and creation.
+/// Keep its parents and leaf in place during each call. The original entry
+/// must still reach this object afterwards. Never open an NT comparison path.
+pub(super) fn with_original<T>(path: &Path, seen: &File, call: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    let physical = if crate::instance::local_disk_name(&super::real_path(seen)?) {
+        super::final_name(seen, VOLUME_NAME_GUID)?
+    } else {
+        super::disk_path(&super::final_name(seen, VOLUME_NAME_DOS)?)?
+    };
+    let mut parents = Vec::new();
+    for dir in physical.ancestors().skip(1) {
+        if parents.len() == 128 {
+            return Err(refused());
+        }
+        parents.push(dir);
+    }
+    let mut pins = Vec::with_capacity(parents.len());
+    for dir in parents.into_iter().rev() {
+        let pin = OpenOptions::new()
+            .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL).0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .security_qos_flags(SECURITY_IDENTIFICATION.0)
+            .open(dir)?;
+        if !pin.metadata()?.is_dir() || crate::instance::local::names_another(&pin)? {
+            return Err(refused());
+        }
+        pins.push(pin);
+    }
+    let held = OpenOptions::new()
+        .access_mode((FILE_READ_DATA | FILE_READ_ATTRIBUTES).0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(&physical)?;
+    require_same_file(&held, seen)?;
+    require_name(path, seen)?;
+    let result = call(&physical)?;
+    for dir in &pins {
+        if crate::instance::local::names_another(dir)? {
+            return Err(refused());
+        }
+    }
+    require_same_file(&held, seen)?;
+    require_name(path, seen)?;
+    Ok(result)
 }
 
 fn status(stage: &str, code: u32) -> io::Result<()> {
@@ -68,6 +137,10 @@ unsafe fn identities(list: &ENCRYPTION_CERTIFICATE_HASH_LIST) -> io::Result<Vec<
     Ok(result)
 }
 
+fn empty_list(recovery: bool) -> io::Result<Vec<Vec<u8>>> {
+    if recovery { Ok(Vec::new()) } else { Err(refused()) }
+}
+
 fn query(path: &Path, recovery: bool) -> io::Result<Vec<Vec<u8>>> {
     let name = wide(path);
     let name = PCWSTR(name.as_ptr());
@@ -83,7 +156,7 @@ fn query(path: &Path, recovery: bool) -> io::Result<Vec<Vec<u8>>> {
     };
     status(if recovery { "查詢復原代理人" } else { "查詢授權" }, result)?;
     if raw.is_null() {
-        return if recovery { Ok(Vec::new()) } else { Err(refused()) };
+        return empty_list(recovery);
     }
     let list = List(raw);
     // SAFETY: the query succeeded and List releases its storage on every exit.
@@ -110,9 +183,11 @@ impl Grants {
         }
     }
 
-    pub(super) fn verify(&self, original: &Path, pending: &Path) -> io::Result<()> {
+    pub(super) fn verify(&self, original: &Path, pending: &Path, file: &File) -> io::Result<()> {
         self.same(&Self::read(original)?)?;
-        self.same(&Self::read(pending)?)
+        require_name(pending, file)?;
+        self.same(&Self::read(pending)?)?;
+        require_name(pending, file)
     }
 
     pub(super) fn duplicate(&self, from: &Path, to: &Path, original: Stamp) -> io::Result<PendingFile> {
@@ -146,6 +221,8 @@ impl Grants {
         // if another process interfered before we could acquire the handle.
         let file = OpenOptions::new()
             .access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC | DELETE).0)
+            // EFS queries may read this file. Holding DELETE throughout
+            // also requires every incoming reader to share deletion.
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
             .security_qos_flags(SECURITY_IDENTIFICATION.0)
@@ -167,7 +244,7 @@ impl Grants {
         {
             return Err(refused());
         }
-        self.verify(from, to)?;
+        self.verify(from, to, file)?;
         Ok(pending)
     }
 }

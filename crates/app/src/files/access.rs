@@ -23,6 +23,48 @@ pub(super) struct MandatoryLabel {
     sid: SID,
 }
 
+impl MandatoryLabel {
+    fn valid(&self) -> bool {
+        use windows::Win32::System::SystemServices::{SID_REVISION, SYSTEM_MANDATORY_LABEL_ACE_TYPE};
+        u32::from(self.header.AceType) == SYSTEM_MANDATORY_LABEL_ACE_TYPE
+            && usize::from(self.header.AceSize) == size_of::<Self>()
+            && u32::from(self.sid.Revision) == SID_REVISION
+            && self.sid.SubAuthorityCount == 1
+            && self.sid.IdentifierAuthority == SECURITY_MANDATORY_LABEL_AUTHORITY
+    }
+}
+
+/// Examine only the trustee field of top-level ACEs in the DACL emitted
+/// by Windows. Conditional expressions can themselves contain parentheses,
+/// quoted text and semicolons. Reject an incomplete descriptor.
+fn owner_rights(sddl: &str) -> io::Result<bool> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for (at, byte) in sddl.bytes().enumerate() {
+        match byte {
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'(' => {
+                if depth == 0 {
+                    let fields = sddl[at + 1..].split(['(', ')']).next().ok_or_else(invalid)?;
+                    let trustee = fields.split(';').nth(5).filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+                    if matches!(trustee, "OW" | "S-1-3-4") {
+                        return Ok(true);
+                    }
+                }
+                depth += 1;
+            }
+            b')' => depth = depth.checked_sub(1).ok_or_else(invalid)?,
+            _ => {}
+        }
+    }
+    if depth != 0 || quoted {
+        return Err(invalid());
+    }
+    Ok(false)
+}
+
 /// Whose the new file is once it has the original's access list.
 pub(super) enum Owned {
     /// The original owner's.
@@ -125,7 +167,7 @@ impl Descriptor {
     /// LABEL alone uses READ_CONTROL. SACL string conversion can omit
     /// mandatory labels, so compare the returned entries themselves.
     pub(super) fn labels(&self) -> io::Result<Vec<MandatoryLabel>> {
-        use windows::Win32::System::SystemServices::{SID_REVISION, SYSTEM_MANDATORY_LABEL_ACE_TYPE};
+        use windows::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_ACE_TYPE;
         let invalid = || io::Error::other("無法讀取檔案的完整性標籤");
         let (mut present, mut defaulted) = (false.into(), false.into());
         let mut acl = std::ptr::null_mut();
@@ -156,10 +198,7 @@ impl Descriptor {
                 }
                 entry.cast::<MandatoryLabel>().read_unaligned()
             };
-            if u32::from(label.sid.Revision) != SID_REVISION
-                || label.sid.SubAuthorityCount != 1
-                || label.sid.IdentifierAuthority != SECURITY_MANDATORY_LABEL_AUTHORITY
-            {
+            if !label.valid() {
                 return Err(invalid());
             }
             labels.push(label);
@@ -228,9 +267,7 @@ impl Descriptor {
     /// Whether an OWNER RIGHTS entry (S-1-3-4) applies, so that another
     /// owner would get different rights from the same list.
     fn limits_owner(&self) -> io::Result<bool> {
-        Ok(self.text()?.split('(').any(|ace| {
-            ace.split(';').nth(5).is_some_and(|sid| matches!(sid.trim_end_matches(')'), "OW" | "S-1-3-4"))
-        }))
+        owner_rights(&self.text()?)
     }
 
     /// Whether the owner is this process's user or its default owner.
@@ -485,6 +522,56 @@ mod tests {
         for without in ["O:SYD:P(A;;FA;;;SY)(A;;FA;;;CO)", "O:SYD:"] {
             assert!(!Descriptor::parse(without).unwrap().limits_owner().unwrap(), "{without}");
         }
+    }
+
+    #[test]
+    fn conditional_ace_text_is_never_interpreted_as_an_owner_rights_trustee() {
+        for (trustee, expected) in [("OW", true), ("SY", false)] {
+            let sddl = format!(r#"D:(XA;;FR;;;{trustee};(@User.Note == "(a;b;c;d;e;OW;f)"))"#);
+            assert_eq!(Descriptor::parse(&sddl).unwrap().limits_owner().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn only_complete_trustee_fields_count_across_conditional_entries() {
+        let condition = r#"D:(XA;;FR;;;SY;(@User.Note == "a;b;c;d;e;OW;f()"))"#;
+        assert!(!owner_rights(condition).unwrap());
+        assert!(owner_rights(&format!("{condition}(D;;FR;;;OW)")).unwrap());
+        for bad in ["D:(A;;FR;)(A;;FR;;;SY)", "D:(A;;FR;;;)", "D:(A;;FR;;;SY", "D:)"] {
+            assert!(owner_rights(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_mandatory_label_shapes_are_not_accepted() {
+        let high = Descriptor::parse("O:SYS:(ML;;NW;;;HI)").unwrap();
+        let label = || high.labels().unwrap().pop().unwrap();
+        let mut wrong = label();
+        wrong.header.AceSize -= 4;
+        assert!(!wrong.valid());
+        let mut wrong = label();
+        wrong.sid.SubAuthorityCount = 2;
+        assert!(!wrong.valid());
+        let mut wrong = label();
+        wrong.sid.IdentifierAuthority = SECURITY_CREATOR_SID_AUTHORITY;
+        assert!(!wrong.valid());
+    }
+
+    #[test]
+    fn inheritance_history_alone_is_best_effort_on_a_readonly_handle() {
+        let area = crate::session::tests::Area::new();
+        let file = File::create_new(area.0.join("test")).unwrap();
+        let observed = Descriptor::of(&file).unwrap();
+        let text = observed.serialize(DACL_SECURITY_INFORMATION).unwrap();
+        let control = observed.control().unwrap();
+        let protection = if control & SE_DACL_PROTECTED.0 != 0 { "P" } else { "" };
+        let history = if control & SE_DACL_AUTO_INHERITED.0 == 0 { "AI" } else { "" };
+        let entries = &text[text.find('(').unwrap()..];
+        let source = Descriptor::parse(&format!("D:{protection}{history}{entries}")).unwrap();
+        assert_eq!(observed.text().unwrap(), source.text().unwrap());
+        assert_ne!((control ^ source.control().unwrap()) & SE_DACL_AUTO_INHERITED.0, 0);
+        assert!(source.write_list(&file).is_err());
+        assert!(matches!(source.copy_list(&file, observed, false).unwrap(), Owned::Original));
     }
 
     #[test]

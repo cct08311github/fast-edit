@@ -187,6 +187,38 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_or_missing_first_link_invalidates_the_chain() {
+        let area = Area::new();
+        let data = area.0.join("data");
+        let first = area.0.join("entry");
+        fs::write(&data, b"original").unwrap();
+        symlink_file("data", &first).unwrap();
+        let mut path = first.clone();
+        let links = resolve(&mut path).ok().unwrap();
+        assert_eq!(links.len(), 1);
+        fs::remove_file(&first).unwrap();
+        assert!(matches!(verify(&links, &path), Err(SaveError::Changed)));
+        fs::write(&first, b"replacement").unwrap();
+        assert!(matches!(verify(&links, &path), Err(SaveError::Changed)));
+        assert_eq!(fs::read(first).unwrap(), b"replacement");
+        assert_eq!(fs::read(data).unwrap(), b"original");
+    }
+
+    #[test]
+    fn an_acyclic_chain_over_the_limit_is_refused_before_following_it() {
+        let area = Area::new();
+        let data = area.0.join("64");
+        fs::write(&data, b"unchanged").unwrap();
+        for index in 0..64 {
+            symlink_file((index + 1).to_string(), area.0.join(index.to_string())).unwrap();
+        }
+        let mut first = area.0.join("0");
+        assert!(matches!(resolve(&mut first), Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(first, area.0.join("63"));
+        assert_eq!(fs::read(data).unwrap(), b"unchanged");
+    }
+
+    #[test]
     fn a_directory_link_is_never_a_save_destination() {
         let area = Area::new();
         let child = area.0.join("child");

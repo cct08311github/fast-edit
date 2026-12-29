@@ -14,6 +14,55 @@ fn failures_keep_the_windows_error_category_and_explanation() {
     }
 }
 
+#[test]
+fn missing_users_and_missing_identity_cannot_authorize_an_efs_copy() {
+    assert!(empty_list(false).is_err());
+    assert!(empty_list(true).unwrap().is_empty());
+    let area = crate::session::tests::Area::new();
+    let from = area.0.join("source");
+    let to = area.0.join("temporary");
+    std::fs::write(&from, b"original").unwrap();
+    let stamp = Stamp { identity: None, ..Stamp::of_path(&from).unwrap() };
+    let result = grants(&[1], &[]).duplicate(&from, &to, stamp);
+    assert!(result.is_err_and(|e| e.to_string().contains("EFS 授權")));
+    assert!(!to.try_exists().unwrap());
+    assert_eq!(std::fs::read(from).unwrap(), b"original");
+}
+
+#[test]
+fn ordinary_efs_calls_use_the_held_file_even_if_an_entry_junction_changes() {
+    use std::fs;
+    let area = crate::session::tests::Area::new();
+    let root = area.0.join("physical");
+    let other = area.0.join("other");
+    let link = area.0.join("via");
+    for dir in [&root, &other] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(root.join("data"), b"first").unwrap();
+    fs::write(other.join("data"), b"other").unwrap();
+    crate::files::tests::junction(&link, &root);
+    let path = link.join("data");
+    let seen = fs::File::open(&path).unwrap();
+    assert_eq!(with_original(&path, &seen, |resolved| fs::read(resolved)).unwrap(), b"first");
+    let called = Cell::new(false);
+    let answer = with_original(&path, &seen, |resolved| {
+        called.set(true);
+        assert!(fs::rename(&root, area.0.join("moved")).is_err());
+        assert!(fs::rename(root.join("data"), root.join("moved")).is_err());
+        fs::remove_dir(&link).unwrap();
+        crate::files::tests::junction(&link, &other);
+        assert_eq!(fs::read(resolved).unwrap(), b"first");
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        Ok(())
+    });
+    assert!(called.get() && answer.is_err());
+    assert!(with_original(&path, &seen, |_| -> io::Result<()> { panic!("changed source") }).is_err());
+    assert_eq!(fs::read(root.join("data")).unwrap(), b"first");
+    assert_eq!(fs::read(other.join("data")).unwrap(), b"other");
+    fs::remove_dir(&link).unwrap();
+}
+
 /// A second empty, encrypted sibling can have exactly the same grants
 /// and effective permissions. Only the matching creation may claim it.
 pub(in crate::files) fn check_swapped_file(grants: &Grants, source: &Path, stamp: Stamp) {
@@ -27,7 +76,11 @@ pub(in crate::files) fn check_swapped_file(grants: &Grants, source: &Path, stamp
     assert!(grants.acquire(source, &first, id, &original).is_err());
     assert_eq!(Stamp::of_path(&first).unwrap(), other);
     assert_eq!(Stamp::of_path(source).unwrap(), stamp);
-    drop(grants.acquire(source, &first, id, &second).unwrap());
+    let pending = grants.acquire(source, &first, id, &second).unwrap();
+    // An incoming reader cannot withhold delete sharing from the writer.
+    let reader = OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).open(&first);
+    assert_eq!(reader.unwrap_err().raw_os_error(), Some(32));
+    drop(pending);
     drop(grants.acquire(source, &moved, id, &original).unwrap());
     assert!(!first.exists() && !moved.exists());
     // A check that fails once the file is known to be ours removes it.

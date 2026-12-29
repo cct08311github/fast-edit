@@ -19,6 +19,58 @@ fn rejected(path: &Path, expected: Stamp) {
 }
 
 #[test]
+fn neither_action_can_change_a_private_file_or_its_name() {
+    let area = Area::new();
+    let dir = area.0.join("FastEdit").join("copies");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("internal");
+    let before = sample(&path);
+    crate::files::with_test_data(&area.0, || {
+        let error = rename(&path, &dir.join("refused"), before).unwrap_err();
+        assert!(error.to_string().contains("私用資料夾"));
+        let refusal = attribute(&path, before, true);
+        assert!(matches!(refusal, Err(ChangeError::Rejected(e)) if e.to_string().contains("私用資料夾")));
+    });
+    assert_eq!(Stamp::of_path(&path).unwrap(), before);
+    assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+    assert_eq!(fs::read(path).unwrap(), b"original");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
+fn renaming_a_readonly_file_never_changes_its_protection_or_contents() {
+    let area = Area::new();
+    let path = area.0.join("original");
+    let to = area.0.join("renamed");
+    let stamp = sample(&path);
+    attribute(&path, stamp, true).unwrap();
+    let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&path).unwrap();
+    assert!(rename(&path, &to, stamp).is_err());
+    assert!(!to.try_exists().unwrap());
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    drop(held);
+    assert_eq!(rename(&path, &to, stamp).unwrap(), stamp);
+    assert!(fs::metadata(&to).unwrap().permissions().readonly());
+    assert_eq!(fs::read(&to).unwrap(), b"original");
+    assert!(!path.try_exists().unwrap());
+    attribute(&to, stamp, false).unwrap();
+}
+
+#[test]
+fn a_rejected_attribute_write_retains_the_native_error_code() {
+    let area = Area::new();
+    let path = area.0.join("file");
+    let before = sample(&path);
+    let reader = File::open(&path).unwrap();
+    let result: Result<(), ChangeError> = write_attribute(&reader, FILE_ATTRIBUTE_READONLY.0).map_err(Into::into);
+    let Err(ChangeError::Rejected(error)) = result else { panic!("attribute change was not refused") };
+    assert_eq!(error.raw_os_error(), Some(5));
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(Stamp::of(&reader).unwrap(), before);
+    assert!(!reader.metadata().unwrap().permissions().readonly());
+}
+
+#[test]
 fn renamed_through_the_pinned_device_with_a_live_reader_and_an_alternate_stream() {
     let area = Area::new();
     let from = area.0.join("前.txt");

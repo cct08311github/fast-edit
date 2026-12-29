@@ -112,17 +112,21 @@ pub fn attribute(path: &Path, expected: Stamp, readonly: bool) -> Result<Stamp, 
         return Ok(expected);
     }
     let flags = attribute_flags(attributes, readonly)?;
+    let file = pin.file();
+    write_attribute(file, flags)?;
+    verify_attribute(file.metadata().map(|m| m.permissions().readonly()), readonly)?;
+    Ok(expected)
+}
+
+fn write_attribute(file: &std::fs::File, flags: u32) -> io::Result<()> {
     // Zero time fields preserve the existing times. Change this handle only,
     // never a path that could identify a different file by now.
     let info = FILE_BASIC_INFO { FileAttributes: flags, ..Default::default() };
     let size = std::mem::size_of_val(&info) as u32;
-    let file = pin.file();
     // SAFETY: FileBasicInfo accepts exactly this structure. The input and
     // the handle both remain alive through the synchronous call.
     unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileBasicInfo, (&info as *const FILE_BASIC_INFO).cast(), size) }
-        .map_err(io::Error::from)?;
-    verify_attribute(file.metadata().map(|m| m.permissions().readonly()), readonly)?;
-    Ok(expected)
+        .map_err(store::win32_error)
 }
 
 #[cfg(test)]

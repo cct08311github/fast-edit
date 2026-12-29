@@ -38,7 +38,20 @@ type Fault = (Point, i32, mpsc::Sender<()>);
 
 thread_local! {
     static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    static CANCEL_WRITE: Cell<bool> = const { Cell::new(false) };
     static FINISHED: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+}
+
+pub(super) fn after_block(cancel: Option<&AtomicBool>) -> io::Result<()> {
+    at(Point::AfterBlock)?;
+    if CANCEL_WRITE.get() {
+        assert!(!cancel.unwrap().swap(true, Ordering::Relaxed), "wrote a second block after cancellation");
+    }
+    Ok(())
+}
+
+pub(super) fn before_sync() {
+    assert!(!CANCEL_WRITE.get(), "synced a cancelled write");
 }
 
 pub(super) fn at(point: Point) -> io::Result<()> {
@@ -164,6 +177,36 @@ fn interruption_before_the_switch_leaves_the_original_intact_or_the_new_name_unu
 }
 
 #[test]
+fn cancelling_the_first_block_stops_before_another_write_or_sync_and_can_retry() {
+    let area = Area::new();
+    let path = area.0.join("original");
+    for local_only in [false, true] {
+        for length in [17, (4 << 20) + 1] {
+            fs::write(&path, b"original").unwrap();
+            let before = FileVersion::capture(&path, local_only).unwrap().unwrap();
+            let data = vec![b'x'; length];
+            let update = Snapshot::from_source(Source::from_bytes(data.clone(), Enc::Utf8), Enc::Utf8);
+            let cancel = AtomicBool::new(false);
+            let write = || save_checked(
+                &update, &path, before, None, &Protection::new(false),
+                SaveOptions { local_only, cancel: Some(&cancel), owner: None },
+            );
+            let result = {
+                let _armed = tests::scoped(&CANCEL_WRITE, true);
+                write()
+            };
+            assert!(cancel.swap(false, Ordering::Relaxed));
+            assert!(matches!(result, Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::Interrupted));
+            assert_eq!(Stamp::of_path(&path).unwrap(), before.stamp);
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&area.0).unwrap().count(), 1);
+            assert!(write().is_ok());
+            assert_eq!(fs::read(&path).unwrap(), data);
+        }
+    }
+}
+
+#[test]
 fn a_required_but_missing_efs_attribute_stops_publication_before_rename() {
     let area = Area::new();
     let target = area.0.join("existing");
@@ -206,13 +249,21 @@ fn a_late_encryption_requirement_stops_a_plaintext_replacement() {
     let mut pending = PendingFile::new(&temp, false).unwrap();
     pending.file.write_all(b"plain").unwrap();
     let staged = store::single_name(&pending.file).unwrap();
+    let encrypted = Stamp::of(&pending.file).unwrap().encrypted;
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(!encrypted, "this case requires a plaintext staging file");
+    }
     let required = Protection::new(false);
     let reply = pending.publish(&staged, &target, Some(before), None, &required, |file, _| {
-        assert!(!Stamp::of(file)?.encrypted);
+        assert_eq!(Stamp::of(file)?.encrypted, encrypted);
         required.require();
-        Ok(())
+        if encrypted { Err(SaveError::Changed) } else { Ok(()) }
     });
-    assert!(matches!(reply, Err(SaveError::Io(e)) if e.to_string().contains("加密保護")));
+    if encrypted {
+        assert!(matches!(reply, Err(SaveError::Changed)));
+    } else {
+        assert!(matches!(reply, Err(SaveError::Io(e)) if e.to_string().contains("加密保護")));
+    }
     assert!(required.required());
     assert_eq!(fs::read(&target).unwrap(), b"old");
     assert_eq!(Stamp::of_path(&target).unwrap(), before);

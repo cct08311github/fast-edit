@@ -320,7 +320,7 @@ impl Store {
                     return Err(io::Error::other("無法保留封存的加密保護"));
                 }
                 super::access::Descriptor::of(&held)?.require(pending)?;
-                super::streams::copy_held(&held, pending, &|| Err(io::Error::other("封存另有附加資料流")))?;
+                super::streams::copy_held(&held, pending, &|| Err(io::Error::other("封存另有附加資料流")), &|| Ok(()))?;
                 pending.write_all(&bytes)
             },
             move || {

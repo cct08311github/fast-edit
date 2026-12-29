@@ -36,29 +36,63 @@ def network(b):
 
 def check(b):
     """Prints what it sees and returns what is wrong."""
+    try:
+        return inspect_pe(b)
+    except (ValueError, struct.error) as e:
+        return [f"invalid PE: {e}"]
+
+
+def inspect_pe(b):
     u16 = lambda o: struct.unpack_from("<H", b, o)[0]
     u32 = lambda o: struct.unpack_from("<I", b, o)[0]
     pe = u32(0x3C)
     opt = pe + 24
-    assert b[pe:pe + 4] == b"PE\0\0" and u16(opt) == 0x20B, "not a 64-bit program"
-    sections = [struct.unpack_from("<8sIIII", b, opt + u16(pe + 20) + 40 * i) for i in range(u16(pe + 6))]
+    if b[:2] != b"MZ" or pe < 64 or b[pe:pe + 4] != b"PE\0\0" or u16(opt) != 0x20B:
+        raise ValueError("not a 64-bit program")
+    header = u16(pe + 20)
+    if header < 112 or not 14 <= u32(opt + 108) <= (header - 112) // 8:
+        raise ValueError("incomplete data directory table")
+    table = opt + header
+    count = u16(pe + 6)
+    if not 1 <= count <= 96 or table + count * 40 > len(b):
+        raise ValueError("invalid section table")
+    sections = [struct.unpack_from("<8sIIII", b, table + 40 * i) for i in range(count)]
+    for _, _, _, size, raw in sections:
+        if size and (raw < table + count * 40 or raw + size > len(b)):
+            raise ValueError("invalid section data")
 
-
-    def at(rva):
+    def at(rva, length):
+        # Both the whole record and anything pointed at by it must be
+        # present in the file. Virtual zero-filled tails are not data.
         for _, vsize, va, size, raw in sections:
-            if va <= rva < va + max(vsize, size):
-                return raw + rva - va
-        raise SystemExit(f"bad address {rva:x}")
+            end = va + min(vsize or size, size)
+            if va <= rva and rva + length <= end:
+                return raw + rva - va, raw + end - va
+        raise ValueError(f"bad address {rva:x} or length {length}")
 
+    def directory(index):
+        rva, length = struct.unpack_from("<II", b, opt + 112 + 8 * index)
+        if not rva and not length:
+            return 0, 0
+        if not rva or not length:
+            raise ValueError(f"incomplete directory {index}")
+        return at(rva, length)[0], length
 
-    def imports(directory, size, name):
-        rva = u32(opt + 112 + 8 * directory)
-        o = at(rva) if rva else None
-        while o and u32(o + name):
-            s = at(u32(o + name))
-            yield b[s:b.index(b"\0", s)].decode().lower()
-            o += size
-
+    def imports(index, size, name):
+        offset, length = directory(index)
+        if not length:
+            return
+        for o in range(offset, offset + length - size + 1, size):
+            if not any(b[o:o + size]):
+                return
+            if not u32(o + name) or (index == 13 and u32(o) != 1):
+                raise ValueError("invalid import descriptor")
+            s, end = at(u32(o + name), 1)
+            name_end = b.find(b"\0", s, end)
+            if name_end <= s:
+                raise ValueError("invalid library name")
+            yield b[s:name_end].decode("ascii").lower()
+        raise ValueError("unterminated import table")
 
     bad = []
     flags = u16(opt + 70)
@@ -67,15 +101,16 @@ def check(b):
         print("ok     " if ok else "MISSING", what)
         bad += [] if ok else [what]
     # Load configuration: where linked libraries may come from (0x800 = Windows system folder only).
-    load = u32(opt + 112 + 8 * 10)
-    depends = u16(at(load) + 0x4E) if load else 0
+    load, length = directory(10)
+    depends = u16(load + 0x4E) if length >= 0x50 and 0x50 <= u32(load) <= length else 0
     print("ok     " if depends == 0x800 else "MISSING", "system-folder-only libraries")
     bad += [] if depends == 0x800 else ["DependentLoadFlags"]
-    for w in (b"--bench", b"icacls"):
-        bad += ["measuring code"] if w in b or w.decode().encode("utf-16le") in b else []
+    low = b.lower()
+    for w in ("--bench", "icacls"):
+        bad += ["measuring code"] if w.encode() in low or w.encode("utf-16le") in low else []
     # The variable a test build reads to move the program's state.
-    hook = "FASTEDIT_TEST_APPDATA"
-    bad += ["test hooks"] if hook.encode() in b or hook.encode("utf-16le") in b else []
+    hook = "fastedit_test_appdata"
+    bad += ["test hooks"] if hook.encode() in low or hook.encode("utf-16le") in low else []
     # Import descriptors, and delay load descriptors: size of one entry, offset of the name.
     static = set(imports(1, 20, 12))
     delayed = set(imports(13, 32, 4))
@@ -88,8 +123,10 @@ def check(b):
     bad += ["mentions " + w for w in network(b)]
 
     # CET shadow stack: an extended flag, kept in the debug directory (type 20).
-    rva, length = u32(opt + 112 + 8 * 6), u32(opt + 112 + 8 * 6 + 4)
-    entries = range(at(rva), at(rva) + length, 28) if rva else []
+    debug, length = directory(6)
+    if length % 28:
+        raise ValueError("incomplete debug directory entry")
+    entries = range(debug, debug + length, 28)
     # Its data must be there: a pointer into the file, to four bytes or more.
     cet = any(
         u32(o + 12) == 20 and u32(o + 24) and u32(o + 16) >= 4 and u32(o + 24) + u32(o + 16) <= len(b)

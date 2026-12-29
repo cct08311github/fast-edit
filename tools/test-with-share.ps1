@@ -2,6 +2,7 @@
 # so that one file reached both ways can be tried for real. Only the current account may
 # use the share. Never disconnect a drive or remove a share belonging to another run.
 $ErrorActionPreference = 'Stop'
+& "$PSScriptRoot/test-bench-result.ps1"
 $letter = 'Z', 'Y', 'X', 'W', 'V' | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
 if (-not $letter) { throw 'no free drive letter' }
 $drive = "${letter}:"
@@ -23,6 +24,13 @@ try {
     $env:FASTEDIT_TEST_DRIVE = "$drive\"
     cargo test --locked --release -p fastedit -- --test-threads=1
     $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        # Run the measurement-only regressions in a separate build. No full
+        # benchmark here: the measure jobs still use one shared executable.
+        $filters = 'bench::', 'boot::', 'modules::', 'gfx::tests::failing_to_create_the_card_target_records_the_error_before_fallback'
+        cargo test --locked --release -p fastedit --features bench --bin fastedit -- @filters --test-threads=1
+        $code = $LASTEXITCODE
+    }
     if ($code -eq 0) {
         # Real windows racing for the session, and requests answered over a state
         # folder of their own. A build of its own: the hook they need is never in

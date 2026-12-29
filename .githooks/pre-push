@@ -10,12 +10,23 @@ sha256=8cb79fcb83d8ed85238c3f99f83ba5ad11447edae22293c1864ca374c16175e9
 python=$(command -v python3 || command -v python) || { echo "public-check: needs Python 3" >&2; exit 1; }
 check="$(git rev-parse --git-common-dir)/public-check-$commit.py"
 matches() {
-  "$python" -c 'import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2])' "$check" "$sha256" 2>/dev/null
+  "$python" -I -c 'import hashlib, os, sys
+expected, path, *target = sys.argv[1:]
+with open(path, "rb") as f:
+    if hashlib.sha256(f.read()).hexdigest() != expected:
+        sys.exit(1)
+if target:
+    os.replace(path, target[0])' "$sha256" "$@" 2>/dev/null
 }
-if ! matches; then
-  curl -fsSL --retry 2 --max-time 60 -o "$check" \
+if ! matches "$check"; then
+  # Worktrees share this cache. Publish only a fully verified download.
+  tmp=$(mktemp "$check.XXXXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  curl -fsSL --retry 2 --max-time 60 -o "$tmp" \
     "https://raw.githubusercontent.com/cct08311github/fast-common/$commit/public-check/check.py" ||
     { echo "public-check: cannot download the check, nothing was pushed" >&2; exit 1; }
-  matches || { rm -f "$check"; echo "public-check: the check is not the expected file, nothing was pushed" >&2; exit 1; }
+  matches "$tmp" "$check" || { echo "public-check: cannot verify or publish the check, nothing was pushed" >&2; exit 1; }
+  trap - EXIT HUP INT TERM
 fi
 exec "$python" "$check" "$@"

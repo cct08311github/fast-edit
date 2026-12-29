@@ -1,5 +1,6 @@
 # Runs the built-in measurements on a build machine and shows the result in the log.
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/bench-result.ps1"
 New-Item -ItemType Directory -Force out | Out-Null
 $dir = (Resolve-Path out).Path
 $exe = (Resolve-Path exe/fastedit.exe).Path
@@ -21,24 +22,34 @@ function Shot($name, [IntPtr]$handle) {
     $s = [Drawing.Rectangle]::Intersect($client, [System.Windows.Forms.Screen]::PrimaryScreen.Bounds)
     if ($s.Width -lt 1 -or $s.Height -lt 1) { throw "$name : window outside the desktop" }
     $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height
-    $g = [System.Drawing.Graphics]::FromImage($b)
-    try { $g.CopyFromScreen($s.X, $s.Y, 0, 0, $b.Size) } finally { $g.Dispose() }
-    $b.Save("$dir/$name.png")
-    # A small copy in the log, so the picture can be checked without a download.
-    $small = New-Object System.Drawing.Bitmap $b, ([int]($s.Width * 0.8)), ([int]($s.Height * 0.8))
-    $m = New-Object System.IO.MemoryStream
-    $small.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-    "picture $name " + [Convert]::ToBase64String($m.ToArray())
+    $small = $m = $null
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($b)
+        try { $g.CopyFromScreen($s.X, $s.Y, 0, 0, $b.Size) } finally { $g.Dispose() }
+        $b.Save("$dir/$name.png")
+        # A small copy in the log, so the picture can be checked without a download.
+        $small = New-Object System.Drawing.Bitmap $b, ([int]($s.Width * 0.8)), ([int]($s.Height * 0.8))
+        $m = New-Object System.IO.MemoryStream
+        $small.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+        "picture $name " + [Convert]::ToBase64String($m.ToArray())
+    } finally {
+        if ($null -ne $m) { $m.Dispose() }
+        if ($null -ne $small) { $small.Dispose() }
+        $b.Dispose()
+    }
 }
 function Opens($path, $what, $document = "$PWD/README.md") {
     $p = Start-Process $path "`"$document`"" -PassThru
-    Start-Sleep 4
-    $p.Refresh()
-    $ok = -not $p.HasExited -and $p.MainWindowTitle.StartsWith([IO.Path]::GetFileName($document))
-    "$what : window title '$($p.MainWindowTitle)'"
-    if ($ok) { Shot $what $p.MainWindowHandle }
-    if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
-    if (-not $p.HasExited) { $p.Kill() }
+    try {
+        Start-Sleep 4
+        $p.Refresh()
+        $ok = -not $p.HasExited -and $p.MainWindowTitle.StartsWith([IO.Path]::GetFileName($document))
+        "$what : window title '$($p.MainWindowTitle)'"
+        if ($ok) { Shot $what $p.MainWindowHandle }
+        if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
+    } finally {
+        Finish-Process $p
+    }
     if (-not $ok) { throw "$what : did not open" }
 }
 Add-Type -TypeDefinition @'
@@ -81,7 +92,10 @@ public static class Win {
 Opens $exe 'window'
 # A window with many tabs, for looking at: long names in traditional and simplified
 # Chinese, the same name in different folders, and a read-only file.
-$demo = New-Item -ItemType Directory -Force tabs-demo
+# Each run needs fresh fixtures, including a new read-only demo file.
+New-Item -ItemType Directory -Force .work | Out-Null
+$fixtures = (New-Item -ItemType Directory -Path ".work/bench-$([guid]::NewGuid().ToString('N'))").FullName
+$demo = New-Item -ItemType Directory -Path "$fixtures/tabs-demo"
 $made = @()
 foreach ($i in 1..10) {
     $made += "$demo\$('{0:D2}' -f $i)-自造的很長繁體中文檔名用來看頁籤列如何省略中間部分-第$i版.txt"
@@ -95,90 +109,93 @@ $made += "$demo\short.sql"
 foreach ($f in $made) { Set-Content -Encoding utf8 $f "line one`r`n第二行`r`n" }
 Set-ItemProperty $made[-1] IsReadOnly $true
 $p = Start-Process $exe (($made | ForEach-Object { "`"$_`"" }) -join ' ') -PassThru
-Start-Sleep 6
-$p.Refresh()
-$title = $p.MainWindowTitle
-"tabs : $($made.Count) files, window title '$title'"
-$main = $p.MainWindowHandle
-function Run($id) { [Win]::PostMessage($main, 0x111, [IntPtr]$id, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 200 }
-# Two pinned tabs and five marked with a colour: the numbers are those of the command
-# table, 81 up choosing a tab by its place, 100 pinning and 101 up colouring.
-foreach ($i in 0, 1) { Run (81 + $i); Run 100 }
-foreach ($i in 1..5) { Run (82 + $i); Run (100 + $i) }
-# A tab held in the second row and taken along it, to show where it would go. The button
-# goes down only over the program's own window, comes up whatever happens, and the
-# pointer is put back where it was so that nothing measured later sees it.
-function Move-TabPointer([int]$x, [int]$y, [int]$wait = 0) {
-    if (-not [Win]::SetCursorPos($x, $y)) { throw 'the pointer cannot be moved' }
-    if ($wait) { Start-Sleep -Milliseconds $wait }
-    $actual = New-Object Win+Point
-    if (-not [Win]::GetCursorPos([ref]$actual) -or $actual.X -ne $x -or $actual.Y -ne $y) {
-        throw 'the pointer is not at the requested position'
-    }
-    if ($p.HasExited -or $main -eq [IntPtr]::Zero -or [Win]::GetForegroundWindow() -ne $main -or
-        [Win]::WindowFromPoint($actual) -ne $main) {
-        throw 'the pointer is not over the active FastEdit window'
-    }
-}
-function Stop-TabDrag {
-    try {
-        # Escape gives the drag up, so letting go moves nothing.
-        [Win]::PostMessage($main, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
-        Start-Sleep -Milliseconds 200
-    } finally {
-        [Win]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
-    }
-}
-$was = New-Object Win+Point
-$saved = $false
-$held = $false
 try {
-    $saved = [Win]::GetCursorPos([ref]$was)
-    if (-not $saved) { throw 'the original pointer position is unknown' }
-    [Win]::SetForegroundWindow($main) | Out-Null
-    $at = New-Object Win+Point
-    if (-not [Win]::ClientToScreen($main, [ref]$at)) { throw 'the window has no place on the screen' }
-    Move-TabPointer ($at.X + 40) ($at.Y + 42) 200
-    [Win]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
-    $held = $true
-    foreach ($x in 100, 250, 400) {
-        Start-Sleep -Milliseconds 100
-        Move-TabPointer ($at.X + $x) ($at.Y + 42)
+    Start-Sleep 6
+    $p.Refresh()
+    $title = $p.MainWindowTitle
+    "tabs : $($made.Count) files, window title '$title'"
+    $main = $p.MainWindowHandle
+    function Run($id) { [Win]::PostMessage($main, 0x111, [IntPtr]$id, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 200 }
+    # Two pinned tabs and five marked with a colour: the numbers are those of the command
+    # table, 81 up choosing a tab by its place, 100 pinning and 101 up colouring.
+    foreach ($i in 0, 1) { Run (81 + $i); Run 100 }
+    foreach ($i in 1..5) { Run (82 + $i); Run (100 + $i) }
+    # A tab held in the second row and taken along it, to show where it would go. The button
+    # goes down only over the program's own window, comes up whatever happens, and the
+    # pointer is put back where it was so that nothing measured later sees it.
+    function Move-TabPointer([int]$x, [int]$y, [int]$wait = 0) {
+        if (-not [Win]::SetCursorPos($x, $y)) { throw 'the pointer cannot be moved' }
+        if ($wait) { Start-Sleep -Milliseconds $wait }
+        $actual = New-Object Win+Point
+        if (-not [Win]::GetCursorPos([ref]$actual) -or $actual.X -ne $x -or $actual.Y -ne $y) {
+            throw 'the pointer is not at the requested position'
+        }
+        if ($p.HasExited -or $main -eq [IntPtr]::Zero -or [Win]::GetForegroundWindow() -ne $main -or
+            [Win]::WindowFromPoint($actual) -ne $main) {
+            throw 'the pointer is not over the active FastEdit window'
+        }
     }
-    Start-Sleep 1
-}
-catch {
-    # Said out loud: a picture without the line must not pass for one with it.
-    "::warning::tabs picture shows no drag: $($_.Exception.Message)"
-}
-finally {
-    try {
-        Shot 'tabs' $main
-    } finally {
+    function Stop-TabDrag {
         try {
-            if ($held) { Stop-TabDrag }
+            # Escape gives the drag up, so letting go moves nothing.
+            [Win]::PostMessage($main, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Milliseconds 200
         } finally {
-            if ($saved -and -not [Win]::SetCursorPos($was.X, $was.Y)) {
-                '::warning::could not restore the original pointer position'
+            [Win]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+        }
+    }
+    $was = New-Object Win+Point
+    $saved = $false
+    $held = $false
+    try {
+        $saved = [Win]::GetCursorPos([ref]$was)
+        if (-not $saved) { throw 'the original pointer position is unknown' }
+        [Win]::SetForegroundWindow($main) | Out-Null
+        $at = New-Object Win+Point
+        if (-not [Win]::ClientToScreen($main, [ref]$at)) { throw 'the window has no place on the screen' }
+        Move-TabPointer ($at.X + 40) ($at.Y + 42) 200
+        [Win]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+        $held = $true
+        foreach ($x in 100, 250, 400) {
+            Start-Sleep -Milliseconds 100
+            Move-TabPointer ($at.X + $x) ($at.Y + 42)
+        }
+        Start-Sleep 1
+    }
+    catch {
+        # Said out loud: a picture without the line must not pass for one with it.
+        "::warning::tabs picture shows no drag: $($_.Exception.Message)"
+    }
+    finally {
+        try {
+            Shot 'tabs' $main
+        } finally {
+            try {
+                if ($held) { Stop-TabDrag }
+            } finally {
+                if ($saved -and -not [Win]::SetCursorPos($was.X, $was.Y)) {
+                    '::warning::could not restore the original pointer position'
+                }
             }
         }
     }
+    if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
+    $closed = $p.HasExited
+} finally {
+    Finish-Process $p
 }
-if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; $p.WaitForExit(5000) | Out-Null }
-$closed = $p.HasExited
-if (-not $closed) { $p.Kill() }
 if (-not $title.EndsWith(' - FastEdit')) { throw 'tabs : did not open' }
 if (-not $closed) { throw 'tabs : did not close' }
 # Broken libraries beside the program must not be picked up: if one were, it could not start.
-New-Item -ItemType Directory planted | Out-Null
-Copy-Item $exe planted/fastedit.exe
+$planted = (New-Item -ItemType Directory -Path "$fixtures/planted").FullName
+Copy-Item $exe "$planted/fastedit.exe"
 $names = 'version', 'dwrite', 'd2d1', 'psapi', 'imm32', 'comdlg32', 'uxtheme', 'dwmapi', 'textinputframework', 'cryptbase', 'propsys', 'profapi', 'd3d11', 'dxgi', 'd3d10warp', 'windowscodecs', 'vcruntime140', 'comctl32',
     'shell32', 'ole32', 'oleaut32', 'combase', 'advapi32', 'crypt32', 'shlwapi', 'shcore', 'sechost', 'rpcrt4', 'msctf', 'clbcatq', 'cfgmgr32', 'windows.storage',
     'feclient', 'ntmarta', 'mpr', 'netapi32', 'srvcli', 'netutils', 'edputil', 'bcrypt', 'userenv', 'wintypes', 'textshaping', 'coremessaging', 'd3d10_1', 'd3d10_1core', 'apphelp', 'cscapi'
 foreach ($n in $names) {
-    Set-Content "planted/$n.dll" 'not a library'
+    Set-Content "$planted/$n.dll" 'not a library'
 }
-Opens (Resolve-Path planted/fastedit.exe).Path 'planted'
+Opens "$planted/fastedit.exe" 'planted'
 
 # Some libraries are only loaded when first needed, the file dialog's among them. The
 # planted files are not libraries, and some components carry on when a library fails to
@@ -243,13 +260,11 @@ function Dialog($folder, $picture) {
         if (-not $p.WaitForExit(10000)) { throw 'planted dialog: the program did not close' }
         $modules | Where-Object { $_ -ne $own }
     } finally {
-        if (-not $p.HasExited) { $p.Kill() }
+        Finish-Process $p
     }
 }
-$planted = (Resolve-Path planted).Path
-New-Item -ItemType Directory clean | Out-Null
-Copy-Item $exe clean/fastedit.exe
-$clean = (Resolve-Path clean).Path
+$clean = (New-Item -ItemType Directory -Path "$fixtures/clean").FullName
+Copy-Item $exe "$clean/fastedit.exe"
 $system = "$env:SystemRoot\System32\", "$env:SystemRoot\WinSxS\"
 # Two runs of each, taken in turn, since what else a dialog brings in can differ from run
 # to run: a library counts as expected only if both clean runs had it, and as missing only
@@ -276,13 +291,15 @@ if ($missing) { throw "planted dialog: loaded from a clean folder but not beside
 # bench.rs creates a new report named after its process. Never accept an old one.
 $previous = @(Get-ChildItem -LiteralPath $dir -File -Force -Filter 'FastEdit-量測結果-*.txt' | ForEach-Object FullName)
 $p = Start-Process $bench "--bench `"$dir`" 1" -PassThru
-$done = $p.WaitForExit(900000)
-if (-not $done) { $p.Kill() }
+try {
+    $result = Read-BenchResult $p $dir $previous
+} finally {
+    $p.Dispose()
+}
 $remaining = @(Get-ChildItem "$env:LOCALAPPDATA/FastEdit" -Recurse -File -ErrorAction SilentlyContinue)
 "FastEdit local data files including preferences and session records: $($remaining.Count)"
-$report = Join-Path $dir "FastEdit-量測結果-$($p.Id).txt"
-if ($report -in $previous) { throw 'bench: the report already existed before this run' }
-$t = Get-Content -LiteralPath $report -Raw -Encoding UTF8
+$report = $result.Path
+$t = $result.Text
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $t
 $t | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
@@ -292,8 +309,7 @@ foreach ($part in ($t -split "(?m)^== ")) {
     $i++
     "::notice title=bench $i::" + ($part.Trim() -replace '%', '%25' -replace "`r?`n", '%0A')
 }
-if (-not $done) { exit 1 }
-if ($p.ExitCode -ne 0) { throw "bench: process failed with exit code $($p.ExitCode)" }
+if ($result.Failure) { throw $result.Failure }
 # What this computer could not measure is said out loud: neither passed nor missed.
 if ($t -cmatch '(?m)^未量測：([1-9]\d*) 項\r?\n((?:    .*\r?\n)+)') {
     "::warning::未量測 $($Matches[1]) 項：$((($Matches[2] -split "\r?\n") | ForEach-Object Trim | Where-Object { $_ }) -join '、')"

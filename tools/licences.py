@@ -111,7 +111,9 @@ def notices(name, expression, files, allowed):
         if not found or not clean(found):
             raise Problem(f"{name}: no licence file for {licence}")
         texts.append(clean(found))
-    texts += [clean(low[n]) for n in sorted(low) if n.split(".")[0] in ("copyright", "notice")]
+    for n in sorted(low):
+        if n.split(".")[0] in ("copyright", "notice") and (text := clean(low[n])):
+            texts.append(text)
     return adopted, texts
 
 
@@ -214,32 +216,56 @@ def standard_library(allowed):
         inside, outside = page.split('<h2 id="out-of-tree-dependencies">')
     except (OSError, ValueError) as e:
         raise Problem(f"standard library: the toolchain's notices cannot be read ({e})")
+    def field(block, pattern, name):
+        match = re.search(pattern, block, re.S)
+        if not match or not match[1].strip():
+            raise Problem(f"standard library: missing or malformed {name}")
+        return html.unescape(match[1])
+
+    def licence_text(licence):
+        try:
+            text = clean((docs / "licenses" / f"{licence}.txt").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as e:
+            raise Problem(f"standard library: cannot read {licence} ({e})") from e
+        if not text:
+            raise Problem(f"standard library: empty {licence}")
+        return text
+
     # Apache-2.0 first: the toolchain's MIT text is a blank form without a copyright line.
     order = sorted(allowed, key=lambda x: x != "Apache-2.0")
     entries = []
+    root_seen = False
     for block in inside.split("<b>File/Directory:</b>")[1:]:
-        path = html.unescape(re.search(r"<code>(.*?)</code>", block, re.S).group(1))
+        path = field(block, r"<code>([^<]*)</code>", "file or directory")
+        root_seen |= path == "."
         if "fuchsia" in path:  # not compiled for Windows
             continue
-        expression = html.unescape(re.search(r"<b>License:</b>\s*(.*?)</p>", block, re.S).group(1))
+        expression = field(block, r"<b>License:</b>\s*([^<]*)</p>", "licence")
         owners = [html.unescape(o) for o in re.findall(r"<b>Copyright:</b>\s*(.*?)</p>", block, re.S)]
+        if not owners or any(not o.strip() for o in owners):
+            raise Problem(f"standard library: missing copyright for {path}")
         adopted = choose(expression, order)
         if adopted is None:
             raise Problem(f"standard library {path}: licence '{expression}' is not allowed by deny.toml")
-        texts = [clean((docs / "licenses" / f"{x}.txt").read_text(encoding="utf-8")) for x in adopted]
+        texts = [licence_text(x) for x in adopted]
         name = "Rust 標準函式庫" if path == "." else f"Rust 標準函式庫 {path}"
         description = f"授權標示 {expression}，採用 {' 與 '.join(adopted)}；Copyright {'; '.join(owners)}"
         entries.append((name, description, texts))
+    if not root_seen:
+        raise Problem("standard library: missing root notice")
     missing = set(STD_LINKED)
     for block in outside.split("<h3>")[1:]:
-        title = re.search(r"📦\s*(.*?)</h3>", block).group(1)
-        crate, version = re.fullmatch(r"(.+?)-(\d+\.\d+\..*)", title).groups()
+        title = field(block, r"📦\s*([^<]*)</h3>", "crate title")
+        match = re.fullmatch(r"(.+?)-(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)", title)
+        if not match:
+            raise Problem(f"standard library: invalid crate title {title}")
+        crate, version = match.groups()
         if crate in STD_ELSEWHERE:
             continue
         if crate not in STD_LINKED:
             raise Problem(f"standard library: unknown crate {title}; add it to STD_LINKED or STD_ELSEWHERE")
         missing.discard(crate)
-        expression = html.unescape(re.search(r"<b>License:</b>\s*(.*?)</p>", block).group(1))
+        expression = field(block, r"<b>License:</b>\s*([^<]*)</p>", "licence")
         files = {f: html.unescape(t) for f, t in re.findall(r"<summary><code>(.*?)</code></summary>\s*<pre>(.*?)</pre>", block, re.S)}
         name = f"{crate} {version}（標準函式庫）"
         adopted, texts = notices(name, expression, files, allowed)

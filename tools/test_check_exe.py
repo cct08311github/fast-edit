@@ -12,14 +12,17 @@ def program(cet=1, extra=b""):
     b = bytearray(0x800)
     put = lambda fmt, o, *v: struct.pack_into("<" + fmt, b, o, *v)
     pe, opt = 0x80, 0x80 + 24
+    b[:2] = b"MZ"
     put("I", 0x3C, pe)
     b[pe:pe + 4] = b"PE\0\0"
     put("H", pe + 6, 1)  # sections
     put("H", pe + 20, 240)  # size of the optional header
     put("HBB", opt, 0x20B, 14, 44)  # magic, linker version
     put("H", opt + 70, 0x4160)
-    put("8sIIII", opt + 240, b".all", 0x800, 0, 0x800, 0)
+    put("I", opt + 108, 16)
+    put("8sIIII", opt + 240, b".all", 0x600, 0x200, 0x600, 0x200)
     put("II", opt + 112 + 8 * 10, 0x400, 0x100)  # load configuration
+    put("I", 0x400, 0x100)
     put("H", 0x400 + 0x4E, 0x800)
     put("II", opt + 112 + 8 * 6, 0x600, 28)  # debug directory
     put("I", 0x600 + 12, 20)  # extended DLL characteristics
@@ -41,6 +44,62 @@ class Program(unittest.TestCase):
         self.assertEqual(bad, [])
         self.assertIn("linker 14.44", out)
 
+    def test_all_dll_characteristics_are_required(self):
+        for bit, name in [(0x20, "64-bit ASLR"), (0x40, "ASLR"), (0x100, "DEP"), (0x4000, "Control Flow Guard")]:
+            b = bytearray(program())
+            struct.pack_into("<H", b, 0x98 + 70, 0x4160 ^ bit)
+            self.assertEqual(problems(bytes(b))[0], [name])
+
+    def test_load_configuration_requires_both_sizes_and_system_only(self):
+        for offset, value in [(0x98 + 112 + 8 * 10 + 4, 0x4F), (0x400, 0x4F), (0x400, 0x101), (0x44E, 0x400)]:
+            with self.subTest(offset=offset, value=value):
+                b = bytearray(program())
+                struct.pack_into("<I", b, offset, value)
+                self.assertTrue(problems(bytes(b))[0])
+
+    def test_malformed_headers_and_directories_fail_closed(self):
+        opt = 0x98
+        debug = opt + 112 + 8 * 6
+        load = opt + 112 + 8 * 10
+        for offset, value in [
+            (0x3C, 0x7FF), (0x80 + 20, 112), (opt + 108, 10), (opt + 108, 17),
+            (opt + 240 + 16, 0x200), (opt + 240 + 16, 0x280), (opt + 240 + 16, 0x41B),
+            (debug, 0x7FE), (debug + 4, 0), (debug + 4, 27), (debug + 4, 29),
+            (debug + 4, 28 * 20), (load, 0x7FF), (load + 4, 0x401), (load, 0),
+        ]:
+            with self.subTest(offset=offset, value=value):
+                b = bytearray(program())
+                struct.pack_into("<I", b, offset, value)
+                self.assertTrue(problems(bytes(b))[0])
+        for length in [0, 0x3F, opt + 10, opt + 240 + 24, 0x61B]:
+            with self.subTest(length=length):
+                self.assertTrue(problems(program()[:length])[0])
+
+    def test_static_and_delay_imports_are_bounded_and_checked(self):
+        for index, size, name in [(1, 20, 12), (13, 32, 4)]:
+            def image(dll, length=size * 2, address=0x350):
+                b = bytearray(program())
+                struct.pack_into("<II", b, 0x98 + 112 + 8 * index, 0x300, length)
+                if index == 13:
+                    struct.pack_into("<I", b, 0x300, 1)  # delay descriptor uses RVAs
+                struct.pack_into("<I", b, 0x300 + name, address)
+                b[0x350:0x350 + len(dll)] = dll
+                return bytes(b)
+            for dll in [b"Kernel32.dll", b"api-ms-win-core-file-l1-1-0.dll", b"api-ms-win-crt-string-l1-1-0.dll"]:
+                self.assertEqual(problems(image(dll))[0], [])
+            self.assertEqual(bool(problems(image(b"SHELL32.dll"))[0]), index == 1)
+            for dll in [b"other.dll", b"api-ms-win-unknown.dll", b"\xff.dll", b""]:
+                self.assertTrue(problems(image(dll))[0])
+            for length in [0, size - 1, size, 0x1000]:
+                self.assertTrue(problems(image(b"kernel32.dll", length=length))[0])
+            self.assertTrue(problems(image(b"kernel32.dll", address=0x900))[0])
+            self.assertTrue(problems(image(b"kernel32.dll", address=0x7FF)[:-1] + b"x")[0])
+
+    def test_mixed_case_tool_and_hook_markers_are_refused(self):
+        for word, reason in [("--BeNch", "measuring code"), ("ICacls.exe", "measuring code"), ("FastEdit_Test_AppData", "test hooks")]:
+            for enc in ("ascii", "utf-16le"):
+                self.assertEqual(problems(program(extra=word.encode(enc)))[0], [reason])
+
     def test_the_cet_bit_is_required(self):
         self.assertEqual(problems(program(cet=0))[0], ["CETCOMPAT"])
 
@@ -52,7 +111,7 @@ class Program(unittest.TestCase):
                 struct.pack_into("<I", b, 0x600 + 16, size)
                 struct.pack_into("<I", b, 0x600 + 24, data)
                 # What offset zero holds must not pass for the bit.
-                b[0] = 1
+                self.assertTrue(b[0] & 1)
                 self.assertEqual(problems(bytes(b))[0], ["CETCOMPAT"])
 
     def test_a_build_with_test_hooks_is_refused(self):

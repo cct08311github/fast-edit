@@ -1,9 +1,11 @@
 """python3 -m unittest discover -s tools"""
 import sys, tempfile, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import licences
 from licences import Problem, choose, data, data_notices, licence_dir, linked_packages, notices, render
 
 ALLOWED = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Unlicense"]
@@ -105,6 +107,53 @@ class Licences(unittest.TestCase):
             licence_dir(p, Path("common/other/rust"))
         with self.assertRaises(Problem):
             licence_dir(dict(p, license="MIT OR Apache-2.0"), folder)
+
+    def test_empty_optional_notices_never_make_empty_sections(self):
+        files = {"LICENSE": "text", "NOTICE": "  \r\n", "Copyright.txt": "\ufeff\t\n"}
+        self.assertEqual(notices("a 1.0.0", "MIT", files, ALLOWED), (["MIT"], ["text"]))
+
+    def test_check_is_read_only_for_current_missing_and_stale_files(self):
+        with scratch() as d, patch.object(licences, "generate", return_value=b"current"):
+            out = Path(d) / "licences.txt"
+            with patch.object(licences, "OUTPUT", out):
+                with self.assertRaisesRegex(SystemExit, "out of date"):
+                    licences.main(["--check"])
+                self.assertFalse(out.exists())
+                out.write_bytes(b"old")
+                with self.assertRaisesRegex(SystemExit, "out of date"):
+                    licences.main(["--check"])
+                self.assertEqual(out.read_bytes(), b"old")
+                out.write_bytes(b"current")
+                with patch("builtins.print") as log:
+                    licences.main(["--check"])
+                    log.assert_called_once()
+
+    def test_standard_library_rejects_changed_markup_and_empty_licences(self):
+        inside = "<b>File/Directory:</b><code>.</code><b>License:</b> MIT</p><b>Copyright:</b> A</p>"
+        divider = '<h2 id="out-of-tree-dependencies">'
+        outside = "<h3>📦 example-1.2.3</h3><b>License:</b> MIT</p><summary><code>LICENSE</code></summary><pre>X</pre>"
+        valid = inside + divider + outside
+        with scratch() as d, patch.object(licences, "run", return_value=d), patch.object(licences, "STD_LINKED", {"example"}):
+            docs = Path(d) / "share/doc/rust"
+            (docs / "licenses").mkdir(parents=True)
+            notice = docs / "licenses/MIT.txt"
+            notice.write_text("MIT", encoding="utf-8")
+            page = docs / "COPYRIGHT-library.html"
+            page.write_text(valid, encoding="utf-8")
+            self.assertEqual([v[2] for v in licences.standard_library(ALLOWED)], [["MIT"], ["X"]])
+            for token in [inside, divider, "<code>.</code>", "📦", "-1.2.3", "<b>Copyright:</b>", "<summary>"]:
+                with self.subTest(token=token), self.assertRaises(Problem):
+                    page.write_text(valid.replace(token, ""), encoding="utf-8")
+                    licences.standard_library(ALLOWED)
+            for broken in [inside.replace("<b>License:</b>", "") + divider + outside,
+                           inside + divider + outside.replace("<b>License:</b>", "")]:
+                page.write_text(broken, encoding="utf-8")
+                with self.assertRaises(Problem):
+                    licences.standard_library(ALLOWED)
+            page.write_text(valid, encoding="utf-8")
+            notice.write_text("\n", encoding="utf-8")
+            with self.assertRaises(Problem):
+                licences.standard_library(ALLOWED)
 
     def test_data_licences(self):
         with scratch() as d:

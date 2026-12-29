@@ -91,9 +91,16 @@ fn list(failed: &[(String, String)], total: usize) -> String {
 pub fn repaint_later() -> Arc<dyn Fn() + Send + Sync> {
     Arc::new(|| post(|_| {}))
 }
-/// From a worker only. The sender may have to take its own result back.
+/// For worker results without share handles. The worker must hold no
+/// locks needed by the window: it may have to take its own result back.
 pub fn deliver(tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
-    background::offer(f, move |reply| post(move |a| a.receive_reply(tab, of, reply)));
+    deliver_sources(tab, of, background::Sources::default(), f);
+}
+
+/// A worker returning a file or snapshot must guard the sources it
+/// actually returns, even if the tab has since moved or been replaced.
+pub fn deliver_sources(tab: u64, of: Version, sources: background::Sources, f: impl FnOnce(&mut App, usize) + Send + 'static) {
+    background::offer(sources, f, move |reply| post(move |a| a.receive_reply(tab, of, reply)));
 }
 
 #[test]
@@ -343,7 +350,7 @@ impl App {
     }
     #[cfg(test)]
     pub fn receive(&mut self, tab: u64, of: Version, f: impl FnOnce(&mut App, usize) + Send + 'static) {
-        background::offer(f, |reply| self.receive_reply(tab, of, reply));
+        background::offer(background::Sources::default(), f, |reply| self.receive_reply(tab, of, reply));
     }
     /// A changed or closed tab discards its result without closing the
     /// last file handle on the screen thread.
@@ -352,7 +359,7 @@ impl App {
         self.in_background(|a| {
             match a.at(tab).filter(|&i| a.tabs[i].is(of)) {
                 Some(i) => {
-                    reply.take()(a, i);
+                    reply.dispatch(|f| f(a, i));
                     a.trim_undo();
                 }
                 None => drop(reply),

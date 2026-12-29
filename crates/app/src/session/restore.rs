@@ -1,7 +1,7 @@
 //! Turn one dormant entry into a view. A failed read leaves the tab in
 //! place. Any pending typing is retained separately rather than applied to
 //! different bytes.
-use crate::app::{deliver, repaint_later, App};
+use crate::app::{deliver_sources, repaint_later, App};
 use crate::background;
 use crate::files::{self, Opened, Scan, Stamp};
 use crate::memory::fingerprint;
@@ -102,7 +102,11 @@ impl App {
             }
             let result = files::open_scoped(&path, repaint_later(), local_only)
                 .and_then(|o| read(o, stamp, digest, enc, place, &cancel));
-            deliver(tab, of, move |a, i| a.read_session_entry(i, result));
+            let sources = background::Sources::one(result.as_ref().ok().map(|r| &r.file.source));
+            deliver_sources(tab, of, sources, move |a, i| {
+                let result = background::accept_file(result, |r| Some(&r.file.source));
+                a.read_session_entry(i, result);
+            });
         });
         if let Err(e) = started {
             self.read_session_entry(self.active, Err(e));

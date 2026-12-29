@@ -1,6 +1,6 @@
 //! Background format changes. Reinterpretation only replaces the index.
 //! Rewriting prepares a new private source and commits one undoable step.
-use crate::app::{deliver, repaint_later, App, Ask};
+use crate::app::{deliver_sources, repaint_later, App, Ask};
 use crate::background;
 use crate::files::{self, Stamp};
 use crate::tab::{Buffer, State, Tab, Version};
@@ -152,6 +152,17 @@ enum Output {
     Unchanged,
     Read(Snapshot, Format, [u64; 3]),
     Ready(Snapshot, Format, [u64; 3]),
+}
+
+fn output_snapshot(output: &Output) -> Option<&Snapshot> {
+    match output {
+        Output::Read(s, ..) | Output::Ready(s, ..) => Some(s),
+        _ => None,
+    }
+}
+
+fn change_sources(input: &Snapshot, result: &io::Result<Output>) -> background::Sources {
+    background::Sources::snapshots(input, result.as_ref().ok().and_then(output_snapshot))
 }
 
 fn indexed_format(s: &Snapshot, default: Eol) -> io::Result<Format> {
@@ -339,7 +350,11 @@ impl App {
         let started = background::scan_job(&path, tab, input.len() > SMALL_FILE, move || {
             let result = request.run(&input, confirmed);
             if request.observed || !request.cancel.load(Ordering::Relaxed) {
-                deliver(tab, Version::Content(request.token), move |a, i| a.changed_format(i, request, input, result));
+                let sources = change_sources(&input, &result);
+                deliver_sources(tab, Version::Content(request.token), sources, move |a, i| {
+                    let result = background::accept_file(result, |output| output_snapshot(output).and_then(Snapshot::base));
+                    a.changed_format(i, request, input, result);
+                });
             }
         });
         if let Err(e) = started {
@@ -388,7 +403,7 @@ impl App {
             self.tabs[i].buf.observed_encryption(tab, request.token, request.path.as_deref(), request.stamp);
         }
         if !current {
-            background::release((input, result));
+            change_sources(&input, &result).release((input, result));
             return;
         }
         let t = &mut self.tabs[i];
@@ -409,7 +424,7 @@ impl App {
             Ok(Output::Read(s, format, pos)) => {
                 if !b.can_reinterpret() || !b.doc.snapshot().same_as(&input) {
                     b.explain_reinterpret();
-                    background::release(s);
+                    background::Sources::one(s.base()).release(s);
                     return;
                 }
                 let Some(src) = s.base().cloned() else { return };
@@ -428,12 +443,12 @@ impl App {
                         b.message += "。目前無法監看外部變更";
                     }
                 }
-                background::release(input);
+                background::Sources::one(input.base()).release(input);
             }
             Ok(Output::Ready(s, format, pos)) => {
                 let held = s.base().cloned();
                 if let Err(e) = b.doc.converted(&input, s, request.before, format, v.caret) {
-                    background::release(held);
+                    background::Sources::one(held.as_ref()).release(held);
                     return self.ask(tab, Ask::error(crate::diagnostics::Stage::Convert, None, format!("{name}\n\n{e}")));
                 }
                 b.follow_format(v);

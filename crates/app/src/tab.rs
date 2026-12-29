@@ -480,7 +480,7 @@ impl Tab {
         b.unrestorable = None;
         let old = (std::mem::replace(&mut b.doc, doc), std::mem::replace(&mut b.source, source));
         // Freeing a large document takes a while, which the screen must not notice.
-        // Without a thread, it is freed here and now.
+        // Share handles keep a background owner even when the queue is full.
         background::release_document(b.path.as_deref(), old);
     }
 
@@ -668,7 +668,8 @@ impl App {
             b.counting = Counting::Running(stop.clone(), b.doc.revision());
             let started = background::spawn(move || {
                 let counted = snap.resolve(&stop);
-                deliver(tab, of, move |a, i| a.lines_counted(i, snap, counted));
+                let sources = background::Sources::snapshots(&snap, counted.as_ref().ok());
+                crate::app::deliver_sources(tab, of, sources, move |a, i| a.lines_counted(i, snap, counted));
             });
             if started.is_err() {
                 b.counting = Counting::Failed;
@@ -691,7 +692,7 @@ impl App {
     fn lines_counted(&mut self, i: usize, snap: Snapshot, counted: io::Result<Snapshot>) {
         let b = &mut self.tabs[i].buf;
         let Counting::Running(_, revision) = std::mem::take(&mut b.counting) else {
-            return background::release((snap, counted));
+            return background::Sources::snapshots(&snap, counted.as_ref().ok()).release((snap, counted));
         };
         let current = revision == b.doc.revision() && b.changing.is_none() && !b.saving;
         match &counted {
@@ -710,7 +711,7 @@ impl App {
             _ => {}
         }
         // It may hold the last handle of a source that history has let go.
-        background::release((snap, counted));
+        background::Sources::snapshots(&snap, counted.as_ref().ok()).release((snap, counted));
     }
 
     pub(crate) fn compared(&mut self, i: usize, verified: bool) {

@@ -1,6 +1,6 @@
 //! Opening files into tabs: which tab a file goes to, and that no file is open twice.
 //! The disk is only touched on other threads.
-use crate::app::{deliver, repaint_later, App, Ask};
+use crate::app::{deliver, deliver_sources, repaint_later, App, Ask};
 use crate::background;
 use crate::files::{self, Opened, Probe, Scan};
 use crate::instance::Destination;
@@ -297,10 +297,12 @@ impl App {
                 (Load::Back(back), Ok(o)) => Load::Back(back.aligned(o)),
                 _ => how,
             };
-            deliver(tab, of, move |a, i| {
+            let sources = background::Sources::one(r.as_ref().ok().map(|o| &o.source));
+            deliver_sources(tab, of, sources, move |a, i| {
                 // F5 may still be opening the handle when the user navigates.
                 let v = &a.tabs[i].view;
                 let at = if keep { (v.top, v.caret) } else { (0, 0) };
+                let r = background::accept_file(r, |o| Some(&o.source));
                 a.open_ended(i, r, path, seen, at, how);
             });
         });
@@ -480,12 +482,14 @@ impl App {
         }
         let (path, count) = (Probe::new(&a.o.path, a.o.local_only), paths.len());
         // Shared, so that it is still here if no thread can be had.
+        let sources = background::Sources::one(Some(&a.o.source));
         let held = Arc::new(Mutex::new(Some(a)));
         let there = held.clone();
         let started = background::spawn(move || {
             let found = files::which_are(path, paths);
-            deliver(tab, of, move |app, i| {
-                if let Some(a) = there.lock().unwrap().take() {
+            deliver_sources(tab, of, sources, move |app, i| {
+                let arrival = there.lock().unwrap().take();
+                if let Some(a) = arrival {
                     app.identified(i, a, found);
                 }
             });

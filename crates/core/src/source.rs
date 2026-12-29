@@ -543,6 +543,12 @@ impl Source {
     pub fn in_memory(&self) -> bool {
         self.mem.get().is_some()
     }
+    /// A paged share can block on close, even after the document has moved.
+    /// Consult only the original group and the published in-memory state.
+    pub fn share_group(&self) -> Option<&str> {
+        let p = self.pager.as_ref()?;
+        (!self.in_memory() && watchplan::is_share(&p.group)).then_some(&p.group)
+    }
     pub fn read_failures(&self) -> u64 {
         self.failures.load(Ordering::Relaxed)
     }

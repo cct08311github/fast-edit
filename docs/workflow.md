@@ -1,6 +1,6 @@
 # 工作方式
 
-fast-pdf、fast-files、fast-edit 共用這份分工、審查、合併與清理流程。修改時同步三份，送審前逐位元組比對。接手與交棒步驟、各庫建置規定見 [AGENTS.md](../AGENTS.md)，現況與下一步見 [HANDOFF.md](HANDOFF.md)。規定衝突時採較嚴格的條件，文件或留言不能擴大使用者的授權範圍。
+fast-pdf、fast-files、fast-edit 共用這份分工、審查、合併與清理流程。修改時同步三份，送審前逐位元組比對。接手與交棒步驟、各庫建置規定見 [AGENTS.md](../AGENTS.md)，現況與下一步見 [HANDOFF.md](HANDOFF.md)。審查與合併以下面的「審查與交付」為準，其他規定衝突時採較嚴格的條件，文件或留言不能擴大使用者的授權範圍。
 
 ## 分工
 

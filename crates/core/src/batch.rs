@@ -190,6 +190,11 @@ impl Snapshot {
             boundaries.require(&after, after.len() - start, cancel)?;
             boundaries.require(&after, after.len() - end, cancel)?;
         }
+        // Several individually affordable edits can exceed the capacity
+        // of a single recovery record. Check the complete proposed result.
+        if changed {
+            crate::backup::check_batch(&after, || check_cancel(cancel))?;
+        }
         check_cancel(cancel)?;
         Ok(Batch { before: self.clone(), after, cost, changed })
     }

@@ -21,6 +21,27 @@ fn trim(docs: &mut [Document], active: usize, budget: u64) -> usize {
 }
 
 #[test]
+fn out_of_bounds_edits_report_failure_without_touching_a_redo_branch() {
+    let mut d = doc(b"abc");
+    d.try_edit(1, 2, b"x", 2, EditKind::Single).unwrap();
+    assert_eq!(contents(&d), b"axc");
+    assert_eq!(d.undo(3), Some(2));
+    let original = d.snapshot().clone();
+    let state = (d.revision(), d.dirty(), d.history_bytes());
+    for (a, b) in [(2, 1), (0, 4), (4, 4), (u64::MAX, u64::MAX)] {
+        let err = d.try_edit(a, b, b"bad", a, EditKind::Typing).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        #[cfg(not(debug_assertions))]
+        d.edit(a, b, b"bad", a, EditKind::Typing);
+        assert!(d.snapshot().same_as(&original));
+        assert_eq!((d.revision(), d.dirty(), d.history_bytes()), state);
+        assert_eq!(contents(&d), b"abc");
+    }
+    assert_eq!(d.redo(2), Some(3));
+    assert_eq!(contents(&d), b"axc");
+}
+
+#[test]
 fn saved_bytes_are_available_only_while_their_exact_version_survives() {
     let mut d = doc(b"original");
     assert!(d.saved_snapshot().unwrap().same_as(d.snapshot()));

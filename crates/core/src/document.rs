@@ -119,16 +119,23 @@ impl Document {
 
     /// Replaces `[start, end)`. `caret` is where the caret was, for undo.
     pub fn edit(&mut self, start: u64, end: u64, text: &[u8], caret: u64, kind: EditKind) {
-        debug_assert!(start <= end && end <= self.cur.len());
         // A release build must not abort, and lose unsaved typing, over a bad range.
+        let result = self.try_edit(start, end, text, caret, kind);
+        debug_assert!(result.is_ok());
+    }
+
+    /// As edit, but report stale byte ranges before changing any state.
+    /// Callers that require character boundaries must still use can_splice.
+    pub fn try_edit(&mut self, start: u64, end: u64, text: &[u8], caret: u64, kind: EditKind) -> std::io::Result<()> {
         if start > end || end > self.cur.len() {
-            return;
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "修改範圍錯誤或超出文件，已保留原文"));
         }
         let after = start + text.len() as u64;
         let joins = self.continues_group(start, end, kind);
         let (next, cost) = self.cur.replace(start, end, text);
         let edges = Some((start, self.cur.len() - end));
         self.record(next, cost, caret, joins, (kind != EditKind::Single).then_some((kind, after)), edges);
+        Ok(())
     }
 
     /// Install a verified conversion as a single undoable revision. The

@@ -324,8 +324,7 @@ impl Store {
     }
 
     pub fn write_settings(&mut self, s: &Settings) -> io::Result<()> {
-        let bytes = s.encode();
-        Settings::decode(&bytes)?;
+        let bytes = s.try_encode()?;
         let old = self.preferences()?;
         if old.as_ref().map(|(_, b, _)| b) != self.settings.as_ref() {
             return Err(io::Error::other("設定檔已變動，請重新載入。原檔已保留"));

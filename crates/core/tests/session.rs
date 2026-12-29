@@ -211,6 +211,20 @@ fn preferences_are_versioned_utf8_with_optional_bom_and_comments() {
 }
 
 #[test]
+fn checked_preferences_keep_privacy_flags_and_refuse_invalid_font_sizes() {
+    for font_size in [0, 7, 8, 40, 41, u32::MAX] {
+        let value = Settings { recent: false, single_row: true, backup: false, font_size };
+        if matches!(font_size, 8 | 40) {
+            let bytes = value.try_encode().unwrap();
+            assert_eq!(bytes, value.encode());
+            assert_eq!(Settings::decode(&bytes).unwrap(), value);
+        } else {
+            assert_eq!(value.try_encode().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+}
+
+#[test]
 fn errors_identify_the_settings_line_including_invalid_utf8() {
     let bad = |bytes: &[u8], n| {
         let error = Settings::decode(bytes).unwrap_err();

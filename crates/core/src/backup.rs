@@ -158,6 +158,50 @@ impl Ranges {
     }
 }
 
+/// Validate exactly the ranges the writer emits. A dry run needs neither
+/// file reads nor an output buffer, and can stop at every bounded chunk.
+fn delta(
+    snap: &Snapshot, base: &Source, mut emit: impl FnMut(u64, u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut ranges = Ranges::default();
+    let mut remaining = snap.len();
+    let mut range = |off: u64, n: u64, added: &[u8]| {
+        ranges.check(off, n, remaining, base.len(), snap.enc)?;
+        remaining -= n;
+        emit(off, n, added)
+    };
+    for part in snap.parts() {
+        match part {
+            Part::File(s, off, n) if std::ptr::eq(s.as_ref(), base) => range(off, n, &[])?,
+            Part::File(..) => return Err(invalid()),
+            Part::Added(mut rest) => {
+                // Restored chunks are independently indexed pieces.
+                // A Big5 trail, for example, must not become a new lead.
+                while !rest.is_empty() {
+                    let mut n = CHUNK.min(rest.len());
+                    if snap.enc.mbcs() {
+                        n = snap.enc.snap(rest, n);
+                    }
+                    range(ABSENT, n as u64, &rest[..n])?;
+                    rest = &rest[n..];
+                }
+            }
+        }
+    }
+    if remaining != 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_batch(snap: &Snapshot, check: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    if snap.len() <= SMALL_FILE {
+        return Ok(());
+    }
+    let base = snap.base().filter(|s| s.len() <= MAX_OFFSET).ok_or_else(invalid)?;
+    delta(snap, base, |_, _, _| check())
+}
+
 /// Stream a complete small document, or just the edits to `base`. The caller
 /// must discard the partial output on any failure.
 pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Result<()> {
@@ -182,37 +226,11 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
     out.put(&snap.len().to_le_bytes())?;
     out.put(&base.map_or(ABSENT, Source::len).to_le_bytes())?;
     if let Some(base) = base {
-        let mut ranges = Ranges::default();
-        let mut remaining = snap.len();
-        let mut range = |off: u64, n: u64, added: &[u8]| {
-            ranges.check(off, n, remaining, base.len(), snap.enc)?;
-            remaining -= n;
+        delta(snap, base, |off, n, added| {
             out.put(&off.to_le_bytes())?;
             out.put(&n.to_le_bytes())?;
             out.put(added)
-        };
-        for part in snap.parts() {
-            match part {
-                Part::File(s, off, n) if std::ptr::eq(s.as_ref(), base) => range(off, n, &[])?,
-                Part::File(..) => return Err(invalid()),
-                Part::Added(b) => {
-                    // Restored chunks are independently indexed pieces.
-                    // A Big5 trail, for example, must not become a new lead.
-                    let mut rest = b;
-                    while !rest.is_empty() {
-                        let mut n = CHUNK.min(rest.len());
-                        if snap.enc.mbcs() {
-                            n = snap.enc.snap(rest, n);
-                        }
-                        range(ABSENT, n as u64, &rest[..n])?;
-                        rest = &rest[n..];
-                    }
-                }
-            }
-        }
-        if remaining != 0 {
-            return Err(invalid());
-        }
+        })?;
     } else {
         let mut buf = Vec::new();
         for off in (0..snap.len()).step_by(CHUNK) {

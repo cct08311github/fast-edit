@@ -43,6 +43,27 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Longest wait per worker while the screen's queue stays busy.
 const YIELD_LIMIT: Duration = Duration::from_secs(1);
 
+// Claim and stop use a single atomic so a claim cannot race past failure.
+// Even a u64::MAX-byte source has far fewer than usize::MAX pages.
+#[derive(Default)]
+struct IndexJobs(AtomicUsize);
+
+impl IndexJobs {
+    fn take(&self, pages: usize) -> Option<usize> {
+        self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |first| {
+            (first < pages).then(|| first + PER_JOB)
+        }).ok()
+    }
+
+    fn fail(&self) {
+        self.0.store(usize::MAX, Ordering::Relaxed);
+    }
+
+    fn failed(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == usize::MAX
+    }
+}
+
 /// Threads reading pages for the screen: at most this many for one drive or share, and
 /// this many in all, however many files are open.
 const READERS_EACH: usize = 4;
@@ -719,24 +740,19 @@ impl Source {
         } else {
             Vec::new()
         };
-        let next = AtomicUsize::new(0);
-        let ok = AtomicBool::new(true);
+        let jobs = IndexJobs::default();
         std::thread::scope(|s| {
             let work = || {
                 // Already resident bytes are immutable. Scan them in place instead of copying a job per thread.
                 let mem = self.mem.get();
                 let mut waiting = None;
                 let mut buf = if mem.is_none() { vec![0; self.len.min(BATCH as u64) as usize] } else { Vec::new() };
-                loop {
-                    let first = next.fetch_add(PER_JOB, Ordering::Relaxed);
-                    if first >= pages {
-                        return;
-                    }
+                while let Some(first) = jobs.take(pages) {
                     let off = (first * PAGE) as u64;
                     let n = (self.len - off).min(BATCH as u64) as usize;
                     self.yield_to_screen(cancel, &mut waiting);
-                    if cancel.load(Ordering::Relaxed) {
-                        ok.store(false, Ordering::Relaxed);
+                    if cancel.load(Ordering::Relaxed) || jobs.failed() {
+                        jobs.fail();
                         return;
                     }
                     let bytes = if let Some(source) = mem {
@@ -744,7 +760,7 @@ impl Source {
                     } else if self.read_at(off, &mut buf[..n]).is_ok() {
                         &buf[..n]
                     } else {
-                        ok.store(false, Ordering::Relaxed);
+                        jobs.fail();
                         return;
                     };
                     if off == 0 {
@@ -773,7 +789,7 @@ impl Source {
             }
             work();
         });
-        if !ok.load(Ordering::Relaxed) {
+        if jobs.failed() || cancel.load(Ordering::Relaxed) {
             return false;
         }
         // A late encoding correction may add this map to an existing UTF-8 line index.
@@ -920,6 +936,51 @@ pub(crate) mod support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_index_worker_closes_the_queue_for_its_peers() {
+        let jobs = IndexJobs::default();
+        let pages = PER_JOB * 8;
+        let current = jobs.take(pages).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(jobs.take(pages), Some(current + PER_JOB));
+                jobs.fail();
+            });
+        });
+        assert!(jobs.failed());
+        assert_eq!(jobs.take(pages), None);
+        assert_eq!(jobs.take(pages), None);
+        assert!(jobs.failed());
+        let full = IndexJobs::default();
+        assert_eq!(full.take(1), Some(0));
+        assert_eq!(full.take(1), None);
+        assert!(!full.failed());
+    }
+
+    #[test]
+    fn an_interrupted_multithreaded_index_never_publishes_partial_counts() {
+        let t = Temp::new("short-index", 3 * BATCH);
+        std::fs::OpenOptions::new().write(true).open(&t.path).unwrap().set_len(BATCH as u64).unwrap();
+        assert!(!t.build(&AtomicBool::new(false)));
+        assert!(t.src.index().is_none());
+        assert!(t.src.read_failures() > 0);
+    }
+
+    #[test]
+    fn a_cross_page_crlf_and_an_internal_crlf_are_the_same_line_ending() {
+        for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be, Enc::Big5] {
+            for tail in ["\r\nx\r\ny", "\r\nx\ny"] {
+                let mut data = enc.encode(&"a".repeat(PAGE / enc.unit() - 1)).unwrap();
+                data.extend(enc.encode(tail).unwrap());
+                let s = Source::from_bytes(data, enc);
+                let ix = s.index().unwrap();
+                assert_eq!((ix.total, ix.first_crlf), (2, Some(true)));
+                assert_eq!(ix.mixed, tail == "\r\nx\ny");
+                assert_eq!(s.after_newline(1, enc, Access::Block), Some((PAGE + enc.unit()) as u64));
+            }
+        }
+    }
 
     #[test]
     fn conversion_detects_truncation_after_the_first_complete_block() {

@@ -1,5 +1,6 @@
-//! What was closed and can be brought back, and the files opened lately. Both live in
-//! memory only.
+//! Closed tabs and their discarded edits stay in memory only. When enabled,
+//! recent file names can also appear in the session. On disable or clear,
+//! the application updates the current session and cleans its fallback.
 use crate::filelist::same_path;
 use std::path::{Path, PathBuf};
 
@@ -109,7 +110,7 @@ impl<T> Shelf<T> {
     }
 }
 
-/// Files opened lately, newest first. Plain data, so that it can be written to settings.
+/// Files opened lately, newest first. Only recordable names go into a session.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RecentFiles {
     pub on: bool,

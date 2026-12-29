@@ -155,6 +155,45 @@ fn empty_base_and_added_bytes_cross_page_boundaries() {
 }
 
 #[test]
+fn a_large_batch_cannot_commit_a_revision_that_exceeds_the_delta_format() {
+    use fastedit_core::batch::Change;
+    let count = backup::MAX_PARTS / 2 - 1;
+    let path = support::TempFile::new("batch-fragments", &b"a-".repeat(count as usize));
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let len = SMALL_FILE + 1;
+    file.set_len(len).unwrap();
+    let base = Source::from_file(&path, file, len, Arc::new(|| {}));
+    assert!(base.build_index(Enc::Utf8, 2, &AtomicBool::new(false), &|_| {}));
+    let mut doc = Document::new(Snapshot::from_source(base.clone(), Enc::Utf8));
+    // Multiple undoable batches, each well below the history limit.
+    let changes: Vec<_> = (0..count).map(|i| Change { start: 2 * i + 1, end: 2 * i + 2, text: "x" }).collect();
+    for batch in changes.chunks(8192).rev() {
+        assert!(doc.edit_many(batch, 0).unwrap());
+    }
+    assert!(doc.edit_many(&[Change { start: 0, end: 0, text: "!" }], 0).unwrap());
+    let before = doc.snapshot().clone();
+    let payload = encode(&before, Some(&base));
+    let overhead = encode(&Snapshot::from_source(Source::from_bytes(vec![], Enc::Utf8), Enc::Utf8), None).len();
+    assert_eq!((payload.len() - overhead) as u64, backup::MAX_PARTS * 16 + count + 1);
+    assert_eq!(backup::verify(&payload[..], payload.len() as u64, Some(len), Enc::Utf8).unwrap(), len + 1);
+    let at = 2 * count + 3;
+    let extra = Change { start: at, end: at + 1, text: "y" };
+    let shrink = Change { start: at + 1, end: at + 3, text: "" };
+    // This result is exactly SMALL_FILE. Its complete backup needs no ranges.
+    assert!(doc.edit_many(&[extra, shrink], at).unwrap());
+    assert_eq!(doc.snapshot().len(), SMALL_FILE);
+    assert_eq!(doc.undo(at + 1), Some(at));
+    let prior = (doc.revision(), doc.history_bytes());
+    let error = doc.edit_many(&[extra], at).unwrap_err();
+    assert!(error.to_string().contains("備份片段"));
+    assert_eq!((doc.revision(), doc.history_bytes()), prior);
+    assert!(before.same_as(doc.snapshot()));
+    assert_eq!(doc.redo(at), Some(at + 1));
+    assert_eq!(doc.snapshot().len(), SMALL_FILE);
+    assert_eq!(doc.snapshot().read(at, at + 1, Access::Block).unwrap(), b"y");
+}
+
+#[test]
 fn large_file_uses_only_ranges_and_edits() {
     let path = support::TempFile::new("backup", &[]);
     let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();

@@ -282,7 +282,7 @@ pub fn open_scoped(path: &Path, on_page: Arc<dyn Fn() + Send + Sync>, local_only
         Some(source.chunk(0, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?)
     };
     let head = page.as_deref().unwrap_or_default();
-    let found = detect(&head[..head.len().min(64 * 1024)]);
+    let found = fastedit_core::detect_prefix(head, 64 * 1024);
     let head_hash = if !head.is_empty() && stamp.len <= SMALL_FILE { Some(crate::memory::sha256(head)?) } else { None };
     Ok(Opened { prefetch_tail, path: path.to_owned(), local_only, stamp, source, head_hash, enc: found.unwrap_or(Enc::Utf8), guess: found.is_none(), readonly })
 }
@@ -2727,6 +2727,23 @@ pub(crate) mod tests {
         drained.recv_timeout(timeout).unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(d).unwrap();
+    }
+
+    #[test]
+    fn opening_keeps_a_first_utf8_character_across_the_sample_boundary() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("sample.txt");
+        for text in ["中", "🙂"] {
+            for prefix in 1..text.len() {
+                let mut input = vec![b'x'; 64 * 1024 - prefix];
+                input.extend_from_slice(text.as_bytes());
+                std::fs::write(&path, input).unwrap();
+                let o = open(&path, Arc::new(|| {})).unwrap();
+                assert_eq!(o.enc, Enc::Utf8);
+                assert!(!o.guess);
+                assert!(matches!(scan(&o, &AtomicBool::new(false), &|_| {}), Scan::Done { enc: Enc::Utf8, stray: false }));
+            }
+        }
     }
 
     #[test]

@@ -653,6 +653,23 @@ fn an_unusable_path_or_exhausted_counter_cannot_replace_a_valid_session() {
 }
 
 #[test]
+fn refusing_invalid_settings_preserves_the_explicit_privacy_choices_on_disk() {
+    let b = Sandbox::new();
+    let mut store = b.store();
+    store.load();
+    let settings = Settings { recent: false, backup: false, ..Default::default() };
+    store.write_settings(&settings).unwrap();
+    let path = b.dir().join(SETTINGS);
+    let before = fs::read(&path).unwrap();
+    for font_size in [7, 41, u32::MAX] {
+        let error = store.write_settings(&Settings { font_size, ..settings }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(store.load().settings, settings);
+    }
+}
+
+#[test]
 fn settings_report_the_bad_line_and_keep_external_edits() {
     let b = Sandbox::new();
     let mut store = b.store();

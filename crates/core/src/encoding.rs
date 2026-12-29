@@ -135,7 +135,12 @@ pub struct Decoded {
 impl Decoded {
     /// UTF-16 position of a byte offset (rounded down to a character).
     pub fn unit_at(&self, byte: usize) -> usize {
-        self.offsets.partition_point(|&o| (o as usize) < byte).min(self.text.len())
+        let mut unit = self.offsets.partition_point(|&o| o as usize <= byte).saturating_sub(1);
+        // A surrogate pair or one Big5 code can span two UTF-16 units.
+        while unit > 0 && self.offsets[unit - 1] == self.offsets[unit] {
+            unit -= 1;
+        }
+        unit.min(self.text.len())
     }
 }
 
@@ -590,6 +595,24 @@ impl Enc {
     }
 }
 
+/// Sample a page already read by the caller. If the first non-ASCII
+/// character straddles the limit, borrow just its remaining UTF-8 bytes.
+pub fn detect_prefix(head: &[u8], limit: usize) -> Option<Enc> {
+    let sample = &head[..limit.min(head.len())];
+    if limit < head.len() && sample.last().is_some_and(|b| !b.is_ascii()) {
+        if let Err(error) = std::str::from_utf8(sample) {
+            let start = error.valid_up_to();
+            if error.error_len().is_none() && sample[..start].is_ascii() {
+                let (n, valid) = Enc::Utf8.char_len(&head[start..]);
+                if valid {
+                    return detect(&head[..start + n]);
+                }
+            }
+        }
+    }
+    detect(sample)
+}
+
 /// Guess from a sample. `None` means pure ASCII: any single-byte-compatible guess fits.
 pub fn detect(b: &[u8]) -> Option<Enc> {
     for e in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
@@ -597,22 +620,27 @@ pub fn detect(b: &[u8]) -> Option<Enc> {
             return Some(e);
         }
     }
+    let utf8 = std::str::from_utf8(b);
     let n = b.len().min(1 << 16) & !1;
     if n >= 4 {
         let zero = |odd: usize| b[..n].iter().skip(odd).step_by(2).filter(|&&c| c == 0).count();
         let (even, odd) = (zero(0), zero(1));
         let nl = |e: Enc| e.count_newlines(&b[..n]);
-        if odd > n / 8 && even < odd / 8 || nl(Enc::Utf16Le) > 0 && nl(Enc::Utf16Be) == 0 && odd > 0 {
+        // A single NUL beside LF is weak evidence in otherwise valid
+        // UTF-8. An incomplete final character may just be a sample cut.
+        let invalid_utf8 = utf8.is_err_and(|e| e.error_len().is_some());
+        let dominant = |zeros: usize, other: usize| zeros >= 2 && zeros > n / 8 && other * 8 < zeros;
+        if dominant(odd, even) || invalid_utf8 && nl(Enc::Utf16Le) > 0 && nl(Enc::Utf16Be) == 0 && odd > 0 {
             return Some(Enc::Utf16Le);
         }
-        if even > n / 8 && odd < even / 8 || nl(Enc::Utf16Be) > 0 && nl(Enc::Utf16Le) == 0 && even > 0 {
+        if dominant(even, odd) || invalid_utf8 && nl(Enc::Utf16Be) > 0 && nl(Enc::Utf16Le) == 0 && even > 0 {
             return Some(Enc::Utf16Be);
         }
     }
     if b.is_ascii() {
         return None;
     }
-    match std::str::from_utf8(b) {
+    match utf8 {
         Ok(_) => return Some(Enc::Utf8),
         // A sample may end inside a character.
         Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 && !b[..e.valid_up_to()].is_ascii() => {
@@ -641,4 +669,83 @@ pub fn detect(b: &[u8]) -> Option<Enc> {
     };
     let (big5, gb) = (score(Enc::Big5), score(Enc::Gb18030));
     Some(if big5 >= gb { Enc::Big5 } else { Enc::Gb18030 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_utf8_character_can_cross_the_sample_limit() {
+        let limit = 64 * 1024;
+        for text in ["é", "中", "😀"] {
+            for split in 1..text.len() {
+                let mut page = vec![b'a'; limit - split];
+                page.extend(text.as_bytes());
+                page.push(0xff); // Outside the completed character.
+                assert_eq!(crate::detect_prefix(&page, limit), Some(Enc::Utf8), "{text} {split}");
+            }
+        }
+        let complete = b"abc\xe4\xb8";
+        assert_eq!(detect(complete), Some(Enc::Big5));
+        assert_eq!(crate::detect_prefix(complete, complete.len()), detect(complete));
+        assert_eq!(crate::detect_prefix(complete, usize::MAX), detect(complete));
+        assert_eq!(crate::detect_prefix(b"abc\xe4\xb8!", complete.len()), detect(complete));
+        assert_eq!(crate::detect_prefix(b"abc\xe4\xb8\xad", 3), None);
+        assert_eq!(crate::detect_prefix(complete, 0), None);
+    }
+
+    #[test]
+    fn one_aligned_line_break_and_nul_are_not_utf16_evidence_in_utf8() {
+        for data in [b"abcde\r\n\0".as_slice(), b"abcdef\0\n", b"ab\n\0", b"ab\0\n"] {
+            assert_eq!(detect(data), None, "{data:?}");
+        }
+        for data in ["中文\n\0", "中文\0\n"] {
+            assert_eq!(detect(data.as_bytes()), Some(Enc::Utf8));
+            let mut cut = data.as_bytes().to_vec();
+            cut.push(0xe4);
+            assert_eq!(detect(&cut), Some(Enc::Utf8));
+        }
+    }
+
+    #[test]
+    fn short_utf16_and_chinese_lines_still_identify_their_byte_order() {
+        for enc in [Enc::Utf16Le, Enc::Utf16Be] {
+            for n in 2..=8 {
+                for ending in ["", "\n", "\r\n"] {
+                    let text = "a".repeat(n) + ending;
+                    assert_eq!(detect(&enc.encode(&text).unwrap()), Some(enc), "{enc:?} {text:?}");
+                }
+            }
+            let chinese = enc.encode("繁體中文文字測試資料\n第二行文字").unwrap();
+            assert_eq!(detect(&chinese), Some(enc));
+        }
+    }
+
+    #[test]
+    fn byte_offsets_round_down_to_the_first_unit_of_a_character() {
+        for (enc, bytes, units) in [
+            (Enc::Utf8, "中".as_bytes().to_vec(), 1),
+            (Enc::Utf8, "😀".as_bytes().to_vec(), 2),
+            (Enc::Utf16Le, Enc::Utf16Le.encode("😀").unwrap(), 2),
+            (Enc::Utf16Be, Enc::Utf16Be.encode("😀").unwrap(), 2),
+            (Enc::Big5, vec![0x88, 0x62], 2),
+            (Enc::Gb18030, Enc::Gb18030.encode("😀").unwrap(), 2),
+            (Enc::ShiftJis, Enc::ShiftJis.encode("あ").unwrap(), 1),
+            (Enc::EucKr, Enc::EucKr.encode("가").unwrap(), 1),
+        ] {
+            let a = enc.encode("a").unwrap();
+            let row = enc.decode(&[&a[..], &bytes, &a].concat());
+            let end = a.len() + bytes.len();
+            assert_eq!(row.text.len(), units + 2);
+            for byte in a.len()..end {
+                assert_eq!(row.unit_at(byte), 1, "{enc:?} {byte}");
+            }
+            assert_eq!(row.unit_at(end), units + 1);
+            assert_eq!(row.unit_at(end + a.len()), units + 2);
+            assert_eq!(row.unit_at(usize::MAX), units + 2);
+        }
+        assert_eq!(Decoded::default().unit_at(1), 0);
+        assert_eq!(Enc::Utf8.decode(b"\xff\0").unit_at(1), 1);
+    }
 }

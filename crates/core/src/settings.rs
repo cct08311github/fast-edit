@@ -28,6 +28,14 @@ fn line_at(bytes: &[u8], offset: usize) -> usize {
 }
 
 impl Settings {
+    /// Produce a settings file only when the reader will accept it.
+    pub fn try_encode(&self) -> io::Result<Vec<u8>> {
+        let bytes = self.encode();
+        Self::decode(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Raw serialization. Use try_encode when saving user preferences.
     pub fn encode(&self) -> Vec<u8> {
         let Self { recent, single_row, backup, font_size } = self;
         format!(

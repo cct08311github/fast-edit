@@ -27,6 +27,6 @@ pub mod tree;
 pub mod watchplan;
 
 pub use document::{Document, EditKind};
-pub use encoding::Enc;
+pub use encoding::{detect_prefix, Enc};
 pub use source::{Access, LineIndex, Source, SMALL_FILE};
 pub use tree::Snapshot;

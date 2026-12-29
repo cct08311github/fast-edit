@@ -271,3 +271,97 @@ fn typing_is_rescued_when_a_click_cannot_be_followed_after_a_large_paste() {
     assert_ne!(a.id(), original);
     assert_eq!(bytes(&a), b"kept");
 }
+
+#[test]
+fn empty_clipboard_keeps_the_selection_and_undo_history() {
+    for units in [vec![], vec![0, 65], vec![0; PASTE_NOW / 2 + 1]] {
+        let mut a = app("abc");
+        a.push(Cmd::Select(2, 0));
+        let revision = a.tab().buf.doc.revision();
+        paste(&mut a, units);
+        assert_eq!(bytes(&a), b"abc");
+        assert_eq!((a.tab().view.anchor, a.tab().view.caret), (2, 0));
+        assert_eq!(a.tab().buf.doc.revision(), revision);
+        assert!(settled(&a) && a.tab().buf.message.contains("沒有貼上"));
+    }
+}
+
+#[test]
+fn small_failures_survive_queued_and_immediate_typing() {
+    use fastedit_core::EditKind;
+    for queued in [true, false] {
+        for bad in [
+            Cmd::Paste(Arc::new(vec![0xd800])),
+            Cmd::Paste(Arc::new("🙂".encode_utf16().collect())),
+            Cmd::Insert("🙂".into(), EditKind::Typing),
+        ] {
+            let mut a = App::new(HWND::default(), 96.0).unwrap();
+            a.tab_mut().set_encoding(Enc::Big5);
+            assert_eq!(a.tab().buf.doc.snapshot().enc, Enc::Big5);
+            let reason = if matches!(bad, Cmd::Paste(_)) { "沒有貼上" } else { "未輸入" };
+            if queued {
+                a.tab_mut().view.queue.push_back(bad);
+            } else {
+                a.push(bad);
+            }
+            typing(&mut a, "!");
+            assert_eq!(bytes(&a), b"!");
+            assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains(reason))));
+        }
+    }
+}
+
+#[test]
+fn cancelled_or_failed_paste_does_not_apply_dependent_edits_to_the_original() {
+    let _one = posted_alone();
+    for cancel in [true, false] {
+        for cmd in [Cmd::Undo, Cmd::Redo, Cmd::Backspace, Cmd::Delete, Cmd::Copy { cut: true }] {
+            let mut a = app("abc");
+            let end = if matches!(cmd, Cmd::Copy { .. }) { 2 } else { 1 };
+            a.push(Cmd::Select(1, end));
+            let id = a.id();
+            let revision = a.tab().buf.doc.revision();
+            let mut units = large();
+            units[0] = 0xdc00;
+            paste(&mut a, units);
+            a.push(cmd);
+            typing(&mut a, "kept");
+            if cancel {
+                assert!(a.cancel_paste());
+            } else {
+                run_posted(&mut a, settled);
+            }
+            let old = &a.tabs[a.at(id).unwrap()];
+            assert_eq!(old.buf.doc.revision(), revision);
+            assert_eq!(old.view.selection(), (1, end));
+            assert_eq!(old.buf.doc.snapshot().read(0, 3, Access::Block).unwrap(), b"abc");
+            assert_ne!(a.id(), id);
+            assert_eq!(bytes(&a), b"kept");
+            assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("停止"))));
+        }
+    }
+}
+
+#[test]
+fn successful_undo_and_redo_clear_expired_notices() {
+    let mut a = app("abc");
+    for c in [Cmd::Undo, Cmd::Redo] {
+        a.tab_mut().buf.message = "old".into();
+        a.push(c);
+        assert!(a.tab().buf.message.is_empty());
+    }
+}
+
+#[test]
+fn failed_paste_alone_cannot_make_the_next_queued_key_replace_the_selection() {
+    let mut a = app("abc");
+    a.push(Cmd::Select(0, 3));
+    let original = a.id();
+    a.tab_mut().view.queue.push_back(Cmd::Paste(Arc::new(vec![0xd800])));
+    typing(&mut a, "!");
+    let old = &a.tabs[a.at(original).unwrap()];
+    assert_eq!(old.view.selection(), (0, 3));
+    assert_eq!(old.buf.doc.snapshot().read(0, 3, Access::Block).unwrap(), b"abc");
+    assert_ne!(a.id(), original);
+    assert_eq!(bytes(&a), b"!");
+}

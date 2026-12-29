@@ -92,7 +92,12 @@ impl Parent {
     /// that accepts only a name. What it returns counts only if the name still
     /// stands for that file and no other.
     pub(crate) fn while_held<T>(&self, seen: &File, call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        let held = hold(&self.path, seen)?;
+        let dir = self.parents.last().ok_or(io::ErrorKind::InvalidInput)?;
+        let (_, part) = self.path.rsplit_once('\\').ok_or(io::ErrorKind::InvalidInput)?;
+        let held = hold_at(Name::Child(dir, part), seen)?;
+        for parent in &self.parents {
+            inspect(parent, true, self.links)?;
+        }
         let result = call();
         if names_another(&held)? {
             return Err(denied("重新導向點在開啟時已被換掉"));
@@ -100,18 +105,16 @@ impl Parent {
         result
     }
 
-    fn leaf(&self, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<File> {
-        files::regular(checked(Name::Fixed(&self.path), access, share, false, self.links)?)
+    fn observe(&self, read: bool) -> io::Result<File> {
+        let access = if read { FILE_GENERIC_READ } else { FILE_READ_ATTRIBUTES };
+        self.leaf(access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
     }
 
-    // A read-only observer shares directory writes. Never resolve the
-    // full path again, even briefly, through a newly placed junction.
-    fn observe(&self, read: bool) -> io::Result<File> {
+    // Pinned reads and observers both resolve one child at a time.
+    fn leaf(&self, access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE) -> io::Result<File> {
         let dir = self.parents.last().ok_or(io::ErrorKind::InvalidInput)?;
         let (_, part) = self.path.rsplit_once('\\').ok_or(io::ErrorKind::InvalidInput)?;
         inspect(dir, true, self.links)?;
-        let access = if read { FILE_GENERIC_READ } else { FILE_READ_ATTRIBUTES };
-        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let file = checked(Name::Child(dir, part), access, share, false, self.links)?;
         for parent in &self.parents {
             inspect(parent, true, self.links)?;
@@ -229,10 +232,7 @@ fn parents_of(path: &Path, links: Links, purpose: Purpose) -> io::Result<Parent>
     let mut parents = vec![pin_dir(Name::Fixed(&current))?];
     for part in parts {
         current.push_str(part);
-        let name = match purpose {
-            Purpose::Pin => Name::Fixed(&current),
-            Purpose::Observe => Name::Child(parents.last().ok_or(io::ErrorKind::InvalidInput)?, part),
-        };
+        let name = Name::Child(parents.last().ok_or(io::ErrorKind::InvalidInput)?, part);
         let dir = pin_dir(name)?;
         parents.push(dir);
         current.push('\\');
@@ -464,6 +464,7 @@ fn nt_open_with(
 /// Holds a redirected file under its name, without following it, so that it can be
 /// neither removed nor renamed away while it is opened again by that name. Others
 /// go on writing it. Whoever is removing or renaming it makes this fail.
+#[cfg(test)]
 fn hold(name: &str, seen: &File) -> io::Result<File> {
     hold_at(Name::Fixed(name), seen)
 }
@@ -991,6 +992,25 @@ mod tests {
         fs::remove_file(path)?;
         fs::remove_dir(dir)?;
         fs::remove_dir(root)
+    }
+
+    #[test]
+    fn pinned_reads_use_the_held_directory_and_the_leaf_name() -> io::Result<()> {
+        let root = Area::new();
+        let dir = root.0.join("parent").join("child");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("sample");
+        fs::write(&path, b"sample")?;
+        let expected = files::Stamp::of_path(&path)?.id;
+        for links in [Links::Refused, Links::Harmless] {
+            let mut parent = parents_of(&path, links, Purpose::Pin)?;
+            // Never resolve this unrelated prefix in place of the held directory.
+            parent.path = r"unused\sample".into();
+            for file in [parent.existing()?, parent.shared()?] {
+                assert_eq!(files::Stamp::of(&file)?.id, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]

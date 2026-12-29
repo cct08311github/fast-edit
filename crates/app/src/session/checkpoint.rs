@@ -165,7 +165,8 @@ impl Batch {
     /// Never wait for an unavailable share while holding the store lock.
     /// A single, bounded window covers every probe. Unknown requires EFS.
     fn probe(&mut self, report: &mut Report) {
-        let (send, receive) = std::sync::mpsc::channel();
+        // Rendezvous makes a late send unambiguous, even at the deadline.
+        let (send, receive) = mpsc::sync_channel(0);
         let start = Instant::now();
         for (i, w) in self.work.iter_mut().enumerate() {
             if w.encrypted || w.current {
@@ -181,10 +182,22 @@ impl Batch {
             let pending = Probing(w.probing.clone());
             let send = send.clone();
             let (stamp, local_only) = (w.stamp, w.local_only);
-            let _ = background::open_job(&path.clone(), w.tab, move || {
+            let (tab, token, protection) = (w.tab, w.token, w.protection.clone());
+            let _ = background::open_job(&path.clone(), tab, move || {
                 let found = files::must_encrypt(stamp, Some(&path), local_only);
+                if matches!(found, Ok(true)) {
+                    protection.require();
+                }
+                if let Err(mpsc::SendError((_, Ok(true)))) = send.send((i, found)) {
+                    // The batch stopped waiting. Update only the same
+                    // original, including its current protection object.
+                    post(move |a| {
+                        if let Some(i) = a.at(tab) {
+                            a.tabs[i].buf.observed_encryption(tab, token, Some(&path), stamp);
+                        }
+                    });
+                }
                 drop(pending);
-                let _ = send.send((i, found));
             });
         }
         drop(send);
@@ -197,7 +210,6 @@ impl Batch {
             // disconnect. Encryption inherited by the backup directory
             // alone says nothing about the original.
             if matches!(encrypted, Ok(true)) {
-                w.protection.require();
                 if let Some(path) = w.original.take() {
                     report.encrypted.push(Upgrade { tab: w.tab, token: w.token, path, stamp: w.stamp });
                 }
@@ -318,6 +330,29 @@ impl Batch {
     }
 }
 
+// A prior receipt can survive Save As. Its bytes belong to
+// neither the old path nor the new one after the name changes.
+fn retained_entry(tab: &Tab, kept: &Entry, number: impl FnOnce() -> u32) -> Entry {
+    let b = &tab.buf;
+    let mut previous = Entry { mark: tab.mark, ..kept.clone() };
+    if previous.path.as_deref().map(std::ffi::OsStr::new) != b.path.as_deref().map(Path::as_os_str) {
+        previous.path = None;
+        // A named tab's old number may already be in use.
+        previous.untitled = number();
+        previous.stamp = detached_stamp(previous.stamp.map(Into::into)).map(Into::into);
+        previous.digest = None;
+        previous.confirm_original = false;
+        previous.local_only = false;
+    }
+    if previous.backup.is_some() && b.backup_stamp().is_some_and(|s| s.encrypted)
+        && !previous.stamp.is_some_and(|s| s.encrypted)
+    {
+        previous.encrypt_next = true;
+        previous.confirm_original |= previous.path.is_some();
+    }
+    previous
+}
+
 impl App {
     fn dirty_for_backup(&self, tab: &Tab) -> bool {
         tab.buf.needs_backup() && !tab.buf.temporary && !self.journal.backup_off && !tab.buf.protected()
@@ -348,6 +383,7 @@ impl App {
             .map(|t| t.buf.untitled)
             .collect();
         let mut free = 1..=u32::MAX;
+        let mut number = || free.find(|n| taken.insert(*n)).unwrap_or(1);
         let published: std::collections::HashMap<_, _> = self.journal.last.iter()
             .flat_map(|s| &s.tabs)
             .filter_map(|e| Some((e.backup?, e)))
@@ -386,22 +422,8 @@ impl App {
                     && !given_up && !b.dormant_draft()
             });
             if let Some(kept) = retained {
-                let mut previous = Entry { mark: tab.mark, ..kept.clone() };
-                unverified.extend(previous.backup);
-                if previous.path.as_deref().map(Path::new) != b.path.as_deref() {
-                    previous.path = None;
-                    // A named tab's old number may already be in use.
-                    previous.untitled = free.find(|n| taken.insert(*n)).unwrap_or(1);
-                    previous.stamp = detached_stamp(previous.stamp.map(Into::into)).map(Into::into);
-                    previous.digest = None;
-                    previous.confirm_original = false;
-                    previous.local_only = false;
-                }
-                if b.backup_stamp().is_some_and(|s| s.encrypted) && !previous.stamp.is_some_and(|s| s.encrypted) {
-                    previous.encrypt_next = true;
-                    previous.confirm_original |= previous.path.is_some();
-                }
-                entry = Some(previous);
+                unverified.extend(kept.backup);
+                entry = Some(retained_entry(tab, kept, &mut number));
             } else if draft && b.parked.is_some() && !b.dormant_draft() {
                 // Nothing has been read, so there is nothing to draft. Keep
                 // what was published last for this tab.
@@ -410,7 +432,7 @@ impl App {
                 let kept = old.or_else(|| last.into_iter().find(|e| path.is_some() && e.path.as_deref() == path));
                 if let Some(kept) = kept {
                     unverified.extend(kept.backup);
-                    entry = Some(Entry { mark: tab.mark, ..kept.clone() });
+                    entry = Some(retained_entry(tab, kept, &mut number));
                 }
                 if !b.protected() {
                     unrecorded.push((tab.id, "內容尚未讀取，工作階段沿用上一次的紀錄"));
@@ -432,7 +454,7 @@ impl App {
                 if unspeakable && !separate {
                     (e.path, e.digest, e.confirm_original, e.local_only) = (None, None, false, false);
                     if b.path.is_some() || b.wanted.is_some() {
-                        e.untitled = free.find(|n| taken.insert(*n)).unwrap_or(1);
+                        e.untitled = number();
                     }
                 }
                 e.previous_backup = old.and_then(|e| e.previous_backup);
@@ -453,7 +475,7 @@ impl App {
                             e.backup = b.receipt.map(|r| r.saved.id);
                         }
                         let fallback = match old {
-                            Some(old) => Some(old.clone()),
+                            Some(old) => Some(retained_entry(tab, old, &mut number)),
                             None if separate || unspeakable => None,
                             None => tab.session_entry()?,
                         };
@@ -566,18 +588,23 @@ impl App {
         };
         self.say_unrecorded(&batch.unrecorded);
         let settings = self.settings();
-        let prefs = self.journal.settings != Some(settings) && (exiting || !self.journal.prefs_retry.blocked(now));
+        let pending_prefs = self.journal.rewrite_settings || self.journal.settings != Some(settings);
+        let prefs = pending_prefs && (exiting || !self.journal.prefs_retry.blocked(now));
         let recent = self.journal.purge_recent;
         let purge = self.journal.purge_backups;
-        let session = purge || recent || batch.work.iter().any(|w| !w.current) || self.journal.last.as_ref() != Some(&batch.record);
+        let session = purge || recent || self.journal.rewrite_session
+            || batch.work.iter().any(|w| !w.current) || self.journal.last.as_ref() != Some(&batch.record);
         if !session && !prefs {
+            if pending_prefs {
+                return false;
+            }
             self.journal.failed = false;
             self.journal.retry.succeeded();
             return true;
         }
         // Drafts go only once the setting that gives them up is on disk. Until
         // then the record that names them is left as it is.
-        if purge && !prefs && self.journal.settings != Some(settings) {
+        if purge && !prefs && pending_prefs {
             return false;
         }
         self.journal.writing = true;
@@ -656,6 +683,7 @@ impl App {
                 if recorded {
                     a.accept_batch(batch.record, &mut report);
                 } else if report.unsure {
+                    a.journal.rewrite_session = true;
                     for (id, token, receipt) in report.receipts.drain(..) {
                         if let Some(i) = a.at(id).filter(|&i| a.tabs[i].is(Version::Content(token))) {
                             a.tabs[i].buf.unconfirmed = Some(receipt);
@@ -664,7 +692,10 @@ impl App {
                 }
                 if configured {
                     a.journal.settings = Some(settings);
+                    a.journal.rewrite_settings = false;
                     a.journal.prefs_retry.succeeded();
+                } else if config_error.is_some() {
+                    a.journal.rewrite_settings = true;
                 }
                 let result_failed = result.is_err();
                 let other_notice = purge || config_error.is_some() || result_failed || report.cleanup.is_some();
@@ -746,6 +777,8 @@ impl App {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => return false,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.journal.rewrite_session = true;
+                self.journal.rewrite_settings = true;
                 self.journal.purge_recent |= writer.recent;
                 self.journal.purge_backups |= writer.purge;
                 self.journal.schedule.writer = None;
@@ -779,6 +812,7 @@ impl App {
         let done = self.run_checkpoint(true, true);
         (done || (self.journal.writing && self.receive_checkpoint(limit.saturating_sub(start.elapsed()))))
             && !self.journal.failed
+            && !self.journal.rewrite_session && !self.journal.rewrite_settings
             && self.journal.settings == Some(self.settings())
             && self.journal.unrecorded.is_empty()
             && !self.journal.manual_writing()
@@ -850,6 +884,7 @@ impl App {
             }
         }
         self.journal.last = Some(session);
+        self.journal.rewrite_session = false;
     }
 }
 
@@ -992,6 +1027,33 @@ mod tests {
         assert!(a.modals.is_empty());
         assert!(a.finish_sign_out(Duration::from_secs(20)));
         assert!(a.tab().buf.protected());
+    }
+
+    #[test]
+    fn disconnect_after_both_renames_requires_republishing_even_the_original_values() {
+        let _one = posted_alone();
+        let d = Area::new();
+        let mut a = start(&d);
+        a.checkpoint(true);
+        run_posted(&mut a, |a| !a.journal.writing);
+        let before = a.journal.last.clone().unwrap();
+        let prefs = a.journal.settings.unwrap();
+        a.push(Cmd::Insert("abandoned".into(), EditKind::Typing));
+        a.strip.single = !prefs.single_row;
+        files::interruption::before_reply(|| { a.checkpoint(true); });
+        // Both writes finished, but their completion will never reach the UI.
+        let writer = a.journal.schedule.writer.as_mut().unwrap();
+        assert!(writer.reply.try_recv().is_ok());
+        assert!(a.receive_checkpoint(Duration::ZERO));
+        assert!(a.journal.failed);
+        assert_eq!(a.journal.last.as_ref(), Some(&before));
+        a.remove_tabs(&[a.id()], a.id());
+        a.strip.single = prefs.single_row;
+        assert!(a.finish_sign_out(Duration::from_secs(20)));
+        drop(a);
+        let loaded = Store::at(d.0.clone()).unwrap().load();
+        assert_eq!(loaded.session, before);
+        assert_eq!(loaded.settings, prefs);
     }
 
     #[test]

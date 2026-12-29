@@ -709,3 +709,18 @@ fn editing_a_tag_at_a_layout_or_row_cut_preserves_even_malformed_neighbors() {
         check(&mut a, Enc::Utf8, &before, '\u{e0021}', b"\x80Z\r\n", true);
     }
 }
+
+#[test]
+fn even_a_rejected_prechecked_cut_leaves_queued_positions_unchanged() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.push(Cmd::Insert("abc".into(), fastedit_core::EditKind::Single));
+    let mut p = a.here();
+    let revision = p.buf.doc.revision();
+    p.view.queue.push_back(Cmd::Click { point: Point::tracked(2), extend: false });
+    assert_eq!(p.apply_edit(1, 4, b"", fastedit_core::EditKind::Single), Some(false));
+    assert_eq!(p.buf.doc.revision(), revision);
+    assert_eq!(p.view.selection(), (3, 3));
+    let point = p.view.queue.front_mut().unwrap().point().unwrap();
+    assert_eq!(point.offset(revision + 1), Some(2));
+    assert!(matches!(point, Point::Tracked { known, .. } if known.is_empty()));
+}

@@ -61,7 +61,18 @@ impl SaveAttempt {
     }
 }
 
-#[derive(Clone)]
+// No write has been attempted by these workers. Under unwind, turn a
+// failed read into the ordinary retryable error before posting its reply.
+fn file_read<T>(read: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err(io::Error::other("檔案讀取工作中斷")))
+}
+
+fn same_original(expected: Option<Stamp>, observed: Option<Stamp>) -> bool {
+    expected.zip(observed).is_some_and(|(a, b)| a == b)
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum After {
     /// Go on with the round of closing tabs.
     Close,
@@ -329,6 +340,7 @@ impl Buffer {
     /// opening the file belongs to a separate draft and can still be saved.
     pub fn can_save(&self) -> bool {
         self.state != State::Incomplete
+            && (self.path.is_none() || !self.doc.dirty() || self.state == State::Ready || self.comparing)
             && self.parked.is_none()
             && !self.saving
             && self.fixed.is_none()
@@ -576,15 +588,18 @@ impl App {
         let protection = buf.protection.clone();
         let local_only = buf.local_only;
         let started = background::spawn(move || {
-            let encryption = files::must_encrypt(protected, path.as_deref(), local_only);
-            let observed = !protected.is_some_and(|s| s.encrypted) && matches!(encryption, Ok(true));
-            if observed {
-                protection.require();
-            }
-            let r = encryption.and_then(|encrypted| {
-                files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later(), encrypted || protection.required())
+            let mut observed = false;
+            let mut same = false;
+            let r = file_read(|| {
+                let encrypted = files::must_encrypt(protected, path.as_deref(), local_only)?;
+                observed = !protected.is_some_and(|s| s.encrypted) && encrypted;
+                if observed {
+                    protection.require();
+                }
+                let copy = files::local_copy(&src, enc, &cancel, &|n| progress.store(n, Ordering::Relaxed), repaint_later(), encrypted || protection.required())?;
+                same = same_original(stamp, path.as_deref().and_then(|p| Stamp::probe(p, local_only).ok()));
+                Ok(copy)
             });
-            let same = path.as_deref().and_then(|p| Stamp::probe(p, local_only).ok()) == stamp;
             deliver(tab, of, move |a, i| {
                 if observed {
                     a.tabs[i].buf.observed_encryption(tab, token, path.as_deref(), stamp);
@@ -787,7 +802,7 @@ impl App {
         t.buf.saving_to = Some(path.clone());
         t.buf.message = "正在核對目標檔案…".into();
         let started = background::spawn(move || {
-            let observed = files::FileVersion::capture(&path, local);
+            let observed = file_read(|| files::FileVersion::capture(&path, local));
             deliver(tab, Version::Any, move |a, i| match observed {
                 Ok(target) => a.offer_replacement(i, Replacement { path, target, owner: None, original, version }, true),
                 Err(e) => a.cannot_confirm(i, e),
@@ -842,13 +857,15 @@ impl App {
             self.cancel_pending_save(tab);
             return;
         }
-        // Saving explicitly selects the current revision, not a delayed conversion.
-        buf.cancel_change();
-        // Nothing to write while the file is still on its way.
+        // Neither a placeholder nor a partial original can represent the
+        // edited document. A separate unnamed draft remains independently usable.
         if !buf.can_save() {
+            buf.message = "文件尚未就緒，未寫入。請確認檔案讀取狀態後再試".into();
             self.cancel_pending_save(tab);
             return;
         }
+        // Saving explicitly selects the current revision, not a delayed conversion.
+        buf.cancel_change();
         let Some(path) = to.clone().or(buf.path.clone()) else {
             self.ask(tab, Ask::SaveAs);
             return;

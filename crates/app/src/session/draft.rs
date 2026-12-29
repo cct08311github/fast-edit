@@ -11,7 +11,7 @@ use crate::watch;
 use fastedit_core::{Access, SMALL_FILE};
 use std::sync::atomic::Ordering;
 
-struct Ready {
+pub(super) struct Ready {
     data: Recovered,
     start: u64,
     place: (u64, u64, u64),
@@ -21,6 +21,19 @@ struct Ready {
 // into the checksum, indexing or decoding work in PinnedBackup::read.
 pub(super) fn pin_draft(store: &Mutex<Store>, id: Id, encrypted: bool, cancel: &AtomicBool) -> io::Result<PinnedBackup> {
     store.lock().map_err(|_| io::Error::other("備份讀取中斷"))?.pin_backup(id, encrypted, cancel)
+}
+
+/// A worker that unwinds must release its placeholder through the
+/// normal failure path. A process abort leaves the published draft intact.
+pub(super) fn read_draft(
+    tab: u64, version: Version, id: Id, cancel: &AtomicBool,
+    read: impl FnOnce() -> io::Result<Ready>,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err(io::Error::other("備份讀取中斷")));
+    if !cancel.load(Ordering::Relaxed) {
+        deliver(tab, version, move |a, i| a.got_draft(i, id, result));
+    }
 }
 
 impl App {
@@ -93,16 +106,13 @@ impl App {
         // Use a dedicated local queue key. A stored path may be offline
         // or point at an arbitrary share, but the draft is always local.
         let started = background::scan_job(Path::new("backups"), tab, false, move || {
-            let result = (|| {
+            read_draft(tab, version, id, &cancel, || {
                 let pinned = pin_draft(&store, id, encrypted, &cancel)?;
                 let data = pinned.read(enc, &cancel, repaint_later())?;
                 let (start, _) = files::header(&data.snap, Access::Block).ok_or(io::ErrorKind::UnexpectedEof)?;
                 let place = restore::position(&data.snap, start, place).ok_or(io::ErrorKind::UnexpectedEof)?;
                 io::Result::Ok(Ready { data, start, place })
-            })();
-            if !cancel.load(Ordering::Relaxed) {
-                deliver(tab, version, move |a, i| a.got_draft(i, id, result));
-            }
+            });
         });
         if let Err(e) = started {
             self.got_draft(i, id, Err(e));
@@ -154,7 +164,8 @@ impl App {
             let (tab, token, stamp, digest, cancel) = (t.id, b.token, b.stamp, b.digest, b.cancel.clone());
             let original_path = path.clone();
             let started = background::scan_job(&path.clone(), tab, false, move || {
-                let changed = original(&path, stamp, digest, &cancel, local_only);
+                let changed = std::panic::catch_unwind(|| original(&path, stamp, digest, &cancel, local_only))
+                    .unwrap_or(Some("核對原檔中斷"));
                 deliver(tab, Version::Content(token), move |a, i| {
                     let b = &mut a.tabs[i].buf;
                     b.checking_original = false;

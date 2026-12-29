@@ -7,6 +7,22 @@ use crate::tab::{After, Tab};
 use crate::watch;
 use fastedit_core::tabs::{chosen, spare_pinned, survivor, Closing, Facts, Step, Which};
 
+/// Snapshot taken just before a native dialog starts pumping messages.
+#[derive(PartialEq, Eq)]
+pub(crate) struct DocumentQuestion {
+    tab: u64,
+    token: u64,
+    locked: bool,
+    revision: u64,
+    opening: u64,
+    path: Option<std::path::PathBuf>,
+    stamp: Option<crate::files::Stamp>,
+    after: Option<After>,
+    closing: bool,
+    batch: bool,
+    pending: bool,
+}
+
 pub struct Round {
     pub plan: Closing,
     /// Where the person was when it began.
@@ -207,6 +223,44 @@ impl App {
     /// Ends the round, leaving every tab open.
     pub fn call_off(&mut self) {
         self.round = None;
+    }
+
+    pub(crate) fn document_question(&self, tab: u64) -> Option<DocumentQuestion> {
+        let t = &self.tabs[self.at(tab)?];
+        let b = &t.buf;
+        Some(DocumentQuestion {
+            tab,
+            token: b.token,
+            locked: b.locked,
+            revision: b.doc.revision(),
+            opening: b.opening,
+            path: b.path.clone(),
+            stamp: b.stamp,
+            after: b.after.clone(),
+            closing: self.round.as_ref().is_some_and(|r| r.plan.covers(tab)),
+            batch: self.saves.as_ref().is_some_and(|batch| batch.is_current(tab)),
+            pending: b.saving || t.view.pending_edits(),
+        })
+    }
+
+    pub(crate) fn answer_document(&mut self, tab: u64, shown: Option<DocumentQuestion>, apply: impl FnOnce(&mut Self)) {
+        let Some(shown) = shown.filter(|q| q.tab == tab) else { return };
+        let Some(current) = self.document_question(tab) else { return };
+        if shown == current && !current.pending && self.save_answer_is_current(tab) {
+            return apply(self);
+        }
+        // No older answer can discard a newer edit, or leave its own
+        // reload attached to a later save. Preserve unrelated operations.
+        if let Some(i) = self.at(tab) {
+            let b = &mut self.tabs[i].buf;
+            if shown.token == current.token && shown.opening == current.opening && shown.after == current.after {
+                b.after = None;
+                b.message = "文件或輸入已變更，未套用先前的選擇".into();
+            }
+        }
+        if shown.closing && current.closing {
+            self.call_off();
+        }
     }
 
     /// Before a question is put: shows the tab it is about. False if it no longer stands.

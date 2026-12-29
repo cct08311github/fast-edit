@@ -25,6 +25,15 @@ struct Item {
     requested: bool,
 }
 
+impl Item {
+    // Undo may have restored the saved bytes. A different document,
+    // a changed path or pending input still needs attention.
+    fn no_longer_dirty(&self, t: &Tab) -> bool {
+        matches!(self.version, Version::Revision(token, _) if token == t.buf.token)
+            && self.path == t.buf.path && !t.buf.doc.dirty() && !t.view.pending_edits()
+    }
+}
+
 /// One save at a time, so a folder full of changed tabs neither exhausts
 /// handles nor creates competing Save As dialogs.
 pub(crate) struct Saves {
@@ -36,6 +45,10 @@ pub(crate) struct Saves {
 }
 
 impl Saves {
+    pub(crate) fn is_current(&self, tab: u64) -> bool {
+        self.current.as_ref().is_some_and(|item| item.tab == tab)
+    }
+
     fn missed(&mut self, t: Option<&Tab>) {
         self.remaining += 1;
         if self.names.len() < 10 {
@@ -86,8 +99,11 @@ impl App {
 
     pub(crate) fn continue_saves(&mut self) {
         let Some(mut batch) = self.saves.take() else { return };
-        if self.quit || self.round.is_some() {
-            // A close request owns any further questions about unsaved work.
+        // A close owns questions about its targets only. Closing a tab that
+        // has already finished saving must not lose the rest of the batch.
+        if self.quit || self.round.as_ref().is_some_and(|round| {
+            round.plan.is_quit() || batch.current.iter().chain(&batch.todo).any(|item| round.plan.covers(item.tab))
+        }) {
             return;
         }
         if let Some(wait) = batch.current.take() {
@@ -99,11 +115,15 @@ impl App {
             }
             if t.is_some_and(|t| t.is(wait.version) && !t.buf.doc.dirty() && !t.view.pending_edits()) {
                 batch.saved += 1;
-            } else {
+            } else if !t.is_some_and(|t| wait.no_longer_dirty(t)) {
                 batch.missed(t);
             }
         }
-        while let Some(mut item) = batch.todo.pop_front() {
+        // Scan each queued item at most once per callback. A slow read can
+        // wait behind other documents, but only one write is ever in flight.
+        let mut requested_draft = false;
+        for _ in 0..batch.todo.len() {
+            let Some(mut item) = batch.todo.pop_front() else { break };
             let Some(i) = self.at(item.tab) else {
                 batch.missed(None);
                 continue;
@@ -114,14 +134,20 @@ impl App {
                 // Never save the empty placeholder. Wait for this exact receipt.
                 if matches!(b.parked, Some(Parked::Draft(was)) if was == id) {
                     if !b.restoring && !item.requested {
+                        // Start at most one new read per pass. An existing
+                        // restore does not hold up a different draft.
+                        if requested_draft {
+                            batch.todo.push_back(item);
+                            continue;
+                        }
                         item.requested = true;
                         // Loading a draft for Save All must never move the focus.
                         self.resume_draft_at(i, id);
+                        requested_draft = self.tabs[i].buf.restoring;
                     }
                     if self.tabs[i].buf.restoring {
-                        batch.todo.push_front(item);
-                        self.saves = Some(batch);
-                        return;
+                        batch.todo.push_back(item);
+                        continue;
                     }
                     batch.missed(Some(&self.tabs[i]));
                     continue;
@@ -133,11 +159,12 @@ impl App {
                 item.version = Version::Revision(b.token, b.doc.revision());
                 item.draft = None;
             }
-            if b.checking_original {
-                // Saving now would ask about a file that may well be unchanged.
-                batch.todo.push_front(item);
-                self.saves = Some(batch);
-                return;
+            if item.no_longer_dirty(t) {
+                continue;
+            }
+            if b.checking_original && t.is(item.version) && item.path == b.path {
+                batch.todo.push_back(item);
+                continue;
             }
             if !t.is(item.version)
                 || item.path != b.path
@@ -154,9 +181,6 @@ impl App {
                 batch.missed(Some(t));
                 continue;
             }
-            if !b.doc.dirty() {
-                continue;
-            }
             let tab = t.id;
             self.save(tab, None, false);
             if self.tabs[i].buf.saving || self.being_asked(tab) {
@@ -165,6 +189,10 @@ impl App {
                 return;
             }
             batch.missed(Some(&self.tabs[i]));
+        }
+        if !batch.todo.is_empty() {
+            self.saves = Some(batch);
+            return;
         }
         let message = format!("已儲存 {} 份，仍需處理 {} 份", batch.saved, batch.remaining);
         self.tab_mut().buf.message.clone_from(&message);

@@ -992,6 +992,7 @@ fn exercise_close_composition(h: HWND) {
 
     start();
     TEST_IME.set(Some(end));
+    TEST_CANCEL.set(Some(end));
     TEST_DISCARD.set(Some(|_| panic!("known empty END needs no prompt")));
     close();
     assert!(waiting() && comp().is_none());
@@ -1079,8 +1080,21 @@ fn exercise_close_composition(h: HWND) {
     assert_eq!(with(|a| a.tab().buf.doc.snapshot().len()), Some(2));
 
     TEST_DISCARD.set(Some(|_| true));
+    TEST_CANCEL.set(Some(|_| {
+        assert!(COMPLETION.get() == Completion::Cancelling);
+        with(|a| apply_composition(a, GCS_COMPSTR.0, None, Some((vec![0x3106], 1)))).unwrap();
+    }));
+    close();
+    assert!(!waiting() && comp() == Some((vec![0x3106], 1)));
+    TEST_CANCEL.set(Some(end));
+    TEST_CANCEL_FAILED.set(true);
+    close();
+    TEST_CANCEL_FAILED.set(false);
+    assert!(!waiting() && comp() == Some((vec![0x3106], 1)));
+    assert!(with(|a| a.tab().buf.message.contains("無法取消")).unwrap());
     close();
     assert!(waiting() && comp().is_none());
     TEST_DISCARD.set(None);
+    TEST_CANCEL.set(None);
     TEST_IME.set(None);
 }

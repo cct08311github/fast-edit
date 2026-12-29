@@ -249,15 +249,18 @@ impl App {
         }
     }
 
-    /// Escape: gives up the paste being made ready, and goes on with what follows it.
+    /// Escape: stop preparation and protect edits that depended on this paste.
     pub fn cancel_paste(&mut self) -> bool {
         let t = self.tab_mut();
         let Some(at) = t.view.queue.iter().position(|c| matches!(c, Cmd::Pasting(_))) else { return false };
         if let Some(c) = t.view.queue.remove(at) {
             discard(c);
         }
-        t.buf.message = "已取消貼上".into();
-        self.pump();
+        if matches!(self.here().input_failed("已取消貼上".into()), Input::Rescue) {
+            self.rescue_typing(self.active);
+        } else {
+            self.pump();
+        }
         true
     }
 }
@@ -487,10 +490,22 @@ impl Pane<'_> {
     /// The splice has already been checked against this revision. In
     /// particular a cut must not need the page cache again after publishing.
     fn apply_edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<bool> {
+        // A cut comes here directly after publishing the clipboard. Check
+        // its range before moving even a single pending mouse position.
+        if text.is_empty() {
+            if let Err(e) = self.buf.doc.check_edit(a, b, text) {
+                self.buf.message = e.to_string();
+                return Some(false);
+            }
+        }
         self.shift_clicks((a, b, a + text.len() as u64), kind)?;
         if let Err(e) = self.buf.doc.try_edit(a, b, text, self.view.caret, kind) {
             self.buf.message = e.to_string();
             return Some(false);
+        }
+        // A new key can arrive before the status bar has even painted.
+        if self.buf.message.ends_with("沒有貼上") || self.buf.message.ends_with("未輸入") {
+            self.keep_input_warning();
         }
         self.buf.cancel_change();
         self.view.invalidate_find();
@@ -529,47 +544,42 @@ impl Pane<'_> {
                 return Some(Input::Rescue);
             }
             Cmd::Insert(s, kind) => {
-                if !self.may_edit()? {
-                    return Some(Input::Normal);
-                }
-                match encoded(self.enc(), self.eol(), s) {
-                    Ok(t) => {
-                        *inserted = self.edit(a, b, &t, if a == b { *kind } else { EditKind::Single })?;
+                let kind = if a == b { *kind } else { EditKind::Single };
+                if self.may_edit()? {
+                    match encoded(self.enc(), self.eol(), s) {
+                        Ok(t) => *inserted = self.edit(a, b, &t, kind)?,
+                        Err(why) => self.buf.message = why,
                     }
-                    Err(why) => self.buf.message = format!("{why}，未輸入"),
+                }
+                if !*inserted {
+                    return Some(self.input_failed(format!("{}，未輸入", self.buf.message)));
                 }
             }
             Cmd::Paste(units) => {
+                if units.first().is_none_or(|&u| u == 0) {
+                    return Some(self.input_failed("剪貼簿沒有文字，沒有貼上".into()));
+                }
                 if !self.may_edit()? {
-                    return Some(Input::Normal);
+                    return Some(self.input_failed(format!("{}，沒有貼上", self.buf.message)));
                 }
-                if units.len() * 2 > PASTE_NOW {
-                    self.prepare_paste(units.clone());
-                } else {
-                    match text::pasted(units) {
-                        Some(s) => return self.run(&mut Cmd::Insert(s, EditKind::Single), inserted),
-                        None => self.buf.message = UNPAIRED.into(),
-                    }
+                if units.len() > PASTE_NOW / 2 {
+                    return Some(self.prepare_paste(units.clone()));
                 }
+                let Some(s) = text::pasted(units) else {
+                    return Some(self.input_failed(UNPAIRED.into()));
+                };
+                let ready = encoded(self.enc(), self.eol(), &s);
+                return self.paste_ready(a, b, &ready, inserted);
             }
             Cmd::Pasting(p) => {
                 let ready = p.ready.as_ref()?;
                 if !self.may_edit()? {
-                    self.not_pasted(format!("{}，沒有貼上", self.buf.message));
-                    return Some(Input::Normal);
+                    return Some(self.input_failed(format!("{}，沒有貼上", self.buf.message)));
                 }
                 if (p.enc, p.eol) != (self.enc(), self.eol()) {
-                    self.not_pasted("貼上期間編碼或換行已改變，沒有貼上".into());
-                    return Some(Input::Normal);
+                    return Some(self.input_failed("貼上期間編碼或換行已改變，沒有貼上".into()));
                 }
-                match ready {
-                    Ok(t) => {
-                        if !self.edit(a, b, t, EditKind::Single)? {
-                            self.not_pasted(format!("{}，沒有貼上", self.buf.message));
-                        }
-                    }
-                    Err(why) => self.not_pasted(format!("{why}，沒有貼上")),
-                }
+                return self.paste_ready(a, b, ready, inserted);
             }
             Cmd::Backspace | Cmd::Delete => {
                 if !self.may_edit()? {
@@ -616,6 +626,7 @@ impl Pane<'_> {
                 clicks?;
                 let to = if undo { self.buf.doc.undo(self.view.caret) } else { self.buf.doc.redo(self.view.caret) };
                 if to.is_some() {
+                    self.buf.message.clear();
                     self.view.invalidate_find();
                     self.buf.follow_format(self.view);
                     self.shrunk();
@@ -756,7 +767,7 @@ impl Pane<'_> {
     }
 
     /// Converts a large paste away from the screen, holding the queue until it is back.
-    fn prepare_paste(&mut self, units: Arc<Vec<u16>>) {
+    fn prepare_paste(&mut self, units: Arc<Vec<u16>>) -> Input {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (ticket, tab) = (NEXT.fetch_add(1, Ordering::Relaxed), self.tab);
         let (enc, eol, text) = (self.enc(), self.eol(), units.clone());
@@ -784,21 +795,53 @@ impl Pane<'_> {
             Ok(()) => {
                 self.view.queue.push_front(Cmd::Pasting(Pasting { ticket, units, enc, eol, ready: None, stop }));
                 self.buf.message = "正在貼上…（按 Esc 取消）".into();
+                Input::Normal
             }
             Err(e) => {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
-                self.not_pasted(format!("{e}沒有貼上"));
+                self.input_failed(format!("{e}，沒有貼上"))
             }
         }
     }
 
-    /// What was typed behind a paste will clear the message as soon as it goes in,
-    /// so then the failure is also said in a way that stays.
-    fn not_pasted(&mut self, why: String) {
-        if !self.view.queue.is_empty() {
+    fn paste_ready(&mut self, a: u64, b: u64, ready: &Result<Vec<u8>, String>, inserted: &mut bool) -> Option<Input> {
+        let why = match ready {
+            Ok(t) if t.is_empty() => "剪貼簿沒有文字".into(),
+            Ok(t) if self.edit(a, b, t, EditKind::Single)? => {
+                *inserted = true;
+                return Some(Input::Normal);
+            }
+            Ok(_) => self.buf.message.clone(),
+            Err(why) => why.clone(),
+        };
+        Some(self.input_failed(format!("{why}，沒有貼上")))
+    }
+
+    fn keep_input_warning(&mut self) {
+        let why = &self.buf.message;
+        if !self.modals.iter().any(|m| m.tab == self.tab && matches!(&m.ask, Ask::Error(s) if s == why)) {
             self.modals.push_back(Modal { tab: self.tab, ask: Ask::Error(why.clone()), background: true });
         }
+    }
+
+    // Only plain typing at an empty selection has a safe destination
+    // after an insertion failed. Never undo an unrelated previous edit.
+    fn input_failed(&mut self, why: String) -> Input {
         self.buf.message = why;
+        if self.view.queue.is_empty() {
+            return Input::Normal;
+        }
+        let rescue = self.view.queue.iter().any(Cmd::changes_text)
+            && (self.view.anchor != self.view.caret
+                || self.view.queue.iter().any(|c| !matches!(c, Cmd::Insert(..) | Cmd::Paste(_))));
+        if rescue {
+            self.buf.message.push_str("。為保留原文，已停止後續操作");
+            if self.view.queue.iter().any(|c| matches!(c, Cmd::Insert(..) | Cmd::Paste(_) | Cmd::Pasting(_))) {
+                self.buf.message.push_str("，等待中的文字會另存於未儲存頁籤");
+            }
+        }
+        self.keep_input_warning();
+        if rescue { Input::Rescue } else { Input::Normal }
     }
 
     /// Puts text on the clipboard; what is cut goes away only after that worked.

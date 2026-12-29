@@ -426,6 +426,89 @@ fn a_second_save_without_a_digest_never_trusts_timestamps_alone() {
 }
 
 #[test]
+fn save_all_skips_an_undo_back_to_the_saved_revision_without_reporting_a_failure() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let first = named(&mut a, &dir, "one.txt");
+    let second = named(&mut a, &dir, "two.txt");
+    let last = named(&mut a, &dir, "three.txt");
+    a.activate(a.tabs[1].id);
+    a.save_all();
+    assert!(a.tabs[0].buf.saving);
+    a.push(Cmd::Undo);
+    assert!(!a.tab().buf.doc.dirty());
+    run_posted(&mut a, |a| a.saves.is_none());
+    assert_eq!(fs::read(first).unwrap(), b"edited");
+    assert_eq!(fs::read(second).unwrap(), b"initial");
+    assert_eq!(fs::read(last).unwrap(), b"edited");
+    assert!(a.modals.is_empty() && a.tab().buf.message.contains("已儲存 2 份，仍需處理 0 份"));
+}
+
+#[test]
+fn undo_while_choosing_a_save_as_name_retires_the_question_and_continues() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let tab = a.id();
+    a.push(Cmd::Insert("draft".into(), EditKind::Single));
+    let next = named(&mut a, &dir, "next.txt");
+    a.save_all();
+    let m = a.next_question(None).unwrap();
+    assert!(m.tab == tab && matches!(m.ask, Ask::SaveAs) && a.present(tab, &m.ask));
+    let shown = a.document_question(tab);
+    a.push(Cmd::Undo);
+    assert!(!a.tab().buf.doc.dirty());
+    a.answer(|a| a.answer_document(tab, shown, |_| panic!("stale save accepted")));
+    assert!(a.tabs[1].buf.saving);
+    run_posted(&mut a, |a| a.saves.is_none());
+    assert_eq!(fs::read(next).unwrap(), b"edited");
+    assert!(a.tab().buf.path.is_none() && a.modals.is_empty());
+    assert!(a.tab().buf.message.contains("已儲存 1 份，仍需處理 0 份"));
+}
+
+#[test]
+fn save_all_can_pass_a_draft_or_original_check_without_repeating_other_writes() {
+    let _one = posted_alone();
+    for draft in [true, false] {
+        let dir = Area::new();
+        let mut a = app();
+        let first = named(&mut a, &dir, "one.txt");
+        let second = named(&mut a, &dir, "two.txt");
+        let last = named(&mut a, &dir, "three.txt");
+        let b = &mut a.tabs[0].buf;
+        if draft {
+            b.parked = Some(Parked::Draft([6; 16]));
+            b.restoring = true;
+        } else {
+            b.checking_original = true;
+        }
+        a.save_all();
+        assert!(a.tabs[1].buf.saving && !a.tabs[0].buf.saving);
+        run_posted(&mut a, |a| a.tabs.iter().all(|t| !t.buf.saving));
+        assert!(a.saves.is_some() && a.modals.is_empty());
+        assert_eq!(fs::read(&first).unwrap(), b"initial");
+        assert_eq!(fs::read(&second).unwrap(), b"edited");
+        assert_eq!(fs::read(&last).unwrap(), b"edited");
+        let b = &mut a.tabs[0].buf;
+        b.checking_original = false;
+        b.restoring = false;
+        // Without a matching receipt, the dormant draft must stay unsaved.
+        a.continue_saves();
+        run_posted(&mut a, |a| a.saves.is_none());
+        assert_eq!(a.tabs[0].buf.doc.dirty(), draft);
+        if draft {
+            rejected(&mut a, "已儲存 2 份，仍需處理 1 份");
+            assert_eq!(fs::read(first).unwrap(), b"initial");
+        } else {
+            assert!(a.tab().buf.message.contains("已儲存 3 份，仍需處理 0 份"));
+            assert_eq!(fs::read(first).unwrap(), b"edited");
+        }
+        assert!(a.modals.is_empty());
+    }
+}
+
+#[test]
 fn waiting_tabs_and_edits_made_after_save_all_are_not_silently_written() {
     let _one = posted_alone();
     let dir = Area::new();
@@ -1168,6 +1251,8 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     a.change_file(Some(final_name.clone()));
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert_eq!(a.tab().buf.path.as_ref(), Some(&final_name));
+    assert!(watch::registered(a.id(), a.tab().buf.token, &final_name));
+    assert!(!watch::registered(a.id(), a.tab().buf.token, &original));
     assert!(!original.exists());
     assert_eq!(fs::read(&final_name).unwrap(), b"initial");
     assert_eq!(bytes(a.tab()), b"edited");
@@ -1369,6 +1454,7 @@ fn closing_the_tab_being_saved_waits_for_a_second_request_without_asking_again()
     let saving = a.id();
     let second = named(&mut a, &dir, "two.txt");
     let waiting = a.id();
+    let third = named(&mut a, &dir, "three.txt");
     a.activate(saving);
     a.save_all();
     assert!(a.tab().buf.saving);
@@ -1380,11 +1466,13 @@ fn closing_the_tab_being_saved_waits_for_a_second_request_without_asking_again()
     assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[1].buf.saving);
     assert_eq!(fs::read(first).unwrap(), b"edited");
     a.close_tab(saving);
-    assert!(a.at(saving).is_none() && a.saves.is_none() && a.round.is_none());
+    assert!(a.at(saving).is_none() && a.saves.is_some() && a.round.is_none());
     assert_eq!(a.id(), waiting);
-    run_posted(&mut a, |a| !a.tab().buf.saving);
-    assert!(a.modals.is_empty() && !a.quit && !a.tab().buf.doc.dirty());
+    run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving));
+    assert!(a.modals.is_empty() && !a.quit && a.tabs.iter().all(|t| !t.buf.doc.dirty()));
     assert_eq!(fs::read(second).unwrap(), b"edited");
+    assert_eq!(fs::read(third).unwrap(), b"edited");
+    assert!(a.tab().buf.message.contains("已儲存 3 份，仍需處理 0 份"));
 }
 
 const PAGE_BYTES: usize = fastedit_core::source::PAGE;

@@ -253,6 +253,62 @@ fn content_that_changed_after_the_answer_is_asked_about_again() {
 }
 
 #[test]
+fn a_dirty_answer_cannot_discard_or_save_input_arriving_in_the_dialog() {
+    for close in [false, true] {
+        for queued in [false, true] {
+            for save in [false, true] {
+                let (mut a, ids) = five(&[1]);
+                let tab = ids[1];
+                if close {
+                    a.close_tab(tab);
+                } else {
+                    a.leave(tab, After::Open("reload.txt".into()));
+                }
+                let m = a.next_question(None).unwrap();
+                assert!(a.present(tab, &m.ask));
+                let Ask::Dirty(after) = m.ask else { panic!("expected dirty question") };
+                let shown = a.document_question(tab);
+                if queued {
+                    a.tab_mut().view.queue.push_back(crate::edit::Cmd::Insert("late ".into(), EditKind::Typing));
+                } else {
+                    a.tab_mut().buf.doc.edit(0, 0, b"late ", 0, EditKind::Single);
+                }
+                a.answer(|a| a.answer_document(tab, shown, |a| {
+                    if save { a.save_then(tab, after) } else { a.discard_then(tab, after) }
+                }));
+                assert_eq!(open_ids(&a), ids);
+                assert!(a.round.is_none() && !a.quit && a.modals.is_empty());
+                assert!(a.tab().buf.wanted.is_none() && a.tab().buf.after.is_none() && !a.tab().buf.saving);
+                assert_eq!(a.tab().view.pending_edits(), queued);
+                a.pump();
+                assert_eq!(text(&a, tab), b"late text 1");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_save_as_dialog_cannot_name_a_changed_document() {
+    for replaced in [false, true] {
+        let (mut a, ids) = five(&[0]);
+        let tab = ids[0];
+        a.ask(tab, Ask::SaveAs);
+        let m = a.next_question(None).unwrap();
+        assert!(a.present(tab, &m.ask));
+        let shown = a.document_question(tab);
+        if replaced {
+            a.new_file(tab);
+            a.tab_mut().buf.doc.edit(0, 0, b"replacement", 0, EditKind::Single);
+        } else {
+            a.tab_mut().buf.path = Some("moved.txt".into());
+        }
+        a.answer(|a| a.answer_document(tab, shown, |_| panic!("stale name accepted")));
+        assert!(a.tab().buf.doc.dirty() && !a.tab().buf.saving);
+        assert_eq!(text(&a, tab), if replaced { &b"replacement"[..] } else { b"text 0" });
+    }
+}
+
+#[test]
 fn a_question_that_no_longer_stands_is_not_put() {
     let (mut a, ids) = five(&[1]);
     a.quit_asked();
@@ -296,12 +352,13 @@ fn save_all_skips_a_question_if_input_is_waiting_before_it_is_shown() {
 fn a_question_being_shown_or_answered_is_not_asked_again() {
     let (mut a, ids) = five(&[1]);
     a.quit_asked();
-    let m = a.next_question(None).ok().expect("a question");
+    let m = a.next_question(None).expect("a question");
+    let shown = a.document_question(m.tab);
     // A background result arrives while the dialog is open.
     a.advance();
     a.receive(ids[0], crate::tab::Version::Any, |_, _| {});
     assert!(a.modals.is_empty());
-    a.answer(|a| a.save_then(m.tab, After::Close));
+    a.answer(|a| a.answer_document(m.tab, shown, |a| a.save_then(m.tab, After::Close)));
     // "Save as" is now what is waiting for the person, and then what is open.
     a.advance();
     assert!(a.modals.len() == 1 && matches!(a.modals[0].ask, Ask::SaveAs));

@@ -128,11 +128,16 @@ impl Drop for Running<'_> {
                 entry.done = Some((Instant::now(), size));
                 entries.push_back(entry);
                 let mut total: usize = entries.iter().filter_map(|e| e.done).map(|(_, len)| len).sum();
-                while total > self.replay.bytes {
-                    // A marker without a payload protects an uncertain action.
-                    // Only age and entry count can evict it.
-                    let Some(oldest) = entries.iter().position(|e| e.done.is_some_and(|(_, len)| len > 0)) else { break };
-                    total -= entries.remove(oldest).and_then(|e| e.done).map_or(0, |(_, len)| len);
+                for old in &mut *entries {
+                    if total <= self.replay.bytes {
+                        break;
+                    }
+                    // Evict only the payload. Keep the executed request's
+                    // digest until its age or the entry limit expires it.
+                    if let Some((_, len)) = &mut old.done {
+                        total -= std::mem::take(len);
+                        old.outcome = None;
+                    }
                 }
             }
         }
@@ -344,7 +349,10 @@ mod tests {
         assert_eq!(ask(&r, "u", A, Code::TAKEN), (Code::NO_ANSWER, false));
         assert_eq!(ask(&r, "u", B, Code::TAKEN), (Code::MALFORMED, false));
         assert_eq!(ask(&r, "c", A, Code::TAKEN), (Code::TAKEN, false));
-        assert_eq!(r.lock().len(), 2);
+        let entries = r.lock();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.iter().filter(|e| e.outcome.is_some()).count(), 1);
+        assert_eq!(entries.iter().filter_map(|e| e.done).map(|(_, n)| n).sum::<usize>(), size);
     }
 
     #[test]
@@ -371,6 +379,10 @@ mod tests {
         }
         assert_eq!(ask(&r, "b", A, Code::TAKEN), (Code::TAKEN, false));
         assert_eq!(ask(&r, "c", A, Code::TAKEN), (Code::TAKEN, false));
-        assert_eq!(ask(&r, "a", A, Code::TAKEN), (Code::TAKEN, true));
+        assert_eq!(ask(&r, "a", A, Code::TAKEN), (Code::NO_ANSWER, false));
+        assert_eq!(ask(&r, "a", B, Code::TAKEN), (Code::MALFORMED, false));
+        let entries = r.lock();
+        assert_eq!(entries.iter().filter_map(|e| e.done).map(|(_, n)| n).sum::<usize>(), 2 * size);
+        assert!(entries[0].outcome.is_none());
     }
 }

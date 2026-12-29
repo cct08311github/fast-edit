@@ -76,6 +76,10 @@ pub struct Journal {
     /// Last durable state. Only a successful write advances it.
     last: Option<Session>,
     settings: Option<Settings>,
+    /// A rename may have reached disk without its acknowledgement. Retain
+    /// the previous entries for fallback, but never skip the next write.
+    rewrite_session: bool,
+    rewrite_settings: bool,
     checked: Option<Instant>,
     failed: bool,
     /// Another process still has the session. Nothing of it is touched meanwhile.

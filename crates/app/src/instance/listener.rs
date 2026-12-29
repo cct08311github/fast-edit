@@ -23,6 +23,7 @@ impl Drop for Reopen {
 #[derive(Default)]
 struct Used {
     jobs: usize,
+    status: usize,
     files: usize,
     bytes: usize,
     // Accepted, but not yet handed to the window's own queue.
@@ -31,14 +32,17 @@ struct Used {
 }
 
 pub(super) struct Permit {
+    status: bool,
     files: usize,
     bytes: usize,
 }
 
 const BYTES: usize = 8 << 20;
+// Slow replies must not let queries occupy all interactive slots.
+const STATUS_LIMIT: usize = 8;
 // Never admit new work against poisoned accounting. Existing owners
 // must still release their reservations and the window may shut down.
-static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, files: 0, bytes: 0, posted: 0, closed: false });
+static USED: Mutex<Used> = Mutex::new(Used { jobs: 0, status: 0, files: 0, bytes: 0, posted: 0, closed: false });
 
 impl Listener {
     /// A definite refusal, distinct from a full queue or a missing reply.
@@ -89,6 +93,7 @@ impl Permit {
     #[cfg(test)]
     pub(super) fn assert_empty() {
         assert_eq!(Self::counts(), (0, 0, 0, 0));
+        assert_eq!(USED.lock().unwrap().status, 0);
     }
 
     pub(super) fn for_move(request: &fast_protocol::Moved) -> Option<Self> {
@@ -96,14 +101,26 @@ impl Permit {
     }
 
     fn take(files: usize, bytes: usize) -> Option<Self> {
+        Self::acquire(files, bytes, false)
+    }
+
+    fn status() -> Option<Self> {
+        Self::acquire(0, 0, true)
+    }
+
+    fn acquire(files: usize, bytes: usize, status: bool) -> Option<Self> {
         let mut used = USED.lock().ok()?;
+        if status && used.status >= STATUS_LIMIT {
+            return None;
+        }
         if used.closed || used.jobs >= 64 || files > MAX_TABS - used.files || bytes > BYTES - used.bytes {
             return None;
         }
         used.jobs += 1;
+        used.status += usize::from(status);
         used.files += files;
         used.bytes += bytes;
-        Some(Self { files, bytes })
+        Some(Self { status, files, bytes })
     }
 
     /// A short drive name can expand into a long UNC path. Include both
@@ -123,6 +140,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
         used.jobs -= 1;
+        used.status -= usize::from(self.status);
         used.files -= self.files;
         used.bytes -= self.bytes;
     }
@@ -227,7 +245,7 @@ impl Receiver for Listener {
                 })
             }
             Action::Status(query) => {
-                let Some(slot) = Permit::take(0, 0) else { return Code::BUSY.into() };
+                let Some(slot) = Permit::status() else { return Code::BUSY.into() };
                 let (send, recv) = mpsc::sync_channel(1);
                 let until = Instant::now() + Duration::from_millis(750);
                 post(move |a| {
@@ -516,6 +534,22 @@ mod tests {
             }
             crate::watch::unwatch(a.id());
         }
+    }
+
+    #[test]
+    fn even_a_full_status_queue_leaves_room_for_interactive_requests() {
+        let _one = posted_alone();
+        Permit::assert_empty();
+        SEEN.clear();
+        let mut app = App::new(Default::default(), 96.0).unwrap();
+        let slots: Vec<_> = (0..STATUS_LIMIT).map(|_| Permit::status().unwrap()).collect();
+        let status = Action::Status(Files { files: vec![FileRef::new(r"C:\FastEdit-test\sample")] });
+        assert_eq!(Listener.take(request(status)).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
+        run_posted(&mut app, |a| a.front_requested);
+        drop(slots);
+        drop(Permit::status().unwrap());
+        Permit::assert_empty();
     }
 
     #[test]

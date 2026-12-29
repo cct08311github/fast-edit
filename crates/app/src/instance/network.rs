@@ -279,7 +279,11 @@ fn device(target: &str, letter: Option<u8>) -> Root {
     // and logon identifier. Other providers can name a host but cannot
     // supply a UNC spelling that may be used after a drive is remapped.
     let mut smb = match name {
-        "mup" if path.starts_with(r"webdavredirector\") || path.starts_with(r"rdpdr\") => false,
+        "mup" if path.starts_with(r"webdavredirector\") || path.starts_with(r"rdpdr\") => {
+            let Some((_, tail)) = path.split_once('\\') else { return Root::Unknown };
+            path = tail;
+            false
+        }
         "mup" => {
             path = path.strip_prefix(r"lanmanredirector\")
                 .or_else(|| path.strip_prefix(r";lanmanredirector\"))
@@ -450,6 +454,19 @@ mod tests {
             let mut drives = Drives::default();
             assert_eq!(drives.resolve(r"\\?\z:\file", |_| Some(target.into())).as_deref(), Some("host"), "{target}");
             assert_eq!(drives.resolve(r"Z:\other", |_| unreachable!()), drives.remote(r"\\HOST\share"));
+        }
+    }
+
+    #[test]
+    fn the_prompt_names_the_host_and_never_reuses_a_non_smb_mapping_as_unc() {
+        for provider in ["WebDavRedirector", ";WebDavRedirector", "rdpdr", ";RDPDR"] {
+            for tail in [r"Host\Share", r";Z:1\Host\Share"] {
+                let mut drives = Drives::default();
+                let target = format!(r"\Device\Mup\{provider}\{tail}");
+                let path = r"Z:\file";
+                assert_eq!(drives.resolve(path, |_| Some(target.clone())).as_deref(), Some("host"), "{target}");
+                assert!(drives.mapped(path).is_none(), "{target}");
+            }
         }
     }
 

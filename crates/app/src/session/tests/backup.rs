@@ -2909,3 +2909,190 @@ fn a_checkpoint_during_the_preferences_retry_delay_cannot_acknowledge_them() {
     assert_eq!(a.journal.settings, Some(a.settings()));
     assert_eq!(a.journal.store.as_ref().unwrap().lock().unwrap().load().settings, a.settings());
 }
+
+#[test]
+fn giving_up_an_unacknowledged_draft_rewrites_the_original_empty_session() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    durable(&mut a);
+    let before = a.journal.last.clone().unwrap();
+    assert!(before.tabs.is_empty());
+    insert(&mut a, "discard this");
+    fail_at(Point::Published, 64, || {
+        a.checkpoint(true);
+        write_ends(&mut a);
+    });
+    assert!(a.journal.failed && a.tab().buf.unconfirmed.is_some());
+    assert_eq!(a.journal.last.as_ref(), Some(&before));
+    a.remove_tabs(&[a.id()], a.id());
+    assert!(a.finish_sign_out(Duration::from_secs(20)));
+    drop(a);
+    let a = start(&d);
+    assert_eq!(a.journal.last.as_ref(), Some(&before));
+    assert!(a.tab().buf.is_blank() && !a.tab().buf.dormant_draft());
+}
+
+#[test]
+fn enabling_backup_again_cannot_acknowledge_a_lost_settings_reply() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "still here");
+    durable(&mut a);
+    let prefs = d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SETTINGS);
+    let on_disk = || Settings::decode(&fs::read(&prefs).unwrap()).unwrap().backup;
+    fail_at(Point::Published, 64, || {
+        a.set_backup(false);
+        write_ends(&mut a);
+    });
+    assert!(!on_disk() && a.journal.purge_backups);
+    a.set_backup(true);
+    assert!(a.journal.writing && !a.journal.purge_backups);
+    write_ends(&mut a);
+    assert!(a.kept.as_deref().is_some_and(|s| s.contains("無法確認")));
+    assert!(!a.finish_sign_out(Duration::from_secs(20)));
+    assert!(!on_disk() && count(&d) == 1);
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert!(!a.backup_enabled() && bytes(&a) == b"still here");
+    a.set_backup(true);
+    finish(&mut a);
+    assert!(on_disk() && a.finish_sign_out(Duration::from_secs(20)));
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert!(a.backup_enabled() && bytes(&a) == b"still here");
+}
+
+#[test]
+fn save_as_detaches_a_failed_or_unread_fallback_from_its_old_file() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    for unread in [false, true] {
+        let d = Area::new();
+        let (mut a, old_path) = open_before_change(&d);
+        let old_bytes = fs::read(&old_path).unwrap();
+        insert(&mut a, "first ");
+        durable(&mut a);
+        let first = bytes(&a);
+        let saved = a.tab().buf.receipt.unwrap().saved.id;
+        let new_path = d.0.join("new.txt");
+        a.save(a.id(), Some(new_path.clone()), false);
+        run_posted(&mut a, |a| !a.tab().buf.saving);
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&new_path));
+        insert(&mut a, "second ");
+        if unread {
+            a.tab_mut().buf.parked = Some(Parked::Session(Some(Enc::Utf8)));
+            durable(&mut a);
+        } else {
+            fail_at(Point::Sync, 112, || {
+                a.checkpoint(true);
+                write_ends(&mut a);
+            });
+            assert!(a.journal.failed && !a.tab().buf.protected());
+        }
+        watch::unwatch(a.id());
+        drop(a);
+        let mut a = start(&d);
+        let entry = &a.journal.last.as_ref().unwrap().tabs[0];
+        assert_eq!(entry.backup, Some(saved));
+        assert!(entry.path.is_none() && entry.digest.is_none() && entry.untitled != 0);
+        assert!(entry.stamp.is_none_or(|s| s.encrypted && s.identity.is_none()));
+        assert!(!entry.local_only && !entry.confirm_original);
+        run_posted(&mut a, |a| !a.tab().buf.restoring);
+        assert_eq!(bytes(&a), first);
+        assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
+        assert_eq!(fs::read(old_path).unwrap(), old_bytes);
+        assert_eq!(fs::read(new_path).unwrap(), first);
+    }
+}
+
+#[test]
+fn a_late_efs_result_survives_the_probe_window_and_the_next_checkpoint() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let path = PathBuf::from(d.entry(1).path.unwrap());
+    let stamp = Stamp { encrypted: false, ..Stamp::of_path(&path).unwrap() };
+    if !encrypt_fixture(&path) {
+        return;
+    }
+    let mut a = start(&d);
+    a.tab_mut().buf.path = Some(path.clone());
+    a.tab_mut().buf.stamp = Some(stamp);
+    insert(&mut a, "private");
+    let held = Arc::new(Mutex::new(()));
+    let block = held.lock().unwrap();
+    for _ in 0..2 {
+        let held = held.clone();
+        background::open_job(&path, 0, move || drop(held.lock())).unwrap();
+    }
+    durable(&mut a);
+    assert!(a.tab().buf.probing.load(Ordering::Acquire));
+    drop(block);
+    run_posted(&mut a, |a| a.tab().buf.stamp.unwrap().encrypted);
+    assert!(a.tab().buf.confirm_original && a.tab().buf.protection.required());
+    fs::remove_file(&path).unwrap();
+    insert(&mut a, " again");
+    durable(&mut a);
+    assert!(a.tab().buf.receipt.unwrap().saved.encrypted);
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring && !a.tab().buf.checking_original);
+    assert_eq!(bytes(&a), b"private again");
+    assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
+    watch::unwatch(a.id());
+}
+
+#[test]
+fn an_interrupted_draft_read_releases_the_placeholder_for_retry() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "draft");
+    durable(&mut a);
+    let entry = &a.journal.last.as_ref().unwrap().tabs[0];
+    let id = entry.backup.unwrap();
+    let mut placeholder = Tab::dormant(entry);
+    placeholder.buf.restoring = true;
+    a.tabs[0] = placeholder;
+    let (tab, version) = (a.id(), crate::tab::Version::Opening(a.tab().buf.opening));
+    background::scan_job(Path::new("backups"), tab, false, move || {
+        draft::read_draft(tab, version, id, &AtomicBool::new(false), || panic!("interrupted read"));
+    }).unwrap();
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert!(a.tab().buf.dormant_draft() && a.tab().buf.unrestorable.is_some());
+    assert!(a.tab().buf.message.contains("中斷"));
+    a.resume_file();
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert_eq!(bytes(&a), b"draft");
+    assert!(a.tab().buf.unrestorable.is_none() && !a.tab().buf.dormant_draft());
+}
+
+#[test]
+fn a_settings_failure_before_rename_can_retry_the_original_choice() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "keep me");
+    durable(&mut a);
+    let prefs = a.settings();
+    fail_at(Point::Sync, 112, || {
+        a.set_backup(false);
+        write_ends(&mut a);
+    });
+    assert!(a.journal.failed && a.journal.purge_backups);
+    a.set_backup(true);
+    assert!(a.journal.writing && !a.journal.purge_backups);
+    finish(&mut a);
+    assert!(a.checkpoint(true));
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring);
+    assert_eq!(a.settings(), prefs);
+    assert_eq!(bytes(&a), b"keep me");
+}

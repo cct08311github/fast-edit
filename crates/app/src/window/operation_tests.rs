@@ -604,3 +604,50 @@ fn busy_clipboard_retries_are_short_bounded_and_visible_on_failure() {
         }
     });
 }
+
+#[test]
+fn goto_keeps_invalid_input_and_accepts_full_width_digits_and_grouping() {
+    with_find(|h, e| {
+        show_find(h, Some(true));
+        for text in ["", "０", "-1", "+1", "1,,000", ",2", "1,2", "12，", "18446744073709551616"] {
+            set(e, text);
+            assert!(find_key(h, VK_RETURN, false, false, false));
+            assert!(shown(e));
+            assert_eq!(find_text().as_deref(), Some(text));
+            assert_eq!(with(|a| a.find_open == Some(true) && a.tab().buf.message.contains("行號")), Some(true));
+        }
+        set(e, " ２ ");
+        assert!(find_key(h, VK_RETURN, false, false, false));
+        assert!(!shown(e));
+    });
+    for (text, n) in [("１，２３４", 1234), ("1,２３４,567", 1234567), ("18446744073709551615", u64::MAX)] {
+        assert_eq!(line_number(text), Some(n));
+    }
+}
+
+#[test]
+fn rejected_commit_is_reported_even_when_another_composition_replaces_the_preedit() {
+    for together in [true, false] {
+        with_find(|_, _| with(|a| {
+            a.tab_mut().set_encoding(fastedit_core::Enc::Big5);
+            start_composition(a);
+            let next = (vec![0x3106], 1);
+            if together {
+                apply_composition(a, GCS_RESULTSTR.0 | GCS_COMPSTR.0, Some("🙂".into()), Some(next.clone()));
+            } else {
+                apply_composition(a, GCS_RESULTSTR.0, Some("🙂".into()), None);
+                end_composition(a);
+                start_composition(a);
+                apply_composition(a, GCS_COMPSTR.0, None, Some(next.clone()));
+            }
+            assert_eq!(a.tab().view.comp, Some(next));
+            assert!(a.tab().buf.message.contains("未插入"));
+            apply_composition(a, GCS_RESULTSTR.0, Some("八".into()), None);
+            end_composition(a);
+            assert!(!unresolved(a) && a.tab().view.comp.is_none());
+            assert!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("未插入"))));
+            let snap = a.tab().buf.doc.snapshot();
+            assert_eq!(snap.read(0, snap.len(), fastedit_core::Access::Block).unwrap(), fastedit_core::Enc::Big5.encode("八").unwrap());
+        }).unwrap());
+    }
+}

@@ -463,17 +463,16 @@ fn modals(h: HWND) {
                     answer(|_| {});
                 }
             }
-            Ask::Dirty(after) => match dialog.message(h, &dirty_question(name, note.filter(|_| matches!(after, After::Close))), MB_YESNOCANCEL | MB_ICONWARNING) {
-                IDYES => {
-                    answer(|a| a.save_then(tab, after));
-                }
-                IDNO => {
-                    answer(|a| a.discard_then(tab, after));
-                }
-                _ => {
-                    answer(|a| a.stay(tab));
-                }
-            },
+            Ask::Dirty(after) => {
+                let shown = with(|a| a.document_question(tab)).flatten();
+                let question = dirty_question(name, note.filter(|_| matches!(after, After::Close)));
+                let choice = dialog.message(h, &question, MB_YESNOCANCEL | MB_ICONWARNING);
+                answer(|a| a.answer_document(tab, shown, |a| match choice {
+                    IDYES => a.save_then(tab, after),
+                    IDNO => a.discard_then(tab, after),
+                    _ => a.stay(tab),
+                }));
+            }
             Ask::SaveChanged(approval) => {
                 let path = plain(&approval.path.to_string_lossy());
                 let action = if approval.missing() { "原檔不在這個位置。要重新建立嗎？" }
@@ -512,14 +511,14 @@ fn modals(h: HWND) {
                     answer(|a| a.open_now(paths));
                 }
             }
-            Ask::SaveAs => match save_name(&dialog, h, &name.unwrap_or_default()) {
-                Some(p) => {
-                    answer(|a| a.save(tab, Some(p), false));
-                }
-                None => {
-                    answer(|a| a.stay(tab));
-                }
-            },
+            Ask::SaveAs => {
+                let shown = with(|a| a.document_question(tab)).flatten();
+                let path = save_name(&dialog, h, &name.unwrap_or_default());
+                answer(|a| a.answer_document(tab, shown, |a| match path {
+                    Some(p) => a.save(tab, Some(p), false),
+                    None => a.stay(tab),
+                }));
+            }
         }
         // Whatever the answer was, or if nothing was asked after all.
         with(|a| a.answer(|_| {}));
@@ -1087,6 +1086,29 @@ pub fn find(h: HWND, back: bool) {
     }
 }
 
+// Accept half/full-width decimal numbers, with optional thousands
+// separators. Stripping every comma would turn a typo into another line.
+fn line_number(text: &str) -> Option<u64> {
+    let mut value = 0u64;
+    let mut digits = 0usize;
+    let mut grouped = false;
+    for c in text.trim().chars() {
+        let digit = match c {
+            '0'..='9' => c as u64 - '0' as u64,
+            '０'..='９' => c as u64 - '０' as u64,
+            ',' | '，' if digits == 3 || (!grouped && (1..=2).contains(&digits)) => {
+                grouped = true;
+                digits = 0;
+                continue;
+            }
+            _ => return None,
+        };
+        value = value.checked_mul(10)?.checked_add(digit)?;
+        digits += 1;
+    }
+    (value > 0 && (!grouped || digits == 3)).then_some(value)
+}
+
 fn find_key(h: HWND, vk: VIRTUAL_KEY, system: bool, shift: bool, ctrl: bool) -> bool {
     match vk {
         VK_F if ctrl && !system && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0 => show_find(h, Some(false)),
@@ -1095,10 +1117,12 @@ fn find_key(h: HWND, vk: VIRTUAL_KEY, system: bool, shift: bool, ctrl: bool) -> 
                 find_problem(h);
                 return true;
             };
-            if let Ok(n) = t.trim().replace(',', "").parse() {
+            if let Some(n) = line_number(&t) {
                 act(h, |a| a.push(Cmd::GotoLine(n)));
+                show_find(h, None);
+            } else {
+                act(h, |a| a.tab_mut().buf.message = "行號無效或過大，請輸入正整數，例如 1 或 1,234".into());
             }
-            show_find(h, None);
         }
         VK_RETURN | VK_F3 => find(h, shift),
         VK_ESCAPE => show_find(h, None),
@@ -1326,6 +1350,16 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
         a.push_with_result(Cmd::Insert(text, EditKind::Single))
     });
     let failed = inserted == Some(Insertion::Rejected) && (protected || nonempty);
+    // Another COMPSTR (here or in a later message) belongs to the
+    // next word. Keep a separate warning until it is safe to show it.
+    if failed && nonempty && ime_target(a) == target {
+        const MISSED: &str = "輸入法送出的文字未插入，請確認內容後重新輸入";
+        let id = a.id();
+        if !a.modals.iter().any(|m| m.tab == id && matches!(&m.ask, Ask::Error(s) if s == MISSED)) {
+            a.ask(id, Ask::Error(MISSED.into()));
+        }
+        a.tab_mut().buf.message.push_str("。輸入法文字未插入");
+    }
     // Only an actual failure retains preedit. An earlier unresolved
     // result in the same notification still needs the user's decision.
     let earlier_failure = COMPLETION.get() == Completion::Failed && unresolved(a) && previous.is_some();
@@ -1382,22 +1416,25 @@ fn apply_composition(a: &mut App, flags: u32, result: Option<String>, next: Opti
 /// result is delivered. Never move the insertion point in either case.
 #[must_use]
 pub fn finish_composition(h: HWND) -> bool {
-    request_completion(h, || notify_ime(h, CPS_COMPLETE))
+    request_completion(h, || { let _ = notify_ime(h, CPS_COMPLETE); })
 }
 
-fn notify_ime(h: HWND, action: NOTIFY_IME_INDEX) {
+fn notify_ime(h: HWND, action: NOTIFY_IME_INDEX) -> bool {
     #[cfg(test)]
     if let Some(ime) = if action == CPS_CANCEL { TEST_CANCEL.get() } else { TEST_IME.get() } {
-        return ime(h);
+        ime(h);
+        return action != CPS_CANCEL || !TEST_CANCEL_FAILED.get();
     }
     // SAFETY: release the window's input context after the synchronous
     // call, with no borrow of App across the IME callback.
     unsafe {
         let c = ImmGetContext(h);
-        if !c.is_invalid() {
-            let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, action, 0);
-            let _ = ImmReleaseContext(h, c);
+        if c.is_invalid() {
+            return false;
         }
+        let accepted = ImmNotifyIME(c, NI_COMPOSITIONSTR, action, 0).as_bool();
+        let _ = ImmReleaseContext(h, c);
+        accepted
     }
 }
 
@@ -1406,6 +1443,7 @@ fn notify_ime(h: HWND, action: NOTIFY_IME_INDEX) {
 thread_local! {
     static TEST_IME: Cell<Option<fn(HWND)>> = const { Cell::new(None) };
     static TEST_CANCEL: Cell<Option<fn(HWND)>> = const { Cell::new(None) };
+    static TEST_CANCEL_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 const NOT_SENT: &str = "輸入法沒有送出文字，操作未執行。請重試或按 Esc 取消組字";
 
@@ -1430,7 +1468,8 @@ fn cancel_unresolved(h: HWND) -> bool {
     let _dialog = DialogGuard::enter();
     let before = INPUT_CHANGE.get();
     COMPLETION.set(Completion::Cancelling);
-    notify_ime(h, CPS_CANCEL);
+    // Esc explicitly dismisses even a stale preedit with no context.
+    let _ = notify_ime(h, CPS_CANCEL);
     COMPLETION.set(Completion::Idle);
     with(|a| {
         if before == INPUT_CHANGE.get() && ime_target(a) == target && unresolved(a) {
@@ -1535,17 +1574,32 @@ fn finish_before_close(h: HWND) -> bool {
     }
     let Some(dialog) = DialogGuard::enter() else { return false };
     let change = INPUT_CHANGE.get();
-    if !confirm_discard(h, &dialog) {
+    let unchanged = |a: &App| change == INPUT_CHANGE.get() && snapshot(a).as_ref() == Some(&before);
+    if !confirm_discard(h, &dialog) || with(|a| unchanged(a)) != Some(true) {
         return false;
     }
-    with(|a| {
-        if change != INPUT_CHANGE.get() || snapshot(a).as_ref() != Some(&before) {
+    // The input method may commit or start a different word while
+    // cancelling. Never let consent for the old word discard that input.
+    COMPLETION.set(Completion::Cancelling);
+    let accepted = notify_ime(h, CPS_CANCEL);
+    let outcome = COMPLETION.replace(Completion::Idle);
+    let discarded = with(|a| {
+        if outcome != Completion::Cancelling || !unchanged(a) {
+            return false;
+        }
+        if !accepted {
+            a.tab_mut().buf.message = "輸入法無法取消組字，未關閉。請確認輸入或按 Esc 取消組字".into();
             return false;
         }
         a.tab_mut().view.comp = None;
         UNRESOLVED.set(None);
+        INPUT_CHANGE.set(change.wrapping_add(1));
         true
-    }) == Some(true)
+    }) == Some(true);
+    if !discarded {
+        invalidate(h);
+    }
+    discarded
 }
 
 // ---- Messages --------------------------------------------------------------------------

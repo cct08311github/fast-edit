@@ -289,6 +289,65 @@ fn an_interrupted_writer_releases_waiters_and_leaves_the_selected_revision_unsav
 }
 
 #[test]
+fn a_dirty_unready_original_is_never_written_or_replaced_by_a_local_copy() {
+    let _one = crate::window::posted_alone();
+    let dir = crate::session::tests::Area::new();
+    let path = dir.0.join("original.txt");
+    std::fs::write(&path, b"original").unwrap();
+    for state in [State::Loading, State::Copying, State::ReadOnly, State::Incomplete] {
+        let (mut a, first, other) = two();
+        let b = &mut a.tabs[0].buf;
+        b.path = Some(path.clone());
+        b.stamp = Some(Stamp::of_path(&path).unwrap());
+        b.state = state;
+        b.confirm_original = true;
+        b.after = Some(After::Open("later.txt".into()));
+        a.save(first, None, false);
+        let b = &a.tabs[0].buf;
+        assert!(!b.saving && b.after.is_none() && b.save_after_copy.is_none());
+        assert!(b.message.contains("未寫入") && b.doc.dirty());
+        assert_eq!(content(&a, first), b"first");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        untouched(&a, other);
+    }
+}
+
+#[test]
+fn copy_confirmation_requires_two_matching_stamps() {
+    assert!(same_original(Some(STAMP), Some(STAMP)));
+    assert!(!same_original(None, None));
+    assert!(!same_original(None, Some(STAMP)));
+    assert!(!same_original(Some(STAMP), None));
+    assert!(!same_original(Some(STAMP), Some(Stamp { len: 1, ..STAMP })));
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn an_interrupted_copy_or_probe_releases_its_reservation_for_retry() {
+    for copy in [true, false] {
+        let (mut a, first, other) = two();
+        let b = &mut a.tabs[0].buf;
+        b.after = Some(After::Close);
+        b.saving = true;
+        b.saving_to = Some("target".into());
+        if copy {
+            b.state = State::Copying;
+            b.save_after_copy = Some(("target".into(), false));
+            a.copy_ended(0, file_read(|| panic!("copy interrupted")), false);
+        } else {
+            let err = file_read::<()>(|| panic!("probe interrupted")).unwrap_err();
+            a.cannot_confirm(0, err);
+        }
+        let b = &a.tabs[0].buf;
+        assert!(b.can_save() && b.after.is_none() && b.saving_to.is_none() && b.save_after_copy.is_none());
+        assert!(b.doc.dirty() && !b.saving);
+        assert!(matches!(asked(&mut a).ask, Ask::Error(s) if s.contains("工作中斷")));
+        assert_eq!(content(&a, first), b"first");
+        untouched(&a, other);
+    }
+}
+
+#[test]
 fn an_unusable_large_file_destination_never_starts_a_local_copy() {
     for (copy, locked, taken) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
         let mut a = App::new(HWND::default(), 96.0).unwrap();

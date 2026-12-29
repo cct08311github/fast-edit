@@ -1,6 +1,10 @@
 //! What is being done to a document's file or bytes.
 use super::Buffer;
+#[cfg(test)]
+use crate::app::App;
 use crate::file_actions::Change;
+#[cfg(test)]
+use crate::files::{self, SaveError};
 use std::path::PathBuf;
 
 /// Identifies one operation of a tab. Never reused while the tab lives.
@@ -18,8 +22,24 @@ pub(crate) enum Doing {
     CompareFirst { path: PathBuf, to: Option<PathBuf>, revision: u64 },
     /// Looking at the target before asking whether to replace it.
     CheckingTarget { op: Op, to: PathBuf },
+    Saving(Saving),
     /// A rename or an attribute change.
     FileAction { op: Op, change: Change, omit_recent: bool },
+}
+
+/// A save that has been sent to the writer.
+pub(crate) struct Saving {
+    op: Op,
+    pub(super) to: PathBuf,
+    pub(super) copy: bool,
+    /// Which content is being written.
+    pub(super) revision: u64,
+    pub(super) token: u64,
+    /// The revision a save can publish before the reply arrives, and
+    /// whether protection was already required before this attempt.
+    /// A copy, attribute change or rename cannot replace this document's bytes.
+    pub(super) publishing: Option<(u64, bool)>,
+    pub(super) omit_recent: bool,
 }
 
 impl Doing {
@@ -27,6 +47,7 @@ impl Doing {
         match self {
             Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } => None,
             Doing::CheckingTarget { op, .. } | Doing::FileAction { op, .. } => Some(*op),
+            Doing::Saving(saving) => Some(saving.op),
         }
     }
 }
@@ -34,23 +55,24 @@ impl Doing {
 impl Buffer {
     /// A save or a file operation is under way, or waits for something before it.
     pub(crate) fn writing(&self) -> bool {
-        self.saving
-            || match self.doing {
-                Doing::Idle => false,
-                Doing::CopyFirst { .. }
-                | Doing::CompareFirst { .. }
-                | Doing::CheckingTarget { .. }
-                | Doing::FileAction { .. } => true,
-            }
+        match self.doing {
+            Doing::Idle => false,
+            Doing::CopyFirst { .. }
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::Saving(_)
+            | Doing::FileAction { .. } => true,
+        }
     }
 
     /// The name it is going to write, if it takes one.
     pub(crate) fn saving_to(&self) -> Option<&PathBuf> {
         match &self.doing {
-            Doing::Idle => self.saving_to.as_ref(),
+            Doing::Idle => None,
             Doing::CopyFirst { to, .. } => Some(to),
             Doing::CompareFirst { path, .. } => Some(path),
             Doing::CheckingTarget { to, .. } => Some(to),
+            Doing::Saving(saving) => Some(&saving.to),
             Doing::FileAction { change: Change::Rename(to), .. } => Some(to),
             Doing::FileAction { change: Change::ReadOnly(_), .. } => None,
         }
@@ -58,9 +80,25 @@ impl Buffer {
 
     pub(crate) fn changing_attribute(&self) -> bool {
         match &self.doing {
-            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => false,
+            Doing::Idle
+            | Doing::CopyFirst { .. }
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::Saving(_) => false,
             Doing::FileAction { change: Change::ReadOnly(_), .. } => true,
             Doing::FileAction { change: Change::Rename(_), .. } => false,
+        }
+    }
+
+    /// What a save under way may have put on disk before it has replied.
+    pub(super) fn publishing(&self) -> Option<(u64, bool)> {
+        match &self.doing {
+            Doing::Idle
+            | Doing::CopyFirst { .. }
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::FileAction { .. } => None,
+            Doing::Saving(saving) => saving.publishing,
         }
     }
 
@@ -90,11 +128,37 @@ impl Buffer {
         op
     }
 
+    pub(super) fn begin_saving(&mut self, to: PathBuf, copy: bool, publishing: Option<(u64, bool)>) -> Op {
+        let op = self.next_op();
+        let (revision, token) = (self.doc.revision(), self.token);
+        self.doing = Doing::Saving(Saving { op, to, copy, revision, token, publishing, omit_recent: false });
+        op
+    }
+
+    /// Ends a save that was sent; nothing for the reply of an earlier one.
+    pub(super) fn settle_saving(&mut self, op: Op) -> Option<Saving> {
+        match self.settle(op)? {
+            Doing::Saving(saving) => Some(saving),
+            Doing::Idle
+            | Doing::CopyFirst { .. }
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::FileAction { .. } => None,
+        }
+    }
+
     /// Ends the look at a target; false for the reply of an earlier one.
     pub(super) fn settle_checking(&mut self, op: Op) -> bool {
         match self.settle(op) {
             Some(Doing::CheckingTarget { .. }) => true,
-            None | Some(Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. }) => false,
+            None
+            | Some(
+                Doing::Idle
+                | Doing::CopyFirst { .. }
+                | Doing::CompareFirst { .. }
+                | Doing::Saving(_)
+                | Doing::FileAction { .. },
+            ) => false,
         }
     }
 
@@ -102,7 +166,11 @@ impl Buffer {
     pub(super) fn take_copy_first(&mut self) -> Option<(PathBuf, bool)> {
         match std::mem::take(&mut self.doing) {
             Doing::CopyFirst { to, copy } => Some((to, copy)),
-            other @ (Doing::Idle | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } | Doing::FileAction { .. }) => {
+            other @ (Doing::Idle
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::Saving(_)
+            | Doing::FileAction { .. }) => {
                 self.doing = other;
                 None
             }
@@ -114,7 +182,11 @@ impl Buffer {
     pub(super) fn take_compare_first(&mut self) -> Option<(Option<PathBuf>, u64)> {
         match std::mem::take(&mut self.doing) {
             Doing::CompareFirst { to, revision, .. } => Some((to, revision)),
-            other @ (Doing::Idle | Doing::CopyFirst { .. } | Doing::CheckingTarget { .. } | Doing::FileAction { .. }) => {
+            other @ (Doing::Idle
+            | Doing::CopyFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::Saving(_)
+            | Doing::FileAction { .. }) => {
                 self.doing = other;
                 None
             }
@@ -123,7 +195,7 @@ impl Buffer {
 
     /// Takes what is under way, leaving nothing, for the reply that belongs to it.
     /// A reply to an earlier operation gets nothing and changes nothing.
-    fn settle(&mut self, op: Op) -> Option<Doing> {
+    pub(super) fn settle(&mut self, op: Op) -> Option<Doing> {
         (self.doing.op() == Some(op)).then(|| std::mem::take(&mut self.doing))
     }
 
@@ -131,25 +203,30 @@ impl Buffer {
     pub(crate) fn settle_file_action(&mut self, op: Op) -> Option<bool> {
         match self.settle(op)? {
             Doing::FileAction { omit_recent, .. } => Some(omit_recent),
-            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => None,
+            Doing::Idle
+            | Doing::CopyFirst { .. }
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::Saving(_) => None,
         }
     }
 
     /// The recent list was cleared: what is under way does not add to it again.
     pub(crate) fn omit_recent(&mut self) {
-        self.omit_save |= self.saving;
         match &mut self.doing {
             // The save they lead to starts over with the list.
             Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => {}
-            Doing::FileAction { omit_recent, .. } => *omit_recent = true,
+            Doing::Saving(Saving { omit_recent, .. }) | Doing::FileAction { omit_recent, .. } => *omit_recent = true,
         }
     }
 
     /// Ends what was meant for the bytes that are being replaced.
     pub(super) fn end_for_new_bytes(&mut self) {
-        match self.doing {
+        match &mut self.doing {
             // The look at the target reports back and finds the document changed.
             Doing::Idle | Doing::CheckingTarget { .. } => {}
+            // The writer still reports; the new bytes have their own protection.
+            Doing::Saving(saving) => saving.publishing = None,
             Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. } => self.doing = Doing::Idle,
         }
     }
@@ -159,42 +236,70 @@ impl Buffer {
 #[cfg(test)]
 impl Buffer {
     pub(crate) fn pretend_writing(&mut self, to: Option<PathBuf>) {
-        self.doing = Doing::Idle;
-        (self.saving, self.saving_to) = (true, to);
+        self.pretend_saving(to.unwrap_or_default(), false);
+    }
+
+    pub(crate) fn pretend_saving(&mut self, to: PathBuf, copy: bool) -> Op {
+        self.begin_saving(to, copy, None)
     }
 
     pub(crate) fn pretend_idle(&mut self) {
         self.doing = Doing::Idle;
-        (self.saving, self.saving_to) = (false, None);
     }
 
     pub(crate) fn pretend_copy_first(&mut self, to: PathBuf, copy: bool) {
-        self.pretend_idle();
         self.begin_copy_first(to, copy);
     }
 
     pub(crate) fn pretend_compare_first(&mut self, to: Option<PathBuf>) {
-        self.pretend_idle();
         let path = to.clone().or_else(|| self.path.clone()).unwrap_or_default();
         self.begin_compare_first(path, to);
     }
 
     pub(crate) fn pretend_checking(&mut self, to: PathBuf) -> Op {
-        self.pretend_idle();
         self.begin_checking(to)
     }
 
     pub(crate) fn copy_waits(&self) -> bool {
         match self.doing {
             Doing::CopyFirst { .. } => true,
-            Doing::Idle | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } | Doing::FileAction { .. } => false,
+            Doing::Idle
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::Saving(_)
+            | Doing::FileAction { .. } => false,
         }
     }
 
     pub(crate) fn file_action(&self) -> Option<&Change> {
         match &self.doing {
-            Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::CheckingTarget { .. } => None,
+            Doing::Idle
+            | Doing::CopyFirst { .. }
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::Saving(_) => None,
             Doing::FileAction { change, .. } => Some(change),
         }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// A writer's reply for the content `id` of document `token`, as if it had been sent.
+    pub(crate) fn save_ended(&mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
+        let buf = &mut self.tabs[i].buf;
+        // A save the test has already put under way keeps what it has gathered.
+        let op = match &buf.doing {
+            Doing::Saving(saving) => saving.op,
+            Doing::Idle
+            | Doing::CopyFirst { .. }
+            | Doing::CompareFirst { .. }
+            | Doing::CheckingTarget { .. }
+            | Doing::FileAction { .. } => buf.pretend_saving(PathBuf::new(), copy),
+        };
+        if let Doing::Saving(saving) = &mut buf.doing {
+            (saving.to, saving.copy, saving.revision, saving.token) = (path, copy, id, token);
+        }
+        self.save_result(i, op, r, false);
     }
 }

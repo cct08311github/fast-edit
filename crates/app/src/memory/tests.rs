@@ -522,7 +522,9 @@ fn only_a_clean_checked_unused_file_is_reclaimable() {
     held!(temporary, true);
     held!(wanted, Some(f.0.clone()));
     held!(after, Some(crate::tab::After::Close));
-    held!(saving, true);
+    a.tabs[0].buf.pretend_writing(None);
+    assert!(!a.tabs[0].reclaimable(), "writing");
+    a.tabs[0].buf.pretend_idle();
     held!(comparing, true);
     held!(confirm_original, true);
     held!(external, Some("changed"));

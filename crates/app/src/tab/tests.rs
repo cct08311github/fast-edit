@@ -273,9 +273,9 @@ fn an_interrupted_writer_releases_waiters_and_leaves_the_selected_revision_unsav
     for copy in [false, true] {
         let (mut a, first, other) = two();
         let b = &mut a.tabs[0].buf;
-        b.pretend_writing(Some("selected.txt".into()));
+        let op = b.pretend_saving("selected.txt".into(), copy);
         b.after = Some(After::Close);
-        let job = SaveAttempt { tab: first, path: "selected.txt".into(), copy, revision: b.doc.revision(), token: b.token };
+        let job = SaveAttempt { tab: first, op };
         job.start(|| panic!("interrupted test writer")).unwrap();
         crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
         assert!(a.tabs[0].buf.after.is_none() && a.tabs[0].buf.saving_to().is_none());
@@ -953,10 +953,10 @@ fn a_retry_keeps_a_confirmed_source_policy_but_retires_a_destinations_policy() {
         let b = &mut t.buf;
         b.path = Some("source.txt".into());
         b.stamp = Some(Stamp { encrypted, ..STAMP });
-        b.publishing = Some((b.doc.revision(), false));
+        let publishing = Some((b.doc.revision(), false));
         let old = b.protection.clone();
         old.require();
-        b.end_publication();
+        b.end_publication(publishing);
         assert!(old.checkpoint().unwrap().is_none());
         assert_eq!(b.protection.checkpoint().unwrap().is_none(), encrypted);
         assert_eq!(b.protection.before_rename(false).is_err(), encrypted);

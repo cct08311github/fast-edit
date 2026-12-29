@@ -3,6 +3,7 @@
 //! version it was started for.
 mod doing;
 pub(crate) use doing::Op;
+use doing::{Doing, Saving};
 
 use crate::app::{deliver, repaint_later, App, Ask};
 use crate::background;
@@ -45,10 +46,7 @@ enum SaveMode {
 /// its waiters without acknowledging any revision or retrying the write.
 struct SaveAttempt {
     tab: u64,
-    path: PathBuf,
-    copy: bool,
-    revision: u64,
-    token: u64,
+    op: Op,
 }
 
 impl SaveAttempt {
@@ -57,7 +55,7 @@ impl SaveAttempt {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
                 let error = SaveError::Unconfirmed(io::Error::other("存檔工作中斷"), String::new());
                 deliver(self.tab, Version::Any, move |a, i| {
-                    a.save_ended(i, Err(error), self.path, self.copy, self.revision, self.token);
+                    a.save_result(i, self.op, Err(error), false);
                 });
             }
         })
@@ -133,7 +131,6 @@ pub struct Buffer {
     pub comparing: bool,
     pub changing: Option<crate::conversion::Pending>,
     pub omit_open: Option<u64>,
-    pub omit_save: bool,
     pub temporary: bool,
     pub destination: crate::instance::Destination,
     pub location_ticket: u64,
@@ -183,15 +180,8 @@ pub struct Buffer {
     pub resume_notice: String,
     /// A pending undo-close is itself recoverable if closed before it loads.
     pub pending_back: Option<crate::shelving::Back>,
-    pub saving: bool,
     /// Consent applies only to this spelling and the original owner's SID.
     owner_consent: Option<(PathBuf, files::OwnerSid)>,
-    /// Where that save is writing to.
-    pub saving_to: Option<PathBuf>,
-    /// The revision a save can publish before the reply arrives, and
-    /// whether protection was already required before this attempt.
-    /// A copy, attribute change or rename cannot replace this document's bytes.
-    publishing: Option<(u64, bool)>,
     pub(crate) protection: Arc<crate::protection::Protection>,
     /// What to do once it is safe to leave this document.
     pub after: Option<After>,
@@ -214,7 +204,7 @@ impl Buffer {
     /// Undo can reach the last acknowledged revision after a different
     /// one has replaced it on disk. Keep the visible bytes recoverable.
     pub(crate) fn needs_backup(&self) -> bool {
-        self.doc.dirty() || self.publishing.is_some_and(|(revision, _)| revision != self.doc.revision())
+        self.doc.dirty() || self.publishing().is_some_and(|(revision, _)| revision != self.doc.revision())
     }
 
     /// A file saved with EFS can already be on disk. Inherit its
@@ -248,8 +238,8 @@ impl Buffer {
         self.stamp = stamp;
     }
 
-    fn end_publication(&mut self) {
-        let Some((_, inherited)) = self.publishing.take() else { return };
+    fn end_publication(&mut self, publishing: Option<(u64, bool)>) {
+        let Some((_, inherited)) = publishing else { return };
         // Retire a destination's requirement only for this attempt. Queued
         // work keeps it. A confirmed source upgrade lives on in the stamp.
         if !inherited && self.protection.required() {
@@ -280,7 +270,7 @@ impl Buffer {
     }
 
     pub(crate) fn pending_paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.wanted.iter().chain(&self.saving_to)
+        self.wanted.iter().chain(self.saving_to())
     }
 
     /// Typing and saving in a blank tab can give it a file of its own
@@ -323,7 +313,7 @@ impl Buffer {
     /// An empty, unnamed document that nothing is under way for: a file may take its place.
     pub fn is_blank(&self) -> bool {
         self.path.is_none() && self.fixed.is_none() && self.wanted.is_none() && self.parked.is_none() && !self.doc.dirty()
-            && !self.doc.has_history() && self.changing.is_none() && !self.saving && self.doc.snapshot().is_empty() && self.state == State::Ready
+            && !self.doc.has_history() && self.changing.is_none() && !self.writing() && self.doc.snapshot().is_empty() && self.state == State::Ready
     }
 
     /// Reject a blank placeholder for both Save and Save As. Text typed while
@@ -332,7 +322,7 @@ impl Buffer {
         self.state != State::Incomplete
             && (self.path.is_none() || !self.doc.dirty() || self.state == State::Ready || self.comparing)
             && self.parked.is_none()
-            && !self.saving
+            && !self.writing()
             && self.fixed.is_none()
             && (self.wanted.is_none() || self.path.is_some() || self.doc.dirty())
     }
@@ -383,7 +373,6 @@ impl Tab {
             comparing: false,
             changing: None,
             omit_open: None,
-            omit_save: false,
             temporary: false,
             destination: Default::default(),
             location_ticket: 0,
@@ -413,10 +402,7 @@ impl Tab {
             message: String::new(),
             resume_notice: String::new(),
             pending_back: None,
-            saving: false,
             owner_consent: None,
-            saving_to: None,
-            publishing: None,
             protection: Arc::default(),
             after: None,
         };
@@ -464,7 +450,6 @@ impl Tab {
         b.end_for_new_bytes();
         b.location_origin = None;
         b.location_pending = None;
-        b.publishing = None;
         b.protection = Arc::default();
         b.comparing = false;
         b.checking_original = false;
@@ -658,7 +643,7 @@ impl App {
                 continue;
             }
             // A conversion or save works on this very snapshot; count afterwards.
-            if !b.lines_pending() || b.changing.is_some() || b.saving {
+            if !b.lines_pending() || b.changing.is_some() || b.writing() {
                 continue;
             }
             let (tab, of) = (t.id, Version::Content(b.token));
@@ -692,7 +677,7 @@ impl App {
         let Counting::Running(_, revision) = std::mem::take(&mut b.counting) else {
             return background::Sources::snapshots(&snap, counted.as_ref().ok()).release((snap, counted));
         };
-        let current = revision == b.doc.revision() && b.changing.is_none() && !b.saving;
+        let current = revision == b.doc.revision() && b.changing.is_none() && !b.writing();
         match &counted {
             Ok(counted) if current && b.doc.counted(&snap, counted.clone()) => {
                 b.count_retry.succeeded();
@@ -743,7 +728,7 @@ impl App {
     pub(crate) fn replace_named_file(&mut self, tab: u64, request: Replacement) {
         let Some(i) = self.at(tab) else { return };
         let t = &self.tabs[i];
-        if !t.is(request.version) || t.buf.path != request.original || t.buf.saving || t.buf.state != State::Ready {
+        if !t.is(request.version) || t.buf.path != request.original || t.buf.writing() || t.buf.state != State::Ready {
             return self.give_up_saving(tab, "確認時文件或位置已變更，未取代檔案。".into());
         }
         self.start_save(tab, Some(request.path), SaveMode::Approved(request.target));
@@ -754,7 +739,7 @@ impl App {
         let Some(i) = self.at(tab) else { return };
         let t = &self.tabs[i];
         // Consent survives the retry. Reject stale answers before recording it.
-        if !t.is(request.version) || t.buf.path != request.original || t.buf.saving || t.buf.state != State::Ready
+        if !t.is(request.version) || t.buf.path != request.original || t.buf.writing() || t.buf.state != State::Ready
             || t.view.pending_edits() || !self.save_answer_is_current(tab)
         {
             return self.give_up_saving(tab, "確認時文件或位置已變更，沒有寫入。".into());
@@ -784,7 +769,7 @@ impl App {
         let started = background::spawn(move || {
             let observed = file_read(|| files::FileVersion::capture(&path, local));
             deliver(tab, Version::Any, move |a, i| match observed {
-                Ok(target) => a.offer_replacement(i, op, Replacement { path, target, owner: None, original, version }),
+                Ok(target) => a.offer_replacement(i, op, Replacement { path, target, owner: None, original, version }, true),
                 Err(e) => a.cannot_confirm(i, op, e),
             });
         });
@@ -803,24 +788,16 @@ impl App {
         self.give_up_saving(tab, format!("無法核對檔案，未寫入。請重新儲存或另存新檔。\n\n{e}"));
     }
 
-    /// The target that was looked at had changed.
-    fn offer_replacement(&mut self, i: usize, op: Op, request: Replacement) {
-        if self.tabs[i].buf.settle_checking(op) {
-            self.ask_replacement(i, request, true);
-        }
-    }
-
-    /// The save found a file at the name it was given.
-    fn offer_new_name(&mut self, i: usize, request: Replacement) {
-        let t = &mut self.tabs[i];
-        t.buf.end_publication();
-        (t.buf.saving, t.buf.saving_to) = (false, None);
-        self.ask_replacement(i, request, false);
-    }
-
-    fn ask_replacement(&mut self, i: usize, request: Replacement, changed: bool) {
+    /// A file is at the name: found by the look at a target, or by the save itself.
+    fn offer_replacement(&mut self, i: usize, op: Op, request: Replacement, changed: bool) {
         let t = &mut self.tabs[i];
         let tab = t.id;
+        match t.buf.settle(op) {
+            Some(Doing::CheckingTarget { .. }) => {}
+            Some(Doing::Saving(saving)) => t.buf.end_publication(saving.publishing),
+            None
+            | Some(Doing::Idle | Doing::CopyFirst { .. } | Doing::CompareFirst { .. } | Doing::FileAction { .. }) => return,
+        }
         t.buf.message.clear();
         if !t.is(request.version) || t.buf.path != request.original {
             return self.give_up_saving(tab, "核對時文件或位置已變更，未取代檔案。".into());
@@ -833,7 +810,7 @@ impl App {
         let copy = matches!(mode, SaveMode::Copy);
         let approved = matches!(mode, SaveMode::Approved(_));
         let Some(i) = self.at(tab) else { return };
-        if self.tabs[i].buf.saving {
+        if self.tabs[i].buf.writing() {
             return;
         }
         if !self.save_answer_is_current(tab) {
@@ -944,9 +921,6 @@ impl App {
             }
         }
         let buf = &mut self.tabs[i].buf;
-        buf.saving_to = Some(path.clone());
-        buf.saving = true;
-        buf.omit_save = false;
         buf.message = "正在存檔…".into();
         let expect = match mode {
             SaveMode::Approved(target) => target,
@@ -958,9 +932,8 @@ impl App {
         let confirm_alias = !same && (!approved && buf.confirm_original || protected_name);
         let local_only = buf.local_only;
         let source_protection = buf.protection.clone();
-        if !copy {
-            buf.publishing = Some((buf.doc.revision(), source_protection.required()));
-        }
+        let publishing = (!copy).then(|| (buf.doc.revision(), source_protection.required()));
+        let op = buf.begin_saving(path.clone(), copy, publishing);
         // A copy inherits the source requirement but cannot change it.
         let protection = if copy {
             Arc::new(crate::protection::Protection::new(buf.protection.required()))
@@ -975,7 +948,7 @@ impl App {
         }
         let (snap, id, token) = (buf.doc.snapshot().clone(), buf.doc.revision(), buf.token);
         let name = plain(&path.to_string_lossy());
-        let attempt = SaveAttempt { tab, path: path.clone(), copy, revision: id, token };
+        let attempt = SaveAttempt { tab, op };
         let started = attempt.start(move || {
             // Save As through a second name cannot bypass the check.
             if let Some(old) = own.as_ref().filter(|_| confirm_alias) {
@@ -986,7 +959,7 @@ impl App {
                     None => Some(SaveError::Io(io::Error::other("無法確認目標與原檔是否為同一檔案，沒有寫入。請換一個新名稱。"))),
                 };
                 if let Some(why) = refused {
-                    deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(why), path, copy, id, token));
+                    deliver(tab, Version::Any, move |a, i| a.save_result(i, op, Err(why), false));
                     return;
                 }
             }
@@ -998,7 +971,7 @@ impl App {
                 Elsewhere::NoAnswer => Some(SaveError::NoAnswer),
             };
             if let Some(why) = refused {
-                deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(why), path, copy, id, token));
+                deliver(tab, Version::Any, move |a, i| a.save_result(i, op, Err(why), false));
                 return;
             }
             // Get the destination version after any long copy. The native
@@ -1007,12 +980,12 @@ impl App {
                 match files::FileVersion::capture(&path, false) {
                     Ok(Some(target)) => {
                         let request = Replacement { path, target: Some(target), owner: None, original: own, version: Version::Revision(token, id) };
-                        deliver(tab, Version::Any, move |a, i| a.offer_new_name(i, request));
+                        deliver(tab, Version::Any, move |a, i| a.offer_replacement(i, op, request, false));
                         return;
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        deliver(tab, Version::Any, move |a, i| a.save_ended(i, Err(e.into()), path, false, id, token));
+                        deliver(tab, Version::Any, move |a, i| a.save_result(i, op, Err(e.into()), false));
                         return;
                     }
                 }
@@ -1029,7 +1002,7 @@ impl App {
                     Ok(current) => (current == Some(true), current.is_none()),
                     Err(e) => {
                         let refused = Err(SaveError::SourceEncryption(e));
-                        deliver(tab, Version::Any, move |a, i| a.save_ended(i, refused, path, copy, id, token));
+                        deliver(tab, Version::Any, move |a, i| a.save_result(i, op, refused, false));
                         return;
                     }
                 }
@@ -1065,16 +1038,14 @@ impl App {
                 if replaced {
                     a.tabs[i].buf.owner_consent = None;
                 }
-                a.save_result(i, r, path, copy, (id, token), unavailable)
+                a.save_result(i, op, r, unavailable)
             });
         });
         if let Err(e) = started {
             let buf = &mut self.tabs[i].buf;
-            (buf.saving, buf.saving_to) = (false, None);
+            let publishing = buf.settle_saving(op).and_then(|saving| saving.publishing);
             buf.message.clear();
-            if !copy {
-                buf.end_publication();
-            }
+            buf.end_publication(publishing);
             self.stop_save(tab, e.raw_os_error(), format!("無法開始存檔：{name}\n您的內容仍在編輯器中。\n\n{e}"));
         } else if !copy {
             // The selected revision must survive the next keystroke
@@ -1115,26 +1086,18 @@ impl App {
         self.cancel_pending_save(tab);
         self.ask(tab, Ask::error(crate::diagnostics::Stage::Save, code, why));
     }
-    /// `id` and `token` tell which content was written.
-    pub(crate) fn save_ended(&mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool, id: u64, token: u64) {
-        self.save_result(i, r, path, copy, (id, token), false)
-    }
-
-    fn save_result(
-        &mut self, i: usize, r: Result<files::FileVersion, SaveError>, path: PathBuf, copy: bool,
-        (id, token): (u64, u64), source_unavailable: bool,
-    ) {
+    fn save_result(&mut self, i: usize, op: Op, r: Result<files::FileVersion, SaveError>, source_unavailable: bool) {
         let notice = if source_unavailable { "，無法確認原檔目前的加密狀態，已沿用原有保護要求" } else { "" };
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
+        let Some(Saving { to: path, copy, revision: id, token, publishing, omit_recent, .. }) = buf.settle_saving(op) else { return };
         let backup_stamp = buf.backup_stamp();
         if !copy {
-            buf.end_publication();
+            buf.end_publication(publishing);
         }
         let code = match &r {
             Err(SaveError::Io(e) | SaveError::NoTemp(e) | SaveError::SourceEncryption(e) | SaveError::Unconfirmed(e, _)) => e.raw_os_error(),
             _ => None,
         };
-        (buf.saving, buf.saving_to) = (false, None);
         buf.message.clear();
         if buf.token != token {
             // Another document has taken this one's place; there is nothing to mark.
@@ -1164,7 +1127,7 @@ impl App {
                 }
                 buf.local_only &= buf.same_name(&path);
                 buf.path = Some(path.clone());
-                if !buf.omit_save && !buf.temporary {
+                if !omit_recent && !buf.temporary {
                     self.recent_files.add(&path);
                 }
                 buf.stamp = Some(stamp);
@@ -1239,7 +1202,7 @@ impl App {
             return false;
         }
         let t = &mut self.tabs[i];
-        if t.buf.saving || t.view.pending_edits() {
+        if t.buf.writing() || t.view.pending_edits() {
             t.buf.message = "檔案操作或輸入尚未完成，沒有重新載入".into();
             return true;
         }
@@ -1310,7 +1273,7 @@ impl App {
     pub fn finish(&mut self, tab: u64) {
         let Some(i) = self.at(tab) else { return };
         let buf = &mut self.tabs[i].buf;
-        if buf.saving {
+        if buf.writing() {
             // Never stop in the middle of writing a file; the save calls this again.
             return;
         }

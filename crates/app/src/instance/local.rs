@@ -11,7 +11,7 @@ use std::time::Instant;
 use windows::core::PWSTR;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+    NtCreateFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
     FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS,
 };
 use windows::Win32::Foundation::{
@@ -287,7 +287,14 @@ impl Name<'_> {
                 open_as(name, access, share, flags)
             }
             Self::Child(parent, part) => {
-                let mut options = FILE_OPEN_REPARSE_POINT | if directory { FILE_DIRECTORY_FILE } else { FILE_NON_DIRECTORY_FILE };
+                // FILE_DIRECTORY_FILE restricts the other create options
+                // and can reject NO_RECALL. Keep the reparse and recall
+                // policy, then require a directory in inspect() before
+                // using this handle as the root of the next open.
+                let mut options = FILE_OPEN_REPARSE_POINT;
+                if !directory {
+                    options |= FILE_NON_DIRECTORY_FILE;
+                }
                 if strict {
                     options |= FILE_OPEN_NO_RECALL;
                 }
@@ -500,6 +507,29 @@ mod tests {
     fn a_walk_that_is_out_of_time_tells_nothing() {
         let late = walk(r"C:\Windows", &mut Drives::default(), Instant::now());
         assert!(matches!(late, Walk::Unsure(_)));
+    }
+
+    #[test]
+    fn an_observer_checks_each_childs_type_including_no_recall_opens() -> io::Result<()> {
+        let root = Area::new();
+        let folder = root.0.join("inner");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("file"), b"ok")?;
+        let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let dir = open_as(&device_name(&root.0), access, share, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)?;
+        for links in [Links::Refused, Links::Harmless] {
+            let child = Name::Child(&dir, "inner");
+            let next = checked(child, access, share, true, links)?;
+            assert!(next.metadata()?.is_dir());
+            assert!(checked(child, FILE_READ_ATTRIBUTES, share, false, links).is_err());
+            let name = Name::Child(&next, "file");
+            assert_eq!(checked(name, access, share, true, links).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            let mut bytes = Vec::new();
+            checked(name, FILE_GENERIC_READ, share, false, links)?.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"ok");
+        }
+        Ok(())
     }
 
     #[test]

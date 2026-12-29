@@ -235,7 +235,7 @@ impl Pane<'_> {
     }
 
     pub(crate) fn submit(&mut self, c: Cmd) -> Input {
-        if self.buf.changing_attribute && c.changes_text() {
+        if self.buf.changing_attribute() && c.changes_text() {
             self.buf.message = "正在切換 Windows 唯讀屬性，暫時不能編輯".into();
             return Input::Normal;
         }
@@ -578,7 +578,7 @@ impl Pane<'_> {
                                 // Only cut what is still there.
                                 Ok(t) => {
                                     let same = (p.buf.doc.revision(), p.buf.token) == (id, token)
-                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready && !p.buf.read_only && !p.buf.locked && !p.buf.changing_attribute;
+                                        && p.view.selection() == (a, b) && p.buf.state == State::Ready && !p.buf.read_only && !p.buf.locked && !p.buf.changing_attribute();
                                     p.copied(t, a, b, cut && same);
                                 }
                                 Err(e) => {

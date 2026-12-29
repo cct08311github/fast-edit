@@ -1,14 +1,20 @@
 //! File commands initiated by the user. No filesystem access on the window thread.
 use crate::app::{deliver, App, Ask};
 use crate::background;
-use crate::files::{operations, Stamp};
+use crate::files::{self, operations, Stamp};
 use crate::memory::Parked;
 use crate::tab::{State, Tab, Version};
 use crate::watch;
-use fastedit_core::filelist::same_path;
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
+
+/// The exact operation sent to disk, also used when its reply arrives.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Change {
+    Rename(PathBuf),
+    ReadOnly(bool),
+}
 
 struct Item {
     tab: u64,
@@ -235,38 +241,46 @@ impl App {
         }
         let b = &mut self.tab_mut().buf;
         let (Some(from), Some(stamp)) = (b.path.clone(), b.stamp) else { return };
-        let (token, locked) = (b.token, b.locked);
+        let token = b.token;
         b.saving = true;
-        b.changing_attribute = new.is_none();
         b.saving_to = new.clone();
         b.omit_save = false;
         b.message = if new.is_some() { "正在重新命名…" } else { "正在變更 Windows 唯讀屬性…" }.into();
+        let change = new.map_or(Change::ReadOnly(!b.locked), Change::Rename);
+        b.file_action = Some(change.clone());
         let started = background::spawn(move || {
-            let result = match &new {
-                Some(to) => operations::rename(&from, to, stamp),
-                None => operations::attribute(&from, stamp, !locked),
+            let result = match &change {
+                Change::Rename(to) => operations::rename(&from, to, stamp),
+                Change::ReadOnly(target) => operations::attribute(&from, stamp, *target),
             };
-            deliver(tab, Version::Any, move |a, i| a.change_finished(i, token, from, new, result));
+            deliver(tab, Version::Any, move |a, i| a.change_finished(i, token, from, change, result));
         });
         if let Err(e) = started {
-            self.tab_mut().buf.saving = false;
-            self.tab_mut().buf.changing_attribute = false;
-            self.tab_mut().buf.saving_to = None;
+            b.end_file_action();
+            b.message.clear();
             self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, e.raw_os_error(), format!("無法啟動檔案操作，未變更檔案。\n\n{e}")));
         }
     }
 
-    fn change_finished(&mut self, i: usize, token: u64, from: PathBuf, new: Option<PathBuf>, result: io::Result<Stamp>) {
+    fn change_finished(&mut self, i: usize, token: u64, from: PathBuf, change: Change, result: io::Result<Stamp>) {
         let t = &mut self.tabs[i];
         let tab = t.id;
         let b = &mut t.buf;
-        b.saving = false;
-        b.changing_attribute = false;
-        b.saving_to = None;
+        // A reply still merits a notice, but the in-flight save and its
+        // reserved name may now belong to a different document.
+        if b.token != token || b.path.as_ref() != Some(&from) || b.file_action.as_ref() != Some(&change) {
+            let (code, why) = match result {
+                Ok(_) => (None, "磁碟操作已完成，但頁籤在操作期間已更換，請確認目前的檔案。".into()),
+                Err(e) => (e.raw_os_error(), format!("先前文件的檔案操作失敗。\n\n{e}")),
+            };
+            self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, code, why));
+            return;
+        }
+        b.end_file_action();
         b.message.clear();
         let stamp = match result {
             Err(e) => {
-                let why = if new.is_some() {
+                let why = if matches!(change, Change::Rename(_)) {
                     "無法重新命名。請在本機原資料夾指定未使用的名稱。"
                 } else {
                     "無法確認 Windows 唯讀屬性已變更。請檢查本機檔案的屬性和權限。"
@@ -276,22 +290,22 @@ impl App {
             }
             Ok(stamp) => stamp,
         };
-        if b.token != token || b.path.as_ref() != Some(&from) {
-            self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, None, "磁碟操作已完成，但頁籤在操作期間已更換，請確認目前的檔案。".into()));
-            return;
-        }
-        let path = if let Some(to) = new {
-            self.recent_files.files.retain(|p| !same_path(&p.to_string_lossy(), &from.to_string_lossy()));
-            if !b.omit_save {
-                self.recent_files.add(&to);
+        let path = match change {
+            Change::Rename(to) => {
+                let old = files::name_key(&from);
+                self.recent_files.files.retain(|p| files::name_key(p) != old);
+                if !b.omit_save {
+                    self.recent_files.add(&to);
+                }
+                b.path = Some(to.clone());
+                b.message = "已重新命名，編輯內容不變".into();
+                to
             }
-            b.path = Some(to.clone());
-            b.message = "已重新命名，編輯內容不變".into();
-            to
-        } else {
-            b.locked = !b.locked;
-            b.message = "已變更 Windows 唯讀屬性".into();
-            from
+            Change::ReadOnly(target) => {
+                b.locked = target;
+                b.message = "已變更 Windows 唯讀屬性".into();
+                from
+            }
         };
         b.local_only = true;
         b.stamp = Some(stamp);

@@ -136,7 +136,7 @@ pub struct Buffer {
     /// The file was marked read-only when opened.
     pub locked: bool,
     pub read_only: bool,
-    pub changing_attribute: bool,
+    pub(crate) file_action: Option<crate::file_actions::Change>,
     pub message: String,
     pub saving: bool,
     /// The path for which the person agreed to become the file's owner.
@@ -167,6 +167,18 @@ pub enum Version {
 }
 
 impl Buffer {
+    pub(crate) fn changing_attribute(&self) -> bool {
+        matches!(self.file_action, Some(crate::file_actions::Change::ReadOnly(_)))
+    }
+
+    /// Only a reservation made by a rename or attribute change is ours to release.
+    pub(crate) fn end_file_action(&mut self) {
+        if self.file_action.take().is_some() {
+            self.saving = false;
+            self.saving_to = None;
+        }
+    }
+
     /// Undo can reach the last acknowledged revision after a different
     /// one has replaced it on disk. Keep the visible bytes recoverable.
     pub(crate) fn needs_backup(&self) -> bool {
@@ -337,7 +349,7 @@ impl Tab {
             stale: false,
             locked: false,
             read_only: false,
-            changing_attribute: false,
+            file_action: None,
             message: String::new(),
             saving: false,
             owner_consent: None,
@@ -388,6 +400,7 @@ impl Tab {
         b.cancel = Default::default();
         b.progress = Default::default();
         b.token += 1;
+        b.end_file_action();
         b.location_pending = None;
         b.publishing = None;
         b.protection = Arc::default();
@@ -427,7 +440,6 @@ impl Tab {
         b.stale = false;
         b.locked = false;
         b.read_only = false;
-        b.changing_attribute = false;
         b.fixed = None;
         b.copy_asked = false;
         b.message.clear();

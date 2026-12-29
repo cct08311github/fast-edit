@@ -71,7 +71,6 @@ fn background_save_keeps_its_exact_undo_boundary() {
         if save_as {
             assert_eq!(fs::read(original).unwrap(), b"initial");
         }
-        watch::unwatch(a.id());
     }
 }
 
@@ -172,7 +171,6 @@ fn an_unreadable_final_identity_preserves_the_original_and_the_edits() {
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
     assert_eq!(fs::read(path).unwrap(), b"edited");
-    watch::unwatch(a.id());
 }
 
 #[test]
@@ -294,6 +292,49 @@ fn save_all_continues_after_a_blocked_file_and_leaves_only_the_failure_dirty() {
     run_posted(&mut a, |a| a.saves.is_none());
     assert_eq!(fs::read(second).unwrap(), b"edited");
     assert!(!a.can_save_all());
+    let watched: Vec<_> = a.tabs.iter().map(|t| (t.id, t.buf.token, t.buf.path.clone().unwrap())).collect();
+    assert!(watched.iter().all(|(id, token, path)| watch::registered(*id, *token, path)));
+    drop(a);
+    assert!(watched.iter().all(|(id, token, path)| !watch::registered(*id, *token, path)));
+}
+
+#[test]
+fn save_all_continues_after_either_answer_to_an_external_change() {
+    let _one = posted_alone();
+    for replace in [false, true] {
+        let dir = Area::new();
+        let mut a = app();
+        let first = named(&mut a, &dir, "conflict.txt");
+        let tab = a.id();
+        let second = named(&mut a, &dir, "next.txt");
+        fs::write(&first, b"outside").unwrap();
+        a.save_all();
+        run_posted(&mut a, |a| !a.modals.is_empty());
+        assert!(a.saves.is_some() && a.being_asked(tab));
+        assert_eq!(fs::read(&first).unwrap(), b"outside");
+        assert_eq!(fs::read(&second).unwrap(), b"initial");
+        let question = a.next_question(None).unwrap();
+        assert_eq!(question.tab, tab);
+        assert!(a.present(tab, &question.ask));
+        let Ask::SaveChanged(approval) = question.ask else { panic!("expected a conflict") };
+        assert_eq!(approval.path, first);
+        a.answer(|a| if replace { a.replace_named_file(tab, *approval) } else { a.stay(tab) });
+        run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving));
+        assert_eq!(fs::read(&first).unwrap(), if replace { &b"edited"[..] } else { b"outside" });
+        assert_eq!(fs::read(&second).unwrap(), b"edited");
+        assert_eq!(bytes(&a.tabs[0]), b"edited");
+        assert_eq!(a.tabs[0].buf.doc.dirty(), !replace);
+        assert!(!a.tabs[1].buf.doc.dirty());
+        if replace {
+            assert!(a.modals.is_empty() && !a.can_save_all());
+            assert!(a.tab().buf.message.contains("已儲存 2 份，仍需處理 0 份"));
+        } else {
+            assert!(a.can_save_all());
+            assert!(matches!(&a.modals.pop_front().unwrap().ask,
+                Ask::Error(s) if s.contains("已儲存 1 份，仍需處理 1 份") && s.contains("conflict.txt")));
+            assert!(a.modals.is_empty());
+        }
+    }
 }
 
 fn overwrite_without_changing_stamp(path: &Path, replacement: &[u8]) {
@@ -335,7 +376,6 @@ fn a_second_save_without_a_digest_never_trusts_timestamps_alone() {
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
         assert!(a.tab().buf.doc.dirty());
         assert_eq!(bytes(a.tab()), b"more edited");
-        watch::unwatch(a.id());
     }
 }
 
@@ -463,7 +503,6 @@ fn save_as_only_replaces_the_file_and_revision_that_were_confirmed() {
                 _ => assert!(!dest.exists()),
             }
         }
-        watch::unwatch(a.id());
     }
 }
 
@@ -512,7 +551,6 @@ fn permission_to_replace_a_changed_original_is_bound_to_both_revisions() {
                 assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(_)));
                 assert_eq!(fs::read(&path).ok(), before);
             }
-            watch::unwatch(a.id());
         }
     }
 }
@@ -546,21 +584,20 @@ fn switching_the_windows_attribute_rejects_edits_before_they_can_wait_for_a_page
     let mut a = app();
     named(&mut a, &dir, "attribute.txt");
     a.change_file(None);
-    assert!(a.tab().buf.changing_attribute);
+    assert!(a.tab().buf.changing_attribute());
     a.tab_mut().view.queue.push_back(Cmd::Select(0, 0));
     a.push(Cmd::Insert("input".into(), EditKind::Single));
     assert!(!a.tab().view.pending_edits());
     assert!(a.tab().buf.message.contains("暫時不能編輯"));
     assert_eq!(bytes(a.tab()), b"edited");
     run_posted(&mut a, |a| !a.tab().buf.saving);
-    assert!(a.tab().buf.locked && !a.tab().buf.changing_attribute);
+    assert!(a.tab().buf.locked && !a.tab().buf.changing_attribute());
     a.pump();
     a.change_file(None);
     run_posted(&mut a, |a| !a.tab().buf.saving);
-    assert!(!a.tab().buf.locked && !a.tab().buf.changing_attribute);
+    assert!(!a.tab().buf.locked && !a.tab().buf.changing_attribute());
     a.push(Cmd::Insert("ok".into(), EditKind::Single));
     assert_eq!(bytes(a.tab()), b"okedited");
-    watch::unwatch(a.id());
 }
 
 #[test]
@@ -595,14 +632,20 @@ fn a_reload_of_the_same_document_does_not_block_its_save() {
     let dir = Area::new();
     let mut a = app();
     let path = named(&mut a, &dir, "reload.txt");
-    a.tab_mut().buf.wanted = Some(path.clone());
-    a.tab_mut().buf.reloading = true;
+    let b = &mut a.tab_mut().buf;
+    b.wanted = Some(path.clone());
+    b.reloading = true;
+    b.opening += 1;
+    let reload = Version::Opening(b.opening);
+    assert!(a.tab().is(reload));
     a.save(a.id(), None, false);
     run_posted(&mut a, |a| !a.tab().buf.saving);
     assert!(a.modals.is_empty());
     assert!(!a.tab().buf.doc.dirty() && a.tab().buf.wanted.is_none() && !a.tab().buf.reloading);
+    assert!(!a.tab().is(reload));
+    a.receive(a.id(), reload, |_, _| panic!("late reload accepted"));
+    assert_eq!(bytes(a.tab()), b"edited");
     assert_eq!(fs::read(path).unwrap(), b"edited");
-    watch::unwatch(a.id());
 }
 
 #[test]
@@ -641,7 +684,6 @@ fn save_as_invalidates_a_reload_but_not_a_separate_unavailable_open() {
         assert_eq!(bytes(a.tab()), b"edited");
         assert_eq!(fs::read(&original).unwrap(), b"initial");
         assert_eq!(fs::read(&to).unwrap(), b"edited");
-        watch::unwatch(a.id());
     }
 }
 
@@ -707,7 +749,6 @@ fn a_draft_cannot_replace_its_own_pending_open_by_name_or_alias() {
         assert_eq!(fs::read(&waiting).unwrap(), b"unread");
         assert_eq!(fs::read(&replace).unwrap(), bytes(a.tab()));
         assert_eq!(fs::read(&draft).unwrap(), bytes(a.tab()));
-        watch::unwatch(a.id());
     }
 }
 
@@ -784,6 +825,103 @@ fn another_tabs_pending_open_stays_reserved_after_its_draft_gets_a_name() {
 }
 
 #[test]
+fn replacing_a_document_releases_only_its_own_file_action() {
+    let _one = posted_alone();
+    for action in [Some(Change::Rename("new.txt".into())), Some(Change::ReadOnly(true)), None] {
+        let mut t = Tab::new();
+        t.buf.saving = true;
+        t.buf.saving_to = Some("reserved.txt".into());
+        t.buf.file_action = action.clone();
+        let src = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
+        t.reset(Document::new(Snapshot::from_source(src.clone(), Enc::Utf8)), src);
+        assert!(t.buf.file_action.is_none());
+        assert_eq!(t.buf.saving, action.is_none());
+        assert_eq!(t.buf.saving_to.is_some(), action.is_none());
+    }
+}
+
+#[test]
+fn stale_file_action_replies_do_not_release_the_next_documents_save() {
+    let _one = posted_alone();
+    for reset in [false, true] {
+        for success in [false, true] {
+            let dir = Area::new();
+            let mut a = app();
+            let from = named(&mut a, &dir, "old.txt");
+            let token = a.tab().buf.token;
+            let old = a.tab().buf.stamp.unwrap();
+            if reset {
+                // A different document at the same path.
+                let source = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
+                a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+                assert_ne!(a.tab().buf.token, token);
+            } else {
+                // The token still matches, but the name no longer does.
+                a.tab_mut().buf.path = Some(dir.0.join("other.txt"));
+            }
+            let path = a.tab().buf.path.clone();
+            // The new document either reserves a name for a save or is
+            // changing its own Windows attribute.
+            let reserved = reset.then(|| dir.0.join("reserved.txt"));
+            let b = &mut a.tab_mut().buf;
+            b.saving = true;
+            b.file_action = reserved.is_none().then_some(Change::ReadOnly(true));
+            b.saving_to = reserved.clone();
+            b.message = "new work".into();
+            b.stamp = None;
+            let result = if success { Ok(old) } else { Err(io::ErrorKind::PermissionDenied.into()) };
+            let reply = if reset { Change::ReadOnly(true) } else { Change::Rename(dir.0.join("renamed.txt")) };
+            a.receive(a.id(), Version::Any, move |a, i| a.change_finished(i, token, from, reply, result));
+            let b = &a.tab().buf;
+            assert!(b.saving && !b.locked);
+            assert_eq!(b.changing_attribute(), reserved.is_none());
+            assert_eq!(b.saving_to, reserved);
+            assert_eq!(b.path, path);
+            assert_eq!(b.message, "new work");
+            assert!(b.stamp.is_none());
+            assert!(matches!(a.modals.front().map(|m| &m.ask), Some(Ask::Error(_))));
+        }
+    }
+}
+
+#[test]
+fn failing_to_start_a_file_action_clears_progress_and_releases_its_name() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let source = named(&mut a, &dir, "from.txt");
+    let dest = dir.0.join("to.txt");
+    for target in [Some(dest.clone()), None] {
+        assert!(a.can_manage_file());
+        crate::resources::starved(|| a.change_file(target));
+        let b = &a.tab().buf;
+        assert!(!b.saving && !b.changing_attribute() && b.saving_to.is_none());
+        assert!(b.message.is_empty());
+        assert_eq!(b.path.as_ref(), Some(&source));
+        assert!(a.can_manage_file() && !b.locked && !dest.exists());
+        assert!(matches!(a.modals.pop_front().unwrap().ask, Ask::Error(s) if s.contains("無法啟動檔案操作")));
+    }
+}
+
+#[test]
+fn renaming_removes_only_the_matching_recent_name() {
+    use std::os::windows::ffi::OsStringExt;
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let from = named(&mut a, &dir, "\u{fffd}.txt");
+    let to = dir.0.join("new.txt");
+    // A non-text name can look identical on screen. Never equate the two.
+    let other = dir.0.join(std::ffi::OsString::from_wide(&[0xd800])).with_extension("txt");
+    assert_eq!(other.to_string_lossy(), from.to_string_lossy());
+    a.recent_files.files = vec![from, other.clone()];
+    a.change_file(Some(to.clone()));
+    run_posted(&mut a, |a| !a.tab().buf.saving);
+    assert!(a.modals.is_empty());
+    assert_eq!(a.recent_files.files, [to, other]);
+}
+
+#[test]
 fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     let _one = posted_alone();
     let dir = Area::new();
@@ -806,6 +944,9 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     assert!(a.tab().buf.doc.dirty());
     for want in [true, false] {
         a.change_file(None);
+        // An observation of the new attribute can arrive before the reply.
+        assert!(a.tab().buf.changing_attribute());
+        a.tab_mut().buf.locked = want;
         run_posted(&mut a, |a| !a.tab().buf.saving);
         assert_eq!(a.tab().buf.locked, want);
         assert_eq!(fs::metadata(&final_name).unwrap().permissions().readonly(), want);
@@ -820,7 +961,6 @@ fn rename_and_attribute_commands_retain_dirty_text_history_and_other_files() {
     assert!(!original.exists() && !a.tab().buf.doc.dirty());
     assert!(a.tab().buf.local_only);
     assert!(a.modals.is_empty());
-    watch::unwatch(a.id());
 }
 
 fn opened_and_edited(a: &mut App, path: &Path) {
@@ -847,16 +987,25 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
         assert!(a.may_quit());
         drop(a);
 
+        let (count, drafts) = crate::files::store::Store::at(dir.0.clone()).unwrap().left_backups().unwrap();
+        assert!(count > 0);
         let mut a = app();
         a.begin_session(Some(dir.0.clone()));
-        let settled = |a: &App| !a.journal.starting() && !a.tab().buf.restoring && !a.tab().buf.comparing && !a.tab().buf.message.contains("正在核對");
+        let settled = |a: &App| !a.journal.starting() && !a.tab().buf.restoring && !a.tab().buf.comparing && !a.tab().buf.checking_original;
         run_posted(&mut a, settled);
         assert!(a.tabs.len() == 2 && a.tabs[0].buf.dormant_draft());
         if damaged {
-            let drafts = dir.0.join("FastEdit").join(crate::files::store::FOLDER).join("backups");
+            let mut broken = 0;
             for entry in fs::read_dir(drafts).unwrap() {
-                fs::write(entry.unwrap().path(), b"broken").unwrap();
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    fs::write(entry.path(), b"broken").unwrap();
+                    assert_eq!(fs::read(entry.path()).unwrap(), b"broken");
+                    broken += 1;
+                }
             }
+            // A draft may also have a separate base copy in this directory.
+            assert!(broken >= count);
         }
         a.save_all();
         run_posted(&mut a, |a| a.saves.is_none() && a.tabs.iter().all(|t| !t.buf.saving));
@@ -870,17 +1019,47 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
 #[test]
 fn save_all_waits_for_the_original_of_a_restored_draft_to_be_read_back() {
     let _one = posted_alone();
-    let dir = Area::new();
-    let mut a = app();
-    let path = named(&mut a, &dir, "one.txt");
-    a.tab_mut().buf.checking_original = true;
-    a.save_all();
-    assert!(a.saves.is_some() && !a.tab().buf.saving && a.modals.is_empty());
-    // What the worker's answer does.
-    a.tab_mut().buf.checking_original = false;
-    a.advance();
-    run_posted(&mut a, |a| a.saves.is_none() && !a.tab().buf.saving);
-    assert_eq!(fs::read(&path).unwrap(), b"edited");
+    for changed in [false, true] {
+        let dir = Area::new();
+        let path = dir.0.join("one.txt");
+        fs::write(&path, b"first").unwrap();
+        let mut a = app();
+        a.begin_session(Some(dir.0.clone()));
+        run_posted(&mut a, |a| !a.journal.starting());
+        opened_and_edited(&mut a, &path);
+        a.quit_asked();
+        run_posted(&mut a, |a| a.quit);
+        assert!(a.may_quit() && a.tab().buf.protected());
+        drop(a);
+        if changed {
+            fs::write(&path, b"outside").unwrap();
+        }
+
+        let mut a = app();
+        a.begin_session(Some(dir.0.clone()));
+        // run_posted dispatches one job at a time. Stop after reading the
+        // draft, before dispatching the worker's answer about its original.
+        run_posted(&mut a, |a| !a.journal.starting() && a.tab().buf.checking_original);
+        assert_eq!(bytes(a.tab()), b"edit first");
+        assert!(a.tab().buf.doc.dirty());
+        a.save_all();
+        assert!(a.saves.is_some() && !a.tab().buf.saving && a.modals.is_empty());
+        run_posted(&mut a, |a| !a.tab().buf.checking_original);
+        assert!(watch::registered(a.id(), a.tab().buf.token, &path));
+        assert!(a.tab().buf.saving && a.saves.is_some());
+        if changed {
+            run_posted(&mut a, |a| !a.modals.is_empty());
+            let question = a.next_question(None).unwrap();
+            assert!(matches!(&question.ask, Ask::SaveChanged(p) if p.path == path));
+            assert!(a.present(question.tab, &question.ask));
+            a.answer(|a| a.stay(question.tab));
+        }
+        run_posted(&mut a, |a| a.saves.is_none() && !a.tab().buf.saving);
+        assert_eq!(a.tab().buf.doc.dirty(), changed);
+        assert_eq!(bytes(a.tab()), b"edit first");
+        assert_eq!(fs::read(&path).unwrap(), if changed { &b"outside"[..] } else { b"edit first" });
+        assert_eq!(a.modals.iter().any(|m| matches!(&m.ask, Ask::Error(s) if s.contains("仍需處理 1 份"))), changed);
+    }
 }
 
 #[test]
@@ -945,5 +1124,4 @@ fn a_large_file_read_on_demand_goes_on_working_after_a_rename() {
     assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
     assert!(!old.exists());
     assert_eq!(fs::metadata(&new).unwrap().len(), len + 5);
-    watch::unwatch(a.id());
 }

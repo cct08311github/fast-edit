@@ -26,13 +26,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Clipboard limit; more would need several times this much memory.
 const COPY_MAX: u64 = 100 * 1024 * 1024;
+const COPY_ASYNC: u64 = 1 << 20;
 const COPYING: &str = "正在複製…";
 const CUTTING: &str = "正在剪下…";
 
 thread_local! {
     // All tabs submit copies and receive their results on one window thread.
     static LAST_COPY: std::cell::Cell<CopyTicket> = const {
-        std::cell::Cell::new(CopyTicket { serial: 0, tab: 0, pending: None })
+        std::cell::Cell::new(CopyTicket { serial: 0, tab: 0, state: CopyState::Done })
     };
 }
 
@@ -40,8 +41,27 @@ thread_local! {
 struct CopyTicket {
     serial: u64,
     tab: u64,
+    state: CopyState,
+}
+
+#[derive(Clone, Copy)]
+enum CopyState {
+    Done,
+    Queued,
     // Only a reply for this content token could still replace the clipboard.
-    pending: Option<u64>,
+    Reading(u64),
+}
+
+impl CopyTicket {
+    fn start(tab: u64, state: CopyState) -> Self {
+        let ticket = Self { serial: LAST_COPY.get().serial.wrapping_add(1), tab, state };
+        LAST_COPY.set(ticket);
+        ticket
+    }
+
+    fn done(self) {
+        LAST_COPY.set(Self { state: CopyState::Done, ..self });
+    }
 }
 
 struct CopyRequest {
@@ -174,14 +194,23 @@ pub enum Cmd {
     Scroll(i64),
     ScrollTo(f64),
     Copy { cut: bool },
+    /// A copy deferred for an earlier command, loading or a missing page.
+    QueuedCopy { cut: bool, serial: u64, sequence: u32 },
 }
 
 impl Cmd {
-    fn copies(&self) -> bool {
+    fn wait_for_copy(&mut self, tab: u64) {
+        if let Cmd::Copy { cut } = self {
+            let ticket = CopyTicket::start(tab, CopyState::Queued);
+            *self = Cmd::QueuedCopy { cut: *cut, serial: ticket.serial, sequence: clipboard_sequence() };
+        }
+    }
+
+    fn queued_copy(&self) -> Option<u64> {
         match self {
-            Cmd::Copy { .. } => true,
-            Cmd::StopAfter(last) => last.copies(),
-            _ => false,
+            Cmd::QueuedCopy { serial, .. } => Some(*serial),
+            Cmd::StopAfter(last) => last.queued_copy(),
+            _ => None,
         }
     }
 
@@ -194,7 +223,8 @@ impl Cmd {
     }
 
     pub(crate) fn changes_text(&self) -> bool {
-        matches!(self, Cmd::Insert(..) | Cmd::Paste(_) | Cmd::Pasting(_) | Cmd::Backspace | Cmd::Delete | Cmd::Copy { cut: true } | Cmd::Undo | Cmd::Redo)
+        matches!(self, Cmd::Insert(..) | Cmd::Paste(_) | Cmd::Pasting(_) | Cmd::Backspace | Cmd::Delete
+            | Cmd::Copy { cut: true } | Cmd::QueuedCopy { cut: true, .. } | Cmd::Undo | Cmd::Redo)
     }
 }
 
@@ -249,15 +279,44 @@ pub(crate) enum Insertion {
 }
 
 impl App {
+    /// Follow only the newest operation, never an abandoned queue in another tab.
+    fn copying_tab(&self, ticket: CopyTicket) -> Option<usize> {
+        if matches!(ticket.state, CopyState::Done) {
+            return None;
+        }
+        let i = self.at(ticket.tab)?;
+        let t = &self.tabs[i];
+        match ticket.state {
+            CopyState::Queued => t.view.queue.iter().any(|c| c.queued_copy() == Some(ticket.serial)).then_some(i),
+            CopyState::Reading(token) => t.is(Version::Content(token)).then_some(i),
+            CopyState::Done => None,
+        }
+    }
+
+    /// The page may arrive with the destination tab already on screen.
+    pub(crate) fn pump_copy(&mut self) {
+        let ticket = LAST_COPY.get();
+        if !matches!(ticket.state, CopyState::Queued) || ticket.tab == self.id() {
+            return;
+        }
+        let Some(i) = self.copying_tab(ticket) else {
+            ticket.done();
+            return;
+        };
+        self.in_background(|a| {
+            if matches!(a.pane(i).drain(), Input::Rescue) {
+                a.rescue_typing(i);
+            }
+            a.trim_undo();
+            a.count_lines();
+        });
+    }
+
     /// Check before opening the shared clipboard, including copies in other tabs.
     /// Do not paste automatically into a destination that may change while waiting.
     pub(crate) fn ready_for_paste(&mut self) -> bool {
-        let ticket = LAST_COPY.get();
-        let pending = ticket.pending.is_some_and(|token| {
-            self.at(ticket.tab).is_some_and(|i| self.tabs[i].is(Version::Content(token)))
-        });
-        if pending || self.tabs.iter().any(|t| t.view.queue.iter().any(Cmd::copies)) {
-            self.tab_mut().buf.message = "複製或剪下尚未完成，本次未貼上。請在完成後再貼上".into();
+        if self.copying_tab(LAST_COPY.get()).is_some() {
+            self.tab_mut().buf.message = "複製或剪下期間按了貼上，本次未貼上。請確認剪貼簿內容後再試".into();
             return false;
         }
         true
@@ -312,7 +371,7 @@ impl Pane<'_> {
         self.submit_tracking(c, &mut Insertion::Rejected)
     }
 
-    pub(crate) fn submit_tracking(&mut self, c: Cmd, result: &mut Insertion) -> Input {
+    pub(crate) fn submit_tracking(&mut self, mut c: Cmd, result: &mut Insertion) -> Input {
         if self.buf.changing_attribute() && c.changes_text() {
             self.buf.message = "正在切換 Windows 唯讀屬性，暫時不能編輯".into();
             return Input::Normal;
@@ -357,6 +416,9 @@ impl Pane<'_> {
             }
             return self.drain();
         }
+        if !self.view.queue.is_empty() || self.buf.parked.is_some() {
+            c.wait_for_copy(self.tab);
+        }
         self.view.queue.push_back(c);
         *result = Insertion::Queued;
         self.drain_tracking(result)
@@ -374,9 +436,16 @@ impl Pane<'_> {
         while let Some(mut c) = self.view.queue.pop_front() {
             let mut inserted = false;
             let Some(done) = self.run(&mut c, &mut inserted) else {
+                c.wait_for_copy(self.tab);
                 self.view.queue.push_front(c);
                 break;
             };
+            if let Some(serial) = c.queued_copy() {
+                let ticket = LAST_COPY.get();
+                if ticket.serial == serial && matches!(ticket.state, CopyState::Queued) {
+                    ticket.done();
+                }
+            }
             // A newly submitted insertion is always the last item. Only
             // consuming it can replace Queued, never an earlier revision.
             if self.view.queue.is_empty() {
@@ -384,7 +453,7 @@ impl Pane<'_> {
             }
             // A move to the first byte still overrides the old reload
             // position, even after a paint and further queued typing.
-            if !c.changes_text() && !matches!(c, Cmd::Copy { .. }) {
+            if !c.changes_text() && !matches!(c, Cmd::Copy { .. } | Cmd::QueuedCopy { .. }) {
                 self.view.reload_position = false;
             }
             discard(c);
@@ -717,7 +786,23 @@ impl Pane<'_> {
                 self.view.top = self.snap().row_start(p.min(self.snap().len()), UI)?;
                 self.view.reveal = false;
             }
-            Cmd::Copy { cut } => {
+            Cmd::Copy { .. } | Cmd::QueuedCopy { .. } => {
+                let cut = matches!(c, Cmd::Copy { cut: true } | Cmd::QueuedCopy { cut: true, .. });
+                let queued = if let Cmd::QueuedCopy { serial, sequence, .. } = c {
+                    let ticket = LAST_COPY.get();
+                    if ticket.serial != *serial || ticket.tab != self.tab || !matches!(ticket.state, CopyState::Queued)
+                        || *sequence == 0 || *sequence != clipboard_sequence() {
+                        let why = "剪貼簿已變更或無法核對，沒有複製或剪下".to_owned();
+                        if cut {
+                            return Some(self.input_failed(why));
+                        }
+                        self.buf.message = why;
+                        return Some(Input::Normal);
+                    }
+                    Some((ticket, *sequence))
+                } else {
+                    None
+                };
                 if a == b {
                     return Some(Input::Normal);
                 }
@@ -726,11 +811,10 @@ impl Pane<'_> {
                     self.buf.message = "選取範圍超過 100 MB，無法複製到剪貼簿".into();
                     return Some(Input::Normal);
                 }
-                if *cut && !self.may_edit()? {
+                if cut && !self.may_edit()? {
                     return Some(Input::Normal);
                 }
                 let (snap, enc) = (self.snap().clone(), self.enc());
-                let cut = *cut;
                 let put = move |bytes: Vec<u8>, checked: bool| {
                     if checked {
                         clipboard_text(enc, &bytes, cut)
@@ -739,23 +823,29 @@ impl Pane<'_> {
                     }
                 };
                 let tab = self.tab;
-                let ticket = CopyTicket { serial: LAST_COPY.get().serial.wrapping_add(1), tab, pending: None };
-                LAST_COPY.set(ticket);
-                let sequence = (b - a >= 1 << 20).then(clipboard_sequence);
+                let large = b - a >= COPY_ASYNC;
+                let (ticket, sequence) = match queued {
+                    Some((ticket, sequence)) => (ticket, Some(sequence)),
+                    None => (CopyTicket::start(tab, CopyState::Done), large.then(clipboard_sequence)),
+                };
                 let request = CopyRequest { a, b, token: self.buf.token, revision: self.buf.doc.revision(), cut, sequence };
                 if sequence == Some(0) {
                     crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
                     self.buf.message = "無法確認剪貼簿狀態，沒有複製或剪下".into();
-                } else if sequence.is_none() {
+                } else if !large {
                     let bytes = snap.read(a, b, UI)?;
                     let checked = !cut || snap.can_splice(a, b, b"", UI)?;
                     if cut && checked {
                         self.resolve_clicks()?;
                     }
+                    let revision = request.revision;
                     self.copied(put(bytes, checked), request);
+                    if cut && !self.view.queue.is_empty() && self.buf.doc.revision() == revision {
+                        return Some(self.input_failed(self.buf.message.clone()));
+                    }
                 } else {
                     self.buf.message = if cut { CUTTING } else { COPYING }.into();
-                    LAST_COPY.set(CopyTicket { pending: Some(request.token), ..ticket });
+                    LAST_COPY.set(CopyTicket { state: CopyState::Reading(request.token), ..ticket });
                     let started = background::spawn(move || {
                         let mut v = vec![];
                         // Check both edges on the same immutable snapshot,
@@ -775,7 +865,7 @@ impl Pane<'_> {
                                 }
                                 return;
                             }
-                            LAST_COPY.set(ticket);
+                            ticket.done();
                             match t {
                                 Ok(t) => p.copied(t, request),
                                 Err(e) => {
@@ -790,7 +880,7 @@ impl Pane<'_> {
                         crate::window::post(|_| copying::FINISHED.set(copying::FINISHED.get() + 1));
                     });
                     if let Err(e) = started {
-                        LAST_COPY.set(ticket);
+                        ticket.done();
                         crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
                         self.buf.message = format!("{e}沒有複製");
                     }
@@ -918,7 +1008,9 @@ impl Pane<'_> {
             && self.buf.fixed.is_none()
             && !self.buf.changing_attribute()
             && self.view.comp.is_none()
-            && (sequence.is_none() || self.view.queue.is_empty());
+            // A deferred small cut still runs at the front of the input queue.
+            // Only a worker reply can arrive behind later commands.
+            && (b - a < COPY_ASYNC || self.view.queue.is_empty());
         if !same {
             self.buf.message = "已複製，但文件、選取範圍或編輯狀態已變更，未剪下".into();
         } else if self.apply_edit(a, b, b"", EditKind::Single) != Some(true) {

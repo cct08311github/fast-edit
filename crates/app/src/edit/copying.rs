@@ -78,6 +78,7 @@ fn a_paste_during_copy_or_cut_never_reads_the_previous_clipboard() {
         BUSY.set(fail);
         finish(&mut a, 1);
         assert!(a.ready_for_paste());
+        assert!(!a.tab().buf.message.contains("尚未完成"));
         if fail {
             assert_eq!(CONTENTS.take(), [66]);
         } else {
@@ -92,12 +93,120 @@ fn a_paste_during_copy_or_cut_never_reads_the_previous_clipboard() {
 
 #[test]
 fn a_queued_copy_also_precedes_a_paste_in_another_tab() {
-    let mut a = large();
-    a.tab_mut().view.queue.push_back(Cmd::StopAfter(Box::new(Cmd::Copy { cut: false })));
+    let _one = posted_alone();
+    let mut a = document(Source::from_bytes(b"old".to_vec(), Enc::Utf8));
+    a.tab_mut().buf.state = crate::tab::State::Loading;
+    a.push(Cmd::Copy { cut: true });
+    let queued = a.tab_mut().view.queue.pop_back().unwrap();
+    a.tab_mut().view.queue.push_back(Cmd::StopAfter(Box::new(queued)));
     a.new_tab();
     assert!(!a.ready_for_paste());
-    a.tabs[0].view.queue.clear();
+    a.tabs[0].buf.state = crate::tab::State::Ready;
+    a.pump();
+    assert_eq!(a.active, 1);
+    assert!(a.tabs[0].view.queue.is_empty());
     assert!(a.ready_for_paste());
+    assert_eq!(CONTENTS.take(), [111, 108, 100]);
+    assert_eq!(a.tabs[0].buf.doc.snapshot().len(), 0);
+    assert!(!a.tab().buf.message.contains("尚未完成"));
+}
+
+#[test]
+fn a_waiting_cut_finishes_offscreen_but_never_overwrites_a_newer_copy() {
+    use fastedit_core::source::PAGE;
+    let _one = posted_alone();
+    let area = Area::new();
+    for (i, newer) in [None, Some(false), Some(true)].into_iter().enumerate() {
+        let path = area.0.join(format!("waiting-{i}"));
+        let bytes = vec![b'x'; PAGE + 4];
+        std::fs::write(&path, &bytes).unwrap();
+        let src = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+        assert!(src.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
+        let mut a = document(src.clone());
+        a.push(Cmd::Select(PAGE as u64, (PAGE + 3) as u64));
+        src.drop_pages();
+        src.chunk(PAGE as u64, Access::Block).unwrap();
+        CONTENTS.replace(vec![88]);
+        a.push(Cmd::Copy { cut: true });
+        assert!(a.tab().view.pending_edits());
+        let original = a.id();
+        // Hold the cut even if the page arrives before the tab switch.
+        a.tab_mut().buf.state = crate::tab::State::Loading;
+        a.new_tab();
+        assert!(!a.ready_for_paste());
+        if let Some(external) = newer {
+            if external {
+                CONTENTS.replace(vec![66]);
+                SEQUENCE.set(2);
+            } else {
+                a.push(Cmd::Insert("B".into(), EditKind::Typing));
+                a.push(Cmd::SelectAll);
+                a.push(Cmd::Copy { cut: false });
+                assert!(a.ready_for_paste());
+            }
+        }
+        src.chunk(0, Access::Block).unwrap();
+        a.tabs[0].buf.state = crate::tab::State::Ready;
+        a.pump();
+        assert_eq!(a.active, 1);
+        assert!(a.ready_for_paste());
+        let expected = if newer.is_some() { vec![66] } else { vec![120; 3] };
+        CONTENTS.with_borrow(|t| assert_eq!(t, &expected));
+        a.push(Cmd::Paste(Arc::new(CONTENTS.with_borrow(Clone::clone))));
+        let pasted = a.tab().buf.doc.snapshot();
+        assert_eq!(pasted.read(0, pasted.len(), Access::Block).unwrap(), if newer.is_some() { b"B".to_vec() } else { b"xxx".to_vec() });
+        a.activate(original);
+        assert_eq!(CONTENTS.take(), expected);
+        assert_eq!(SEQUENCE.get(), 2);
+        assert_eq!(a.tab().buf.doc.dirty(), newer.is_none());
+        assert_eq!(a.tab().buf.doc.snapshot().len(), (PAGE + if newer.is_some() { 4 } else { 1 }) as u64);
+    }
+}
+
+#[test]
+fn newer_clipboard_work_or_a_failed_write_keeps_both_the_selection_and_following_text() {
+    let _one = posted_alone();
+    for busy in [false, true] {
+        let mut a = document(Source::from_bytes(b"abc".to_vec(), Enc::Utf8));
+        a.tab_mut().buf.state = crate::tab::State::Loading;
+        a.push(Cmd::Copy { cut: true });
+        a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+        assert!(a.tab().view.pending_edits());
+        CONTENTS.replace(vec![66]);
+        if busy {
+            BUSY.set(true);
+        } else {
+            SEQUENCE.set(2);
+        }
+        a.tab_mut().buf.state = crate::tab::State::Ready;
+        a.pump();
+        assert_eq!(CONTENTS.take(), [66]);
+        assert!(a.ready_for_paste());
+        assert_eq!(a.tabs.len(), 2);
+        let source = a.tabs[0].buf.doc.snapshot();
+        assert_eq!(source.read(0, source.len(), Access::Block).unwrap(), b"abc");
+        let input = a.tabs[1].buf.doc.snapshot();
+        assert_eq!(input.read(0, input.len(), Access::Block).unwrap(), b"typed");
+    }
+}
+
+#[test]
+fn a_small_cut_keeps_its_place_before_later_typing_while_waiting() {
+    let _one = posted_alone();
+    let mut a = document(Source::from_bytes(b"abc".to_vec(), Enc::Utf8));
+    a.tab_mut().buf.state = crate::tab::State::Loading;
+    a.push(Cmd::Copy { cut: true });
+    a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+    a.tab_mut().buf.state = crate::tab::State::Ready;
+    a.pump();
+    assert!(a.ready_for_paste());
+    assert_eq!(CONTENTS.take(), [97, 98, 99]);
+    assert_eq!(a.tabs.len(), 1);
+    a.push(Cmd::Undo);
+    assert_eq!(a.tab().buf.doc.snapshot().len(), 0);
+    a.push(Cmd::Undo);
+    let s = a.tab().buf.doc.snapshot();
+    assert_eq!(s.read(0, s.len(), Access::Block).unwrap(), b"abc");
 }
 
 #[test]

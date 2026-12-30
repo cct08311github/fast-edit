@@ -149,7 +149,7 @@ fn a_full_queue_keeps_the_copy_and_the_position_for_the_first_edit() {
     let area = Area::new();
     let mut a = full_navigation(&area);
     a.push(Cmd::Paste(Arc::new(vec![75, 0])));
-    assert!(matches!(a.tab().view.queue.get(1), Some(Cmd::Copy { cut: false })));
+    assert!(matches!(a.tab().view.queue.get(1), Some(Cmd::QueuedCopy { cut: false, .. })));
     ready(&mut a);
     let mut expected = "z\n".repeat(128).into_bytes();
     expected.insert(4, b'K');

@@ -438,6 +438,7 @@ impl App {
         result
     }
     pub fn pump(&mut self) {
+        self.pump_copy();
         if !self.tab().view.queue.is_empty() {
             if matches!(self.here().drain(), Input::Rescue) {
                 self.rescue_typing(self.active);

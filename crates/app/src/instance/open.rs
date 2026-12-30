@@ -151,6 +151,31 @@ fn a_batch_keeps_the_resolved_local_mapping_through_the_network_prompt() {
 }
 
 #[test]
+fn consecutive_dispatches_on_the_same_drive_each_recheck_the_mapping() {
+    use super::resolve::Walk;
+    use fast_protocol::{FileRef, Place};
+    let _one = crate::window::posted_alone();
+    let names = [r"X:\one.txt", r"X:\two.txt", r"X:\three.txt"];
+    let open = Open {
+        files: names.map(|name| Place { file: FileRef::new(name), line: None, column: None, page: None }).to_vec(),
+        temporary: false,
+    };
+    let slot = Permit::for_open(&open).unwrap();
+    let until = Instant::now() + Duration::from_secs(4);
+    let disk = r"\Device\HarddiskVolume1";
+    let mut original = Drives::simulated(b'X', disk);
+    let mut batch = Batch::checked_with(open, slot, until, &mut original, |_, _| Walk::Direct).ok().unwrap();
+    assert!(batch.questions.is_empty());
+    let mut targets = [disk, r"\Device\HarddiskVolume2", disk].into_iter();
+    let mut fresh = || Drives::simulated(b'X', targets.next().unwrap());
+    let actual: Vec<_> = std::iter::from_fn(|| batch.next_confirmed(&mut fresh)).map(|(path, _)| path).collect();
+    assert_eq!(actual, [Ok(names[0].into()), Err(names[1].into()), Ok(names[2].into())]);
+    assert_eq!(targets.next(), None);
+    drop(batch);
+    Permit::assert_empty();
+}
+
+#[test]
 fn only_unchanged_protocol_paths_can_be_queued() {
     for path in [r"C:\folder\item", r"\\host\share\item"] {
         assert_eq!(checked_path(path).unwrap().as_os_str(), path);
@@ -184,6 +209,14 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    /// Only the components of one path may share a drive lookup. The previous
+    /// dispatch may have yielded to another window, even in the same slice.
+    fn next_confirmed(&mut self, fresh: impl FnOnce() -> Drives) -> Option<(Result<PathBuf, PathBuf>, Destination)> {
+        let item = self.pending.pop_front()?;
+        let destination = item.destination;
+        Some((item.confirmed(&mut fresh()), destination))
+    }
+
     /// `Code::BUSY` once `until` has passed: by then the sender has been, or is
     /// about to be, told that nothing was taken.
     pub(super) fn checked(open: Open, slot: Permit, until: Instant) -> Result<Self, Code> {
@@ -512,15 +545,13 @@ impl App {
             return false;
         }
         let start = Instant::now();
-        let mut drives = Drives::default();
         for _ in 0..8 {
             // A synchronous failure or tab switch can make the window busy.
             if self.requests_busy() {
                 break;
             }
-            let Some(item) = batch.pending.pop_front() else { break };
-            let destination = item.destination;
-            match item.confirmed(&mut drives) {
+            let Some((checked, destination)) = batch.next_confirmed(Drives::default) else { break };
+            match checked {
                 Ok(path) => self.open_requested(path, destination),
                 Err(path) => self.open_failed(plain(&path.to_string_lossy()), "磁碟對應已變更或無法確認，請重新開啟".into(), None),
             }

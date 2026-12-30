@@ -222,7 +222,7 @@ fn reports_only_implemented_actions_and_no_window_is_needed() {
     let fields = serde_json::from_slice::<serde_json::Value>(&output).unwrap();
     assert_eq!(fields["program"], "FastEdit");
     assert_eq!(fields["version"], 1);
-    assert_eq!(fields["program_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(fields["program_version"], env!("FAST_VERSION"));
     assert_eq!(
         fields["actions"],
         serde_json::json!(["open", "show"])

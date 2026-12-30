@@ -2,7 +2,8 @@
   pack.py <folder with files> <output folder>
 
 Writes FastEdit-<version>-win-x64.zip with every file of the folder under FastEdit/, its .sha256, version.txt and a
-copy of tools/release-notes.md. The notes must be headed '## 尚未發佈' or with the version of Cargo.toml.
+copy of tools/release-notes.md. The notes must be headed '## 尚未發佈' or with the version of
+.cargo/config.toml (four parts, the first three as in Cargo.toml).
 The same input and compression tools give the same bytes.
 """
 import hashlib
@@ -19,12 +20,20 @@ PROGRAM = "fastedit.exe"
 
 
 def version():
+    """The released version: four parts, the first three as in Cargo.toml."""
     try:
-        found = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+        config, cargo = (tomllib.loads((ROOT / name).read_text(encoding="utf-8"))
+                         for name in (".cargo/config.toml", "Cargo.toml"))
+        found = config["env"]["FAST_VERSION"]["value"]
+        three = cargo["workspace"]["package"]["version"]
     except (OSError, ValueError, KeyError, TypeError):
-        sys.exit("not packed: no version in Cargo.toml")
-    if not isinstance(found, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", found):
-        sys.exit("not packed: the version in Cargo.toml is not X.Y.Z")
+        sys.exit("not packed: no version in .cargo/config.toml or Cargo.toml")
+    part = r"(0|[1-9][0-9]*)"
+    if (not isinstance(found, str) or not re.fullmatch(rf"{part}(\.{part}){{3}}", found)
+            or any(int(number) > 65535 for number in found.split("."))):
+        sys.exit("not packed: FAST_VERSION is not A.B.C.D with parts up to 65535")
+    if found.rsplit(".", 1)[0] != three:
+        sys.exit(f"not packed: FAST_VERSION {found} does not begin with the version in Cargo.toml, {three}")
     return found
 
 

@@ -45,7 +45,7 @@ pub const NOTICES: (&str, &str) = ("第三方授權", include_str!("../../../THI
 pub fn about_text() -> String {
     format!(
         "FastEdit 試作版 {}\n\n用來驗證速度與中文輸入，請先不要拿來編輯重要檔案。\n不連網、不自動更新、不收集資料。\n\n第三方元件的授權全文見「{}」。\n\n{}",
-        env!("CARGO_PKG_VERSION"),
+        env!("FAST_VERSION"),
         NOTICES.0,
         include_str!("../../../LICENSE"),
     )

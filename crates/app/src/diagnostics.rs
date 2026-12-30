@@ -138,7 +138,7 @@ impl Record {
         let [y, m, d, h, min, s, ms] = self.utc;
         let mut text = format!(
             "{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{ms:03}Z FastEdit {} event=E{:03} stage={:?} at={}",
-            env!("CARGO_PKG_VERSION"), self.stage as u16, self.stage, self.location()
+            env!("FAST_VERSION"), self.stage as u16, self.stage, self.location()
         );
         if let Some(error) = self.error {
             let _ = write!(text, " code=0x{error:08X}");

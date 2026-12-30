@@ -83,7 +83,7 @@ jobs:
       - run: python tools/check_exe.py --bench target/fastedit-bench.exe
       - run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/fastedit.exe, docs/*.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
+          Copy-Item target/release/fastedit.exe, docs/使用說明.txt, docs/診斷日誌.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
           $programs = @(Get-ChildItem dist -Recurse -Filter *.exe)
           if ($programs.Count -ne 1 -or $programs[0].Name -ne 'fastedit.exe') { throw "download holds: $($programs.Name -join ', ')" }
           Get-FileHash dist/*.exe, target/fastedit-bench.exe | Format-List Path, Hash
@@ -220,7 +220,7 @@ jobs:
           unzip -q artifact.zip -d release
           cd release
           version=$(cat version.txt)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$version" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){3}$ ]]
           title=$(head -n 1 release-notes.md | tr -d '\r')
           if [ "$title" = '## 尚未發佈' ]; then
             echo "Version $version is not to be released yet."

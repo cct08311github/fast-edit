@@ -175,7 +175,7 @@ fn an_unavailable_code_page_is_explicit_for_reading_and_writing() {
 #[test]
 fn about_shows_the_version_and_the_licence() {
     let t = about_text();
-    assert!(t.contains(env!("CARGO_PKG_VERSION")) && t.contains("MIT License") && t.contains("WITHOUT WARRANTY"));
+    assert!(t.contains(env!("FAST_VERSION")) && t.contains("MIT License") && t.contains("WITHOUT WARRANTY"));
     assert!(NOTICES.1.starts_with("FastEdit 第三方授權") && NOTICES.1.contains("## 授權全文"));
 }
 

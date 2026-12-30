@@ -382,7 +382,7 @@ pub(crate) fn launch() -> Option<Start> {
     let flag = |name: &str| args.first().is_some_and(|a| a == name);
     if flag("--capabilities") {
         if args.len() != 1
-            || writeln!(io::stdout().lock(), "{}", fast_protocol::capabilities(EDITOR, env!("CARGO_PKG_VERSION"), ACTIONS)).is_err()
+            || writeln!(io::stdout().lock(), "{}", fast_protocol::capabilities(EDITOR, env!("FAST_VERSION"), ACTIONS)).is_err()
         {
             std::process::exit(2);
         }

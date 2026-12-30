@@ -271,12 +271,21 @@ pub fn from_args(args: &[std::ffi::OsString]) {
     start(Plan { dir, scale, editors, quit: true });
 }
 
+fn restore_recent(a: &mut App, recent: fastedit_core::shelf::RecentFiles) {
+    if a.recent_files.on && a.recent_files.generation() == recent.generation() {
+        a.recent_files.files = recent.files;
+    }
+}
+
 fn finish_sample(a: &mut App, paths: &[PathBuf]) -> bool {
     a.stats.want = None;
+    // A timed-out drain is not permission to discard a still-clean tab.
+    // Posted characters may not even have reached the editor queue yet.
+    let unsettled = a.stats.typing.take().is_some();
     let measured = a.stats.measured.take();
     let t = a.tab();
     let ours = t.file().is_some_and(|path| paths.contains(path));
-    if a.tabs.len() != 1 || !(t.buf.is_blank() || ours) || !can_clear(t, measured.filter(|_| ours)) {
+    if unsettled || a.tabs.len() != 1 || !(t.buf.is_blank() || ours) || !can_clear(t, measured.filter(|_| ours)) {
         return false;
     }
     a.new_file(a.id());
@@ -297,7 +306,7 @@ fn start(p: Plan) {
         // An existing folder is left alone: only files made here are ever deleted.
         let made = SampleDir::create(&dir);
         let mut samples = Samples::default();
-        let recent = call(|a| (a.recent_files.files.clone(), a.closed.generation())).ok();
+        let recent = call(|a| a.recent_files.clone()).ok();
         if let Err(e) = made.as_ref().map_err(|e| e.to_string()).and_then(|_| run(&p, &dir, &mut r, &mut samples)) {
             if quit {
                 automation_error(&e);
@@ -307,8 +316,8 @@ fn start(p: Plan) {
         }
         let paths: Vec<_> = samples.0.iter().map(|(path, _)| path.clone()).collect();
         let safe = call(move |a| {
-            if let Some((files, _)) = recent.filter(|(_, generation)| a.recent_files.on && a.closed.generation() == *generation) {
-                a.recent_files.files = files;
+            if let Some(recent) = recent {
+                restore_recent(a, recent);
             }
             finish_sample(a, &paths)
         }).unwrap_or(false);
@@ -329,22 +338,13 @@ fn start(p: Plan) {
         for l in modules::report(at[boot::At::Main as usize], at[boot::At::Frame as usize]) {
             r.line(&l);
         }
-        r.text += &crate::key_timing::ending(&r.unmeasured, r.bad);
+        r.finish(quit, &FAILED);
         let written = save_report(&p.dir, format!("\u{FEFF}{}", r.text).as_bytes(), quit);
         let written = if quit { automated_output(&FAILED, written) } else { written };
         post(move |a| {
             let closing = CONTROL.cancelled();
             drop(active);
-            if closing {
-                a.quit_asked();
-            } else if !quit {
-                match written {
-                    Ok(out) => a.open_file(out),
-                    Err(e) => a.tab_mut().buf.message = format!("無法寫入這次的量測結果（{e}）"),
-                }
-            } else if safe && !a.unsaved() {
-                a.quit = true;
-            }
+            finish_report(a, closing, quit, safe, written);
         });
     });
     if let Err(e) = worker {
@@ -355,6 +355,28 @@ fn start(p: Plan) {
             a.tab_mut().buf.message = format!("無法啟動量測（{e}）");
             a.quit = quit && !a.unsaved();
         });
+    }
+}
+
+fn finish_report(a: &mut App, closing: bool, automatic: bool, safe: bool, written: io::Result<PathBuf>) {
+    if !automatic {
+        match written {
+            Ok(out) if !closing => a.open_file(out),
+            Ok(_) => {}
+            Err(e) => {
+                let why = format!("無法寫入這次的量測結果（{e}）");
+                if closing {
+                    a.ask(a.id(), crate::app::Ask::Error(why));
+                } else {
+                    a.tab_mut().buf.message = why;
+                }
+            }
+        }
+    }
+    if closing {
+        a.quit_asked();
+    } else if automatic && safe && !a.unsaved() {
+        a.quit = true;
     }
 }
 
@@ -442,6 +464,15 @@ struct Report {
     unmeasured: Vec<String>,
 }
 impl Report {
+    fn finish(&mut self, automated: bool, failed: &AtomicBool) {
+        // An optional device may be absent. Only missed or incomplete
+        // targets affect the exit code, exactly as in the report footer.
+        if automated && self.bad != 0 {
+            failed.store(true, Ordering::Release);
+        }
+        self.text += &crate::key_timing::ending(&self.unmeasured, self.bad);
+    }
+
     fn line(&mut self, s: &str) {
         self.text += s;
         self.text += "\r\n";
@@ -663,7 +694,19 @@ struct SampleDir {
 
 impl SampleDir {
     fn create(path: &Path) -> io::Result<Self> {
+        Self::create_with(path, Self::identify)
+    }
+
+    fn create_with(path: &Path, identify: impl FnOnce(&Path) -> io::Result<Self>) -> io::Result<Self> {
         std::fs::create_dir(path)?;
+        // After create_dir a different directory might already be there.
+        // Without a verified handle we can only report, never remove by name.
+        identify(path).map_err(|e| io::Error::new(e.kind(), format!(
+            "無法確認新量測資料夾（{e}），可能留有暫存資料夾。請檢查「{}」後再試", path.file_name().unwrap_or_default().to_string_lossy()
+        )))
+    }
+
+    fn identify(path: &Path) -> io::Result<Self> {
         let pin = OpenOptions::new().access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0).open(path)?;
@@ -837,9 +880,9 @@ fn run(p: &Plan, dir: &Path, r: &mut Report, samples: &mut Samples) -> Result<()
         continuing()?;
         cards(r, &[("超長單行檔", &f(3)), ("一般記錄檔", &f(5))], &f(9));
         continuing()?;
-        compare(p, r, &f(4), &f(5));
+        compare(p, r, &f(4), &f(5))?;
     }
-    Ok(())
+    continuing()
 }
 
 /// Jumps to the end and to 59 other places, while line numbers are still being counted.
@@ -868,11 +911,11 @@ fn jumps(r: &mut Report, len: u64, far: bool) -> Result<(), String> {
     r.check("畫面最長停頓（跳尾、建立行號、隨機跳 59 處）", call(|a| a.stats.stall)? as f64, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{}", call(|a| a.stats.stall_at.clone())?));
     if len > fastedit_core::SMALL_FILE {
-        r.check("記憶體", own_usage()?.working, "MB", 150.0);
+        r.check("記憶體", own_usage()?.working, "MiB", 150.0);
         let (pages, (rows, units)) = call(|a| (a.tab().buf.source.cached_bytes(), a.tab().view.layouts()))?;
         let u = own_usage()?;
         r.line(&format!(
-            "參考  記憶體細目：工作集 {:.1} MB，私有 {:.1} MB，尖峰工作集 {:.1} MB，頁面快取 {pages} 位元組，排版快取 {rows} 列 {units} 字",
+            "參考  記憶體細目：工作集 {:.1} MiB，私有 {:.1} MiB，尖峰工作集 {:.1} MiB，頁面快取 {pages} 位元組，排版快取 {rows} 列 {units} 字",
             u.working, u.private, u.peak
         ));
     }
@@ -900,12 +943,12 @@ fn breakdown(r: &mut Report) -> Result<(), String> {
     })??;
     for (i, what) in ["排版快取（含整理堆積）", "頁面快取", "繪圖目標"].iter().enumerate() {
         r.line(&format!(
-            "參考  清掉{what}：私有記憶體減少 {:.1} MB，工作集減少 {:.1} MB",
+            "參考  清掉{what}：私有記憶體減少 {:.1} MiB，工作集減少 {:.1} MiB",
             v[i].private - v[i + 1].private,
             v[i].working - v[i + 1].working
         ));
     }
-    r.line(&format!("參考  其餘：私有記憶體 {:.1} MB，工作集 {:.1} MB", v[3].private, v[3].working));
+    r.line(&format!("參考  其餘：私有記憶體 {:.1} MiB，工作集 {:.1} MiB", v[3].private, v[3].working));
     // Let the window draw itself again before anything else is measured.
     std::thread::sleep(Duration::from_millis(200));
     Ok(())
@@ -933,23 +976,45 @@ fn enlarged(r: &mut Report, f: impl FnOnce(&mut Report) -> Result<(), String>) -
     let hwnd = HWND(call(|a| a.hwnd.0 as isize)? as _);
     let mut was = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut was) }.map_err(|e| e.to_string())?;
-    // Called from this thread, so the window handles its new size while the app is free.
-    // Twice, because the menu may take another number of lines at the new width.
-    for _ in 0..2 {
-        let (mut outer, mut inner) = (RECT::default(), RECT::default());
-        let _ = unsafe { GetWindowRect(hwnd, &mut outer) };
-        let _ = unsafe { GetClientRect(hwnd, &mut inner) };
-        let w = LARGE.0 as i32 + (outer.right - outer.left) - inner.right;
-        let h = LARGE.1 as i32 + (outer.bottom - outer.top) - inner.bottom;
-        let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
-    }
-    let (w, h) = call(|a| a.size)?;
-    r.line(&format!("參考  實際客戶區：{w}×{h} 像素"));
-    r.fact("視窗已放大到指定大小", (w, h) == LARGE);
-    let result = f(r);
+    // Resize twice because wrapping the menu may change the client area.
+    // Failure at any point after the first resize still requires restoration.
+    let measured = (|| {
+        for _ in 0..2 {
+            let (mut outer, mut inner) = (RECT::default(), RECT::default());
+            unsafe { GetWindowRect(hwnd, &mut outer) }.map_err(|e| e.to_string())?;
+            unsafe { GetClientRect(hwnd, &mut inner) }.map_err(|e| e.to_string())?;
+            let w = LARGE.0 as i32 + (outer.right - outer.left) - inner.right;
+            let h = LARGE.1 as i32 + (outer.bottom - outer.top) - inner.bottom;
+            unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE) }
+                .map_err(|e| format!("無法放大量測視窗（{e}）"))?;
+        }
+        let (w, h) = call(|a| a.size)?;
+        r.line(&format!("參考  實際客戶區：{w}×{h} 像素"));
+        if (w, h) != LARGE {
+            return Err(format!("無法設定指定客戶區 {}×{}，未執行大視窗量測", LARGE.0, LARGE.1));
+        }
+        r.fact("視窗已放大到指定大小", true);
+        f(r)
+    })();
     let (w, h) = (was.right - was.left, was.bottom - was.top);
-    let _ = unsafe { SetWindowPos(hwnd, None, was.left, was.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
-    result
+    let restored = unsafe { SetWindowPos(hwnd, None, was.left, was.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) }
+        .map_err(|e| e.to_string()).and_then(|_| {
+            let mut actual = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut actual) }.map_err(|e| e.to_string())?;
+            if actual != was { return Err("位置或大小不符".into()); }
+            Ok(())
+        });
+    after_resize(measured, restored)
+}
+
+fn after_resize(measured: Result<(), String>, restored: Result<(), String>) -> Result<(), String> {
+    match restored {
+        Ok(()) => measured,
+        Err(why) => {
+            let first = measured.err().map_or_else(String::new, |e| format!("{e}。"));
+            Err(format!("{first}無法還原量測視窗（{why}）"))
+        }
+    }
 }
 
 /// One zoom step, to the frame that shows it.
@@ -1176,6 +1241,7 @@ const SWITCHED: &str = "已換成顯示卡繪圖";
 
 /// The original target plus only keys accepted by the window or its message queue.
 struct DrivenInput {
+    tabs: usize,
     file: PathBuf,
     before: MeasuredEdit,
     start: u64,
@@ -1191,25 +1257,26 @@ impl DrivenInput {
         a.stats.measured = None;
         let t = a.tab();
         Some(Self {
-            file, before: MeasuredEdit::of(t), start: t.view.caret, len: t.buf.doc.snapshot().len(), expected: String::new(),
+            tabs: 1, file, before: MeasuredEdit::of(t), start: t.view.caret, len: t.buf.doc.snapshot().len(), expected: String::new(),
         })
     }
 
-    fn original(a: &App, file: &Path, before: MeasuredEdit) -> bool {
+    fn original(a: &App, file: &Path, before: MeasuredEdit, tabs: usize) -> bool {
         let t = a.tab();
-        a.tabs.len() == 1 && t.buf.path.as_deref() == Some(file) && t.buf.wanted().is_none()
+        a.tabs.len() == tabs && t.buf.path.as_deref() == Some(file) && t.buf.wanted().is_none()
             && (t.id, t.buf.token) == (before.tab, before.token) && !t.buf.writing() && !t.buf.converting()
     }
 
     fn check(&self, a: &App) -> Result<Option<MeasuredEdit>, String> {
-        if !Self::original(a, &self.file, self.before) {
+        if !Self::original(a, &self.file, self.before, self.tabs) {
             return Err("量測輸入的文件已變更".into());
         }
         let t = a.tab();
         let after = MeasuredEdit::of(t);
         // A posted WM_CHAR can still be outside the editor queue. Its revision
         // must also have arrived, even when there are no pending edits yet.
-        let count = self.expected.chars().count();
+        // A posted Return inserts CRLF in a single revision.
+        let count = self.expected.chars().count() - self.expected.matches("\r\n").count();
         let delta = after.revision.checked_sub(self.before.revision);
         if t.view.pending() != 0 || t.view.comp.is_some() || delta.is_some_and(|n| n < count as u64) {
             return Ok(None);
@@ -1325,7 +1392,7 @@ fn switching_input(r: &mut Report, mut send: impl FnMut() -> Result<(), String>)
     r.fact(SWITCHED, still);
     let card = own_usage()?;
     r.line(&format!(
-        "參考  記憶體：換之前工作集 {:.1} MB、私有 {:.1} MB；換之後工作集 {:.1} MB、私有 {:.1} MB",
+        "參考  記憶體：換之前工作集 {:.1} MiB、私有 {:.1} MiB；換之後工作集 {:.1} MiB、私有 {:.1} MiB",
         software.working, software.private, card.working, card.private
     ));
     Ok(())
@@ -1420,8 +1487,8 @@ fn draw_run(r: &mut Report, card: bool, file: PathBuf) -> Result<(), String> {
             r.check(&format!("大視窗{what}最長停頓"), v[v.len() - 1], "毫秒", 50.0);
         }
         let u = own_usage()?;
-        r.line(&format!("    記憶體：工作集 {:.1} MB，私有 {:.1} MB", u.working, u.private));
-        r.check("大視窗工作集", u.working, "MB", 150.0);
+        r.line(&format!("    記憶體：工作集 {:.1} MiB，私有 {:.1} MiB", u.working, u.private));
+        r.check("大視窗工作集", u.working, "MiB", 150.0);
         r.fact("    量測期間繪圖方式沒有改變", call(|a| a.gfx.on_card)? == card);
         Ok(())
     })
@@ -1440,7 +1507,7 @@ fn draw_keys(mut sample: DrivenInput, limit: Duration) -> Result<(Vec<f64>, Vec<
                 continuing()?;
                 let t = a.tab();
                 let revision = t.buf.doc.revision();
-                if !DrivenInput::original(a, &file, before) || revision.checked_sub(before.revision) != Some(i as u64)
+                if !DrivenInput::original(a, &file, before, 1) || revision.checked_sub(before.revision) != Some(i as u64)
                     || t.view.selection() != (at, at) || t.view.pending_edits()
                 {
                     return Err("大視窗輸入期間檔案或游標位置已變更".into());
@@ -1561,11 +1628,11 @@ struct Start {
 }
 impl Start {
     /// Per line of the table: when it was done, and how long it took.
-    fn rows(&self) -> Vec<Option<(f64, f64)>> {
-        let mut v = vec![Some((self.created, self.created)), Some((self.returned, self.returned))];
+    fn rows(&self) -> Vec<Option<(f64, Option<f64>)>> {
+        let mut v = vec![Some((self.created, Some(self.created))), Some((self.returned, Some(self.returned)))];
         let mut last = Some(self.created);
         for at in self.at {
-            v.push(at.zip(last).map(|(t, l)| (t, t - l)));
+            v.push(at.map(|t| (t, last.map(|l| t - l))));
             last = at;
         }
         v
@@ -1594,13 +1661,14 @@ fn table(r: &mut Report, columns: &[(&str, &[Start])]) {
     for (i, name) in ["行程建立", "建立行程的呼叫返回"].into_iter().chain(boot::NAMES).enumerate() {
         let mut line = format!("    {name}");
         for ((title, _), starts) in columns.iter().zip(&rows) {
-            let v: Option<Vec<(f64, f64)>> = starts.iter().map(|s| s[i]).collect();
+            let v: Option<Vec<_>> = starts.iter().map(|s| s[i]).collect();
             line += &match v {
-                Some(v) => format!(
-                    "\t{title} 累計 {:.1}（本段 {:.1}）",
-                    median(v.iter().map(|p| p.0).collect()),
-                    median(v.iter().map(|p| p.1).collect())
-                ),
+                Some(v) => {
+                    let total = median(v.iter().map(|p| p.0).collect());
+                    let segment = v.iter().map(|p| p.1).collect::<Option<Vec<_>>>()
+                        .map_or_else(|| "未記錄".to_string(), |parts| format!("{:.1}", median(parts)));
+                    format!("\t{title} 累計 {total:.1}（本段 {segment}）")
+                }
                 None => {
                     r.bad += 1;
                     format!("\t{title} —（未記錄）")
@@ -1713,7 +1781,7 @@ fn typing(r: &mut Report, file: PathBuf, len: u64, block: &str) -> Result<Measur
 /// well as the revision count before using the timing samples.
 fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: u64) -> Result<MeasuredEdit, String> {
     let targets = targets.iter().map(|p| files::disk_path(p)).collect::<std::io::Result<Vec<_>>>().map_err(|e| e.to_string())?;
-    let (hwnd, before) = call(move |a| {
+    let (hwnd, before, file, tabs) = call(move |a| {
         let t = a.tab();
         let doc = &t.buf.doc;
         let snap = doc.snapshot();
@@ -1724,9 +1792,10 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
             return None;
         }
         let before = MeasuredEdit::of(t);
+        let file = t.buf.path.clone()?;
         a.stats.measured = None;
         a.stats.typing = Some(KeyFrames::new((before.tab, before.token), before.revision));
-        Some((a.hwnd.0 as isize, before))
+        Some((a.hwnd.0 as isize, before, file, a.tabs.len()))
     })?.ok_or("輸入前的檔案、編碼或游標位置與測試資料不符")?;
     let mut expected = String::new();
     let mut sent = Vec::with_capacity(KEYS);
@@ -1758,19 +1827,21 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
         let t = a.tab();
         t.view.pending() == 0 && a.stats.typing.as_ref().is_some_and(|s| s.complete((t.id, t.buf.token), t.buf.doc.revision()))
     }));
+    if let Err(why) = complete {
+        let input = DrivenInput { tabs, file, before, start, len, expected };
+        return Err(finish_interrupted_keys(input, why, Duration::from_secs(5)));
+    }
     let (sample, after, typed, snap, (pause, detail)) = call(|a| {
         let sample = a.stats.typing.take();
         let t = a.tab();
         let doc = &t.buf.doc;
         (sample, MeasuredEdit::of(t), doc.dirty(), doc.snapshot().clone(), take_stall(a))
     })?;
-    // A timeout can follow a perfectly intact edit. Keep its receipt before
-    // checking frame counts, and never adopt another revision during cleanup.
+    // Record only the verified revision, even when frame counts are invalid.
     let verified = checked_keys(before, after, sent.len(), &snap, start, len, expected.as_bytes());
     if typed && verified.is_ok() {
         call(move |a| a.stats.measured = Some(after))?;
     }
-    complete?;
     verified?;
     let Some((mut keys, mut frames)) = sample.and_then(|s| s.elapsed(&sent, (after.tab, after.token), after.revision)) else {
         return Err("未能核對每次按鍵和顯示畫面".into());
@@ -1787,6 +1858,18 @@ fn type_keys(r: &mut Report, place: &str, targets: &[PathBuf], len: u64, start: 
     r.check("輸入期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
     Ok(after)
+}
+
+fn finish_interrupted_keys(input: DrivenInput, why: String, limit: Duration) -> String {
+    if !input.expected.is_empty() {
+        if let Err(e) = input.drain(limit) {
+            return format!("{why}。無法核對已送出的輸入（{e}），已保留文件");
+        }
+    }
+    // A verified edit is still guarded by its tab, token and revision when
+    // finish_sample runs. A later edit invalidates that permission.
+    post(|a| a.stats.typing = None);
+    why
 }
 
 fn checked_keys(
@@ -2074,33 +2157,41 @@ fn version(p: &Path) -> String {
     }
     fixed_version(&b, v, len).unwrap_or_else(|| "版本不明".into())
 }
-fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) {
+fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) -> Result<(), String> {
+    continuing()?;
     r.head("與其他編輯器比較");
     r.line("量法相同：從啟動程式，到視窗標題出現檔名且能回應為止；各 3 次取中位數。");
     r.line("但那一刻各程式載入的範圍不同（FastEdit 先顯示第一頁，其餘在背景讀），數字只供參考。");
     let size = std::fs::metadata(big).map_or(0, |m| m.len());
     let Ok(own) = std::env::current_exe() else {
         r.fact("可辨識量測程式位置", false);
-        return;
+        return continuing();
     };
     let mut editors = vec![("FastEdit".to_string(), own, vec![])];
     editors.extend(p.editors.iter().cloned());
     for (name, exe, args) in editors {
+        continuing()?;
         let v = if name == "FastEdit" { env!("CARGO_PKG_VERSION").into() } else { version(&exe) };
         r.line(&format!("{name} {v}"));
         for (what, file) in [("小檔案".to_string(), small), (crate::text::size(size), big)] {
-            comparison(r, &name, &what, || launch(&exe, &args, file));
+            comparison(&CONTROL, r, &name, &what, || launch(&exe, &args, file))?;
         }
     }
     if p.editors.is_empty() {
         r.line("（沒有找到 Notepad++ 或 UltraEdit）");
     }
+    continuing()
 }
 
-fn comparison(r: &mut Report, name: &str, what: &str, mut sample: impl FnMut() -> Result<Launch, String>) {
+fn comparison(
+    control: &Control, r: &mut Report, name: &str, what: &str, mut sample: impl FnMut() -> Result<Launch, String>,
+) -> Result<(), String> {
     let mut all = vec![];
     for _ in 0..3 {
-        match sample() {
+        control.continuing()?;
+        let taken = sample();
+        control.continuing()?;
+        match taken {
             Ok(l) => all.push(l),
             Err(e) => {
                 r.line(&format!("    {what}：未能量測，{e}"));
@@ -2109,18 +2200,19 @@ fn comparison(r: &mut Report, name: &str, what: &str, mut sample: impl FnMut() -
                 } else {
                     r.unmeasured.push(format!("{name} {what}"));
                 }
-                return;
+                return Ok(());
             }
         }
     }
     let mid = |f: fn(&Launch) -> f64| median(all.iter().map(f).collect());
     let ms = mid(|l| l.ms);
-    r.line(&format!("    {what}：{ms:.0} 毫秒，記憶體 {:.0} MB", mid(|l| l.mb)));
+    r.line(&format!("    {what}：{ms:.0} 毫秒，記憶體 {:.0} MiB", mid(|l| l.mb)));
     r.line(&format!(
         "    {what}分段：呼叫前到行程建立 {:.1} 毫秒，到呼叫返回 {:.1} 毫秒，總時間 {ms:.0} 毫秒",
         mid(|l| l.created),
         mid(|l| l.returned)
     ));
+    Ok(())
 }
 
 fn machine(r: &mut Report) {
@@ -2128,7 +2220,7 @@ fn machine(r: &mut Report) {
     let _ = unsafe { GlobalMemoryStatusEx(&mut m) };
     r.line(&format!("FastEdit {} 量測結果", env!("CARGO_PKG_VERSION")));
     r.line(&format!(
-        "電腦：{}，{} 執行緒，記憶體 {:.0} GB",
+        "電腦：{}，{} 執行緒，記憶體 {:.0} GiB",
         std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default(),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
         m.ullTotalPhys as f64 / 1073741824.0
@@ -2421,18 +2513,109 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_keys_wait_for_the_posted_crlf_and_never_discard_a_later_edit() {
+        let _one = crate::window::posted_alone();
+        for extra in [false, true] {
+            let (mut a, mut input) = driven_sample();
+            let path = input.file.clone();
+            let before = input.before;
+            a.stats.typing = Some(KeyFrames::new((before.tab, before.token), before.revision));
+            input.expected = "a\r\n".into();
+            a.push(Cmd::Insert("a".into(), fastedit_core::EditKind::Typing));
+            assert!(input.check(&a).unwrap().is_none());
+            let worker = std::thread::spawn(move || {
+                finish_interrupted_keys(input, "已取消".into(), Duration::from_secs(5))
+            });
+            a.push(Cmd::Insert("\r\n".into(), fastedit_core::EditKind::Single));
+            crate::window::run_posted(&mut a, |a| a.stats.typing.is_none() && worker.is_finished());
+            assert_eq!(worker.join().unwrap(), "已取消");
+            assert!(a.stats.measured.is_some());
+            if extra {
+                a.push(Cmd::Insert("!".into(), fastedit_core::EditKind::Typing));
+            }
+            assert_eq!(finish_sample(&mut a, &[path]), !extra);
+            assert_eq!(a.unsaved(), extra);
+        }
+    }
+
+    #[test]
+    fn a_drain_timeout_keeps_the_document_even_before_the_first_key_arrives() {
+        let _one = crate::window::posted_alone();
+        let (mut a, mut input) = driven_sample();
+        let path = input.file.clone();
+        let before = input.before;
+        a.stats.typing = Some(KeyFrames::new((before.tab, before.token), before.revision));
+        input.expected.push('a');
+        let error = finish_interrupted_keys(input, "中斷".into(), Duration::ZERO);
+        assert!(error.contains("中斷") && error.contains("已保留"));
+        assert!(!finish_sample(&mut a, std::slice::from_ref(&path)));
+        assert_eq!(a.tab().file(), Some(&path));
+        post(|a| a.quit = true);
+        crate::window::run_posted(&mut a, |a| a.quit);
+        assert!(a.stats.measured.is_none() && a.stats.typing.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_comparison_stops_without_counting_an_unavailable_editor() {
+        let control = Control::new();
+        let _run = control.begin().unwrap();
+        let mut r = Report::default();
+        let mut calls = 0;
+        let result = comparison(&control, &mut r, "Other", "big", || {
+            calls += 1;
+            assert!(control.defer_close());
+            Err("cancel".into())
+        });
+        assert_eq!(result, control.continuing());
+        assert!(result.is_err() && r.unmeasured.is_empty() && r.bad == 0);
+        assert!(comparison(&control, &mut r, "FastEdit", "small", || panic!()).is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn automatic_exit_matches_the_footer_and_does_not_clear_an_earlier_failure() {
+        for (auto, bad, prior) in [(true, 2, false), (true, 0, true), (true, 0, false), (false, 2, false)] {
+            let failed = AtomicBool::new(prior);
+            let mut r = Report { bad, unmeasured: vec!["沒有裝置".into()], ..Report::default() };
+            r.finish(auto, &failed);
+            assert!(r.text.ends_with(&format!("未達標或未完成的項目：{bad}\r\n")));
+            assert_eq!(failed.load(Ordering::Acquire), prior || (auto && bad != 0));
+        }
+    }
+
+    #[test]
+    fn a_failed_manual_report_is_visible_even_when_closing() {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        finish_report(&mut a, true, false, true, Err(io::Error::other("disk")));
+        assert!(a.modals.iter().any(|m| matches!(&m.ask, crate::app::Ask::Error(t) if t.contains("disk"))));
+    }
+
+    #[test]
+    fn report_both_resize_errors_and_leave_an_unidentified_directory_alone() {
+        let error = after_resize(Err("resize".into()), Err("restore".into())).unwrap_err();
+        assert!(error.contains("resize") && error.contains("restore"));
+        assert!(after_resize(Ok(()), Err("restore".into())).is_err());
+        assert_eq!(after_resize(Err("measure".into()), Ok(())), Err("measure".into()));
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join(FOLDER);
+        let error = SampleDir::create_with(&path, |_| Err(io::Error::other("identify"))).err().unwrap();
+        assert!(error.to_string().contains(FOLDER) && error.to_string().contains("identify"));
+        assert!(path.is_dir());
+    }
+
+    #[test]
     fn comparisons_count_failures_and_take_the_median_for_memory_too() {
         let mut r = Report::default();
-        comparison(&mut r, "FastEdit", "small", || Err("failure".into()));
-        comparison(&mut r, "Other", "big", || Err("unavailable".into()));
+        comparison(&Control::new(), &mut r, "FastEdit", "small", || Err("failure".into())).unwrap();
+        comparison(&Control::new(), &mut r, "Other", "big", || Err("unavailable".into())).unwrap();
         assert_eq!(r.bad, 1);
         assert_eq!(r.unmeasured.len(), 1);
         assert!(r.unmeasured[0].contains("Other") && r.unmeasured[0].contains("big"));
         let mut memory = [11.0, 3.0, 101.0].into_iter();
-        comparison(&mut r, "FastEdit", "file", || Ok(Launch {
+        comparison(&Control::new(), &mut r, "FastEdit", "file", || Ok(Launch {
             ms: 1.0, mb: memory.next().unwrap(), created: 0.2, returned: 0.3,
-        }));
-        assert!(r.text.contains("記憶體 11 MB"));
+        })).unwrap();
+        assert!(r.text.contains("記憶體 11 MiB"));
         assert!(memory.next().is_none());
     }
 
@@ -2770,6 +2953,10 @@ mod tests {
         start.at[0] = Some(0.5);
         start.at[2] = Some(4.0);
         start.at[3] = Some(5.0);
-        assert_eq!(&start.rows()[2..6], &[Some((0.5, -0.5)), None, None, Some((5.0, 1.0))]);
+        assert_eq!(&start.rows()[2..6], &[Some((0.5, Some(-0.5))), None, Some((4.0, None)), Some((5.0, Some(1.0)))]);
+        let mut r = Report::default();
+        table(&mut r, &[("測試", &[start])]);
+        assert!(r.text.contains("累計 4.0（本段 未記錄）"));
+        assert_eq!(r.bad, boot::NAMES.len() - 3);
     }
 }

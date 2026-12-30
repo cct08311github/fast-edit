@@ -170,11 +170,22 @@ fn measure(r: &mut Report, previous: PathBuf, base: PathBuf, paths: Vec<PathBuf>
         // timed() starts before opening the store. Only a complete frame
         // meeting all the conditions above sets stats.shown.
         let elapsed = timed(move |a| a.begin_session(Some(base)), |a, visible| visible && ready(a));
-        Ok((elapsed, stall()?))
+        sample_timing(elapsed, stall())
     })
 }
 
 type Timing = (Result<f64, String>, (f64, String));
+
+fn sample_timing(elapsed: Result<f64, String>, stall: Result<(f64, String), String>) -> Result<Timing, String> {
+    match stall {
+        Ok(stall) => Ok((elapsed, stall)),
+        Err(why) => Err(combine(elapsed.err(), why)),
+    }
+}
+
+fn combine(first: Option<String>, second: String) -> String {
+    if let Some(first) = first { format!("{first}\r\n{second}") } else { second }
+}
 
 fn measure_with(
     r: &mut Report, previous: PathBuf, paths: Vec<PathBuf>, sample: impl FnOnce() -> Result<Timing, String>,
@@ -255,8 +266,17 @@ fn measure_with(
             a.zoom(font_size - a.gfx.font_size);
         }
         (order, unread, loaded, settings, a.tabs.len() == 1 && a.tab().buf.is_blank())
+    }).map_err(|e| {
+        let primary = match &observed {
+            Err(reason) | Ok((Err(reason), _)) => Some(reason.clone()),
+            _ => None,
+        };
+        combine(primary, format!("還原量測視窗失敗（{e}）"))
     })?;
-    let (elapsed, (pause, detail)) = observed?;
+    let retained = "量測後仍有頁籤需要保留，已停止後續量測";
+    let (elapsed, (pause, detail)) = observed.map_err(|e| {
+        if cleared { e } else { combine(Some(e), retained.into()) }
+    })?;
     r.check("還原期間畫面最長停頓", pause, "毫秒", 50.0);
     r.line(&format!("參考  最長停頓的細節：{detail}"));
     r.fact("已依設定檔關閉最近開啟紀錄", settings);
@@ -269,7 +289,7 @@ fn measure_with(
         Err(e) => r.fact(&format!("工作階段還原未完成（{e}）"), false),
     }
     if !cleared {
-        return Err("量測後仍有頁籤需要保留，已停止後續量測".into());
+        return Err(retained.into());
     }
     Ok(())
 }
@@ -447,6 +467,33 @@ mod tests {
             assert!(text.contains(&format!("{status}  已依設定檔關閉最近開啟紀錄")));
             assert!(!a.recent_files.on);
         }
+    }
+
+    #[test]
+    fn a_failed_frame_and_a_failed_stall_sample_both_remain_visible() {
+        let error = sample_timing(Err("frame".into()), Err("stall".into())).unwrap_err();
+        assert!(error.contains("frame") && error.contains("stall"));
+        assert_eq!(sample_timing(Ok(1.0), Err("stall".into())).unwrap_err(), "stall");
+        assert_eq!(sample_timing(Err("frame".into()), Ok((0.0, String::new()))).unwrap().0.unwrap_err(), "frame");
+    }
+
+    #[test]
+    fn a_failed_sample_cannot_hide_a_retained_tab() {
+        let _one = posted_alone();
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let worker = std::thread::spawn(|| {
+            measure_with(&mut Report::default(), "previous.txt".into(), vec!["tab.txt".into()], || {
+                call(|a| {
+                    a.tab_mut().buf.path = Some("tab.txt".into());
+                    a.tab_mut().buf.doc.edit(0, 0, b"mine", 0, fastedit_core::EditKind::Single);
+                })?;
+                Err("stall".into())
+            })
+        });
+        run_posted(&mut a, |_| worker.is_finished());
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.contains("stall") && error.contains("保留"));
+        assert!(a.tab().buf.doc.dirty());
     }
 
     #[test]

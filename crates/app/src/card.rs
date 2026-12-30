@@ -21,6 +21,7 @@ pub const RETRY: Duration = Duration::from_secs(5);
 /// A target that served this long before being lost starts the count again.
 const STEADY: Duration = Duration::from_secs(60);
 /// No keyboard, mouse or wheel for this long counts as a pause.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(300);
 
 /// Whether the targets may be exchanged now without the person noticing.
@@ -52,6 +53,7 @@ type Prepared = (Result<Set>, Duration);
 
 struct Preparation {
     rx: Receiver<Prepared>,
+    closing_at: Option<Instant>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -116,7 +118,7 @@ impl Card {
             return;
         }
         let (tx, rx) = channel();
-        let preparing = Preparation { rx, cancel: Arc::default() };
+        let preparing = Preparation { rx, closing_at: None, cancel: Arc::default() };
         let cancel = preparing.cancel.clone();
         let (hwnd, kind) = (hwnd.0 as isize, self.kind);
         let started = crate::background::spawn(move || {
@@ -213,6 +215,22 @@ impl Card {
             self.poll();
         }
         !matches!(self.state, State::Preparing(_))
+    }
+
+    /// A stalled driver must not keep an automatic exit pending forever.
+    /// Abandon only the close request. The worker still owns the HWND.
+    pub fn close_overdue(&mut self, now: Instant) -> bool {
+        let State::Preparing(p) = &mut self.state else { return false };
+        let since = *p.closing_at.get_or_insert(now);
+        if now.saturating_duration_since(since) < CLOSE_WAIT { return false }
+        p.closing_at = None;
+        true
+    }
+
+    pub fn continue_working(&mut self) {
+        if let State::Preparing(p) = &mut self.state {
+            p.closing_at = None;
+        }
     }
 
     /// After detach, cover an abnormal exit from the message loop. The normal
@@ -373,7 +391,7 @@ mod tests {
         let mut card = Card::new();
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        card.state = State::Preparing(Preparation { rx, cancel: cancel.clone() });
+        card.state = State::Preparing(Preparation { rx, closing_at: None, cancel: cancel.clone() });
         // Withhold completion until close returns. If close blocks, release
         // the channel after a timeout so that the regression fails promptly.
         let (release, wait) = channel();
@@ -394,11 +412,31 @@ mod tests {
     }
 
     #[test]
+    fn a_hung_driver_cancels_only_the_close_request_until_the_worker_releases_the_window() {
+        let mut card = Card::new();
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        card.state = State::Preparing(Preparation { rx, closing_at: None, cancel: cancel.clone() });
+        let start = Instant::now();
+        assert!(!card.ready_to_close());
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!card.close_overdue(start));
+        card.continue_working();
+        assert!(!card.close_overdue(start + CLOSE_WAIT));
+        assert!(card.close_overdue(start + CLOSE_WAIT * 2));
+        assert!(!card.ready_to_close());
+        assert!(!card.close_overdue(start + CLOSE_WAIT * 2));
+        assert!(tx.send((Err(windows::Win32::Foundation::E_ABORT.into()), Duration::ZERO)).is_ok());
+        assert!(card.ready_to_close());
+        assert!(!card.close_overdue(start + CLOSE_WAIT * 3));
+    }
+
+    #[test]
     fn loss_during_preparation_preserves_the_worker_until_it_finishes() {
         let mut card = Card::new();
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        card.state = State::Preparing(Preparation { rx, cancel: cancel.clone() });
+        card.state = State::Preparing(Preparation { rx, closing_at: None, cancel: cancel.clone() });
         card.lost();
         assert!(cancel.load(Ordering::Acquire));
         assert!(!card.ready_to_close());
@@ -413,14 +451,14 @@ mod tests {
     fn disconnected_workers_and_dropped_receivers_do_not_leave_a_preparation_running() {
         let mut card = Card::new();
         let (tx, rx) = channel();
-        card.state = State::Preparing(Preparation { rx, cancel: Arc::default() });
+        card.state = State::Preparing(Preparation { rx, closing_at: None, cancel: Arc::default() });
         drop(tx);
         card.poll();
         assert_eq!(card.failures, 1);
         assert!(matches!(card.state, State::Waiting(_)));
         let (_tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        card.state = State::Preparing(Preparation { rx, cancel: cancel.clone() });
+        card.state = State::Preparing(Preparation { rx, closing_at: None, cancel: cancel.clone() });
         card.finish(Duration::ZERO);
         assert!(cancel.load(Ordering::Acquire));
     }

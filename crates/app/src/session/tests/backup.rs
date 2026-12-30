@@ -132,10 +132,18 @@ fn clearing_recent_during_a_save_covers_each_wait_and_its_overwrite_answer() {
         assert_eq!(after.len(), 2);
         assert!(after.iter().all(|s| s.recent.is_empty()), "{wait:?}");
         insert(&mut a, "again");
+        // A private copy can need a page before the insertion is accepted.
+        // A clean no-op save would not exercise the new list generation.
+        crate::window::pump_queued(&mut a);
+        assert!(a.tab().buf.doc.dirty(), "{wait:?}: {}", a.tab().buf.message);
+        let next = bytes(&a);
+        assert_ne!(next, expected, "{wait:?}");
         a.save(tab, None, false);
+        assert!(a.tab().buf.writing(), "{wait:?}: {}", a.tab().buf.message);
         run_posted(&mut a, |a| !a.tab().buf.writing());
-        assert_eq!(fs::read(&destination).unwrap(), bytes(&a));
-        assert_eq!(a.recent_files.files, [destination]);
+        assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty(), "{wait:?}: {}", a.tab().buf.message);
+        assert_eq!(fs::read(&destination).unwrap(), next, "{wait:?}");
+        assert_eq!(a.recent_files.files, [destination], "{wait:?}");
         watch::unwatch(tab);
     }
 }

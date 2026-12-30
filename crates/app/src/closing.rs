@@ -200,6 +200,7 @@ impl App {
 
     /// The person went on working: the window must not close under their hands later.
     pub fn carry_on(&mut self) {
+        self.gfx.card.continue_working();
         if self.round.as_ref().is_some_and(|r| r.plan.is_quit()) {
             self.call_off();
         }

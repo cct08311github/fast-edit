@@ -20,6 +20,19 @@ thread_local! {
     pub static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+/// Runs `f` as on a system that can start no thread.
+pub(crate) fn starved(f: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FAIL.set(self.0);
+        }
+    }
+    let _restore = Restore(FAIL.replace(true));
+    f();
+}
+
 fn allowed() -> io::Result<()> {
     #[cfg(test)]
     if FAIL.get() {
@@ -59,10 +72,14 @@ impl Sources {
         self.0.iter().any(Option::is_some)
     }
 
+    fn group(&self) -> String {
+        self.0.iter().flatten().find_map(|s| s.share_group()).unwrap_or_default().to_owned()
+    }
+
     /// Only from a callback guarded by the same sources. If there is no
     /// space left, synchronous cleanup cannot close the last share handle.
     pub fn release(self, value: impl Send + 'static) {
-        stale().lane(&self).submit((value, self));
+        stale().lane(&self).submit_in(&self.group(), (value, self));
     }
 }
 
@@ -73,8 +90,8 @@ struct ReplyQueues {
 
 impl ReplyQueues {
     fn new(limit: usize) -> Self {
-        let queue = || Arc::new(Releases::new(Pool::with_spawner(1, 1, LINGER, start), limit));
-        Self { local: queue(), remote: queue() }
+        let queue = |workers| Arc::new(Releases::new(Pool::with_spawner(1, workers, LINGER, start), limit));
+        Self { local: queue(1), remote: queue(8) }
     }
 
     fn lane(&self, sources: &Sources) -> &Arc<Releases> {
@@ -93,7 +110,8 @@ impl ReplyQueues {
 
 fn stale() -> &'static ReplyQueues {
     static STALE: OnceLock<ReplyQueues> = OnceLock::new();
-    // Two workers and 256 slots total, including reservations and retries.
+    // One local worker and up to eight shares, one worker per share.
+    // Both lanes count reservations and retries toward their 128 slots.
     STALE.get_or_init(|| ReplyQueues::new(128))
 }
 
@@ -138,7 +156,7 @@ impl<T: Send + 'static> Drop for Reply<T> {
         let Some(route) = self.route.take() else { return };
         let payload = (self.value.take(), std::mem::take(&mut self.sources));
         match route {
-            Return::Reserved(q, slot) => q.schedule(Box::new(move || {
+            Return::Reserved(q, slot) => q.schedule(payload.1.group(), Box::new(move || {
                 drop(payload);
                 drop(slot);
             })),
@@ -151,7 +169,7 @@ struct Releases {
     pool: Pool,
     pending: Arc<AtomicUsize>,
     limit: usize,
-    retry: Mutex<Vec<Job>>,
+    retry: Mutex<Vec<(String, Job)>>,
 }
 
 struct Slot(Arc<AtomicUsize>);
@@ -193,18 +211,18 @@ impl Releases {
         }
     }
 
-    fn schedule(&self, job: Job) {
-        if let Err(job) = self.try_schedule(job) {
-            self.retry.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+    fn schedule(&self, group: String, job: Job) {
+        if let Err(job) = self.try_schedule(&group, job) {
+            self.retry.lock().unwrap_or_else(|e| e.into_inner()).push((group, job));
         }
     }
 
-    fn try_schedule(&self, job: Job) -> Result<(), Job> {
+    fn try_schedule(&self, group: &str, job: Job) -> Result<(), Job> {
         // Pool::submit drops a rejected closure. Keep the job and its
         // slot until a worker actually takes it. Never close under a lock.
         let held = Arc::new(Mutex::new(Some(job)));
         let next = held.clone();
-        let result = allowed().and_then(|_| self.pool.submit("", 0, move || {
+        let result = allowed().and_then(|_| self.pool.submit(group, 0, move || {
             let job = next.lock().unwrap().take().unwrap();
             job();
         }));
@@ -214,12 +232,12 @@ impl Releases {
     fn kick(&self) {
         self.pool.kick();
         let mut jobs = std::mem::take(&mut *self.retry.lock().unwrap_or_else(|e| e.into_inner())).into_iter();
-        while let Some(job) = jobs.next() {
-            if let Err(job) = self.try_schedule(job) {
+        while let Some((group, job)) = jobs.next() {
+            if let Err(job) = self.try_schedule(&group, job) {
                 // A timer tick should not try to start hundreds of threads
                 // while the system cannot provide even one.
                 let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
-                retry.push(job);
+                retry.push((group, job));
                 retry.extend(jobs);
                 break;
             }
@@ -227,11 +245,15 @@ impl Releases {
     }
 
     fn submit(&self, value: impl Send + 'static) {
+        self.submit_in("", value);
+    }
+
+    fn submit_in(&self, group: &str, value: impl Send + 'static) {
         // Count running drops too. An exhausted queue or a rejected job
         // releases the value here without starting an extra thread.
         if allowed().is_err() { return }
         let Some(slot) = self.reserve() else { return };
-        let _ = self.pool.submit("", 0, move || {
+        let _ = self.pool.submit(group, 0, move || {
             drop(value);
             drop(slot);
         });
@@ -267,10 +289,16 @@ struct FileReleases {
 }
 
 impl FileReleases {
+    // Each tab can own a file and a distinct snapshot base. A replacement
+    // must acquire its own reservation before the old pair can be released.
+    fn source_limit(tabs: usize) -> usize {
+        tabs * 2 + 1
+    }
+
     fn new(pool: Pool, limit: usize) -> Self {
         Self {
             pool, local: Arc::default(), remote: Arc::default(), limit,
-            shares: Arc::default(), max_sources: fastedit_core::session::MAX_TABS,
+            shares: Arc::default(), max_sources: Self::source_limit(fastedit_core::session::MAX_TABS),
         }
     }
 
@@ -289,7 +317,14 @@ impl FileReleases {
         let mut shares = self.shares.lock().unwrap();
         if shares.contains_key(&source.id()) { return Ok(()) }
         if shares.len() >= self.max_sources {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "仍有太多共用檔案開啟或等待關閉，請稍後再試。"));
+            let waiting = self.remote.load(Ordering::Relaxed) != 0
+                || shares.values().any(|s| s.in_memory() || Arc::strong_count(s) == 1);
+            let message = if waiting {
+                "仍有共用檔案等待關閉，請稍後再試。"
+            } else {
+                "使用中的共用檔案過多，請先關閉部分頁籤。"
+            };
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, message));
         }
         shares.insert(source.id(), source.clone());
         Ok(())
@@ -332,17 +367,26 @@ impl FileReleases {
         }
     }
 
+    fn group(share: Option<&str>, resident: bool, path: Option<&Path>) -> String {
+        match share {
+            Some(group) => group.to_owned(),
+            None if resident => String::new(),
+            None => path.map_or_else(String::new, |p| watchplan::group(&p.to_string_lossy())),
+        }
+    }
+
+    fn file(&self, path: Option<&Path>, source: Arc<Source>) {
+        let group = Self::group(source.share_group(), source.in_memory(), path);
+        self.submit(&group, source);
+    }
+
     fn document(&self, path: Option<&Path>, old: (Document, Arc<Source>)) {
         let base = old.0.snapshot().base();
         let share = old.1.share_group().or_else(|| base.and_then(|s| s.share_group()));
         // A resident source no longer owns its handle. Undo and redo can
         // retain other sources, in which case keep the original path hint.
         let resident = !old.0.has_history() && old.1.in_memory() && base.is_none_or(|s| s.in_memory());
-        let group = match share {
-            Some(group) => group.to_owned(),
-            None if resident => String::new(),
-            None => path.map_or_else(String::new, |p| watchplan::group(&p.to_string_lossy())),
-        };
+        let group = Self::group(share, resident, path);
         self.submit(&group, old);
     }
 
@@ -371,9 +415,7 @@ pub fn accept_file<T>(value: io::Result<T>, source: impl FnOnce(&T) -> Option<&A
 }
 
 pub fn release_file(path: Option<&Path>, source: Arc<Source>) {
-    let group = source.share_group().map(str::to_owned)
-        .or_else(|| path.map(|p| watchplan::group(&p.to_string_lossy()))).unwrap_or_default();
-    releasers().submit(&group, source);
+    releasers().file(path, source);
 }
 
 pub fn release_document(path: Option<&Path>, old: (Document, Arc<Source>)) {
@@ -496,6 +538,59 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_reply_cannot_retain_another_shares_accepted_file_even_after_retry() {
+        struct Closed(usize, Sender<(usize, ThreadId)>);
+        impl Drop for Closed {
+            fn drop(&mut self) {
+                // An earlier timeout must not cause a second panic during cleanup.
+                let _ = self.1.send((self.0, current().id()));
+            }
+        }
+        for retry in [false, true] {
+            let queues = ReplyQueues::new(4);
+            let files = FileReleases::new(Pool::new(1, 2, LINGER), 2);
+            let caller = current().id();
+            let timeout = Duration::from_secs(10);
+            let (started, ready) = channel();
+            let (release, resume) = channel();
+            let slow = paged(r"\\synthetic\slow\file", ());
+            queues.offer(Sources::one(Some(&slow)), Hold { caller, started, resume }, drop);
+            let blocked = ready.recv_timeout(timeout).unwrap();
+            assert_ne!(blocked, caller);
+            let (tx, rx) = channel();
+            let fast = paged(r"\\synthetic\fast\file", Closed(2, tx.clone()));
+            let group = fast.share_group().unwrap().to_owned();
+            assert_ne!(slow.share_group(), Some(group.as_str()));
+            let dispatch = || {
+                queues.offer(Sources::one(Some(&slow)), Closed(1, tx), drop);
+                queues.offer(Sources::one(Some(&fast)), fast, |reply| {
+                    reply.dispatch(|source| files.admit(&source).unwrap());
+                });
+            };
+            if retry {
+                starved(dispatch);
+                assert_eq!(queues.remote.retry.lock().unwrap().len(), 2);
+                queues.kick();
+            } else {
+                dispatch();
+            }
+            // Wait for all preceding drops on the second share, not the first.
+            let (done, barrier) = channel();
+            queues.remote.pool.submit(&group, 0, move || { let _ = done.send(()); }).unwrap();
+            let closed = barrier.recv_timeout(timeout).and_then(|_| {
+                files.kick();
+                rx.recv_timeout(timeout)
+            });
+            drop(release);
+            let (n, worker) = closed.unwrap();
+            assert_eq!(n, 2);
+            assert_ne!(worker, caller);
+            assert_eq!(rx.recv_timeout(timeout).unwrap(), (1, blocked));
+            assert!(files.shares.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn both_snapshot_bases_remain_guarded_even_when_the_callback_drops_them() {
         let queues = ReplyQueues::new(1);
         let (tx, rx) = channel();
@@ -508,7 +603,7 @@ mod tests {
         assert!(!Sources::snapshots(&memory, None).remote());
         let sources = Sources::snapshots(&input, Some(&output));
         drop(tx);
-        crate::resources::starved(|| {
+        starved(|| {
             queues.offer(sources, (input, output), |reply| {
                 reply.dispatch(|pair| {
                     drop(pair);
@@ -558,7 +653,7 @@ mod tests {
         }
         let q = Arc::new(Releases::new(Pool::new(1, 1, LINGER), 1));
         let (tx, rx) = channel();
-        crate::resources::starved(|| q.offer(Sources::default(), Reenter(q.clone(), tx), drop));
+        starved(|| q.offer(Sources::default(), Reenter(q.clone(), tx), drop));
         q.kick();
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
     }
@@ -568,7 +663,7 @@ mod tests {
         let path = Path::new(r"\\synthetic\slow\open");
         let rejected = || panic!("a rejected job was run");
         let previous = FAIL.get();
-        crate::resources::starved(|| {
+        starved(|| {
             let underlying = allowed().unwrap_err();
             for result in [spawn(rejected), open_job(path, 8, rejected), scan_job(path, 8, true, rejected)] {
                 let err = result.unwrap_err();
@@ -670,7 +765,7 @@ mod tests {
         }
         let q = Arc::new(Releases::new(Pool::with_spawner(1, 1, LINGER, transient), 8));
         let (tx, rx) = channel();
-        crate::resources::starved(|| {
+        starved(|| {
             for n in 0..8 {
                 q.offer(Sources::default(), Ticket(n, tx.clone()), drop);
             }
@@ -754,6 +849,9 @@ mod tests {
         };
         let (resident, old) = document();
         q.document(Some(path), old);
+        let file = Source::from_bytes(b"sample".to_vec(), Enc::Utf8);
+        let standalone = Arc::downgrade(&file);
+        q.file(Some(path), file);
         let (history, (mut doc, source)) = document();
         doc.edit(0, 0, b"x", 0, EditKind::Single);
         assert_eq!(doc.undo(1), Some(0));
@@ -761,9 +859,11 @@ mod tests {
         q.document(Some(path), (doc, source));
 
         assert!(resident.upgrade().is_some());
+        assert!(standalone.upgrade().is_some());
         drop(local);
         drop(occupy(&q, ""));
         assert!(resident.upgrade().is_none());
+        assert!(standalone.upgrade().is_none());
         assert!(history.upgrade().is_some());
         drop(share);
         drop(occupy(&q, &group));
@@ -797,9 +897,45 @@ mod tests {
     }
 
     #[test]
+    fn every_tab_can_hold_distinct_file_and_base_while_a_replacement_is_admitted() {
+        let mut q = FileReleases::new(Pool::new(1, 2, LINGER), 2);
+        assert_eq!(q.max_sources, 2 * fastedit_core::session::MAX_TABS + 1);
+        q.max_sources = FileReleases::source_limit(2);
+        let tabs = [0, 1].map(|_| {
+            let source = paged(r"\\synthetic\busy\file", ());
+            let base = paged(r"\\synthetic\busy\base", ());
+            q.admit(&source).unwrap();
+            q.admit(&base).unwrap();
+            let mut doc = Document::new(Snapshot::from_source(base, Enc::Utf8));
+            doc.edit(0, 0, b"x", 0, EditKind::Single);
+            assert!(doc.has_history());
+            (doc, source)
+        });
+        let incoming = paged(r"\\synthetic\busy\reload", ());
+        q.admit(&incoming).unwrap();
+        assert_eq!(q.shares.lock().unwrap().len(), 5);
+        drop(tabs);
+    }
+
+    #[test]
+    fn busy_sources_explain_when_closing_a_tab_is_required() {
+        let mut q = FileReleases::new(Pool::new(1, 2, LINGER), 2);
+        q.max_sources = 2;
+        let source = paged(r"\\synthetic\busy\file", ());
+        let base = paged(r"\\synthetic\busy\base", ());
+        let incoming = paged(r"\\synthetic\busy\reload", ());
+        q.admit(&source).unwrap();
+        q.admit(&base).unwrap();
+        let error = q.admit(&incoming).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains("關閉部分頁籤"));
+        drop(base);
+        assert!(q.admit(&incoming).unwrap_err().to_string().contains("稍後再試"));
+    }
+
+    #[test]
     fn accepting_a_share_reserves_its_close_before_the_window_can_replace_a_document() {
         let mut q = FileReleases::new(Pool::new(1, 2, LINGER).keeping_for_local(1), 1);
-        assert_eq!(q.max_sources, fastedit_core::session::MAX_TABS);
         q.max_sources = 2;
         let caller = current().id();
         let (started, ready) = channel();
@@ -935,7 +1071,7 @@ mod tests {
         }
         let q = FileReleases::new(Pool::with_spawner(1, 1, LINGER, transient), 2);
         let (tx, rx) = channel();
-        crate::resources::starved(|| {
+        starved(|| {
             for n in 0..2 {
                 let src = paged(r"\\synthetic\busy", Ticket(n, tx.clone()));
                 q.admit(&src).unwrap();
@@ -988,7 +1124,7 @@ mod tests {
     fn releases_synchronously_when_no_worker_can_be_started() {
         let (tx, rx) = channel();
         let q = FileReleases::new(Pool::new(1, 1, LINGER), 1);
-        crate::resources::starved(|| q.submit("", Ticket(1, tx)));
+        starved(|| q.submit("", Ticket(1, tx)));
         assert_eq!(rx.try_recv().unwrap(), (1, current().id()));
         assert!(rx.try_recv().is_err());
     }
@@ -1058,7 +1194,7 @@ mod tests {
         let q = Arc::new(Releases::new(Pool::with_spawner(1, 1, LINGER, transient), 2));
         let (tx, rx) = channel();
         q.offer(Sources::default(), Ticket(1, tx.clone()), drop);
-        crate::resources::starved(|| q.offer(Sources::default(), Ticket(2, tx), drop));
+        starved(|| q.offer(Sources::default(), Ticket(2, tx), drop));
         assert_eq!(q.pending.load(Ordering::Relaxed), 2);
         assert!(rx.try_recv().is_err());
         q.kick();

@@ -528,8 +528,15 @@ fn modals(h: HWND) {
         if with(|a| a.gfx.card.ready_to_close()) != Some(true) {
             // A driver may synchronously send messages to this window.
             // Leave the pump and the inbox alive and recheck on wake-up.
+            let overdue = with(|a| a.gfx.card.close_overdue(Instant::now())) == Some(true);
             // SAFETY: the timer belongs to this window and has no callback.
-            unsafe { SetTimer(Some(h), ASK_TIMER, 50, None) };
+            if overdue || unsafe { SetTimer(Some(h), ASK_TIMER, 50, None) } == 0 {
+                with(|a| {
+                    a.carry_on();
+                    a.tab_mut().buf.message = "顯示卡仍在準備，已取消關閉。請稍後再試。".into();
+                });
+                invalidate(h);
+            }
         } else if with(crate::instance::Listener::finish) == Some(true) {
             // No queue lock or App borrow across synchronous destruction.
             // SAFETY: the window belongs to this thread. If it survived

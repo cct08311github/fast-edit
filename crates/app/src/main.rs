@@ -1,8 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod app;
-#[cfg(windows)]
-mod background;
+#[cfg(any(windows, test))]
+pub mod background;
 #[cfg(all(windows, feature = "bench"))]
 mod bench;
 #[cfg(all(windows, feature = "bench"))]

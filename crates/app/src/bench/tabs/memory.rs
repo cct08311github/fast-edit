@@ -123,37 +123,53 @@ fn finish_phase(r: &mut Report, result: Result<(), String>, follow_up: Result<()
 fn open_and_measure(r: &mut Report, paths: Vec<PathBuf>) -> Result<(), String> {
     stall()?;
     let start = Instant::now();
-    let (home, recent, tabs, before) = call(move |a| {
+    let (home, recent, tabs, added, before) = call(move |a| {
         if paths.iter().any(|p| a.holder_path(p).is_some()) {
             return Err("已有頁籤使用量測檔名");
         }
         let (home, first) = (a.id(), a.tabs.len());
-        let recent = a.recent_files.files.clone();
+        let recent = a.recent_files.clone();
         a.new_tab();
+        if a.tabs.len() == first { return Err("無法建立量測頁籤"); }
         let before = super::open_batch(a, paths.clone());
-        let tabs: Batch = a.tabs[first..].iter().map(|t| t.id).zip(paths).collect();
-        Ok((home, recent, tabs, before))
+        let (tabs, added) = identify_batch(a, first, paths);
+        Ok((home, recent, tabs, added, before))
     })??;
     let result = measure(r, start, tabs.clone(), before);
     let cleanup = call(move |a| {
-        a.stats.want = None;
-        let mut ids = vec![];
-        for (id, path) in tabs.iter() {
-            let Some(i) = a.at(*id) else { continue };
-            let t = &a.tabs[i];
-            if t.file() == Some(path) && !t.buf.doc.dirty() && !t.buf.writing() && t.view.comp.is_none() && !t.view.pending_edits() {
-                ids.push(*id);
-            }
-        }
-        // Temporary files must not evict the person's closed tabs or recent files.
-        let closed = std::mem::take(&mut a.closed);
-        a.remove_tabs(&ids, home);
-        a.closed = closed;
-        if a.recent_files.on {
-            a.recent_files.files = recent;
-        }
-    }).map_err(|e| format!("記憶體量測頁籤清理失敗（{e}）"));
+        let result = close_batch(a, home, &tabs, &added);
+        super::restore_recent(a, recent);
+        result
+    }).and_then(|result| result).map_err(|e| format!("記憶體量測頁籤清理失敗（{e}）"));
     finish_phase(r, result, cleanup)
+}
+
+// A refused or reordered open must not assign all later paths to the wrong
+// tabs. Only associate a requested name with an actual newly opened tab.
+fn identify_batch(a: &App, first: usize, paths: Vec<PathBuf>) -> (Batch, Vec<u64>) {
+    let added: Vec<_> = a.tabs[first..].iter().map(|t| t.id).collect();
+    let mut by_path: std::collections::HashMap<_, _> = a.tabs[first..].iter()
+        .filter_map(|t| t.file().map(|p| (p, t.id))).collect();
+    let tabs: Batch = paths.into_iter().filter_map(|p| by_path.remove(&p).map(|id| (id, p))).collect();
+    (tabs, added)
+}
+
+fn close_batch(a: &mut App, home: u64, tabs: &Batch, added: &[u64]) -> Result<(), String> {
+    a.stats.want = None;
+    let mut ids = vec![];
+    for (id, path) in tabs.iter() {
+        let Some(i) = a.at(*id) else { continue };
+        let t = &a.tabs[i];
+        if t.file() == Some(path) && super::can_clear(t, None) && t.view.comp.is_none() {
+            ids.push(*id);
+        }
+    }
+    super::remove_samples(a, &ids, home);
+    let remaining = added.iter().filter(|id| a.at(**id).is_some()).count();
+    if remaining > 0 {
+        return Err(format!("仍有 {remaining} 個頁籤無法確認或有修改，已保留"));
+    }
+    Ok(())
 }
 
 /// Count only this batch. Another tab may have changes that must stay in memory.
@@ -311,6 +327,25 @@ mod tests {
             assert_eq!(finish_phase(&mut r, Err("content".into()), Ok(())), Err("content".into()));
             assert!(finish_phase(&mut r, Ok(()), Ok(())).is_ok());
         }
+    }
+
+    #[test]
+    fn identify_by_path_keeps_foreign_or_changed_tabs_and_reports_them() {
+        let mut a = App::new(windows::Win32::Foundation::HWND::default(), 96.0).unwrap();
+        let home = a.id();
+        let mut ids = vec![];
+        for name in ["c.txt", "a.txt", "other.txt"] {
+            a.new_tab();
+            ids.push(a.id());
+            a.tab_mut().buf.path = Some(name.into());
+        }
+        let (tabs, added) = identify_batch(&a, 1, ["a.txt", "missing.txt", "c.txt"].map(PathBuf::from).into());
+        assert_eq!(tabs.iter().map(|t| t.0).collect::<Vec<_>>(), [ids[1], ids[0]]);
+        a.tabs[1].buf.doc.edit(0, 0, b"mine", 0, fastedit_core::EditKind::Single);
+        let error = close_batch(&mut a, home, &tabs, &added).unwrap_err();
+        assert!(error.contains("2 個頁籤"));
+        assert_eq!(a.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [home, ids[0], ids[2]]);
+        assert!(a.tabs[1].buf.doc.dirty() && a.closed.is_empty() && a.recent_files.files.is_empty());
     }
 
     #[test]

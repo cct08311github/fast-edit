@@ -21,17 +21,7 @@ fn error(a: &mut App) -> String {
         _ => panic!("an explanation"),
     }
 }
-/// Runs `f` as on a system that can start no thread.
-pub(crate) fn starved(f: impl FnOnce()) {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FAIL.set(self.0);
-        }
-    }
-    let _restore = Restore(FAIL.replace(true));
-    f();
-}
+pub(crate) use crate::background::starved;
 
 #[test]
 fn a_save_that_cannot_start_keeps_the_content_and_ends_the_round() {

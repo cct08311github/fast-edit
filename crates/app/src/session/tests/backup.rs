@@ -748,7 +748,11 @@ fn an_idle_checkpoint_keeps_the_last_readable_revision_of_a_live_draft() {
         a.new_tab();
         insert(&mut a, "other tab");
         assert!(a.tabs[0].buf.protected());
-        a.checkpoint_at(false, false, Instant::now() + Duration::from_secs(10));
+        // The first tick observes the change. Only a later tick is idle.
+        let tick = Instant::now();
+        assert!(!a.checkpoint_at(false, false, tick) && !a.journal.writing);
+        assert!(!a.checkpoint_at(false, false, tick + Duration::from_millis(499)) && !a.journal.writing);
+        assert!(!a.checkpoint_at(false, false, tick + Duration::from_millis(500)));
         assert!(a.journal.writing);
         finish(&mut a);
         assert_eq!(a.journal.last.as_ref().unwrap().tabs[0].backup, Some(current.id));
@@ -1748,8 +1752,9 @@ fn temporary_pipe_requests_release_capacity_on_cancel_and_after_the_last_slice()
     let original = "first\r\n字🙂b";
     fs::write(&path, original).unwrap();
     let place = Place { file: FileRef::new(path.to_str().unwrap().to_owned()), line: Some(2), column: Some(2), page: None };
-    // Jobs, files, path bytes and jobs still in transit to the window.
-    let path_bytes = 101 * place.file.path.len();
+    // Each request reserves its path and the exact local drive binding.
+    let device = Listener::fixture_device(&place.file.path);
+    let path_bytes = 101 * (place.file.path.len() + device.len());
     let held = (1, 101, path_bytes, 0);
     let empty = (0, 0, 0, 0);
     for consent in [false, true] {
@@ -1758,8 +1763,11 @@ fn temporary_pipe_requests_release_capacity_on_cancel_and_after_the_last_slice()
         // needing network access or opening a hundred distinct files.
         let request = Open { files: vec![place.clone(); 101], temporary: true };
         assert_eq!(Listener.take(crate::instance::request(Action::Open(request)), std::process::id()).code, Code::TAKEN);
-        assert_eq!(Listener::queue_usage(), (1, 101, path_bytes, 1));
+        // Snapshot the in-flight counters, but deliver the job to its
+        // own window before any assertion can leave it on the shared queue.
+        let sent = Listener::queue_usage();
         run_posted(&mut a, |a| !a.requests.is_empty());
+        assert_eq!(sent, (1, 101, path_bytes, 1));
         assert_eq!(Listener::queue_usage(), held);
         assert!(a.front_requested);
         a.front_requested = false;
@@ -1826,6 +1834,7 @@ fn temporary_requests_open_distinct_tabs_without_retaining_paths() {
     use fast_protocol::{Action, Code, FileRef, Open, Place, Receiver};
 
     let _one = posted_alone();
+    assert_eq!(Listener::queue_usage(), (0, 0, 0, 0));
     let d = Area::new();
     let mut a = start(&d);
     // One more than the maximum per slice.
@@ -1840,6 +1849,8 @@ fn temporary_requests_open_distinct_tabs_without_retaining_paths() {
         .collect();
     assert_eq!(Listener.take(crate::instance::request(Action::Open(Open { files, temporary: true })), std::process::id()).code, Code::TAKEN);
     run_posted(&mut a, |a| !a.requests.is_empty());
+    assert_eq!(a.requests.len(), 1);
+    assert_eq!(Listener::queue_usage().1, paths.len());
     assert!(a.open_requests(None));
     for _ in 0..paths.len() {
         if !a.open_requests(None) {

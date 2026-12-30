@@ -56,6 +56,12 @@ impl Listener {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_device(path: &str) -> String {
+        // Ask for the direct device independently of batch bookkeeping.
+        super::network::Drives::default().local_device(path).expect("a direct local test drive")
+    }
+
+    #[cfg(test)]
     pub(super) fn repeat_waiting(id: &str) -> bool {
         SEEN.has_waiter(id)
     }

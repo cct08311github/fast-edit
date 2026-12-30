@@ -9,14 +9,18 @@ fn the_public_reader_admits_only_open_and_show() {
     let accepts = |name: &str| super::ACTIONS.contains(&name);
     assert_eq!(super::ACTIONS, ["open", "show"]);
     let mut checked = std::collections::BTreeSet::new();
-    for case in samples("requests", 178) {
+    for case in samples("requests", 255) {
         let input = data(&case);
         let Ok(request) = Request::read(&input, |_| true) else { continue };
         let wire = request.to_text().unwrap();
         let fields: Value = serde_json::from_slice(&wire).unwrap();
         let action = fields["action"].as_str().unwrap();
         let result = Request::read(&wire, accepts);
-        if matches!(action, "open" | "show") {
+        if wire.len() > fast_protocol::MOST {
+            // Only programs offering capture may receive a larger request.
+            assert_eq!(action, "capture");
+            assert_eq!(result.unwrap_err().code, Code::TOO_LARGE);
+        } else if matches!(action, "open" | "show") {
             assert_eq!(result, Ok(request));
         } else {
             let refused = result.unwrap_err();
@@ -25,7 +29,7 @@ fn the_public_reader_admits_only_open_and_show() {
         }
         checked.insert(action.to_owned());
     }
-    for required in ["open", "show", "status", "moved"] {
+    for required in ["open", "show", "status", "moved", "hide_results", "quick_note"] {
         assert!(checked.contains(required), "no valid fixture for {required}");
     }
 }
@@ -61,19 +65,22 @@ fn data(case: &Value) -> Vec<u8> {
         assert!(hex.len().is_multiple_of(2) && hex.is_ascii());
         return (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
     }
-    let repeat = &case["repeat"];
+    repeated(&case["repeat"]).into_bytes()
+}
+
+fn repeated(repeat: &Value) -> String {
     let part = repeat["part"].as_str().unwrap();
     let n = usize::try_from(repeat["count"].as_u64().unwrap()).unwrap();
     assert!(part.len().checked_mul(n).unwrap() <= fast_protocol::MOST_WITH_CAPTURE);
     let mut text = repeat["before"].as_str().unwrap().to_string();
     text.push_str(&part.repeat(n));
     text.push_str(repeat["after"].as_str().unwrap());
-    text.into_bytes()
+    text
 }
 
 #[test]
 fn all_request_samples_match_the_shared_reader_and_round_trip() {
-    for case in samples("requests", 178) {
+    for case in samples("requests", 255) {
         let result = match Request::read(&data(&case), |_| true) {
             Ok(request) => {
                 assert_eq!(Request::read(&request.to_text().unwrap(), |_| true), Ok(request));
@@ -87,7 +94,7 @@ fn all_request_samples_match_the_shared_reader_and_round_trip() {
 
 #[test]
 fn all_answer_samples_match_the_shared_reader_and_round_trip() {
-    for case in samples("answers", 19) {
+    for case in samples("answers", 47) {
         let answer = Answer::read(&data(&case), "q1");
         assert_eq!(case["valid"], answer.is_some(), "{}", case["name"]);
         if let Some(answer) = answer {
@@ -98,8 +105,11 @@ fn all_answer_samples_match_the_shared_reader_and_round_trip() {
 
 #[test]
 fn all_path_samples_match_the_shared_path_rules() {
-    for case in samples("paths", 114) {
+    for case in samples("paths", 135) {
         let path = case["path"].as_str().map(String::from).or_else(|| {
+            if let Some(repeat) = case.get("repeat") {
+                return Some(repeated(repeat));
+            }
             let units: Vec<_> =
                 case["units"].as_array().unwrap().iter().map(|n| u16::try_from(n.as_u64().unwrap()).unwrap()).collect();
             String::from_utf16(&units).ok()

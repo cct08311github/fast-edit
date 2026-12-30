@@ -1,5 +1,46 @@
 use super::*;
 
+#[test]
+fn a_long_bold_match_leaves_the_detail_clear_in_a_single_line_row() {
+    use crate::paint::{Measure, Shape};
+    use crate::theme::LIGHT;
+    struct Sample;
+    impl Items for Sample {
+        fn count(&self) -> usize { 1 }
+        fn id(&self, _: usize) -> u64 { 1 }
+        fn row(&self, _: usize) -> Row {
+            let text = "measurement".repeat(5);
+            let matched = std::iter::once(0..text.len()).collect();
+            Row { text, matched, detail: "secondary".into(), ..Row::default() }
+        }
+    }
+    impl Measure for Sample {
+        fn measure(&self, s: &str, font: Font, _: Option<f32>) -> (f32, f32) {
+            (s.len() as f32 * 7.0, font.line())
+        }
+        fn text_width(&self, text: &Text) -> f32 {
+            text.text.len() as f32 * if text.marked.is_empty() { 7.0 } else { 7.5 }
+        }
+    }
+    let mut list = List::new("");
+    list.set_rect(Rect::new(0.0, 0.0, 700.0, 96.0));
+    list.update(&Sample);
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let mut p = Painter::new(LIGHT, scale, &Sample);
+        list.paint(&mut p, &Sample);
+        let shapes = p.finish();
+        let mut texts = shapes.iter().filter_map(|s| if let Shape::Text(t) = s { Some(t) } else { None });
+        let title = texts.next().unwrap();
+        let detail = texts.next().unwrap();
+        assert_eq!(detail.text, "secondary");
+        assert!(!title.marked.is_empty());
+        let bold = title.text.len() as f32 * 7.5;
+        assert!(title.rect.w >= bold);
+        assert!(title.rect.x + bold <= detail.rect.x);
+        assert!(title.rect.right() <= detail.rect.x);
+    }
+}
+
 /// Ids in order; odd multiples of 1000 cannot be chosen.
 pub(crate) struct Ids(pub Vec<u64>);
 impl Items for Ids {

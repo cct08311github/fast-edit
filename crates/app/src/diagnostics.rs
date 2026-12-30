@@ -59,7 +59,7 @@ fn unit(path: &str) -> &'static str {
         "lib", "list", "listener", "local", "location", "main", "manual", "memory", "mod",
         "modules", "mouse", "move_commit", "movement", "native", "network", "open", "opening",
         "operation_tests", "operations", "paint", "paste", "pieces", "place", "platform", "pool",
-        "process_usage", "protection", "queued", "race", "redirect", "reparse", "replay", "requests_test", "resolve",
+        "process_usage", "protection", "queued", "race", "redirect", "reparse", "replay", "reply_frame", "requests_test", "resolve",
         "resources", "restore", "retained", "rows", "samples", "save_link", "scrollbar",
         "search", "separate", "session", "settings", "shelf", "shelving", "source", "stall",
         "status", "store", "streams", "switching", "tab", "tabs", "tabstrip", "tests", "text",

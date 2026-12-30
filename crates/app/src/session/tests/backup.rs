@@ -1714,7 +1714,7 @@ fn temporary_pipe_requests_release_capacity_on_cancel_and_after_the_last_slice()
         // Repeating one local file crosses the prompt threshold without
         // needing network access or opening a hundred distinct files.
         let request = Open { files: vec![place.clone(); 101], temporary: true };
-        assert_eq!(Listener.take(crate::instance::request(Action::Open(request))).code, Code::TAKEN);
+        assert_eq!(Listener.take(crate::instance::request(Action::Open(request)), std::process::id()).code, Code::TAKEN);
         assert_eq!(Listener::queue_usage(), (1, 101, path_bytes, 1));
         run_posted(&mut a, |a| !a.requests.is_empty());
         assert_eq!(Listener::queue_usage(), held);
@@ -1795,7 +1795,7 @@ fn temporary_requests_open_distinct_tabs_without_retaining_paths() {
             Place { file: FileRef::new(p.to_str().unwrap()), line: None, column: None, page: None }
         })
         .collect();
-    assert_eq!(Listener.take(crate::instance::request(Action::Open(Open { files, temporary: true }))).code, Code::TAKEN);
+    assert_eq!(Listener.take(crate::instance::request(Action::Open(Open { files, temporary: true })), std::process::id()).code, Code::TAKEN);
     run_posted(&mut a, |a| !a.requests.is_empty());
     assert!(a.open_requests(None));
     for _ in 0..paths.len() {

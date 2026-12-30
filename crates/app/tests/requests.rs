@@ -1,6 +1,8 @@
 //! Headless production switches. No request here reads a real session.
 #![cfg(all(windows, not(feature = "bench")))]
 mod support;
+#[path = "../src/instance/reply_frame.rs"]
+mod reply_frame;
 
 use fast_protocol::{Answer, Code};
 use std::io::{Read, Write};
@@ -39,6 +41,7 @@ fn invoke(arg: &str, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
 }
 
 fn run(mut command: Command, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
+    let request = command.get_args().next().is_some_and(|arg| arg == "--request");
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -53,7 +56,7 @@ fn run(mut command: Command, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
         let mut pipe = guard.0.stdin.take().unwrap();
         std::thread::spawn(move || pipe.write_all(&data))
     });
-    let reader = read_output(guard.0);
+    let reader = read_output(guard.0, request);
     let status = wait_for_exit(guard.0);
     drop(guard);
     let wrote = writer.map(|thread| thread.join());
@@ -65,9 +68,13 @@ fn run(mut command: Command, input: Option<Vec<u8>>) -> (i32, Vec<u8>) {
     (code, output.unwrap())
 }
 
-fn read_output(child: &mut Child) -> std::thread::JoinHandle<Vec<u8>> {
+fn read_output(child: &mut Child, request: bool) -> std::thread::JoinHandle<Vec<u8>> {
     let pipe = child.stdout.take().unwrap();
     std::thread::spawn(move || {
+        if request {
+            return reply_frame::read(pipe).expect("invalid reply frame").unwrap_or_default();
+        }
+        // Capabilities and the endpoint test helper print unframed text.
         let mut output = Vec::new();
         pipe.take(fast_protocol::MOST as u64 + 1)
             .read_to_end(&mut output)
@@ -108,7 +115,7 @@ fn a_caller_that_keeps_stdin_open_cannot_block_startup_indefinitely() {
     // Keep our end of the pipe out of Child::wait, which closes stdin.
     let guard = support::ChildGuard(&mut child);
     let mut input = guard.0.stdin.take().unwrap();
-    let reader = read_output(guard.0);
+    let reader = read_output(guard.0, true);
     let wrote = input.write_all(b"{");
     let status = wait_for_exit(guard.0);
     drop(guard);
@@ -193,7 +200,7 @@ fn endpoint_access_is_exclusive_across_test_processes() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(ARGS).env(PROBE, "1").stdout(Stdio::piped()).spawn().unwrap();
     let guard = support::ChildGuard(&mut child);
-    let output = read_output(guard.0);
+    let output = read_output(guard.0, false);
     let status = wait_for_exit(guard.0);
     drop(guard);
     assert_eq!(exit_code(status), 0);

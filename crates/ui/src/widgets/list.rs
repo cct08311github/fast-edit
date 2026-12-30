@@ -414,17 +414,25 @@ impl List {
             p.text(Text::new(Rect::new(end - w, top.y, w, top.h), &row.trailing, Font::Small, dim).end());
             end -= w + 3.0 * SPACE;
         }
-        p.text(Text::new(Rect::new(x, top.y, end - x, top.h), &row.text, Font::Body, ink).marked(&row.matched));
+        let mut title = Text::new(Rect::new(x, top.y, end - x, top.h), &row.text, Font::Body, ink).marked(&row.matched);
         if tall {
+            p.text(title);
             let under = Rect::new(x, top.bottom(), r.right() - 2.0 * SPACE - x, Font::Small.line());
             p.text(Text::new(under, &row.detail, Font::Small, dim));
-        } else {
-            let after = x + p.measure(&row.text, Font::Body, None).0.ceil() + 3.0 * SPACE;
-            // A detail cut to a few letters says nothing.
-            if end - after >= 6.0 * SPACE {
+            return;
+        }
+        if !row.detail.is_empty() {
+            let width = p.text_width(&title).ceil();
+            let after = x + width + 3.0 * SPACE;
+            // Leave the title the full row when the detail would be too short.
+            if width >= 0.0 && end - after >= 6.0 * SPACE {
+                title.rect.w = width + SPACE;
+                p.text(title);
                 p.text(Text::new(Rect::new(after, r.y, end - after, r.h), &row.detail, Font::Small, dim));
+                return;
             }
         }
+        p.text(title);
     }
 }
 

@@ -371,7 +371,10 @@ mod tests {
             HELD.1.notify_all();
             pending.join().unwrap().unwrap();
         });
-        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        // Receiving the last value can wake us before send returns and
+        // drops the worker's sender. Still require disconnection, never
+        // an extra job or a sender retained by the pool.
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
         let s = pool.0.state.lock().unwrap();
         assert!(s.queue.is_empty() && s.waiting.is_empty() && s.starting.is_empty());
     }

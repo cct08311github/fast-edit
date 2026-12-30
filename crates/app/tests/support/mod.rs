@@ -14,7 +14,7 @@ impl Receiver for Nobody {
     fn offers(&self, _: &str) -> bool {
         false
     }
-    fn take(&self, _: Request) -> Answer {
+    fn take(&self, _: Request, _: u32) -> Answer {
         Code::ACTION.into()
     }
 }

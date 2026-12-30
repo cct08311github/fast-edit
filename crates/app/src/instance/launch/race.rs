@@ -2,7 +2,7 @@
 //! files or a session. Each contender is a fresh copy of this test binary.
 use super::{direct, elect, Election, EDITOR};
 use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Files, Receiver, Request, Server};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -37,7 +37,7 @@ impl Receiver for Inbox {
         action == "open"
     }
 
-    fn take(&self, request: Request) -> Answer {
+    fn take(&self, request: Request, _caller: u32) -> Answer {
         let Action::Open(open) = request.action else { return Code::ACTION.into() };
         let [place] = open.files.as_slice() else { return Code::MALFORMED.into() };
         let Some(i) = (0..COUNT).find(|&i| place.file.path == name(i)) else { return Code::PATH.into() };
@@ -204,7 +204,7 @@ impl Receiver for Slow {
         matches!(action, "status" | "open" | "show")
     }
 
-    fn take(&self, _: Request) -> Answer {
+    fn take(&self, _: Request, _: u32) -> Answer {
         self.calls.fetch_add(1, Ordering::Release);
         let _ = self.release.lock().unwrap().recv_timeout(self.limit);
         self.finished.store(true, Ordering::Release);
@@ -243,9 +243,13 @@ fn input_reply(request: &Request, args: [&str; 3], marker: &str) -> Vec<u8> {
         );
         let stdout = child.0.stdout.take().unwrap();
         let reader = scope.spawn(move || {
-            let mut reply = Vec::new();
-            stdout.take(4097).read_to_end(&mut reply).unwrap();
-            reply
+            // Only this test subprocess prints a libtest heading. The
+            // marker is separate from the binary length, which can contain zeros.
+            let mut pipe = BufReader::new(stdout);
+            let mut heading = Vec::new();
+            (&mut pipe).take(4096).read_until(0, &mut heading).unwrap();
+            assert_eq!(heading.last(), Some(&0));
+            crate::instance::reply_frame::read(pipe).unwrap().expect("missing answer")
         });
         child.0.stdin.take().unwrap().write_all(&request.to_text().unwrap()).unwrap();
         let end = Instant::now() + Duration::from_secs(15);
@@ -279,8 +283,7 @@ fn a_cold_input_installs_a_primary_and_acknowledges_one_post() {
     let _pipe = pipe();
     let request = Request { id: "cold-show".into(), action: Action::Show {} };
     let reply = input_reply(&request, ARGS, CHILD);
-    let start = reply.iter().position(|&b| b == 0).unwrap() + 1;
-    assert_eq!(Answer::read(&reply[start..], &request.id).unwrap().code, Code::TAKEN);
+    assert_eq!(Answer::read(&reply, &request.id).unwrap().code, Code::TAKEN);
 }
 
 #[test]
@@ -291,7 +294,7 @@ fn a_forwarded_input_without_an_answer_says_so_once() {
     if std::env::var_os(CHILD).is_some() {
         assert!(std::env::args_os().skip(1).eq(ARGS));
         // Separate libtest's heading from the protocol stream. input()
-        // takes both standard handles and closes the reply pipe.
+        // takes both standard handles and leaves closing the pipe to the caller.
         io::stdout().write_all(&[0]).unwrap();
         io::stdout().flush().unwrap();
         std::process::exit(if matches!(super::input(), Err(0)) { 0 } else { 1 });
@@ -311,8 +314,7 @@ fn a_forwarded_input_without_an_answer_says_so_once() {
         drop(server);
         assert_eq!(slow.calls.load(Ordering::Acquire), 1);
         assert!(slow.finished.load(Ordering::Acquire));
-        let start = reply.iter().position(|&b| b == 0).unwrap() + 1;
-        let response = &reply[start..];
+        let response = &reply[..];
         // Sent but not answered: not to be taken for refused.
         assert_eq!(Answer::read(response, &request.id).unwrap().code, Code::NO_ANSWER);
         let fields: serde_json::Value = serde_json::from_slice(response).unwrap();
@@ -328,7 +330,7 @@ impl Receiver for Says {
         true
     }
 
-    fn take(&self, _: Request) -> Answer {
+    fn take(&self, _: Request, _: u32) -> Answer {
         self.1.fetch_add(1, Ordering::Relaxed);
         self.0.into()
     }

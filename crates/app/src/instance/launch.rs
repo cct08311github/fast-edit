@@ -197,9 +197,9 @@ impl Receiver for Starting {
         Listener.offers(action)
     }
 
-    fn take(&self, request: Request) -> Answer {
+    fn take(&self, request: Request, caller: u32) -> Answer {
         if self.0.load(Ordering::Acquire) {
-            Listener.take(request)
+            Listener.take(request, caller)
         } else {
             Code::BUSY.into()
         }
@@ -233,28 +233,34 @@ fn settle<R: FnOnce(&Answer) + Send + 'static>(
 /// Begin "taken" only with time to spare and wait up to the deadline. Sending
 /// can take up to `SEND` even when less time remains, so it has its own thread.
 /// `Reply::send` returns () on completion, write error and timeout alike.
-/// Conservatively reject a late "taken" even if scheduling delayed a successful
-/// writer's return. A fast return cannot prove delivery either. Callers must
-/// check the complete reply instead of inferring it from the exit code.
+/// A late start cannot report "taken", but must still tell the caller
+/// that the outcome is uncertain. Callers check the complete reply.
 fn tell<R: FnOnce(&Answer) + Send + 'static>(
     answer: Answer, reply: R, until: Instant, window: Option<&mut Start>,
 ) -> Result<(), i32> {
+    let answer = if answer.code == Code::TAKEN && Instant::now() + MARGIN >= until {
+        Code::NO_ANSWER.into()
+    } else {
+        answer
+    };
     let taken = answer.code == Code::TAKEN;
     let (done, written) = mpsc::sync_channel(1);
     // Set by whichever comes first: the writer beginning, or this thread giving up.
     let claimed = Arc::new(AtomicBool::new(false));
     let theirs = claimed.clone();
     background::spawn(move || {
-        if !taken || (Instant::now() + MARGIN < until && !theirs.swap(true, Ordering::SeqCst)) {
-            let from = Instant::now();
+        let from = Instant::now();
+        if taken && (from + MARGIN >= until || theirs.swap(true, Ordering::SeqCst)) {
+            reply(&Code::NO_ANSWER.into());
+        } else {
             reply(&answer);
-            if !taken || from.elapsed() < SEND {
-                let _ = done.send(());
-            }
+        }
+        if !taken || from.elapsed() < SEND {
+            let _ = done.send(());
         }
     })
     .map_err(|_| 2)?;
-    // A refusal may still be given just after the deadline.
+    // A refusal or uncertain result can still be given just after the deadline.
     let by = if taken { until } else { until.max(Instant::now() + Duration::from_secs(1)) };
     if let Some(window) = window {
         // Serving has already been handed over. A slow reader must not
@@ -270,6 +276,25 @@ fn tell<R: FnOnce(&Answer) + Send + 'static>(
     Ok(())
 }
 
+/// Once the protocol hands us an input, losing the handoff channel or
+/// failing to start the writer must not silently discard its only reply.
+fn input_reply_once<F: FnOnce(&Answer)>(send: F) -> impl FnOnce(&Answer) {
+    struct Unsent<F: FnOnce(&Answer)>(Option<F>);
+    impl<F: FnOnce(&Answer)> Drop for Unsent<F> {
+        fn drop(&mut self) {
+            if let Some(send) = self.0.take() {
+                send(&Code::NO_ANSWER.into());
+            }
+        }
+    }
+    let mut unsent = Unsent(Some(send));
+    move |answer| {
+        if let Some(send) = unsent.0.take() {
+            send(answer);
+        }
+    }
+}
+
 /// The protocol bounds reading, passing on and replying one by one. This
 /// bounds them together with the checks of a cold start.
 fn input() -> Result<Option<Start>, i32> {
@@ -283,8 +308,9 @@ fn input() -> Result<Option<Start>, i32> {
             let _ = done.send(code);
         }
         Incoming::Mine(request, reply) => {
+            let send = input_reply_once(move |answer| reply.send(answer));
             let answer = prepare(request, until, &theirs);
-            let _ = tx.send((answer, move |answer: &Answer| reply.send(answer)));
+            let _ = tx.send((answer, send));
         }
     })
     .map_err(|_| 2)?;
@@ -608,7 +634,7 @@ mod tests {
     fn a_withdrawn_start_cannot_accept_work_and_a_cold_writer_stays_bounded() {
         let waiting = Starting::default();
         let first = crate::instance::request(Action::Show {});
-        assert_eq!(waiting.take(first).code, Code::BUSY);
+        assert_eq!(waiting.take(first, std::process::id()).code, Code::BUSY);
         let setup = Startup::default();
         setup.claimed.store(true, Ordering::SeqCst);
         let (_tx, rx) = mpsc::sync_channel::<(Answer, fn(&Answer))>(1);
@@ -688,7 +714,7 @@ mod tests {
         };
         let soon = Instant::now() + Duration::from_secs(30);
         assert_eq!(run(Code::TAKEN, soon), (Ok(()), Some(Code::TAKEN)));
-        assert_eq!(run(Code::TAKEN, Instant::now()), (Err(2), None));
+        assert_eq!(run(Code::TAKEN, Instant::now()), (Ok(()), Some(Code::NO_ANSWER)));
         assert_eq!(run(Code::BUSY, Instant::now()), (Ok(()), Some(Code::BUSY)));
     }
 
@@ -735,7 +761,29 @@ mod tests {
         let takes = Duration::from_millis(1500);
         assert_eq!(run(MARGIN + Duration::from_secs(1), takes), (Ok(()), Some(Code::TAKEN)));
         // Too late to begin, though the deadline has not passed.
-        assert_eq!(run(MARGIN / 2, Duration::ZERO), (Err(2), None));
+        assert_eq!(run(MARGIN / 2, Duration::ZERO), (Ok(()), Some(Code::NO_ANSWER)));
+    }
+
+    #[test]
+    fn an_abandoned_input_still_gets_exactly_one_uncertain_answer() {
+        for dropped in [false, true] {
+            let (said, heard) = mpsc::channel();
+            let reply = input_reply_once(move |a| said.send(a.code).unwrap());
+            if dropped {
+                // The receiving thread left before the answer was ready.
+                drop(reply);
+            } else {
+                reply(&Code::TAKEN.into());
+            }
+            let expected = if dropped { Code::NO_ANSWER } else { Code::TAKEN };
+            assert_eq!(heard.try_iter().collect::<Vec<_>>(), vec![expected]);
+        }
+        let (said, heard) = mpsc::channel();
+        let reply = input_reply_once(move |a| said.send(a.code).unwrap());
+        crate::resources::starved(|| {
+            assert_eq!(tell(Code::TAKEN.into(), reply, Instant::now() + SEND, None), Err(2));
+        });
+        assert_eq!(heard.try_iter().collect::<Vec<_>>(), vec![Code::NO_ANSWER]);
     }
 
     #[test]
@@ -781,8 +829,10 @@ mod tests {
         };
         // Sent too slowly to count.
         assert_eq!(run(Duration::from_secs(30), Box::new(|_| std::thread::sleep(SEND))), Ok(true));
-        // Too late to begin.
-        assert_eq!(run(MARGIN / 2, Box::new(|_| panic!("begun too late"))), Ok(true));
+        // Too late for "taken". The caller must still receive an answer.
+        let (said, heard) = mpsc::channel();
+        assert_eq!(run(MARGIN / 2, Box::new(move |a| said.send(a.code).unwrap())), Ok(true));
+        assert_eq!(heard.recv_timeout(SEND), Ok(Code::NO_ANSWER));
         // Never read.
         let (release, held) = mpsc::channel::<()>();
         assert_eq!(run(MARGIN + Duration::from_millis(300), Box::new(move |_| { let _ = held.recv(); })), Ok(true));

@@ -212,7 +212,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         DispatchMessageW(&first);
         assert!(early.load(Ordering::Relaxed));
 
-        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::TAKEN);
         assert!(IsIconic(h).as_bool());
         let mut message = MSG::default();
         assert!(PeekMessageW(&mut message, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
@@ -272,7 +272,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
 
         // A blank isolated app, so WM_CLOSE has no save questions.
         APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
-        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::TAKEN);
         assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
         assert!(IsWindow(Some(h)).as_bool());
         assert_eq!(with(|a| a.quit), Some(false));
@@ -288,7 +288,7 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
         resume_after_failed_close(h);
         assert_eq!(MAIN.load(Ordering::Relaxed), 0);
-        assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::BUSY);
         struct Probe;
         impl Drop for Probe {
             fn drop(&mut self) {
@@ -319,7 +319,7 @@ fn exercise_delayed_open(h: HWND) {
         a.tab_mut().view.comp = Some((vec![0x3105], 1));
         a.id()
     }).unwrap();
-    assert_eq!(Listener.take(open.clone()).code, Code::TAKEN);
+    assert_eq!(Listener.take(open.clone(), std::process::id()).code, Code::TAKEN);
     let mut delayed = MSG::default();
     // SAFETY: hold the posted message for this thread's isolated window.
     unsafe {
@@ -331,7 +331,7 @@ fn exercise_delayed_open(h: HWND) {
         assert!(a.requests.len() == 1 && a.tabs.len() == 1);
         assert!(a.tab().view.comp.is_some() && a.tab().buf.wanted().is_none());
     }).unwrap();
-    assert_eq!(Listener.take(open.clone()).code, Code::TAKEN);
+    assert_eq!(Listener.take(open.clone(), std::process::id()).code, Code::TAKEN);
     tick();
     with(|a| {
         assert_eq!(a.requests.len(), 1);
@@ -351,7 +351,7 @@ fn exercise_delayed_open(h: HWND) {
     }
     // SAFETY: dispatch the old, pointer-free wake after the timer did the work.
     unsafe { DispatchMessageW(&delayed) };
-    assert_eq!(Listener.take(open).code, Code::TAKEN);
+    assert_eq!(Listener.take(open, std::process::id()).code, Code::TAKEN);
     tick();
     with(|a| {
         assert!(a.requests.is_empty() && a.modals.is_empty() && a.tabs.len() == 2);
@@ -374,12 +374,12 @@ fn exercise_reopening(h: HWND) {
         a.quit_asked();
         assert!(a.may_quit() && Listener::finish(a));
     }).unwrap();
-    assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
+    assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::BUSY);
     resume_after_failed_close(h);
     assert_eq!(with(|a| a.quit), Some(false));
 
     let place = Place { file: FileRef::new(r"C:\FastEdit-test\pending.txt"), line: None, column: None, page: None };
-    assert_eq!(Listener.take(request(Action::Open(Open { files: vec![place], temporary: true }))).code, Code::TAKEN);
+    assert_eq!(Listener.take(request(Action::Open(Open { files: vec![place], temporary: true })), std::process::id()).code, Code::TAKEN);
     assert_eq!(handle(h, WM_CLOSE, WPARAM(0), LPARAM(0)), Some(0));
     assert_eq!(with(|a| a.quit), Some(false));
     // No file access. Model an IME session beginning before the open.
@@ -394,7 +394,7 @@ fn exercise_reopening(h: HWND) {
         a.quit_asked();
         assert!(a.quit);
     }).unwrap();
-    assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
+    assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::TAKEN);
     assert_eq!(handle(h, WM_APP, WPARAM(0), LPARAM(0)), Some(0));
     assert_eq!(with(|a| (a.quit, a.front_requested)), Some((false, false)));
     assert!(!pending_jobs());

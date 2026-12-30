@@ -79,16 +79,43 @@ impl Replay {
         let mut answer = act();
         let mut size = 0;
         if matches!(answer.code, Code::TAKEN | Code::NO_ANSWER) {
-            size = answer.to_text(id).len();
-            if size > self.bytes {
+            if let Some(kept) = self.fit(id, &mut answer) {
+                size = kept;
+            } else {
                 // Retain just the id and digest under the existing entry
                 // limit. No payload may evict the other kept answers.
                 answer = Code::NO_ANSWER.into();
-                size = 0;
             }
         }
         running.answer = Some((answer.clone(), size));
         answer
+    }
+
+    /// The shared writer can shorten a message or omit an entire result.
+    /// Never charge the short frame while keeping the original payload.
+    fn fit(&self, id: &str, answer: &mut Answer) -> Option<usize> {
+        if answer.message.len() >= self.bytes {
+            return None;
+        }
+        let wire = answer.to_text(id);
+        if wire.len() > self.bytes {
+            return None;
+        }
+        if answer.result.is_empty() && answer.message.is_empty() {
+            return Some(wire.len());
+        }
+        let shown = Answer::read(&wire, id)?;
+        if shown.result != answer.result {
+            return None;
+        }
+        if answer.message == shown.message {
+            return Some(wire.len());
+        }
+        answer.message = shown.message;
+        // A visible replacement for a control can use more UTF-8 bytes.
+        let normalized = answer.to_text(id);
+        (normalized.len() <= self.bytes && Answer::read(&normalized, id).as_ref() == Some(answer))
+            .then_some(normalized.len())
     }
 
     #[cfg(all(windows, test))]
@@ -284,16 +311,52 @@ mod tests {
             for id in ["a", "b"] {
                 assert_eq!(ask(&r, id, A, Code::TAKEN), (Code::TAKEN, true));
             }
+            // The protocol may shorten messages or omit a result. Neither
+            // makes the original oversized payload fit in the replay cache.
             let answer = Answer { message: "x".repeat(capacity), ..Code::TAKEN.into() };
-            assert!(answer.to_text("c").len() > capacity);
-            assert_eq!(r.run("c", A, soon(), || answer).code, Code::NO_ANSWER);
+            assert_eq!(answer.message.len(), capacity);
+            let mut data = Answer::from(Code::TAKEN);
+            data.result.insert("payload".into(), "y".repeat(capacity).into());
+            if capacity == BYTES {
+                assert!(answer.to_text("c").len() < capacity);
+                assert!(Answer::read(&data.to_text("d"), "d").unwrap().result.is_empty());
+            } else {
+                assert!(answer.to_text("c").len() > capacity);
+            }
+            for (id, reply) in [("c", answer), ("d", data)] {
+                assert_eq!(r.run(id, A, soon(), || reply).code, Code::NO_ANSWER);
+                assert_eq!(ask(&r, id, A, Code::TAKEN), (Code::NO_ANSWER, false));
+                assert_eq!(ask(&r, id, B, Code::TAKEN), (Code::MALFORMED, false));
+            }
             for id in ["a", "b"] {
                 assert_eq!(ask(&r, id, A, Code::TAKEN), (Code::TAKEN, false));
             }
-            assert_eq!(ask(&r, "c", A, Code::TAKEN), (Code::NO_ANSWER, false));
-            assert_eq!(ask(&r, "c", B, Code::TAKEN), (Code::MALFORMED, false));
             assert!(r.lock().iter().filter_map(|e| e.done).map(|(_, n)| n).sum::<usize>() <= capacity);
         }
+    }
+
+    #[test]
+    fn a_repeated_request_sees_only_the_message_that_fit_on_the_wire() {
+        let r = Replay::new(KEEP, BYTES);
+        let answer = Answer { message: "字".repeat(1_001), ..Code::TAKEN.into() };
+        let expected = Answer::read(&answer.to_text("a"), "a").unwrap();
+        assert_eq!(expected.message.chars().count(), 1_000);
+        assert_eq!(r.run("a", A, soon(), || answer), expected);
+        assert_eq!(r.run("a", A, soon(), || panic!("done twice")), expected);
+        assert_eq!(r.lock()[0].done.unwrap().1, expected.to_text("a").len());
+    }
+
+    #[test]
+    fn a_wider_display_replacement_cannot_hide_an_omitted_result() {
+        let r = Replay::new(KEEP, BYTES);
+        let mut answer = Answer { message: "\u{7f}".repeat(1_000), ..Code::TAKEN.into() };
+        answer.result.insert("payload".into(), "x".repeat(BYTES - 2_000).into());
+        let displayed = Answer::read(&answer.to_text("a"), "a").unwrap();
+        assert_eq!(displayed.result, answer.result);
+        assert!(Answer::read(&displayed.to_text("a"), "a").unwrap().result.is_empty());
+        assert_eq!(r.run("a", A, soon(), || answer).code, Code::NO_ANSWER);
+        assert_eq!(ask(&r, "a", A, Code::TAKEN), (Code::NO_ANSWER, false));
+        assert!(r.lock()[0].outcome.is_none());
     }
 
     #[test]

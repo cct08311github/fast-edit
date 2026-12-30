@@ -181,6 +181,12 @@ pub enum Shape {
 pub trait Measure {
     /// Width and height of `text` on one line, or wrapped to `wrap` if given.
     fn measure(&self, text: &str, font: Font, wrap: Option<f32>) -> (f32, f32);
+
+    /// Unwrapped width including bold matches. Simple renderers may use
+    /// their normal width; the list also clips the title before the detail.
+    fn text_width(&self, text: &Text) -> f32 {
+        self.measure(&text.text, text.font, None).0
+    }
 }
 
 /// Collects the shapes of one frame.
@@ -207,6 +213,10 @@ impl<'a> Painter<'a> {
     /// See [`Measure::measure`].
     pub fn measure(&self, text: &str, font: Font, wrap: Option<f32>) -> (f32, f32) {
         self.measure.measure(text, font, wrap)
+    }
+
+    pub(crate) fn text_width(&self, text: &Text) -> f32 {
+        self.measure.text_width(text)
     }
 
     fn at(&self, v: f32) -> f32 {

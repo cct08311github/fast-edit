@@ -15,7 +15,9 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result};
+#[cfg(test)]
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::*;
@@ -35,6 +37,8 @@ const VIEW: Rect = Rect { x: 520.0, y: 128.0, w: 228.0, h: 160.0 };
 
 const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
+const EM_REPLACESEL: u32 = 0x00C2;
+const EM_GETLIMITTEXT: u32 = 0x00D5;
 
 #[derive(Default)]
 enum PaletteFocus {
@@ -137,7 +141,7 @@ fn text_of(edit: HWND) -> Option<String> {
 }
 
 /// Use both DWORD outputs: the packed return value truncates long positions.
-fn caret_of(edit: HWND) -> Option<usize> {
+fn selection_of(edit: HWND) -> Option<Range<usize>> {
     let (mut start, mut end) = (u32::MAX, u32::MAX);
     // SAFETY: both output pointers are valid throughout this synchronous EDIT call.
     unsafe {
@@ -148,12 +152,48 @@ fn caret_of(edit: HWND) -> Option<usize> {
             Some(LPARAM(std::ptr::from_mut(&mut end) as isize)),
         );
     }
-    (start == end && start != u32::MAX).then_some(start as usize)
+    (start <= end && end != u32::MAX).then_some(start as usize..end as usize)
+}
+
+fn caret_of(edit: HWND) -> Option<usize> {
+    selection_of(edit).filter(Range::is_empty).map(|range| range.start)
 }
 
 fn set_caret(edit: HWND, at: usize) {
-    // SAFETY: both endpoints are the same UTF-16 position. Neither argument is a pointer.
-    unsafe { SendMessageW(edit, EM_SETSEL, Some(WPARAM(at)), Some(LPARAM(at as isize))) };
+    select(edit, at..at);
+}
+
+fn select(edit: HWND, range: Range<usize>) {
+    // SAFETY: the endpoints are UTF-16 positions, not pointers.
+    unsafe { SendMessageW(edit, EM_SETSEL, Some(WPARAM(range.start)), Some(LPARAM(range.end as isize))) };
+}
+
+/// Replace one selection as a native undoable edit. Both ranges and the
+/// expected (terminated) result are in UTF-16 units.
+fn replace_note(edit: HWND, old: Range<usize>, expected: &[u16], caret: usize) -> bool {
+    let Some(before) = selection_of(edit) else { return false };
+    let Some(result) = expected.strip_suffix(&[0]) else { return false };
+    let Some(insert) = result.get(old.start..caret) else { return false };
+    // SAFETY: a live EDIT of this thread; no pointer argument.
+    let limit = unsafe { SendMessageW(edit, EM_GETLIMITTEXT, None, None) }.0;
+    if limit <= 0 || result.len() > limit as usize {
+        return false;
+    }
+    let replacement: Vec<_> = insert.iter().copied().chain([0]).collect();
+    select(edit, old.clone());
+    if selection_of(edit) != Some(old) {
+        select(edit, before);
+        return false;
+    }
+    // SAFETY: the terminated replacement lives through the synchronous call.
+    // TRUE lets EDIT undo it. The message has no success return value.
+    unsafe { SendMessageW(edit, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(replacement.as_ptr() as isize))) };
+    if !text_of(edit).is_some_and(|s| s.encode_utf16().eq(result.iter().copied())) {
+        select(edit, before);
+        return false;
+    }
+    set_caret(edit, caret);
+    true
 }
 
 fn filtered(all: &Sample, typed: &str) -> Sample {
@@ -443,14 +483,16 @@ impl App {
             }
             let found = self.mention_results();
             let Some(row) = found.0.get(index) else { return };
+            // Include the @ so even an empty query replaces a selection.
+            let start = value[..query.start].encode_utf16().count() - 1;
+            let end = value[..query.end].encode_utf16().count();
             let (text, caret) = complete_mention(value, query, &row.1.text);
             self.mention_query = None;
-            // SAFETY: the text is terminated and lives through this synchronous call.
-            if unsafe { SetWindowTextW(self.note, PCWSTR(text.as_ptr())) }.is_err() {
+            if !replace_note(self.note, start..end, &text, caret) {
+                self.typed(self.note);
                 self.done("無法更新備註，請確認輸入後再試。", false);
                 return;
             }
-            set_caret(self.note, caret);
             // The notice of the change finds the window busy here.
             self.typed(self.note);
         }
@@ -533,9 +575,13 @@ impl App {
         match self.field.event(&event) {
             Some(FieldAction::Focus) => self.edit_note(),
             Some(FieldAction::Button) => {
-                // SAFETY: a window of this thread.
-                let _ = unsafe { SetWindowTextW(self.note, w!("")) };
+                let cleared = text_of(self.note).is_some_and(|s| {
+                    s.is_empty() || replace_note(self.note, 0..s.encode_utf16().count(), &[0], 0)
+                });
                 self.typed(self.note);
+                if !cleared {
+                    self.done("無法清除備註，請確認輸入後再試。", false);
+                }
             }
             None => {}
         }
@@ -1619,6 +1665,51 @@ mod tests {
                 }
             })
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn undo_restores_a_note_after_a_completion_or_clear_and_overlong_picks_do_nothing() {
+        const EM_SETLIMITTEXT: u32 = 0x00C5;
+        const EM_CANUNDO: u32 = 0x00C6;
+        const EM_UNDO: u32 = 0x00C7;
+        gallery(|app| {
+            app.edit_note();
+            let note = app.note;
+            let undo = |app: &mut App, expected: &str| {
+                // SAFETY: these messages have no pointer arguments. The EDIT is alive.
+                unsafe {
+                    assert_ne!(SendMessageW(note, EM_CANUNDO, None, None).0, 0);
+                    assert_ne!(SendMessageW(note, EM_UNDO, None, None).0, 0);
+                }
+                app.typed(note);
+                assert_eq!(app.field.value, expected);
+                assert_eq!(text_of(note).as_deref(), Some(expected));
+            };
+            for before in ["📝@", "📝@王"] {
+                let full = format!("{before} 後文");
+                let wide: Vec<_> = full.encode_utf16().chain([0]).collect();
+                // SAFETY: the test owns the EDIT and the terminated buffer.
+                unsafe { SetWindowTextW(note, PCWSTR(wide.as_ptr())) }.unwrap();
+                set_caret(note, before.encode_utf16().count());
+                app.typed(note);
+                app.picked(false, 0);
+                assert_ne!(app.field.value, full);
+                undo(app, &full);
+            }
+            let b = app.field.button.as_ref().unwrap().rect;
+            let now = Instant::now();
+            app.controls(Event::Down(b.x + 1.0, b.y + 1.0), now);
+            app.controls(Event::Up(b.x + 1.0, b.y + 1.0), now);
+            assert_eq!(text_of(note).as_deref(), Some(""));
+            undo(app, "📝@王 後文");
+            // SAFETY: this sets the limit on our own control in UTF-16 units.
+            unsafe { SendMessageW(note, EM_SETLIMITTEXT, Some(WPARAM(7)), None) };
+            set_caret(note, 4);
+            app.typed(note);
+            app.picked(false, 0);
+            assert_eq!(text_of(note).as_deref(), Some("📝@王 後文"));
+            assert_eq!(caret_of(note), Some(4));
         });
     }
 

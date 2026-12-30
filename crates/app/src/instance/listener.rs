@@ -227,7 +227,9 @@ impl Receiver for Listener {
         ACTIONS.contains(&action)
     }
 
-    fn take(&self, request: Request) -> Answer {
+    // Neither open nor show needs to compare the foreground window with
+    // the caller. The pipe's PID is not an identity and we do not keep it.
+    fn take(&self, request: Request, _caller: u32) -> Answer {
         match request.action {
             Action::Show {} | Action::Open(_) | Action::Moved(_) => {
                 let until = Instant::now() + CHECK;
@@ -326,7 +328,7 @@ mod tests {
     fn query_window(app: &mut App, query: Files) -> Answer {
         let before = crate::files::APP_DATA_LOOKUPS.get();
         let thread = std::thread::spawn(move || {
-            let answer = Listener.take(request(Action::Status(query)));
+            let answer = Listener.take(request(Action::Status(query)), std::process::id());
             assert_eq!(crate::files::APP_DATA_LOOKUPS.get(), 0);
             answer
         });
@@ -545,8 +547,8 @@ mod tests {
         let mut app = App::new(Default::default(), 96.0).unwrap();
         let slots: Vec<_> = (0..STATUS_LIMIT).map(|_| Permit::status().unwrap()).collect();
         let status = Action::Status(Files { files: vec![FileRef::new(r"C:\FastEdit-test\sample")] });
-        assert_eq!(Listener.take(request(status)).code, Code::BUSY);
-        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(status), std::process::id()).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::TAKEN);
         run_posted(&mut app, |a| a.front_requested);
         drop(slots);
         drop(Permit::status().unwrap());
@@ -576,7 +578,7 @@ mod tests {
         Permit::assert_empty();
 
         // Pending in the global queue, then in the window's own queue.
-        assert_eq!(Listener.take(request(open())).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(open()), std::process::id()).code, Code::TAKEN);
         assert!(!quit(&mut app));
         assert!(!app.quit && app.leaving.is_none());
         run_posted(&mut app, |a| !a.requests.is_empty());
@@ -585,7 +587,7 @@ mod tests {
         assert!(!quit(&mut app));
         assert!(!app.quit && app.requests.len() == 1);
         drop(app.requests.pop_front());
-        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::TAKEN);
         run_posted(&mut app, |a| a.front_requested);
         assert!(!quit(&mut app));
         app.front_requested = false;
@@ -596,25 +598,25 @@ mod tests {
         let reopen = Reopen;
         assert!(quit(&mut app));
         assert_eq!(late.enqueue().code, Code::BUSY);
-        assert_eq!(Listener.take(request(open())).code, Code::BUSY);
-        assert_eq!(Listener.take(request(Action::Show {})).code, Code::BUSY);
+        assert_eq!(Listener.take(request(open()), std::process::id()).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::BUSY);
         let status = Action::Status(Files { files: vec![FileRef::new(r"C:\FastEdit-test\sample")] });
-        assert_eq!(Listener.take(request(status)).code, Code::BUSY);
+        assert_eq!(Listener.take(request(status), std::process::id()).code, Code::BUSY);
         let moved = fast_protocol::Moved {
             from: FileRef::new(r"C:\FastEdit-test\old"),
             to: FileRef::new(r"C:\FastEdit-test\new"),
         };
-        assert_eq!(Listener.take(request(Action::Moved(moved))).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Moved(moved)), std::process::id()).code, Code::BUSY);
         let refused = request(Action::Show {});
-        assert!(Listener::closing(&Listener.take(refused.clone())));
+        assert!(Listener::closing(&Listener.take(refused.clone(), std::process::id())));
         Permit::assert_empty();
         drop(reopen);
         app.carry_on();
         // Refused while closing, so the same request is taken afterwards.
-        assert_eq!(Listener.take(refused).code, Code::TAKEN);
+        assert_eq!(Listener.take(refused, std::process::id()).code, Code::TAKEN);
         run_posted(&mut app, |a| a.front_requested);
         app.front_requested = false;
-        assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Show {}), std::process::id()).code, Code::TAKEN);
         run_posted(&mut app, |a| a.front_requested);
         assert!(!app.quit && app.requests.is_empty() && app.tab().buf.is_blank());
         Permit::assert_empty();
@@ -627,11 +629,11 @@ mod tests {
         let mut app = App::new(Default::default(), 96.0).unwrap();
         let first = request(Action::Open(Open { files: vec![opened(r"C:\FastEdit-test\again.txt")], temporary: true }));
         for _ in 0..2 {
-            assert_eq!(Listener.take(first.clone()).code, Code::TAKEN);
+            assert_eq!(Listener.take(first.clone(), std::process::id()).code, Code::TAKEN);
         }
         let mut other = first.clone();
         other.action = Action::Show {};
-        assert_eq!(Listener.take(other).code, Code::MALFORMED);
+        assert_eq!(Listener.take(other, std::process::id()).code, Code::MALFORMED);
         let (tx, rx) = mpsc::channel();
         post(move |_| tx.send(()).unwrap());
         run_posted(&mut app, |_| rx.try_recv().is_ok());
@@ -661,7 +663,7 @@ mod tests {
             return;
         }
         let open = Action::Open(Open { files: vec![opened(r"C:\FastEdit-test\early.txt")], temporary: true });
-        assert_eq!(Listener.take(request(open)).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(open), std::process::id()).code, Code::TAKEN);
         let late = Pending::checked(Action::Show {}, Instant::now() + CHECK).ok().unwrap().delivery().unwrap();
         assert_eq!(Permit::counts().3, 2);
         crate::window::failed_startup();
@@ -677,7 +679,7 @@ mod tests {
         Permit::assert_empty();
         let mut app = App::new(Default::default(), 96.0).unwrap();
         let query = Files { files: vec![FileRef::new(r"C:\FastEdit-test\unknown")] };
-        assert_eq!(Listener.take(request(Action::Status(query))).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Status(query)), std::process::id()).code, Code::BUSY);
         assert_eq!(Permit::counts(), (1, 0, 0, 0));
         run_posted(&mut app, |_| Permit::counts().0 == 0);
         Permit::assert_empty();
@@ -689,7 +691,7 @@ mod tests {
         let _one = posted_alone();
         for files in [vec![opened(r"C:\item.txt"); 101], vec![opened(r"\\offline\share\item.txt")]] {
             let mut app = App::new(Default::default(), 96.0).unwrap();
-            let answer = Listener.take(request(Action::Open(Open { files, temporary: true })));
+            let answer = Listener.take(request(Action::Open(Open { files, temporary: true })), std::process::id());
             assert_eq!(answer.code, Code::TAKEN);
             run_posted(&mut app, |a| !a.requests.is_empty());
             assert!(app.front_requested);
@@ -714,7 +716,7 @@ mod tests {
         crate::files::tests::junction(&link, &real);
         let mut a = App::new(Default::default(), 96.0).unwrap();
         let files = vec![opened(link.join("file.txt").to_str().unwrap())];
-        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false })), std::process::id()).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         assert!(!a.open_requests(None));
         assert!(a.modals.is_empty());
@@ -743,7 +745,7 @@ mod tests {
             .expect("a drive without a verifiable mapping");
         let mut a = App::new(Default::default(), 96.0).unwrap();
         let files = vec![opened(&path)];
-        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false })), std::process::id()).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         assert!(!a.open_requests(None));
         let crate::app::Ask::Requested(batch, text) = a.modals.pop_front().unwrap().ask else { panic!() };
@@ -769,7 +771,7 @@ mod tests {
         let files = std::iter::once(opened(&local))
             .chain((0..9).map(|n| opened(&format!(r"\\host{n}\share\file"))))
             .collect();
-        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false })), std::process::id()).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         for n in [0, 8] {
             assert!(!a.open_requests(None));
@@ -788,7 +790,7 @@ mod tests {
         assert!(a.requests.is_empty() && a.modals.is_empty());
         Permit::assert_empty();
         let files = vec![opened(&local)];
-        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false })), std::process::id()).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         assert!(!a.open_requests(None));
         run_posted(&mut a, |a| a.tab().buf.state == crate::tab::State::Ready && a.tab().buf.path.is_some());
@@ -814,7 +816,7 @@ mod tests {
         let direct = format!(r"{share}\{leaf}");
         let file = format!("{drive}{leaf}");
         let files = vec![opened(&file)];
-        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false })), std::process::id()).code, Code::TAKEN);
         run_posted(&mut app, |a| !a.requests.is_empty());
         assert!(!app.open_requests(None));
         let crate::app::Ask::Requested(batch, prompt) = app.modals.pop_front().unwrap().ask else { panic!() };
@@ -858,7 +860,7 @@ mod tests {
     fn the_queue_is_bounded_even_before_the_window_is_ready() {
         let _one = posted_alone();
         let files = vec![opened(&"a".repeat(BYTES / 2)), opened(&"b".repeat(BYTES / 2 + 1))];
-        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: true }))).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: true })), std::process::id()).code, Code::BUSY);
         Permit::assert_empty();
         let mut last = Permit::take(1, BYTES - 1).unwrap();
         assert_eq!(last.reserve(2), Err(Code::BUSY));
@@ -870,18 +872,18 @@ mod tests {
         assert!(Permit::take(0, 1).is_none());
         drop(full);
         let slots: Vec<_> = (0..64).map(|_| Permit::take(0, 0).unwrap()).collect();
-        let saturated = Listener.take(request(Action::Show {}));
+        let saturated = Listener.take(request(Action::Show {}), std::process::id());
         assert_eq!(saturated.code, Code::BUSY);
         assert!(!Listener::closing(&saturated));
         let moved = || fast_protocol::Moved {
             from: FileRef::new(r"C:\before"),
             to: FileRef::new(r"C:\after"),
         };
-        assert_eq!(Listener.take(request(Action::Moved(moved()))).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Moved(moved())), std::process::id()).code, Code::BUSY);
         assert_eq!(Permit::counts(), (64, 0, 0, 0));
         drop(slots);
         let names = Permit::take(0, BYTES - 1).unwrap();
-        assert_eq!(Listener.take(request(Action::Moved(moved()))).code, Code::BUSY);
+        assert_eq!(Listener.take(request(Action::Moved(moved())), std::process::id()).code, Code::BUSY);
         drop(names);
         Permit::assert_empty();
         assert!(Permit::take(1, 1).is_some());

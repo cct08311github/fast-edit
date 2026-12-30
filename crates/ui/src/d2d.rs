@@ -260,6 +260,20 @@ impl Renderer {
 }
 
 impl Measure for Renderer {
+    fn text_width(&self, text: &Text) -> f32 {
+        let mut t = text.clone();
+        t.rect = Rect::new(0.0, 0.0, 1.0e6, t.font.line());
+        t.wrap = false;
+        // Keep the marks used for drawing. On failure leave the full row
+        // to the title, rather than putting the detail over an unknown width.
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: metrics is valid for the duration of the DirectWrite call.
+        match self.layout(&t).and_then(|l| unsafe { l.GetMetrics(&mut metrics) }) {
+            Ok(()) => metrics.widthIncludingTrailingWhitespace,
+            Err(_) => f32::INFINITY,
+        }
+    }
+
     fn measure(&self, text: &str, font: Font, wrap: Option<f32>) -> (f32, f32) {
         let width = wrap.unwrap_or(1.0e6).max(1.0);
         let mut t = Text::new(crate::paint::Rect::new(0.0, 0.0, width, 1.0e6), text, font, 0);
@@ -346,6 +360,23 @@ pub fn system_theme() -> Option<Theme> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_line_width_matches_the_layout_with_bold_marks() {
+        let renderer = Renderer::new().unwrap();
+        let phrase = "measurement".repeat(5);
+        for range in [0..phrase.len(), 11..33] {
+            let area = Rect::new(0.0, 0.0, 4096.0, Font::Body.line());
+            let mut text = Text::new(area, &phrase, Font::Body, 0).marked(&[range]);
+            let layout = renderer.layout(&text).unwrap();
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            // SAFETY: the output lives through this call.
+            unsafe { layout.GetMetrics(&mut metrics) }.unwrap();
+            text.rect.w = 20.0;
+            assert!(metrics.widthIncludingTrailingWhitespace > text.rect.w);
+            assert_eq!(renderer.text_width(&text), metrics.widthIncludingTrailingWhitespace);
+        }
+    }
 
     #[test]
     fn marks_cover_utf16_units_including_both_halves_of_an_emoji() {

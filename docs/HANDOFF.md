@@ -20,7 +20,8 @@
 - `f5a5d2b` 的 [Windows 測試](https://github.com/cct08311github/fast-edit/actions/runs/52687269338)主程式 1,173 項通過。前次畫面測試已通過，兩項提示待重驗。這批補驗開檔要求與輸入、版本檔名、兩版程式檢查、授權清單、各測試目標與三機結果。已通過本機全功能 525 項、工具 60 項、授權清單及 Windows 五組交叉檢查。Windows 實跑及三機結果待核對。
 
 - **頁籤狀態整理完成（2026-12-30，Claude），待 ai-review。** 範圍 `bbd8d50` 之後、接續分支上 `crates/app` 的變更。約 25 個進行中旗標改成 `tab/doing.rs` 的單一狀態與動作編號，「可否開始」只問 `can_start`，「可否關閉」只問 `keeps_open`，規則見[設計](design.md#頁籤的進行中動作)。不改行為，唯一差別是極少見的先後順序，也寫在該節。`36f16b0` 的 [Windows 檢查](https://github.com/cct08311github/fast-edit/actions/runs/52575102020)全部通過，主程式 1,117 項，三台量測各 110 項達標、未量測 0 項。之後只改了文件與還原 `ci.yml`。沒參與撰寫的審查者做過 Code Review 與安全檢查各一輪，沒有必修，小建議已處理。
-- fast-common 已定案：`f60e38acaaefc259b5db16d2c0125065ba5cc706`（在它的 `main`），可以釘選。本庫尚未換，仍在 `f3ffb6d`。
+- `fast-protocol` 已換用 fast-common 定案版 `f60e38acaaefc259b5db16d2c0125065ba5cc706`。本機已核對 255 筆要求、47 筆回覆、135 筆路徑和測試端讀取長度。授權清單重新產生後內容相同。Windows 實跑與整合審查仍待完成。
+- `8d13f97` 的 [Windows 共用路徑與主程式測試](https://github.com/cct08311github/fast-edit/actions/runs/52690367789)及相依套件檢查通過。Linux 一項測試在背景工作送出最後一筆後太早檢查管道關閉，已改成限時等待並單獨通過 512 次。這批也驗證回覆中斷、重播容量、舊圖庫備註復原與粗體清單寬度。本機全功能測試 529 項、工具 60 項、授權清單、Windows 五組交叉檢查通過。七組 Clippy 和接手時相比未新增警告。待同版 Windows、三台量測、圖庫與審查。
 - 第 0、1 步由 PR #1 整合。#11 按多檔案、內容保護與單一視窗的整合範圍結案。#7、#28、#32 已結案。#30、#35、#36、#37 的結案進度以各議題及 PR 的完工紀錄為準。
 - #30 的 `be26eb8` 與 `4d726ba` 讓兩條 `status` 路徑只查記憶體，無法確認時回 `unknown`，移動共用原期限。#35 的 `357325e`、`b88efb0`、`4917683` 補強每次改名前的身分與連結核對。#36 的 `b65bcc2`、`5e60382` 提示停用備份未完成時清除最近檔案也會延後，核對未寫入、回覆遺失及成功重試。
 - [`7b5fe4f` 的 Windows 自動驗收](https://github.com/cct08311github/fast-edit/actions/runs/52518895410)主程式 1085 項通過。逐名核對 #30、#35、#36、#37 的回歸測試各 46、20、7、665 項。共用路徑、雙使用者 EFS、元件自動測試、圖庫產生、兩版執行檔及供應鏈均通過。本機啟用所有功能的工作區測試 476 項、工具 47 項及 Windows 五種組態交叉檢查通過。
@@ -79,10 +80,10 @@
 目標是發佈 1.0 正式版。依序做，中間不用再問使用者要不要繼續；合併與發佈前要問。每一項都照[審查規則](workflow.md#審查與交付)，並先看[設計的後續步驟](design.md#後續步驟)與[功能對照表](功能對照.md)。
 
 1. **收完第 1 步（[#37](https://github.com/cct08311github/fast-edit/issues/37)，含 #30、#35、#36）。** 對照第五輪 42 份報告逐項確認剩餘的必修，依 `cd2e0e6` 的驗收條件先補測試再修正。新修正沿用 `tab/doing.rs` 的狀態，不加新的旗標。公開動作調整見上節。
-2. **換成 fast-common 定案版 `f60e38a`。** 先讀它的 [HANDOFF「工具換提交時會碰到的改變」](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/docs/HANDOFF.md)與[溝通格式](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/protocol/SPEC.md)。
-   - 改 `crates/app/Cargo.toml` 的 `rev` 與 `Cargo.lock`，並更新[設計](design.md#與其他工具整合)裡的規格連結。重跑 `python3 tools/licences.py` 與 `cargo deny`。
-   - `--request` 的答案前面多了 4 位元組小端序長度。`crates/app/tests/requests.rs` 自己讀輸出，`run`、`read_output`、`reply` 要改成先讀長度再讀內容，並測長度不足、過長與內容被截斷。`--capabilities` 沒有長度，不可一起改。收下要求後、送出答案前不可印字，而且一定要回答。
-   - `Receiver::take` 多了呼叫端程序編號，要改 `instance/listener.rs`。編號只能和最上層的視窗比對，不能當身分證明。`Action` 多了 `HideResults`、`QuickNote`，本工具不宣告，收到回代碼 4。
+2. **核對 fast-common 定案版 `f60e38a` 的整合結果。** 先讀它的 [HANDOFF「工具換提交時會碰到的改變」](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/docs/HANDOFF.md)與[溝通格式](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/protocol/SPEC.md)。
+   - 已改 `crates/app/Cargo.toml` 的 `rev` 與 `Cargo.lock`，並更新[設計](design.md#與其他工具整合)裡的規格連結。重跑 `python3 tools/licences.py` 與 `cargo deny`。
+   - `--request` 的答案前面有 4 位元組小端序長度。`crates/app/tests/requests.rs` 和視窗競爭測試共用測試讀取函式，核對長度不足、過長與內容被截斷。`--capabilities` 沒有長度，不可一起改。收下要求後、送出答案前不可印字，而且一定要回答。
+   - `Receiver::take` 多了呼叫端程序編號，已更新 `instance/listener.rs` 和測試。編號只能和最上層的視窗比對，不能當身分證明。`Action` 多了 `HideResults`、`QuickNote`，本工具不宣告，收到回代碼 4。
    - 代碼 9 代表要求可能已送到，不可自動重送，也不可說成對方沒有收下。
 3. **第 1 步與第 2 項整批送審並合併。** 凍結後重新核對本機測試、Windows 驗收、三台量測、圖庫與截圖，再做 Code Review、安全檢查與 `ai-review`。頁籤狀態的整理一起送。通過並經使用者同意後併入 `main`，結案並清理分支。
 4. **第 2 步：新介面（[#12](https://github.com/cct08311github/fast-edit/issues/12)）。** 改用 fast-common 的畫面元件與輸入法並刪掉 `crates/ui`，作法見[交接細節第 4 節](handoff-details.md)。再依序做選單、頁籤列、狀態列、文字比對、版本時光機、未存檔的修改、萬用搜尋列、工作情境、保護模式、側欄、設定、分割與自動換行，以及用預設程式開啟、移至資源回收筒、從 Notepad++ 匯入。啟動時間（[#6](https://github.com/cct08311github/fast-edit/issues/6)）在這一步一起看。

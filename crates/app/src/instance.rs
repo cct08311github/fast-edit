@@ -15,6 +15,8 @@ mod status;
 
 #[cfg(test)]
 mod samples;
+#[cfg(test)]
+mod reply_frame;
 #[cfg(windows)]
 mod launch;
 #[cfg(windows)]

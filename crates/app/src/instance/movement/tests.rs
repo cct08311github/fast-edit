@@ -38,7 +38,7 @@ fn plan(a: &App, req: &Moved) -> Vec<Checked> {
 }
 
 fn run(a: &mut App, req: Moved) -> Answer {
-    let worker = std::thread::spawn(move || Listener.take(numbered(Action::Moved(req))));
+    let worker = std::thread::spawn(move || Listener.take(numbered(Action::Moved(req)), std::process::id()));
     run_posted(a, |_| worker.is_finished());
     worker.join().unwrap()
 }

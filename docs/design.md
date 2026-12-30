@@ -282,9 +282,11 @@ Windows 字型驗收環境（含 CI）須有 Microsoft JhengHei UI、Consolas �
 
 ## 與其他工具整合
 
-格式、路徑規則、回覆代碼、時間上限與管道的安全條件，一律依 fast-protocol 釘選版本的[溝通格式](https://github.com/cct08311github/fast-common/blob/f3ffb6d76bcef495f906f349b2dfa627f76089fa/protocol/SPEC.md)。變更釘選時一併更新連結。衝突時以該規格為準。
+格式、路徑規則、回覆代碼、時間上限與管道的安全條件，一律依 fast-protocol 釘選版本的[溝通格式](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/protocol/SPEC.md)。變更釘選時一併更新連結。衝突時以該規格為準。
 
 - 解析與管道使用共用套件 `fast-protocol`，以固定的提交編號引用並納入 `cargo-deny` 檢查。FastEdit 不另寫一份，並在自己的測試中跑規格附的樣本。
+- 只用測試呼叫端核對 `--request` 回覆的四位元組小端序長度及完整內容，讀完立即關閉讀端。另測短標頭、超限、截短及尚有輸出的情況。`--capabilities` 直接輸出 JSON。
+- 讀取要求前及送出回覆前，不往標準輸出列印其他內容。要求交接中止或來不及確認時，回報結果不明（代碼 9），不可自動重送。呼叫端的程序編號只供比對前景視窗，現在的兩項公開動作不使用、不保留。
 - 以下只寫 FastEdit 自己的行為。無論要求來自誰，內容一律當成不可信；不執行、不存檔、不取代、不刪除、不關閉任何內容。
 
 ### 支援的動作
@@ -298,7 +300,7 @@ Windows 字型驗收環境（含 CI）須有 Microsoft JhengHei UI、Consolas �
 |---|---|---|
 | `open` | 1 | 超過 100 個檔案時先詢問。行與欄超出範圍時移到最接近的位置 |
 | `show` | 1 | 顯示主視窗 |
-| `status` | 暫停 | 只用已經記下的資料回答，不存取磁碟或網路。不開視窗。資料夾依 `dirty`、`open`、`unknown`、`closed` 的順序取最前面的狀態 |
+| `status` | 暫停 | 只用已經記下的資料回答，不存取磁碟或網路。不開視窗。重新啟用前須按釘選規格驗證資料夾的 `dirty`、`unknown`、`open`、`closed` 優先順序與多視窗限制 |
 | `moved` | 暫停 | 見下方。不開視窗 |
 | `workspace` | 2 | 依名稱顯示工作情境供選擇，不存在就說明。同名列出所有候選。要求本身不得切換或關閉內容 |
 | `results` | 4 | 標明總數與是否省略。開啟前再核對該行內容，已變動就說明 |

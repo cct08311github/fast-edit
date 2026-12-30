@@ -210,6 +210,162 @@ fn a_small_cut_keeps_its_place_before_later_typing_while_waiting() {
 }
 
 #[test]
+fn cuts_on_both_sides_of_the_worker_threshold_finish_before_offscreen_typing() {
+    use crate::tab::State;
+    let _one = posted_alone();
+    for size in [LARGE - 1, LARGE, LARGE + 1] {
+        let mut bytes = vec![b'a'; size];
+        bytes.extend_from_slice(b"new");
+        let mut a = document(Source::from_bytes(bytes, Enc::Utf8));
+        a.push(Cmd::Select(0, size as u64));
+        let original = a.id();
+        a.tab_mut().buf.state = State::Loading;
+        a.push(Cmd::Copy { cut: true });
+        a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+        a.new_tab();
+        a.tabs[0].buf.state = State::Ready;
+        a.pump();
+        if size >= LARGE {
+            assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[0].view.pending_edits());
+            assert!(!a.ready_for_paste());
+            finish(&mut a, 1);
+        }
+        assert!(a.ready_for_paste());
+        assert_eq!(a.active, 1);
+        assert_eq!(a.tabs.len(), 2);
+        assert_eq!(SEQUENCE.get(), 2);
+        assert_eq!(CONTENTS.take(), vec![97; size]);
+        assert!(a.tabs[0].view.queue.is_empty());
+        a.activate(original);
+        let s = a.tab().buf.doc.snapshot();
+        assert_eq!(s.read(0, s.len(), Access::Block).unwrap(), b"typednew");
+        a.push(Cmd::Undo);
+        assert_eq!(a.tab().buf.doc.snapshot().len(), 3);
+        a.push(Cmd::Undo);
+        assert!(!a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.doc.snapshot().len(), (size + 3) as u64);
+    }
+}
+
+fn assert_rescued(a: &App) {
+    let source = &a.tabs[0];
+    assert!(!source.buf.doc.dirty() && source.view.queue.is_empty());
+    assert_eq!(source.view.selection(), (0, LARGE as u64));
+    let s = source.buf.doc.snapshot();
+    assert_eq!(s.len(), (LARGE + 3) as u64);
+    assert!(s.read(0, LARGE as u64, Access::Block).unwrap().iter().all(|&b| b == b'a'));
+    let draft = &a.tabs.last().unwrap().buf;
+    assert!(draft.path.is_none() && draft.doc.dirty());
+    let text = draft.doc.snapshot();
+    assert_eq!(text.read(0, text.len(), Access::Block).unwrap(), "續打".as_bytes());
+}
+
+#[test]
+fn a_failed_offscreen_cut_rescues_the_following_text_without_activating_it() {
+    use crate::tab::State;
+    let _one = posted_alone();
+    for failure in 0..4 {
+        let mut a = large();
+        CONTENTS.replace(vec![66]);
+        a.tab_mut().buf.state = State::Loading;
+        a.push(Cmd::Copy { cut: true });
+        a.push(Cmd::Insert("續".into(), EditKind::Typing));
+        a.push(Cmd::Insert("打".into(), EditKind::Typing));
+        a.new_tab();
+        a.tabs[0].buf.state = State::Ready;
+        a.pump();
+        assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[0].view.pending_edits());
+        match failure {
+            0 => BUSY.set(true),
+            1 => SEQUENCE.set(2),
+            2 => {
+                a.push(Cmd::Insert("B".into(), EditKind::Typing));
+                a.push(Cmd::SelectAll);
+                a.push(Cmd::Copy { cut: false });
+            }
+            _ => a.tabs[0].buf.read_only = true,
+        }
+        finish(&mut a, 1);
+        assert!(a.ready_for_paste());
+        assert_eq!(a.active, 1);
+        assert_eq!(a.tabs.len(), 3);
+        assert_rescued(&a);
+        assert_eq!(CONTENTS.take(), if failure == 3 { vec![97; LARGE] } else { vec![66] });
+    }
+}
+
+#[test]
+fn a_key_after_the_cut_worker_starts_waits_for_the_write_result() {
+    let _one = posted_alone();
+    let mut a = large();
+    copy(&mut a, true);
+    a.push(Cmd::Insert("續打".into(), EditKind::Typing));
+    a.push(Cmd::Delete);
+    a.pump();
+    assert!(a.tab().view.pending_edits() && !a.tab().buf.doc.dirty());
+    BUSY.set(true);
+    finish(&mut a, 1);
+    assert_eq!(a.tabs.len(), 2);
+    assert_rescued(&a);
+    assert!(a.ready_for_paste() && CONTENTS.take().is_empty());
+}
+
+#[test]
+fn a_cut_that_cannot_start_a_worker_also_rescues_waiting_text() {
+    use crate::tab::State;
+    let _one = posted_alone();
+    let mut a = large();
+    a.tab_mut().buf.state = State::Loading;
+    a.push(Cmd::Copy { cut: true });
+    a.push(Cmd::Insert("續打".into(), EditKind::Typing));
+    a.tab_mut().buf.state = State::Ready;
+    crate::resources::starved(|| a.pump());
+    assert!(a.ready_for_paste() && CONTENTS.take().is_empty());
+    assert_eq!(a.tabs.len(), 2);
+    assert_rescued(&a);
+}
+
+#[test]
+fn a_replacement_cut_can_take_over_but_never_skip_pending_input() {
+    let _one = posted_alone();
+    for typed in [false, true] {
+        let mut a = large();
+        copy(&mut a, true);
+        if typed {
+            a.push(Cmd::Insert("續打".into(), EditKind::Typing));
+        }
+        a.push(Cmd::Select(LARGE as u64, LARGE as u64 + 3));
+        a.push(Cmd::Copy { cut: true });
+        finish(&mut a, 1);
+        assert!(a.ready_for_paste());
+        if typed {
+            assert!(CONTENTS.take().is_empty());
+            assert_eq!(a.tabs.len(), 2);
+            assert_rescued(&a);
+        } else {
+            assert_eq!(CONTENTS.take(), [110, 101, 119]);
+            assert_eq!(a.tab().buf.doc.snapshot().len(), LARGE as u64);
+        }
+    }
+}
+
+#[test]
+fn dropping_the_queued_cut_also_discards_its_late_write() {
+    let _one = posted_alone();
+    let mut a = large();
+    copy(&mut a, true);
+    a.push(Cmd::Insert("續打".into(), EditKind::Typing));
+    a.rescue_typing(0);
+    assert!(a.ready_for_paste());
+    a.tabs[0].buf.message = "new notice".into();
+    finish(&mut a, 1);
+    assert_eq!(a.tabs[0].buf.message, "new notice");
+    assert!(CONTENTS.take().is_empty());
+    assert_eq!(a.tabs.len(), 2);
+    assert_rescued(&a);
+}
+
+#[test]
 fn late_clipboard_replies_leave_parked_replaced_and_closed_tabs_alone() {
     use crate::memory::Parked;
     use crate::tab::State;

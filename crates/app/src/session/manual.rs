@@ -5,7 +5,7 @@ use super::*;
 use crate::files::{self, SaveError};
 use crate::instance;
 use fastedit_core::session::{fits, MAX_BYTES, MAX_TABS, SPARE_TABS};
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::io::Read;
 
 #[cfg(test)]
@@ -28,7 +28,7 @@ impl Journal {
 /// No tab is installed until the last question is accepted.
 pub(crate) struct Import {
     session: Session,
-    questions: VecDeque<String>,
+    questions: instance::SessionQuestions,
 }
 
 enum Completed {
@@ -90,7 +90,7 @@ fn write(path: &Path, mut session: Session) -> io::Result<()> {
     // Refuse to produce a list that cannot be safely reopened. This only
     // checks names and drive mappings, never the files they point to.
     portable_list(0, &session)?;
-    check_total(&session, SPARE_TABS, 0, true)?;
+    check_total(&session, SPARE_TABS, 0, Some(&[]))?;
     instance::session_questions(&mut session)?;
     let encrypted = session.tabs.iter().any(|t| t.stamp.is_some_and(|s| s.encrypted));
     let snap = Snapshot::from_source(Source::from_bytes(session.encode()?, Enc::Utf8), Enc::Utf8);
@@ -219,16 +219,7 @@ impl App {
         true
     }
 
-    fn begin_import(&mut self, mut batch: Import) {
-        if !batch.questions.is_empty() {
-            // No reason to ask about a batch we already know cannot fit.
-            self.retain_new_tabs(&mut batch.session);
-            if batch.session.tabs.is_empty() {
-                batch.questions.clear();
-            } else if let Err(e) = self.check_room(&batch.session) {
-                return self.manual_failed(e);
-            }
-        }
+    fn begin_import(&mut self, batch: Import) {
         self.next_import(Box::new(batch));
     }
 
@@ -247,14 +238,18 @@ impl App {
         if self.cancel_import_for_close() {
             return;
         }
-        if let Some(text) = batch.questions.pop_front() {
+        self.retain_new_tabs(&mut batch.session);
+        if !batch.session.tabs.is_empty() {
+            if let Err(e) = self.check_room(&batch.session) {
+                return self.manual_failed(e);
+            }
+        }
+        if let Some(text) = batch.questions.next(&batch.session) {
             self.ask(self.id(), Ask::Import(batch, text));
             return;
         }
         self.journal.manual = Transfer::Idle;
-        if let Err(e) = self.import_tabs(batch.session) {
-            self.manual_failed(e);
-        }
+        self.import_tabs(batch.session);
     }
 
     fn retain_new_tabs(&self, session: &mut Session) {
@@ -262,39 +257,53 @@ impl App {
         // within a file. These are the ones claimed by this window.
         let known = self.claimed_paths();
         if !known.is_empty() {
-            session.tabs.retain(|t| t.path.as_ref().is_some_and(|p| !known.contains(&path_key(p))));
-            // The current document keeps focus, even if the saved active
-            // entry has just been removed as a duplicate.
-            session.active = 0;
+            // merge_tabs keeps the current document in front. If the window
+            // empties during consent, restore the surviving saved selection.
+            let (mut index, mut kept, mut active) = (0, 0, 0);
+            session.tabs.retain(|t| {
+                let keep = t.path.as_ref().is_some_and(|p| !known.contains(&path_key(p)));
+                if keep && index == session.active {
+                    active = kept;
+                }
+                kept += usize::from(keep);
+                index += 1;
+                keep
+            });
+            session.active = active;
         }
     }
 
-    fn import_tabs(&mut self, mut session: Session) -> io::Result<()> {
-        // Recheck both names and room after the last consent prompt.
-        self.retain_new_tabs(&mut session);
+    fn import_tabs(&mut self, session: Session) {
         if session.tabs.is_empty() {
             self.tab_mut().buf.message = "工作階段中的檔案都已開啟".into();
-            return Ok(());
+            return;
         }
-        self.check_room(&session)?;
         let before = self.id();
         self.merge_tabs(&session);
         if self.id() != before {
             self.shown();
         }
-        Ok(())
     }
 
     /// Reserve room for every durable draft, including a draft typed while
     /// a different file is opening. Avoid encoding an 8 MiB journal on the UI
     /// thread. The format bounds are checked against the encoder in core.
     fn check_room(&self, session: &Session) -> io::Result<()> {
-        let room = self.room();
-        check_total(session, room.tabs, room.bytes, room.recent)
+        let room = self.tab_room();
+        let recent = room.recent.then_some(self.recent_files.files.as_slice());
+        check_total(session, room.tabs, room.bytes, recent)
     }
 
     /// What the open tabs and the recent list already take of a record.
     pub(crate) fn room(&self) -> Room {
+        let mut room = self.tab_room();
+        if room.recent {
+            room.bytes += self.recent_files.files.iter().map(|p| 4 + p.to_string_lossy().len()).sum::<usize>();
+        }
+        room
+    }
+
+    fn tab_room(&self) -> Room {
         let mut tabs = self.tabs.len() - usize::from(self.pristine()) + SPARE_TABS;
         let mut bytes = 0;
         for t in &self.tabs {
@@ -303,9 +312,6 @@ impl App {
                 tabs += 1;
             }
             bytes += t.path_bytes();
-        }
-        if self.recent_files.on {
-            bytes += self.recent_files.files.iter().map(|p| 4 + p.to_string_lossy().len()).sum::<usize>();
         }
         Room { tabs, bytes, recent: self.recent_files.on }
     }
@@ -347,13 +353,18 @@ impl Room {
 }
 
 // An exported list must also fit when imported into an empty window.
-fn check_total(session: &Session, existing: usize, previous_bytes: usize, recent: bool) -> io::Result<()> {
+fn check_total(session: &Session, existing: usize, previous_bytes: usize, recent: Option<&[PathBuf]>) -> io::Result<()> {
     let count = session.tabs.len() + existing;
-    let mut sizes: Vec<_> = session.tabs.iter().filter_map(|e| e.path.as_ref()).map(String::len).collect();
-    let mut bytes = previous_bytes + sizes.iter().sum::<usize>();
-    if recent {
-        // At most RECENT of these names can be added at once. Allow any
-        // order of activation, saving or closing, including longest last.
+    let paths = session.tabs.iter().filter_map(|e| e.path.as_deref());
+    let mut bytes = previous_bytes + paths.clone().map(str::len).sum::<usize>();
+    if let Some(recent) = recent {
+        // The old and new names share one list. For two spellings of one
+        // key reserve the longer, regardless of which was activated last.
+        let mut old: HashMap<_, _> = recent.iter().filter_map(|p| p.to_str()).map(|p| (path_key(p), p.len())).collect();
+        let mut sizes: Vec<_> = paths.map(|p| {
+            if old.is_empty() { p.len() } else { p.len().max(old.remove(&path_key(p)).unwrap_or(0)) }
+        }).collect();
+        sizes.extend(old.into_values());
         sizes.sort_unstable_by(|a, b| b.cmp(a));
         bytes += sizes.into_iter().take(fastedit_core::shelf::RECENT).map(|n| n + 4).sum::<usize>();
     }

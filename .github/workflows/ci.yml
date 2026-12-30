@@ -55,17 +55,22 @@ jobs:
   # A skipped dependent job would not block a merge. Keep build required
   # even when the test runner fails, and package only a tested revision.
   build:
-    needs: windows-tests
+    needs: [engine, supply-chain, windows-tests]
     if: always()
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - name: Require successful Windows tests
+      - name: Require successful tests and dependency checks
         if: always()
         shell: bash
         env:
+          ENGINE: ${{ needs.engine.result }}
+          SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
           WINDOWS_TESTS: ${{ needs.windows-tests.result }}
-        run: test "$WINDOWS_TESTS" = success
+        run: |
+          test "$ENGINE" = success
+          test "$SUPPLY_CHAIN" = success
+          test "$WINDOWS_TESTS" = success
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
       - run: cargo build --locked --release -p fastedit --features bench
@@ -79,6 +84,15 @@ jobs:
           $programs = @(Get-ChildItem dist -Recurse -Filter *.exe)
           if ($programs.Count -ne 1 -or $programs[0].Name -ne 'fastedit.exe') { throw "download holds: $($programs.Name -join ', ')" }
           Get-FileHash dist/*.exe, target/fastedit-bench.exe | Format-List Path, Hash
+      # The widgets, and pictures of them to look at. Kept apart from what people download.
+      - run: cargo test --locked --release -p fast-ui
+      - run: |
+          foreach ($theme in 'light', 'dark') {
+            foreach ($scale in '1', '1.5') {
+              cargo run --locked --release -p fast-ui --example gallery -- --theme $theme --scale $scale --png "ui-gallery/$theme-$scale.png"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fastedit
@@ -90,15 +104,6 @@ jobs:
           name: fastedit-bench
           if-no-files-found: error
           path: target/fastedit-bench.exe
-      # The widgets, and pictures of them to look at. Kept apart from what people download.
-      - run: cargo test --locked --release -p fast-ui
-      - run: |
-          foreach ($theme in 'light', 'dark') {
-            foreach ($scale in '1', '1.5') {
-              cargo run --locked --release -p fast-ui --example gallery -- --theme $theme --scale $scale --png "ui-gallery/$theme-$scale.png"
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
-          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ui-gallery

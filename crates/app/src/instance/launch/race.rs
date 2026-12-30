@@ -201,7 +201,7 @@ impl Slow {
 
 impl Receiver for Slow {
     fn offers(&self, action: &str) -> bool {
-        matches!(action, "status" | "show")
+        matches!(action, "status" | "open" | "show")
     }
 
     fn take(&self, _: Request) -> Answer {
@@ -297,8 +297,8 @@ fn a_forwarded_input_without_an_answer_says_so_once() {
         std::process::exit(if matches!(super::input(), Err(0)) { 0 } else { 1 });
     }
     let _pipe = pipe();
-    let status = Action::Status(Files { files: vec![FileRef::new(name(0))] });
-    for (id, action) in [("status-wait", status), ("show-wait", Action::Show {})] {
+    let open = direct(&[name(0).into()]).unwrap().action;
+    for (id, action) in [("open-wait", open), ("show-wait", Action::Show {})] {
         let request = Request { id: id.into(), action };
         // The server's 30 s watchdog outlasts both the 14 s startup guard
         // and the parent's 15 s wait for the child.
@@ -425,7 +425,11 @@ fn actions_of_other_tools_are_not_offered_through_the_pipe() {
     let _pipe = pipe();
     let server = Server::start(EDITOR, Arc::new(crate::instance::Listener)).unwrap();
     let exe = std::env::current_exe().unwrap();
-    for (id, action) in [("hide", Action::HideResults {}), ("note", Action::QuickNote {})] {
+    let status = Action::Status(Files { files: vec![FileRef::new(name(0))] });
+    let moved = Action::Moved(fast_protocol::Moved { from: FileRef::new(name(1)), to: FileRef::new(name(2)) });
+    for (id, action) in [
+        ("status", status), ("move", moved), ("hide", Action::HideResults {}), ("note", Action::QuickNote {}),
+    ] {
         assert_eq!(ask(EDITOR, &exe, &Request { id: id.into(), action }).unwrap().code, Code::ACTION);
     }
     drop(server);

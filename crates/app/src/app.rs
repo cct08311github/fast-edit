@@ -481,6 +481,10 @@ impl App {
     /// unsaved changes remains outstanding until `answer`.
     /// Otherwise says how soon to look again, if any is waiting.
     pub fn next_question(&mut self, since_key: Option<Duration>) -> Result<Modal, Option<Duration>> {
+        self.question_after(since_key, self.failed_since.elapsed())
+    }
+
+    pub(crate) fn question_after(&mut self, since_key: Option<Duration>, since_failure: Duration) -> Result<Modal, Option<Duration>> {
         if self.asking.is_some() {
             return Err(None);
         }
@@ -491,7 +495,7 @@ impl App {
         let mut soonest: Option<Duration> = None;
         for i in 0..self.modals.len() {
             let m = &self.modals[i];
-            let gathering = (opening && m.tab == GATHERED).then(|| self.failed_since.elapsed());
+            let gathering = (opening && m.tab == GATHERED).then_some(since_failure);
             let waiting = Waiting { background: m.background || composing, since_key, composing, gathering };
             let wait = if self.quit && !composing { Duration::ZERO } else { timing::hold(waiting) };
             if wait.is_zero() {

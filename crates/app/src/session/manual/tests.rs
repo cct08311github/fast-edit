@@ -137,7 +137,9 @@ fn import_checks_space_before_consent_and_again_after_new_work() {
             path: Some(format!(r"\\share.test\public\item-{n}.txt")),
             ..Default::default()
         }).collect();
-        Import { session: Session { tabs, ..Default::default() }, questions: VecDeque::from(["May I?".into()]) }
+        let mut session = Session { tabs, ..Default::default() };
+        let questions = instance::session_questions(&mut session).unwrap();
+        Import { session, questions }
     };
     for early in [false, true] {
         let mut a = app();
@@ -171,9 +173,93 @@ fn a_nearly_full_import_reserves_only_the_possible_recent_names() {
     };
     assert!(a.recent_files.on);
     assert!(a.check_room(&paths(260)).is_ok());
+    let full = paths(260);
+    for e in full.tabs.iter().rev().take(fastedit_core::shelf::RECENT) {
+        a.recent_files.add(Path::new(e.path.as_ref().unwrap()));
+    }
+    assert!(a.check_room(&full).is_ok());
     assert!(a.check_room(&paths(276)).is_err());
     a.recent_files.set_on(false);
     assert!(a.check_room(&paths(276)).is_ok());
+}
+
+#[test]
+fn already_open_files_never_need_network_or_large_batch_consent() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let list = d.0.join("duplicates.fes");
+    let mut a = app();
+    let first = a.id();
+    let known = r"\\known.test\share\file.txt";
+    a.tab_mut().buf.path = Some(known.into());
+    let mut tabs = vec![Entry { path: Some(known.to_owned()), ..Default::default() }];
+    tabs.extend((0..fastedit_core::tabs::ASK_ABOVE).map(|n| d.entry(n)));
+    fs::write(&list, Session { tabs, ..Session::default() }.encode().unwrap()).unwrap();
+    a.load_session_file(list);
+    run_posted(&mut a, |a| idle(a) || !a.modals.is_empty());
+    assert!(idle(&a) && a.modals.is_empty());
+    assert_eq!((a.id(), a.tabs.len()), (first, fastedit_core::tabs::ASK_ABOVE + 1));
+    assert!(a.tabs.iter().all(|t| t.buf.opening == 0));
+}
+
+#[test]
+fn network_prompts_follow_remaining_servers_even_between_answers() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let list = d.0.join("servers.fes");
+    let host = |n| format!(r"\\host{n}.test\share\doc.txt");
+    let tabs = (0..9).map(|n| Entry { path: Some(host(n)), ..Default::default() }).collect();
+    fs::write(&list, Session { tabs, ..Session::default() }.encode().unwrap()).unwrap();
+    for late in [false, true] {
+        let mut a = app();
+        let first = a.id();
+        a.push(Cmd::Insert("keep".into(), EditKind::Typing));
+        if !late {
+            a.tab_mut().buf.path = Some(host(0).into());
+        }
+        a.load_session_file(list.clone());
+        run_posted(&mut a, |a| !a.modals.is_empty());
+        let Ask::Import(batch, text) = a.modals.pop_front().unwrap().ask else { panic!() };
+        assert_eq!(a.tabs.len(), 1);
+        assert!(text.contains(if late { "第 1／2 組" } else { "第 1／1 組" }));
+        assert_eq!(text.contains("host0.test"), late);
+        assert_eq!(text.contains("host8.test"), !late);
+        if late {
+            a.tab_mut().buf.path = Some(host(8).into());
+        }
+        a.answer_import(batch, true);
+        assert!(idle(&a) && a.modals.is_empty());
+        assert_eq!((a.id(), a.tabs.len()), (first, 9));
+        assert!(a.tabs.iter().all(|t| t.buf.opening == 0));
+        assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn removing_an_earlier_duplicate_preserves_the_imported_selection_if_the_window_empties() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let list = d.0.join("selection.fes");
+    let mut tabs = vec![d.entry(1), d.entry(2), d.entry(3)];
+    let selected = PathBuf::from(tabs[2].path.as_ref().unwrap());
+    let mut a = app();
+    a.tab_mut().buf.path = Some(PathBuf::from(tabs[0].path.as_ref().unwrap()));
+    tabs.push(Entry { path: Some(r"\\later.test\share\doc.txt".into()), ..Default::default() });
+    fs::write(&list, Session { tabs, active: 2, ..Session::default() }.encode().unwrap()).unwrap();
+    a.load_session_file(list);
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    let Ask::Import(batch, _) = a.modals.pop_front().unwrap().ask else { panic!() };
+    let first = a.id();
+    a.new_tab();
+    a.remove_tabs(&[first], a.id());
+    assert!(a.pristine());
+    a.answer_import(batch, true);
+    run_posted(&mut a, |a| idle(a) && a.tab().buf.wanted().is_none());
+    assert_eq!((a.tabs.len(), a.active), (3, 1));
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&selected));
+    assert_eq!(a.tab().buf.state, State::Ready);
+    assert!(a.tabs.iter().filter(|t| t.id != a.id()).all(|t| t.buf.parked.is_some() && t.buf.opening == 0));
+    watch::unwatch(a.id());
 }
 
 #[test]
@@ -492,7 +578,10 @@ fn answering_an_import_while_quitting_releases_the_transfer() {
     let mut a = app();
     let before = a.id();
     assert!(a.begin_manual(Transfer::Reading));
-    let batch = Import { session: Session::default(), questions: VecDeque::from(["confirm".into()]) };
+    let entry = Entry { path: Some(r"\\test.example\share\file".into()), ..Default::default() };
+    let mut session = Session { tabs: vec![entry], ..Default::default() };
+    let questions = instance::session_questions(&mut session).unwrap();
+    let batch = Import { session, questions };
     a.next_import(Box::new(batch));
     let Ask::Import(batch, _) = a.modals.pop_front().unwrap().ask else { panic!() };
     a.quit_asked();

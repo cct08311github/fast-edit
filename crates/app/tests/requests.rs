@@ -218,17 +218,14 @@ fn reports_only_implemented_actions_and_no_window_is_needed() {
     assert_eq!(fields["program_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         fields["actions"],
-        serde_json::json!(["open", "show", "status", "moved"])
+        serde_json::json!(["open", "show"])
     );
     let answer = reply(br#"{"version":1,"request_id":"q1","action":"status","files":[{"path":"C:\\synthetic\\a"},{"path":"\\\\offline\\share\\b"}]}"#, "q1");
-    assert_eq!(answer.code, Code::TAKEN);
-    assert_eq!(
-        answer.result["states"],
-        serde_json::json!(["unknown", "unknown"])
-    );
+    assert_eq!(answer.code, Code::ACTION);
+    assert!(answer.result.is_empty());
 }
 
-/// Absence of a session on disk proves nothing about independent windows.
+/// A paused action must not read, create or rewrite a saved session.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn cold_status_is_independent_of_any_saved_session() {
@@ -236,20 +233,22 @@ fn cold_status_is_independent_of_any_saved_session() {
     let workspace = support::Workspace::new("status");
     let base = &workspace.0;
     let state = base.join(r"FastEdit\state");
-    let states = || {
+    let status = || {
         let mut command = workspace.command();
         command.arg("--request");
         let ask = br#"{"version":1,"request_id":"q1","action":"status","files":[{"path":"C:\\synthetic\\a"}]}"#;
         let (exit, output) = run(command, Some(ask.to_vec()));
         assert_eq!(exit, 0);
-        Answer::read(&output, "q1").unwrap().result["states"].clone()
+        let answer = Answer::read(&output, "q1").unwrap();
+        assert!(answer.result.is_empty());
+        answer.code
     };
-    assert_eq!(states(), serde_json::json!(["unknown"]));
+    assert_eq!(status(), Code::ACTION);
     assert!(!state.try_exists().unwrap());
     std::fs::create_dir_all(&state).unwrap();
-    assert_eq!(states(), serde_json::json!(["unknown"]));
+    assert_eq!(status(), Code::ACTION);
     std::fs::write(state.join("session.0"), b"sample").unwrap();
-    assert_eq!(states(), serde_json::json!(["unknown"]));
+    assert_eq!(status(), Code::ACTION);
     assert_eq!(std::fs::read(state.join("session.0")).unwrap(), b"sample");
 }
 
@@ -268,9 +267,8 @@ fn a_cold_move_without_a_session_answers_without_creating_one() {
     let (exit, output) = run(command, Some(serde_json::to_vec(&data).unwrap()));
     assert_eq!(exit, 0);
     let answer = Answer::read(&output, "cold-move").unwrap();
-    assert_eq!(answer.code, Code::TAKEN);
-    assert_eq!(answer.result["followed"], 0);
-    assert_eq!(answer.result["kept"], 0);
+    assert_eq!(answer.code, Code::ACTION);
+    assert!(answer.result.is_empty());
     assert!(!workspace.0.join("FastEdit").try_exists().unwrap());
 }
 

@@ -63,6 +63,10 @@ fn input_requires_a_single_verified_local_entry_without_drafts() {
 
     let mut bad = Vec::new();
     let e = origin.entry.clone();
+    for name in [r"\\host\share\a", "//host/share/a", r"\\?\C:\a", r"C:a", r"\a", "a", r"1:\a"] {
+        assert!(local_name(&Entry { path: Some(name.into()), ..e.clone() }).is_none(), "{name}");
+    }
+    assert_eq!(local_name(&Entry { path: Some(r"d:\a".into()), ..e.clone() }), Some(Path::new(r"d:\a")));
     let predecessor = Entry { previous_backup: Some([6; 16]), ..e.clone() };
     assert!(Session { tabs: vec![predecessor], ..Default::default() }.encode().is_err());
     let mut journal = vec![0, 0];
@@ -157,11 +161,17 @@ fn an_expired_launch_stays_reserved_until_the_window_processes_the_result() {
     let id = a.id();
     let origin = Origin::capture(a.tab()).unwrap();
     assert!(!STARTING.swap(true, Ordering::AcqRel));
+    let revision = a.tab().buf.doc.revision();
+    a.tab_mut().view.queue.push_back(Cmd::Insert("late".into(), EditKind::Typing));
     Starting.deliver(id, origin, true, Instant::now(), Err(true));
     assert!(STARTING.load(Ordering::Acquire));
     run_posted(&mut a, |_| !STARTING.load(Ordering::Acquire));
     assert_eq!(a.id(), id);
-    assert_eq!(a.tab().buf.message, UNCERTAIN);
+    assert_eq!(a.tab().buf.message, TIMED_OUT);
+    assert!(TIMED_OUT.contains("30 秒"));
+    assert_eq!(a.tab().buf.doc.revision(), revision);
+    assert!(matches!(a.tab().view.queue.front(), Some(Cmd::Insert(text, _)) if text == "late"));
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, TEXT.len() as u64, crate::view::UI).unwrap(), TEXT);
 }
 
 #[test]

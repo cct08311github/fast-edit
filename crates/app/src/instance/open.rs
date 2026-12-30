@@ -234,11 +234,11 @@ impl Batch {
 /// Manual sessions may outlive this process. Only an explicit UNC path
 /// keeps the same server name when the tab is eventually selected. Drive
 /// letters must resolve to a direct local device, both now and at each read.
-pub(crate) fn session_questions(s: &mut Session) -> io::Result<VecDeque<String>> {
+pub(crate) fn session_questions(s: &mut Session) -> io::Result<SessionQuestions> {
     session_questions_with(s, Drives::default())
 }
 
-fn session_questions_with(s: &mut Session, mut drives: Drives) -> io::Result<VecDeque<String>> {
+fn session_questions_with(s: &mut Session, mut drives: Drives) -> io::Result<SessionQuestions> {
     let mut local = BTreeSet::new();
     let mut servers = BTreeSet::new();
     let mut restrictions = Vec::with_capacity(s.tabs.len());
@@ -254,7 +254,7 @@ fn session_questions_with(s: &mut Session, mut drives: Drives) -> io::Result<Vec
                 return Err(io::Error::other("無法確認工作階段的磁碟位置。網路檔案請改用完整的 UNC 路徑"));
             }
         } else {
-            let host = drives.remote(name).unwrap_or_default();
+            let host = network::unc_host(name).unwrap_or_default();
             if !named_server(&host) {
                 return Err(io::Error::other("無法確認工作階段的伺服器名稱"));
             }
@@ -266,26 +266,65 @@ fn session_questions_with(s: &mut Session, mut drives: Drives) -> io::Result<Vec
     for (entry, local_only) in s.tabs.iter_mut().zip(restrictions) {
         entry.local_only = local_only;
     }
-    Ok(questions(s.tabs.len(), servers, Vec::new()))
+    Ok(SessionQuestions { count: s.tabs.len(), servers, answered: 0 })
+}
+
+// Only validated entries reach the window. The list can shrink while a
+// question is open, but an entry removed as a duplicate never comes back.
+pub(crate) struct SessionQuestions {
+    count: usize,
+    servers: BTreeSet<String>,
+    answered: usize,
+}
+
+impl SessionQuestions {
+    pub(crate) fn next(&mut self, s: &Session) -> Option<String> {
+        if self.count != s.tabs.len() {
+            self.count = s.tabs.len();
+            let needed: BTreeSet<_> = s.tabs.iter().filter_map(|e| network::unc_host(e.path.as_deref()?)).collect();
+            self.servers.retain(|host| needed.contains(host));
+        }
+        let mut text = if self.answered == 0 { count_prompt(self.count) } else { String::new() };
+        if self.servers.is_empty() {
+            return (!text.is_empty()).then(|| {
+                self.answered += 1;
+                text + "是否開啟這批檔案？"
+            });
+        }
+        let total = self.answered + self.servers.len().div_ceil(8);
+        let names: Vec<_> = (0..8).map_while(|_| self.servers.pop_first()).collect();
+        self.answered += 1;
+        ask_servers(&mut text, &names, self.answered, total);
+        Some(text)
+    }
+}
+
+fn count_prompt(count: usize) -> String {
+    if count > ASK_ABOVE {
+        format!("要求一次開啟 {count} 個檔案，需要一些時間和記憶體。\n\n")
+    } else {
+        String::new()
+    }
+}
+
+fn ask_servers(prompt: &mut String, names: &[String], page: usize, total: usize) {
+    prompt.push_str("開啟下列位置時 Windows 可能自動傳送登入資訊。網路磁碟機會以完整的 UNC 路徑開啟。");
+    for server in names {
+        prompt.push('\n');
+        prompt.push_str(server);
+    }
+    prompt.push_str(&format!("\n\n是否允許連線？（第 {page}／{total} 組，全部同意才會開啟）"));
 }
 
 fn questions(count: usize, servers: BTreeSet<String>, unsure: Vec<String>) -> VecDeque<String> {
-    let mut prompt = String::new();
-    if count > ASK_ABOVE {
-        prompt = format!("要求一次開啟 {count} 個檔案，需要一些時間和記憶體。\n\n");
-    }
+    let mut prompt = count_prompt(count);
     let mut questions = VecDeque::new();
     if !servers.is_empty() {
         // A mapped drive can be disconnected. A name in a tab, even
         // one recently used, is not evidence of a current login.
         let servers: Vec<_> = servers.into_iter().collect();
         for (page, names) in servers.chunks(8).enumerate() {
-            prompt += "開啟下列位置時 Windows 可能自動傳送登入資訊。網路磁碟機會以完整的 UNC 路徑開啟。";
-            for server in names {
-                prompt.push('\n');
-                prompt += server;
-            }
-            prompt += &format!("\n\n是否允許連線？（第 {}／{} 組，全部同意才會開啟）", page + 1, servers.len().div_ceil(8));
+            ask_servers(&mut prompt, names, page + 1, servers.len().div_ceil(8));
             questions.push_back(std::mem::take(&mut prompt));
         }
     }
@@ -328,9 +367,9 @@ fn session_paths_need_direct_local_disks_or_explicit_servers() {
     let mut session = Session::default();
     session.tabs.push(entry(format!(r"{system}\file"), false));
     session.tabs.push(entry(r"\\Host\Share\file".into(), true));
-    let pages = session_questions(&mut session).unwrap();
-    assert_eq!(pages.len(), 1);
-    assert!(pages[0].lines().any(|line| line == "host"));
+    let mut pages = session_questions(&mut session).unwrap();
+    assert!(pages.next(&session).unwrap().lines().any(|line| line == "host"));
+    assert!(pages.next(&session).is_none());
     assert!(session.tabs[0].local_only && !session.tabs[1].local_only);
     if let Ok(drive) = std::env::var("FASTEDIT_TEST_DRIVE") {
         session.tabs.push(entry(format!("{drive}file"), false));

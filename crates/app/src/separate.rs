@@ -24,6 +24,7 @@ pub(crate) const FROM_TAB: &str = "--from-tab";
 pub(crate) const BENCH: &str = "量測版不支援在新視窗開啟檔案，請使用一般版。";
 const SAVE_FIRST: &str = "請先將檔案儲存到本機一般資料夾，再於新視窗開啟。";
 const UNCERTAIN: &str = "無法核對新視窗中的檔案與原頁籤相同，已保留原頁籤。新視窗可能已開啟。";
+const TIMED_OUT: &str = "新視窗未能在 30 秒內完成核對，已保留原頁籤。請先確認新視窗是否已開啟。";
 const FAILED: &str = "無法在新視窗開啟，已保留原頁籤。";
 // How long a child of ours may take to close when asked.
 const CLOSING: Duration = Duration::from_secs(2);
@@ -59,6 +60,10 @@ impl Starting {
             // Even an expired result owns the launch until the UI handles
             // it, or the queue discards the callback for a vanished tab.
             let _guard = self;
+            if Instant::now() >= until {
+                a.tabs[i].buf.message = TIMED_OUT.into();
+                return;
+            }
             match &mut child {
                 Ok(child) => {
                     let confirmed = Instant::now() < until && matches!(child.try_wait(), Ok(None));
@@ -79,9 +84,11 @@ pub(crate) struct Request {
 }
 
 fn local_name(e: &Entry) -> Option<&Path> {
+    use std::path::{Component, Prefix};
     let name = e.path.as_deref()?;
     let path = Path::new(name);
-    (e.local_only && !name.starts_with('\\') && path.is_absolute() && fast_protocol::is_path_accepted(name)).then_some(path)
+    let disk = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+    (e.local_only && disk && path.is_absolute() && fast_protocol::is_path_accepted(name)).then_some(path)
 }
 
 /// This switch is public input. Never accept a backup reference, a recent

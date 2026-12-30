@@ -10,6 +10,8 @@
 
 ## 現況
 
+- **第 1 步整合中（2026-12-30，Codex）。** 已調整公開動作、工作階段匯入的容量與確認範圍、重複開檔提示、背景檔案回收及視窗移交。驗收未完成，禁止合併與發佈。先完成第五輪逐項核對、定案版相依更新和整批驗收，再進入審查。
+
 - **頁籤狀態整理完成（2026-12-30，Claude），待 ai-review。** 範圍 `bbd8d50` 之後、接續分支上 `crates/app` 的變更。約 25 個進行中旗標改成 `tab/doing.rs` 的單一狀態與動作編號，「可否開始」只問 `can_start`，「可否關閉」只問 `keeps_open`，規則見[設計](design.md#頁籤的進行中動作)。不改行為，唯一差別是極少見的先後順序，也寫在該節。`36f16b0` 的 [Windows 檢查](https://github.com/cct08311github/fast-edit/actions/runs/52575102020)全部通過，主程式 1,117 項，三台量測各 110 項達標、未量測 0 項。之後只改了文件與還原 `ci.yml`。沒參與撰寫的審查者做過 Code Review 與安全檢查各一輪，沒有必修，小建議已處理。
 - fast-common 已定案：`f60e38acaaefc259b5db16d2c0125065ba5cc706`（在它的 `main`），可以釘選。本庫尚未換，仍在 `f3ffb6d`。
 - 第 0、1 步由 PR #1 整合。#11 按多檔案、內容保護與單一視窗的整合範圍結案。#7、#28、#32 已結案。#30、#35、#36、#37 的結案進度以各議題及 PR 的完工紀錄為準。
@@ -23,7 +25,7 @@
 
 程式留著，不刪、不再修，平時的差異審查不另外送審。啟用前要審過，正式版的全版審查仍包含這些程式。發現必修問題照審查規則處理。
 
-- `status` 與 `moved` 兩個動作：還沒有工具會呼叫。`crates/app/src/instance.rs` 的 `ACTIONS` 目前仍宣告這兩項，下次改程式時先拿掉宣告並調整測試，處理程式保留。拿掉之前這兩項仍可被呼叫，不可當成未啟用。
+- `status` 與 `moved` 已從 `ACTIONS` 移除，內部處理程式保留。從管道及 `--request` 送來的這兩種要求都應回代碼 4。
 - `crates/ui`：主程式沒有使用。日後改用 fast-common 的版本時整個移除。
 
 ## 審查
@@ -69,7 +71,7 @@
 
 目標是發佈 1.0 正式版。依序做，中間不用再問使用者要不要繼續；合併與發佈前要問。每一項都照[審查規則](workflow.md#審查與交付)，並先看[設計的後續步驟](design.md#後續步驟)與[功能對照表](功能對照.md)。
 
-1. **收完第 1 步（[#37](https://github.com/cct08311github/fast-edit/issues/37)，含 #30、#35、#36）。** 對照第五輪 42 份報告逐項確認剩餘的必修，依 `cd2e0e6` 的驗收條件先補測試再修正。新修正沿用 `tab/doing.rs` 的狀態，不加新的旗標。同一批拿掉 `ACTIONS` 對 `status` 與 `moved` 的宣告，處理程式保留（見上節）。
+1. **收完第 1 步（[#37](https://github.com/cct08311github/fast-edit/issues/37)，含 #30、#35、#36）。** 對照第五輪 42 份報告逐項確認剩餘的必修，依 `cd2e0e6` 的驗收條件先補測試再修正。新修正沿用 `tab/doing.rs` 的狀態，不加新的旗標。公開動作調整見上節。
 2. **換成 fast-common 定案版 `f60e38a`。** 先讀它的 [HANDOFF「工具換提交時會碰到的改變」](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/docs/HANDOFF.md)與[溝通格式](https://github.com/cct08311github/fast-common/blob/f60e38acaaefc259b5db16d2c0125065ba5cc706/protocol/SPEC.md)。
    - 改 `crates/app/Cargo.toml` 的 `rev` 與 `Cargo.lock`，並更新[設計](design.md#與其他工具整合)裡的規格連結。重跑 `python3 tools/licences.py` 與 `cargo deny`。
    - `--request` 的答案前面多了 4 位元組小端序長度。`crates/app/tests/requests.rs` 自己讀輸出，`run`、`read_output`、`reply` 要改成先讀長度再讀內容，並測長度不足、過長與內容被截斷。`--capabilities` 沒有長度，不可一起改。收下要求後、送出答案前不可印字，而且一定要回答。

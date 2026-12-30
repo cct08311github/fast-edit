@@ -12,7 +12,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::process::Stdio;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::*;
 
@@ -97,9 +97,26 @@ fn transfer(entry: Entry) -> (Option<[u8; 3]>, bool) {
         writer.write_all(&input).unwrap();
         drop(writer);
         let mut reply = [0; 3];
-        let _ = tx.send(reader.read_exact(&mut reply).ok().map(|_| reply));
+        // Only a clean EOF before the first byte can be a refusal. A
+        // partial marker or a read error is a broken exchange.
+        let response = match reader.read(&mut reply[..1]).unwrap() {
+            0 => None,
+            _ => {
+                reader.read_exact(&mut reply[1..]).unwrap();
+                Some(reply)
+            }
+        };
+        let _ = tx.send(response);
     });
-    let result = rx.recv_timeout(Duration::from_secs(20));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let result = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if matches!(result, Ok(None)) {
+        while guard.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "refusing child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(guard.0.wait().unwrap().code(), Some(2), "unexpected child exit");
+    }
     let running = guard.0.try_wait().unwrap().is_none();
     // This test owns the synthetic child, including on timeout.
     drop(guard);
@@ -133,6 +150,6 @@ fn an_independent_window_acknowledges_only_a_current_saved_file() {
     // The child is alive and answered, but a move must retain both tabs.
     assert_eq!(transfer(Entry { caret: 6, ..entry.clone() }), (Some(*b"FE2"), true));
     entry.stamp.as_mut().unwrap().len += 1;
-    assert!(transfer(entry).0.is_none());
+    assert_eq!(transfer(entry), (None, false));
     assert_eq!(std::fs::read(&path).unwrap(), data.as_bytes());
 }

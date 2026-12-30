@@ -312,6 +312,16 @@ impl App {
             self.shown();
         }
         self.advance();
+        // The isolated race test must not poll the lock or enable a
+        // paused protocol action to observe acquisition. No user data.
+        #[cfg(all(feature = "test-hooks", not(test)))]
+        if self.journal.store.is_some()
+            && std::env::var_os("FASTEDIT_TEST_APPDATA").is_some()
+            && std::env::var("FASTEDIT_TEST_LEASE").as_deref() == Ok("1")
+        {
+            use std::io::Write;
+            let _ = io::stderr().write_all(b"LEASED");
+        }
     }
 
     fn open_early(&mut self) {

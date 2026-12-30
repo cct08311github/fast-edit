@@ -10,20 +10,27 @@ use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW
 use windows::Win32::System::ProcessStatus::K32EnumProcessModules;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-static AT_MAIN: OnceLock<Vec<String>> = OnceLock::new();
+static AT_MAIN: OnceLock<Option<Vec<String>>> = OnceLock::new();
 /// Full paths: loaded on entering main, and added up to the first frame.
-static SEEN: OnceLock<[Vec<String>; 2]> = OnceLock::new();
+static SEEN: OnceLock<Option<[Vec<String>; 2]>> = OnceLock::new();
+
+fn module_count(ok: bool, needed: u32, capacity: usize) -> Option<usize> {
+    let bytes = needed as usize;
+    let size = size_of::<HMODULE>();
+    let count = bytes / size;
+    (ok && bytes.is_multiple_of(size) && (1..=capacity).contains(&count)).then_some(count)
+}
 
 /// The K32 form is part of kernel32, so asking loads nothing.
-fn loaded() -> Vec<String> {
+fn loaded() -> Option<Vec<String>> {
     let mut m = [HMODULE::default(); 1024];
     let mut needed = 0;
     let ok = unsafe { K32EnumProcessModules(GetCurrentProcess(), m.as_mut_ptr(), size_of_val(&m) as u32, &mut needed) };
-    let n = if ok.as_bool() { (needed as usize / size_of::<HMODULE>()).min(m.len()) } else { 0 };
+    let n = module_count(ok.as_bool(), needed, m.len())?;
     // Resolve names in this snapshot. A handle may be invalid or reused by
     // the time of the next one. Reuse the buffer during the startup measurement.
     let mut buffer = vec![0u16; 32768];
-    m[..n].iter().filter_map(|&m| path(m, &mut buffer)).collect()
+    m[..n].iter().map(|&m| path(m, &mut buffer)).collect()
 }
 fn path(m: HMODULE, b: &mut [u16]) -> Option<String> {
     let n = unsafe { GetModuleFileNameW(Some(m), b) } as usize;
@@ -35,9 +42,8 @@ pub fn enter() {
 }
 /// Call once the time of the first frame has been taken.
 pub fn first_frame() {
-    let now = loaded();
-    let before = AT_MAIN.get().map_or(&[][..], |v| v);
-    let _ = SEEN.set(snapshots(before, now));
+    let before = AT_MAIN.get().and_then(Option::as_deref);
+    let _ = SEEN.set(before.zip(loaded()).map(|(old, now)| snapshots(old, now)));
 }
 
 fn snapshots(before: &[String], now: Vec<String>) -> [Vec<String>; 2] {
@@ -62,6 +68,10 @@ fn version_field(block: &[u8], p: *const u8, len: usize, unit: usize) -> Option<
     let end = at.checked_add(len.checked_mul(unit)?)?;
     Some(block.get(at..end)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
 }
+fn language_pairs(words: &[u16]) -> impl Iterator<Item = (u16, u16)> + '_ {
+    words.chunks_exact(2).map(|pair| (pair[0], pair[1])).chain([(0x409, 1200), (0x409, 1252)])
+}
+
 /// The company a file says made it.
 fn company(path: &str) -> Option<String> {
     let path = wide(path);
@@ -72,10 +82,10 @@ fn company(path: &str) -> Option<String> {
     let mut block = vec![0u8; n as usize];
     unsafe { GetFileVersionInfoW(PCWSTR(path.as_ptr()), None, n, block.as_mut_ptr().cast()) }.ok()?;
     // (language, code page) pairs; some files name none that matches, so usual ones follow.
-    let mut languages = query(&block, "\\VarFileInfo\\Translation", 1).unwrap_or_default();
-    languages.extend([0x409, 1200, 0x409, 1252]);
-    languages.chunks_exact(2).find_map(|l| {
-        let s = query(&block, &format!("\\StringFileInfo\\{:04x}{:04x}\\CompanyName", l[0], l[1]), 2)?;
+    let languages = query(&block, "\\VarFileInfo\\Translation", 1).unwrap_or_default();
+    let mut pairs = language_pairs(&languages);
+    pairs.find_map(|(language, page)| {
+        let s = query(&block, &format!("\\StringFileInfo\\{language:04x}{page:04x}\\CompanyName"), 2)?;
         let n = s.iter().position(|&c| c == 0).unwrap_or(s.len());
         Some(String::from_utf16_lossy(&s[..n]))
     })
@@ -96,7 +106,11 @@ fn names(paths: &[String]) -> Vec<String> {
 
 /// Lines for the result file of one start.
 pub fn lines() -> String {
-    let Some(seen) = SEEN.get() else { return String::new() };
+    module_lines(SEEN.get().and_then(Option::as_ref))
+}
+
+fn module_lines(seen: Option<&[Vec<String>; 2]>) -> String {
+    let Some(seen) = seen else { return "模組清單\t未完整記錄\r\n".into() };
     let row = |title: &str, v: Vec<String>| format!("{title}\t{}\t{}\r\n", v.len(), v.join(", "));
     row("模組：進入 main 時", names(&seen[0])) + &row("模組：到第一個畫面新增", names(&seen[1])) + &row("非 Microsoft 的模組", others(seen))
 }
@@ -116,7 +130,7 @@ fn wrap(names: &[String]) -> Vec<String> {
 /// The section of the report. `main` and `frame` are when those happened, in
 /// milliseconds after the process was created.
 pub fn report(main: Option<f64>, frame: Option<f64>) -> Vec<String> {
-    let Some(seen) = SEEN.get() else { return vec!["未記錄".into()] };
+    let Some(seen) = SEEN.get().and_then(Option::as_ref) else { return vec!["模組清單未完整記錄".into()] };
     let (first, added) = (seen[0].len(), seen[1].len());
     let mut r = vec![format!("進入 main 時：{first} 個")];
     r.extend(wrap(&names(&seen[0])));
@@ -138,6 +152,25 @@ pub fn report(main: Option<f64>, frame: Option<f64>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_or_missing_module_lists_cannot_mean_zero_modules() {
+        let bytes = size_of::<HMODULE>() as u32;
+        assert_eq!(module_count(true, bytes * 1024, 1024), Some(1024));
+        for (ok, needed) in [(false, bytes), (true, 0), (true, bytes + 1), (true, bytes * 1025)] {
+            assert_eq!(module_count(ok, needed, 1024), None);
+        }
+        let missing = module_lines(None);
+        assert!(missing.contains("未完整記錄"));
+        assert!(!missing.contains("\t0\t"));
+    }
+
+    #[test]
+    fn a_partial_language_entry_cannot_shift_the_fallback_pairs() {
+        assert_eq!(language_pairs(&[0x404, 950, 0x411]).collect::<Vec<_>>(),
+            [(0x404, 950), (0x409, 1200), (0x409, 1252)]);
+        assert_eq!(language_pairs(&[]).collect::<Vec<_>>(), [(0x409, 1200), (0x409, 1252)]);
+    }
 
     #[test]
     fn version_fields_must_fit_in_the_returned_block() {

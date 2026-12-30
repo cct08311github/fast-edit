@@ -3,37 +3,24 @@
 //! changed, so this refuses to run while a FastEdit is open.
 #![cfg(all(windows, feature = "test-hooks", not(feature = "bench")))]
 mod support;
-use fast_protocol::{ask, Action, Answer, Code, FileRef, Files, Program, Request};
+use fast_protocol::{ask, Action, Answer, Code, Failed, FileRef, Files, Program, Request};
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
 
-fn status(path: &Path) -> Result<Answer, String> {
+fn status(path: &Path) -> Result<Answer, Failed> {
     static ASKED: AtomicU32 = AtomicU32::new(0);
     let id = format!("race-{}", ASKED.fetch_add(1, Ordering::Relaxed));
     let action = Action::Status(Files { files: vec![FileRef::new(path.to_str().unwrap())] });
     let program = Path::new(env!("CARGO_BIN_EXE_fastedit"));
-    ask(Program::FastEdit, program, &Request { id, action }).map_err(|e| format!("not sent: {e:?}"))
-}
-
-// Avoid probing the lock while a window is trying to acquire it. Even
-// a very short exclusive open can make the real attempt fail.
-fn ready(path: &Path) -> bool {
-    status(path).is_ok_and(|a| a.code == Code::TAKEN)
-}
-
-/// Whether the running window has the file among its tabs, or what it answered instead.
-fn open(path: &Path) -> Result<(), String> {
-    match status(path) {
-        Ok(a) if a.code == Code::TAKEN && a.result.get("states").is_some_and(|s| s[0] == "open") => Ok(()),
-        Ok(a) => Err(format!("code {:?}, states {:?}", a.code, a.result.get("states"))),
-        Err(e) => Err(e),
-    }
+    ask(Program::FastEdit, program, &Request { id, action })
 }
 
 /// The requested file becomes the active tab after the second failed lock attempt.
@@ -55,23 +42,57 @@ fn opened_early(pid: u32) -> bool {
 }
 
 /// Only programs started here are ever ended.
-struct Started(Vec<Child>);
+#[derive(Default)]
+struct Started {
+    children: Vec<Child>,
+    signals: Vec<mpsc::Receiver<()>>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+}
 impl Drop for Started {
     fn drop(&mut self) {
-        for child in &mut self.0 {
+        for child in &mut self.children {
             drop(support::ChildGuard(child));
+        }
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
         }
     }
 }
 
 impl Started {
     fn add(&mut self, workspace: &support::Workspace, args: &[&Path]) {
-        let child = workspace.command().args(args).spawn().unwrap();
-        self.0.push(child);
+        let child = workspace.command().args(args).env("FASTEDIT_TEST_LEASE", "1")
+            .stderr(Stdio::piped()).spawn().unwrap();
+        self.children.push(child);
+        let mut pipe = self.children.last_mut().unwrap().stderr.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        self.signals.push(rx);
+        self.readers.push(std::thread::spawn(move || {
+            let mut signal = [0; 6];
+            if pipe.read_exact(&mut signal).is_ok() && &signal == b"LEASED" {
+                let _ = tx.send(());
+            }
+        }));
     }
 
-    fn running(&mut self) -> usize {
-        self.0.iter_mut().filter_map(|c| c.try_wait().unwrap().is_none().then_some(())).count()
+    fn running(&mut self) -> Vec<usize> {
+        self.children.iter_mut().enumerate().filter_map(|(i, c)| {
+            if let Some(exit) = c.try_wait().unwrap() {
+                assert!(exit.success(), "contender {i} failed: {exit}");
+                None
+            } else {
+                Some(i)
+            }
+        }).collect()
+    }
+
+    // Probing the lock while the window is trying to acquire it can
+    // itself make the attempt fail. Wait on the test-only pipe first.
+    fn leased(&mut self) {
+        let running = self.running();
+        assert_eq!(running.len(), 1);
+        self.signals[running[0]].recv_timeout(PHASE).expect("no session was taken");
+        assert_eq!(self.running(), running);
     }
 }
 
@@ -104,7 +125,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 fn a_probe_without_a_listener_does_not_launch_a_window_or_read_a_session() {
     let _cold = support::cold();
     let area = support::Workspace::new("no-window");
-    assert!(!ready(&area.0.join("probe.txt")));
+    assert!(matches!(status(&area.0.join("probe.txt")), Err(Failed::NotRunning)));
     assert!(!area.0.join("FastEdit").try_exists().unwrap());
     drop(support::reserve_endpoint().unwrap());
 }
@@ -120,9 +141,9 @@ fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
     std::fs::write(&file, b"sample").unwrap();
 
     // The first run makes the private state folder.
-    let mut first = Started(Vec::new());
+    let mut first = Started::default();
     first.add(&workspace, &[]);
-    until("no session was taken", || ready(&file));
+    first.leased();
     assert!(held(&lock));
     drop(first);
 
@@ -131,31 +152,27 @@ fn only_one_window_takes_the_session_and_it_waits_for_a_busy_one() {
         kept = exclusive(&lock).ok();
         kept.is_some()
     });
-    let mut waiting = Started(Vec::new());
+    let mut waiting = Started::default();
     waiting.add(&workspace, &[&file]);
-    until("the requested file did not open while the lock was held", || opened_early(waiting.0[0].id()));
-    assert_eq!(status(&file).unwrap().code, Code::BUSY);
-    assert_eq!(waiting.running(), 1);
+    until("the requested file did not open while the lock was held", || opened_early(waiting.children[0].id()));
+    assert_eq!(status(&file).unwrap().code, Code::ACTION);
+    assert_eq!(waiting.running(), [0]);
+    assert!(matches!(waiting.signals[0].try_recv(), Err(mpsc::TryRecvError::Empty)));
     drop(kept);
-    let mut last;
-    let end = Instant::now() + PHASE;
-    while {
-        last = open(&file);
-        last.is_err()
-    } {
-        assert!(Instant::now() < end, "the file asked for was not opened: {last:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    waiting.leased();
+    assert!(opened_early(waiting.children[0].id()), "the requested file did not stay open");
+    assert_eq!(status(&file).unwrap().code, Code::ACTION);
     assert!(held(&lock), "a briefly held session was given up");
     drop(waiting);
 
     until("the lock was not released", || exclusive(&lock).is_ok());
-    let mut race = Started(Vec::new());
+    let mut race = Started::default();
     for _ in 0..5 {
         race.add(&workspace, &[]);
     }
-    until("more than one window stayed", || race.running() == 1);
-    until("the remaining window is not ready", || ready(&file));
+    until("expected one remaining window", || race.running().len() == 1);
+    race.leased();
+    assert_eq!(status(&file).unwrap().code, Code::ACTION);
     assert!(held(&lock), "the remaining window has no session");
     drop(race);
     until("the last window did not release its lock", || exclusive(&lock).is_ok());

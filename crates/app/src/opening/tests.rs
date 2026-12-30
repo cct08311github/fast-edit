@@ -202,10 +202,38 @@ fn a_file_system_without_identities_tells_nothing_apart() {
 #[test]
 fn failed_open_leaves_a_newer_message_intact() {
     let mut a = app();
-    for (old, kept) in [(OPENING, ""), ("輸入未完成", "輸入未完成")] {
+    for (old, kept) in [
+        (OPENING, ""),
+        ("輸入未完成", "輸入未完成"),
+        ("正在開啟…；別名提醒；輸入未完成", "別名提醒；輸入未完成"),
+        ("正在開啟…稍後", "正在開啟…稍後"),
+    ] {
         a.tab_mut().buf.message = old.into();
         a.open_ended(0, Err(io::ErrorKind::PermissionDenied.into()), path("refused"), 0, (0, 0), Load::Here);
         assert_eq!(a.tab().buf.message, kept);
+    }
+}
+
+#[test]
+fn an_alias_notice_outlives_a_concurrent_reload() {
+    let _one = posted_alone();
+    for failed in [true, false] {
+        let mut a = app();
+        let first = a.id();
+        a.open_file("a.txt".into());
+        arrive(&mut a, first, file("a.txt", 1), "a.txt", Load::Asked { made: false });
+        a.open(first, path("a.txt"), true);
+        a.open_file("link.txt".into());
+        let second = a.id();
+        assert_ne!(first, second);
+        arrive(&mut a, second, file("link.txt", 1), "link.txt", ASKED);
+        assert_eq!((a.tabs.len(), a.id()), (1, first));
+        assert!(a.tab().buf.message.starts_with(OPENING));
+        let result = if failed { Err(io::ErrorKind::PermissionDenied.into()) } else { file("a.txt", 1) };
+        arrive(&mut a, first, result, "a.txt", Load::Here);
+        assert!(!a.tab().buf.message.contains(OPENING));
+        assert_eq!(a.tab().buf.message.matches("沒有另開頁籤").count(), 1);
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&path("a.txt")));
     }
 }
 
@@ -551,9 +579,12 @@ fn several_failures_to_open_share_one_box() {
     }
     assert_eq!(a.modals.len(), 1);
     // It waits a moment for the others, not for as long as they take.
-    assert!(matches!(a.next_question(None), Err(Some(w)) if w <= fastedit_core::timing::GATHER));
-    std::thread::sleep(fastedit_core::timing::GATHER);
-    let Ok(Modal { ask: Ask::Error(t), .. }) = a.next_question(None) else { panic!("the list") };
+    use fastedit_core::timing::GATHER;
+    use std::time::Duration;
+    assert!(matches!(a.question_after(None, Duration::ZERO), Err(Some(w)) if w == GATHER));
+    let last = Duration::from_millis(1);
+    assert!(matches!(a.question_after(None, GATHER - last), Err(Some(w)) if w == last));
+    let Ok(Modal { ask: Ask::Error(t), .. }) = a.question_after(None, GATHER) else { panic!("the list") };
     assert!(t.contains("有 12 個") && t.contains("gone00.txt") && t.contains("gone09.txt"));
     assert!(!t.contains("gone10.txt") && t.contains("另有 2 個"));
     // What fails after that box has been shown starts a new list.
@@ -593,7 +624,7 @@ fn a_built_in_text_is_read_only_and_never_asks_to_be_saved() {
     a.save(blank, Some(path("copy.txt")), false);
     assert_eq!((a.tab().buf.doc.snapshot().len(), a.tab().buf.doc.dirty(), a.tab().buf.writing()), (8, false, false));
     assert!(a.tab().buf.path.is_none() && a.modals.is_empty() && !a.unsaved());
-    assert!(!crate::commands::by_name("encoding.read_big5").is_some_and(|c| (c.enabled)(&a)));
+    assert!(!(crate::commands::by_name("encoding.read_big5").unwrap().enabled)(&a));
     // It keeps its tab: a new tab and an opened file go elsewhere, and asking again returns.
     a.new_tab();
     assert_eq!(a.tab().name(), "未命名 1");

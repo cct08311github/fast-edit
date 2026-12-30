@@ -126,6 +126,37 @@ fn never_reclaim_uncertain_unsaved_or_redoable_bytes() {
 }
 
 #[test]
+fn an_unwatched_file_and_an_edited_file_do_not_evict_another_small_file() {
+    let _one = posted_alone();
+    let f = TestFile::new(b"original");
+    let other = TestFile::new(b"another");
+    let mut a = f.open();
+    let first = a.id();
+    a.open_file(other.0.clone());
+    run_posted(&mut a, |a| a.tabs.len() == 2 && a.tab().buf.digest.is_some());
+    let second = a.id();
+    a.new_tab();
+    let b = &a.tabs[0].buf;
+    let (token, stamp) = (b.token, b.stamp.unwrap());
+    let group = format!(r"unwatched-{first}\file");
+    crate::resources::starved(|| assert!(!watch::watch(first, token, group.into(), stamp, false)));
+    assert!(watch::unavailable(first, token));
+    std::fs::write(&f.0, b"external").unwrap();
+    a.trim_to(7);
+    assert!(a.tabs.iter().all(|t| t.buf.parked.is_none()));
+    assert_eq!(a.tabs[0].buf.doc.snapshot().read(0, 8, Access::Cached).unwrap(), b"original");
+    watch::unwatch(first);
+    a.tabs[0].buf.doc.edit(0, 0, b"new", 0, EditKind::Single);
+    a.trim_to(7);
+    assert!(a.tabs.iter().all(|t| t.buf.parked.is_none()));
+    a.trim_to(6);
+    assert!(a.tabs[0].buf.parked.is_none());
+    assert!(matches!(a.tabs[1].buf.parked, Some(Parked::Verified(_))));
+    assert_eq!(a.tabs[1].id, second);
+    assert_eq!(a.tabs[0].buf.doc.snapshot().read(0, 11, Access::Cached).unwrap(), b"neworiginal");
+}
+
+#[test]
 fn an_unconfirmed_target_never_becomes_the_only_copy() {
     let _one = posted_alone();
     let f = TestFile::new(b"original");

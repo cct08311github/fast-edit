@@ -37,7 +37,7 @@ pub(crate) use listener::Listener;
 #[cfg(all(windows, test))]
 pub(crate) use listener::request;
 #[cfg(windows)]
-pub(crate) use open::{session_questions, Batch, Destination};
+pub(crate) use open::{session_questions, Batch, Destination, SessionQuestions};
 
-#[cfg(windows)]
-const ACTIONS: &[&str] = &["open", "show", "status", "moved"];
+#[cfg(any(windows, test))]
+const ACTIONS: &[&str] = &["open", "show"];

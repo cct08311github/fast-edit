@@ -75,7 +75,7 @@ pub fn fingerprint(source: &Source) -> Option<[u8; 32]> {
 }
 
 impl Tab {
-    fn resident(&self) -> u64 {
+    fn resident(&self, active: bool) -> u64 {
         let b = &self.buf;
         if b.parked.is_some() {
             // Reserve for a re-read already on the way.
@@ -85,11 +85,17 @@ impl Tab {
             return 0;
         }
         if b.source.len() <= SMALL_FILE {
-            // Reserve the full amount even while the scan is still queued.
-            b.source.len()
+            // Reserve the foreground and every scan still on the way. A
+            // pinned background buffer is outside the re-readable budget.
+            if active || b.state == State::Loading || self.parkable() { b.source.len() } else { 0 }
         } else {
             b.source.cached_bytes() as u64
         }
+    }
+
+    fn parkable(&self) -> bool {
+        self.buf.state == State::Ready && self.buf.digest.is_some()
+            && self.reclaimable() && !watch::unavailable(self.id, self.buf.token)
     }
 
     fn reclaimable(&self) -> bool {
@@ -140,7 +146,7 @@ impl App {
         if i == self.active || self.tabs[i].buf.source.len() > SMALL_FILE || !self.tabs[i].reclaimable() {
             return false;
         }
-        if self.tabs.iter().map(Tab::resident).sum::<u64>() <= RESIDENT_LIMIT {
+        if self.resident_bytes() <= RESIDENT_LIMIT {
             return false;
         }
         self.tabs[i].park(Parked::First(head));
@@ -151,8 +157,12 @@ impl App {
         self.trim_to(RESIDENT_LIMIT);
     }
 
+    fn resident_bytes(&self) -> u64 {
+        self.tabs.iter().enumerate().map(|(i, t)| t.resident(i == self.active)).sum()
+    }
+
     fn trim_to(&mut self, budget: u64) {
-        let mut bytes = self.tabs.iter().map(Tab::resident).sum::<u64>();
+        let mut bytes = self.resident_bytes();
         if bytes <= budget {
             return;
         }
@@ -162,14 +172,14 @@ impl App {
                 continue;
             }
             let t = &mut self.tabs[i];
-            let size = t.resident();
+            let size = t.resident(false);
             if size == 0 || t.buf.parked.is_some() {
                 continue;
             }
             if t.buf.source.len() > SMALL_FILE {
                 // Pages, unlike the backing file or private copy, are expendable.
                 t.buf.source.drop_pages();
-            } else if t.reclaimable() && t.buf.state == State::Ready {
+            } else if t.parkable() {
                 let Some(hash) = t.buf.digest else { continue };
                 t.park(Parked::Verified(hash));
             } else {

@@ -4,6 +4,32 @@ use fast_protocol::{is_path_accepted, Answer, Code, Request};
 use serde_json::Value;
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
+#[test]
+fn the_public_reader_admits_only_open_and_show() {
+    let accepts = |name: &str| super::ACTIONS.contains(&name);
+    assert_eq!(super::ACTIONS, ["open", "show"]);
+    let mut checked = std::collections::BTreeSet::new();
+    for case in samples("requests", 178) {
+        let input = data(&case);
+        let Ok(request) = Request::read(&input, |_| true) else { continue };
+        let wire = request.to_text().unwrap();
+        let fields: Value = serde_json::from_slice(&wire).unwrap();
+        let action = fields["action"].as_str().unwrap();
+        let result = Request::read(&wire, accepts);
+        if matches!(action, "open" | "show") {
+            assert_eq!(result, Ok(request));
+        } else {
+            let refused = result.unwrap_err();
+            assert_eq!(refused.code, Code::ACTION, "{action}");
+            assert_eq!(refused.id, request.id);
+        }
+        checked.insert(action.to_owned());
+    }
+    for required in ["open", "show", "status", "moved"] {
+        assert!(checked.contains(required), "no valid fixture for {required}");
+    }
+}
+
 fn samples(kind: &str, expected: usize) -> Vec<Value> {
     static FOLDER: OnceLock<PathBuf> = OnceLock::new();
     let root = FOLDER.get_or_init(|| {

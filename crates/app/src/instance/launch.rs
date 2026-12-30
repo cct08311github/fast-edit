@@ -24,6 +24,19 @@ pub(crate) struct Start {
     pub window_request: Option<crate::separate::Request>,
     // Keep the listener alive until after the window is gone.
     server: Option<Server>,
+    // If the window closes immediately, still let the initial reply finish.
+    initial_reply: Option<InitialReply>,
+}
+
+struct InitialReply {
+    written: mpsc::Receiver<()>,
+    until: Instant,
+}
+
+impl Drop for InitialReply {
+    fn drop(&mut self) {
+        let _ = self.written.recv_timeout(self.until.saturating_duration_since(Instant::now()));
+    }
 }
 
 impl Start {
@@ -60,7 +73,7 @@ fn attempt(file: &Path, request: &Request, receiver: Arc<dyn Receiver>) -> Optio
             Err(Failed::NoAnswer) => Some(Election::NoAnswer),
             // The other window has just gone. Nothing was sent.
             Err(Failed::NotRunning) => None,
-            Err(_) => Some(Election::NotSent),
+            Err(Failed::NotAllowed(_) | Failed::Invalid(_) | Failed::NotSent(_)) => Some(Election::NotSent),
         },
     }
 }
@@ -119,7 +132,7 @@ fn after_election(independent: Start, election: Election, confirm: impl FnOnce(&
         result => {
             let text = match result {
                 Election::Closing => "另一個視窗正在關閉。要改用新視窗嗎？新視窗不記錄工作階段，沒有備份。".into(),
-                Election::NoAnswer => "另一個視窗沒有回覆，可能已經開啟檔案。仍要開新視窗嗎？".into(),
+                Election::NoAnswer => "另一個視窗沒有回覆，可能已經開啟檔案。仍要開新視窗嗎？新視窗不記錄工作階段，沒有備份。".into(),
                 Election::Answer(answer) => {
                     let why = match answer.code {
                         Code::PATH => "不支援這個檔案路徑或磁碟位置",
@@ -206,9 +219,9 @@ fn settle<R: FnOnce(&Answer) + Send + 'static>(
         Err(_) if startup.claimed.swap(true, Ordering::SeqCst) => ready.recv_timeout(SEND).ok(),
         Err(_) => None,
     };
-    let start = startup.finish();
+    let mut start = startup.finish();
     let told = match ready {
-        Some((answer, reply)) => tell(answer, reply, until),
+        Some((answer, reply)) => tell(answer, reply, until, start.as_mut()),
         None => Err(2),
     };
     if start.is_none() {
@@ -223,7 +236,9 @@ fn settle<R: FnOnce(&Answer) + Send + 'static>(
 /// Conservatively reject a late "taken" even if scheduling delayed a successful
 /// writer's return. A fast return cannot prove delivery either. Callers must
 /// check the complete reply instead of inferring it from the exit code.
-fn tell<R: FnOnce(&Answer) + Send + 'static>(answer: Answer, reply: R, until: Instant) -> Result<(), i32> {
+fn tell<R: FnOnce(&Answer) + Send + 'static>(
+    answer: Answer, reply: R, until: Instant, window: Option<&mut Start>,
+) -> Result<(), i32> {
     let taken = answer.code == Code::TAKEN;
     let (done, written) = mpsc::sync_channel(1);
     // Set by whichever comes first: the writer beginning, or this thread giving up.
@@ -240,8 +255,14 @@ fn tell<R: FnOnce(&Answer) + Send + 'static>(answer: Answer, reply: R, until: In
     })
     .map_err(|_| 2)?;
     // A refusal may still be given just after the deadline.
-    let wait = until.saturating_duration_since(Instant::now());
-    if written.recv_timeout(if taken { wait } else { wait.max(Duration::from_secs(1)) }).is_err() {
+    let by = if taken { until } else { until.max(Instant::now() + Duration::from_secs(1)) };
+    if let Some(window) = window {
+        // Serving has already been handed over. A slow reader must not
+        // delay dispatching that caller's work or the next caller's.
+        window.initial_reply = Some(InitialReply { written, until: by.min(Instant::now() + SEND) });
+        return Ok(());
+    }
+    if written.recv_timeout(by.saturating_duration_since(Instant::now())).is_err() {
         claimed.store(true, Ordering::SeqCst);
         // It may have finished just now.
         written.try_recv().map_err(|_| 2)?;
@@ -515,7 +536,7 @@ mod tests {
         tx.send((answer, move |a: &Answer| said.send(a.code).unwrap())).unwrap();
         let start = settle(&rx, until, &startup).unwrap().unwrap();
         assert!(start.primary());
-        assert_eq!(heard.try_recv(), Ok(Code::BUSY));
+        assert_eq!(heard.recv_timeout(SEND), Ok(Code::BUSY));
         let exe = std::env::current_exe().unwrap();
         assert_eq!(ask(EDITOR, &exe, &request).unwrap().code, Code::TAKEN);
         let mut app = crate::app::App::new(HWND::default(), 96.0).unwrap();
@@ -731,6 +752,24 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_window_can_run_before_its_caller_reads_the_reply() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (release, held) = mpsc::channel();
+        let (said, heard) = mpsc::channel();
+        let setup = Startup::default();
+        let until = Instant::now() + Duration::from_secs(30);
+        assert!(setup.install(Start::default(), until));
+        tx.send((Code::TAKEN.into(), move |a: &Answer| {
+            let released = held.recv_timeout(SEND).is_ok();
+            said.send((a.code, released)).unwrap();
+        })).unwrap();
+        let window = settle(&rx, until, &setup).unwrap().unwrap();
+        release.send(()).unwrap();
+        drop(window);
+        assert_eq!(heard.try_recv(), Ok((Code::TAKEN, true)));
+    }
+
+    #[test]
     fn a_window_that_serves_opens_whatever_becomes_of_the_reply() {
         let run = |left: Duration, reply: Box<dyn FnOnce(&Answer) + Send>| {
             let (tx, rx) = mpsc::sync_channel(1);
@@ -900,6 +939,7 @@ mod tests {
                 let mut asked = false;
                 let choice = after_election(start(), result, |text| {
                     assert!(text.contains(reason));
+                    assert!(text.contains("沒有備份"));
                     asked = true;
                     allow
                 });

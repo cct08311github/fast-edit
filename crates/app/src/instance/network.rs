@@ -201,6 +201,15 @@ fn query(_: u8) -> Option<String> {
     None
 }
 
+/// A literal UNC name only. No drive or network lookup on the window thread.
+#[cfg(windows)]
+pub(super) fn unc_host(path: &str) -> Option<String> {
+    match path_root(path) {
+        Root::Server { host, .. } => Some(host),
+        _ => None,
+    }
+}
+
 fn path_root(path: &str) -> Root {
     if let Some(rest) = path.strip_prefix(r"\\?\") {
         return dos_root(rest);

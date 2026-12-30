@@ -34,7 +34,9 @@ impl Protection {
     }
 
     fn lock(&self) -> io::Result<MutexGuard<'_, ()>> {
-        self.committing.lock().map_err(|_| io::Error::other("無法確認草稿保護狀態"))
+        self.committing.lock().map_err(|_| io::Error::other(
+            "無法確認草稿保護狀態。請保留頁籤，確認已安全另存副本後再重新啟動。"
+        ))
     }
 
     /// Only workers take this lock. Hold it from the last EFS check
@@ -66,6 +68,23 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_failed_commit_barrier_stays_closed_across_retries() {
+        let source = Protection::new(false);
+        let failure = std::panic::catch_unwind(|| {
+            let _guard = source.checkpoint().unwrap().unwrap();
+            panic!("interrupted commit");
+        });
+        assert!(failure.is_err());
+        let retry = source.next_attempt(false);
+        let why = retry.checkpoint().unwrap_err().to_string();
+        assert!(why.contains("保護") && why.contains("另存"));
+        assert!(retry.before_rename(true).is_err());
+        assert!(retry.required());
+        assert!(retry.before_rename(false).is_err());
+        assert!(retry.next_attempt(false).checkpoint().is_err());
+    }
 
     #[test]
     fn a_confirmed_source_upgrade_survives_the_retry_boundary() {

@@ -21,6 +21,16 @@ use std::sync::{Arc, Mutex};
 
 const OPENING: &str = "正在開啟…";
 
+/// Remove just the transient first notice. Other work may have appended a
+/// warning (or replaced the whole message) while a handle was being opened.
+fn finish_opening(message: &mut String) {
+    if message == OPENING {
+        message.clear();
+    } else if message.strip_prefix(OPENING).is_some_and(|rest| rest.starts_with('；')) {
+        message.drain(..OPENING.len() + '；'.len_utf8());
+    }
+}
+
 impl crate::tab::Buffer {
     pub(crate) fn open_notice(&mut self, notice: &str) {
         append_notice(&mut self.message, notice);
@@ -330,8 +340,8 @@ impl App {
                 if self.tabs[i].buf.parked.is_some() {
                     self.tabs[i].buf.message = "檔案無法重讀，請按 F5 再試一次".into();
                     self.rescue_typing(i);
-                } else if self.tabs[i].buf.message == OPENING {
-                    self.tabs[i].buf.message.clear();
+                } else {
+                    finish_opening(&mut self.tabs[i].buf.message);
                 }
                 if unused && !(shown && composing) {
                     let back = if shown { self.recent.previous(tab).unwrap_or(tab) } else { self.id() };
@@ -348,6 +358,8 @@ impl App {
         };
         if how == Load::Here {
             let Tab { buf, view, .. } = &mut self.tabs[i];
+            let appended = buf.message.strip_prefix(OPENING).and_then(|rest| rest.strip_prefix('；'))
+                .unwrap_or_default().to_owned();
             // Whatever was done since it was asked for wins over the file, without a
             // question: it can be asked for again.
             if buf.doc.revision() != seen || view.pending_edits() {
@@ -361,6 +373,9 @@ impl App {
                 discard(o);
             } else {
                 self.opened(i, o, at);
+            }
+            if !appended.is_empty() {
+                self.tabs[i].buf.open_notice(&appended);
             }
             return;
         }
@@ -401,9 +416,7 @@ impl App {
         let composing = self.tab().view.comp.is_some();
         let unused = how.made() && self.tabs[i].is_unused();
         let destination = std::mem::take(&mut self.tabs[i].buf.destination);
-        if self.tabs[i].buf.message == OPENING {
-            self.tabs[i].buf.message.clear();
-        }
+        finish_opening(&mut self.tabs[i].buf.message);
         if let Some(other) = found {
             // A confirmed alias was compared under the local-only rule
             // as well. Keep that rule during the actual activation.

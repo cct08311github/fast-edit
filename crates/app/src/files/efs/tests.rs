@@ -1,6 +1,35 @@
 use super::*;
 use std::cell::Cell;
 
+#[test]
+fn only_the_open_of_the_new_empty_efs_file_retries_short_locks() {
+    for code in [5, 32, 33, 64, 112] {
+        for available in [false, true] {
+            let mut attempts = 0;
+            let mut waits = vec![];
+            let result = acquire_with_retry(|| {
+                attempts += 1;
+                if available && attempts == 3 { Ok(42) } else { Err(io::Error::from_raw_os_error(code)) }
+            }, |delay| waits.push(delay.as_millis()));
+            if matches!(code, 32 | 33) {
+                if available {
+                    assert_eq!(result.unwrap(), 42);
+                    assert_eq!(waits, [10, 20]);
+                } else {
+                    assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                    assert_eq!(waits, [10, 20, 40]);
+                }
+            } else {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                assert!(waits.is_empty());
+            }
+            assert_eq!(attempts, 1 + waits.len());
+        }
+    }
+    let message = not_acquired(io::Error::from_raw_os_error(5));
+    assert_eq!(message.kind(), io::ErrorKind::PermissionDenied);
+    assert!(message.to_string().contains("空白") && message.to_string().contains("未寫入"));
+}
 thread_local! { static CHANGE: Cell<u8> = const { Cell::new(0) }; }
 
 #[test]

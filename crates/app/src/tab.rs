@@ -759,8 +759,9 @@ impl App {
         let local = t.buf.restrict_destination(&path);
         let op = t.buf.begin_checking(path.clone());
         t.buf.message = "正在核對目標檔案…".into();
+        let cancel = t.buf.cancel.clone();
         let started = background::spawn(move || {
-            let observed = file_read(|| files::FileVersion::capture(&path, local));
+            let observed = file_read(|| files::FileVersion::capture_for(&path, local, &cancel));
             deliver(tab, Version::Any, move |a, i| match observed {
                 Ok(target) => a.offer_replacement(i, op, Replacement { path, target, owner: None, original, version, list }, true),
                 Err(e) => a.cannot_confirm(i, op, e),
@@ -977,7 +978,7 @@ impl App {
             // Get the destination version after any long copy. The native
             // dialog selected a name only. An absent file stays create-only.
             if !same && !approved && !copy {
-                match files::FileVersion::capture(&path, false) {
+                match files::FileVersion::capture_for(&path, false, &cancel) {
                     Ok(Some(target)) => {
                         let request = Replacement { path, target: Some(target), owner: None, original: own, version: Version::Revision(token, id), list };
                         deliver(tab, Version::Any, move |a, i| a.offer_replacement(i, op, request, false));

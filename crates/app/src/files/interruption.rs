@@ -257,7 +257,7 @@ fn a_late_encryption_requirement_stops_a_plaintext_replacement() {
     let reply = pending.publish(&staged, &target, Some(before), None, &required, |file, _| {
         assert_eq!(Stamp::of(file)?.encrypted, encrypted);
         required.require();
-        if encrypted { Err(SaveError::Changed) } else { Ok(()) }
+        if encrypted { Err(SaveError::Changed) } else { Ok(None) }
     });
     if encrypted {
         assert!(matches!(reply, Err(SaveError::Changed)));
@@ -302,7 +302,7 @@ fn a_transient_check_lock_restarts_verification_but_other_errors_stop() {
                 return Err(io::Error::from_raw_os_error(code).into());
             }
             assert_eq!(Stamp::of_path(&path).unwrap(), before);
-            Ok(())
+            Ok(None)
         });
         if matches!(code, 32 | 33) {
             assert_eq!(checks.get(), 2);
@@ -376,7 +376,7 @@ fn the_confirmed_stamp_is_queried_from_the_renamed_file_itself() {
     let before = Stamp::of(&pending.file).unwrap();
     let result = pending.publish(&staged, &target, None, None, &Protection::new(false), |file, _| {
         file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
-        Ok(())
+        Ok(None)
     });
     let Ok(saved) = result else { panic!("publish failed") };
     assert_ne!(saved.modified, before.modified);
@@ -501,7 +501,7 @@ fn replace_after_check(dir: &Path, restricted: bool, retry: bool, change: Switch
                 lock.set(Some(
                     OpenOptions::new().read(true).share_mode(0).open(&path)?,
                 ));
-                return Ok(());
+                return Ok(None);
             }
             fs::rename(&path, &moved)?;
             match change {
@@ -516,7 +516,7 @@ fn replace_after_check(dir: &Path, restricted: bool, retry: bool, change: Switch
                 }
                 Switch::Directory => fs::create_dir(&path)?,
             }
-            Ok(())
+            Ok(None)
         },
     );
     assert!(
@@ -582,7 +582,7 @@ fn local_conflict(changed: bool) {
                     return Err(SaveError::Changed);
                 }
             }
-            Ok(())
+            Ok(None)
         },
     );
     if changed {
@@ -634,7 +634,7 @@ fn unconfirmed(staged: Option<&Path>, locked: bool) {
             &Protection::new(false),
             |_, _| {
                 checks.set(checks.get() + 1);
-                Ok(())
+                Ok(None)
             },
         )
     };
@@ -672,7 +672,7 @@ fn refused_and_cleaned(target: &Path, staged: Option<&Path>) {
         &Protection::new(false),
         |_, _| {
             checks.set(checks.get() + 1);
-            Ok(())
+            Ok(None)
         },
     );
     assert!(
@@ -742,7 +742,7 @@ fn new_name_on_share(dir: &Path) {
                 if matches!(case, Occupied | Unknown | WrongSpelling | WrongFolder) {
                     File::create_new(target)?.write_all(theirs)?;
                 }
-                Ok(())
+                Ok(None)
             })
         };
         let result = match case {

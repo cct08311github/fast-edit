@@ -28,8 +28,6 @@ use std::sync::Arc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 /// What tells one version of a file from another.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,7 +47,7 @@ fn new_id() -> io::Result<[u8; 16]> {
 fn information(f: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut i = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the file owns its handle and the output structure is live.
-    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }?;
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.map_err(store::win32_error)?;
     Ok(i)
 }
 
@@ -398,13 +396,30 @@ pub(crate) fn with_test_data<T>(base: &Path, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+#[cfg(test)]
 fn local_app_data() -> io::Result<PathBuf> {
-    #[cfg(test)]
     APP_DATA_LOOKUPS.set(APP_DATA_LOOKUPS.get() + 1);
-    #[cfg(test)]
     if let Some(base) = TEST_APP_DATA.with_borrow(Clone::clone) {
         return Ok(base);
     }
+    // A newly spawned worker does not inherit thread-local overrides.
+    // No test process, including a cleanup worker, uses the user's data.
+    static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let root = BASE.get_or_init(|| {
+        let root = crate::session::tests::test_root().join(format!("fe-app-data-{}", unique()));
+        let access = access::Descriptor::test_directory().unwrap();
+        // SAFETY: the name and the descriptor outlive the call. Only a
+        // newly created test directory receives these access rights.
+        unsafe { CreateDirectoryW(PCWSTR(wide(&root).as_ptr()), Some(&access.attributes())) }.unwrap();
+        root
+    });
+    Ok(root.clone())
+}
+
+#[cfg(not(test))]
+fn local_app_data() -> io::Result<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     #[cfg(feature = "test-hooks")]
     if let Some(base) = std::env::var_os("FASTEDIT_TEST_APPDATA") {
         return Ok(base.into());
@@ -500,7 +515,8 @@ fn disposition(f: &File, delete: bool) -> io::Result<()> {
     let i = FILE_DISPOSITION_INFO { DeleteFile: delete };
     let size = std::mem::size_of_val(&i) as u32;
     // SAFETY: the file owns its handle and the structure outlives the call.
-    unsafe { SetFileInformationByHandle(HANDLE(f.as_raw_handle()), FileDispositionInfo, &i as *const _ as _, size) }?;
+    unsafe { SetFileInformationByHandle(HANDLE(f.as_raw_handle()), FileDispositionInfo, &i as *const _ as _, size) }
+        .map_err(store::win32_error)?;
     Ok(())
 }
 /// Creates a new file in a private folder under `base` (`o` as for `create`, with the right
@@ -793,13 +809,21 @@ fn open_elsewhere_with(
         Ok(Err(_)) => return Elsewhere::Unsure,
         Err(_) => return Elsewhere::NoAnswer,
     };
-    let mut others: Vec<Probe> = open
-        .iter()
-        .filter(|(s, _)| target.identity_hint(s))
-        .map(|(_, p)| p.clone())
-        .collect();
+    // An external replacement changes the ID without changing the name
+    // the tab holds. Probe even non-matching old IDs for positive matches,
+    // without making an unrelated offline drive veto every Save As.
+    let key = name_key(path);
+    let (mut others, mut changed) = (Vec::new(), Vec::new());
+    for (stamp, probe) in open {
+        if target.identity_hint(stamp) || name_key(&probe.path) == key {
+            others.push(probe.clone());
+        } else {
+            changed.push(probe.clone());
+        }
+    }
     let hinted = others.len();
     others.extend(loading);
+    others.extend(changed);
     if others.is_empty() {
         return Elsewhere::No;
     }
@@ -838,7 +862,7 @@ impl From<Stamp> for FileVersion {
 pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result<bool> {
     const BLOCK: usize = 256 << 10;
     let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || until.is_some_and(|t| Instant::now() >= t);
-    if cancelled() || saved.len() != stamp.len || Stamp::of(file)? != stamp {
+    if cancelled() || saved.len() != stamp.len || replacement_stamp(file)? != stamp {
         return Ok(false);
     }
     // Each comparison owns a newly opened reader in production, but a
@@ -855,7 +879,7 @@ pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, 
         let block = &mut disk[..(end - at) as usize];
         saved.read_into(at, end, &mut original)?;
         if let Err(e) = file.read_exact(block) {
-            if e.kind() == io::ErrorKind::UnexpectedEof && Stamp::of(file)? != stamp {
+            if e.kind() == io::ErrorKind::UnexpectedEof && replacement_stamp(file)? != stamp {
                 return Ok(false);
             }
             return Err(e);
@@ -865,7 +889,7 @@ pub(crate) fn matches_snapshot(mut file: &File, stamp: Stamp, saved: &Snapshot, 
         }
         at = end;
     }
-    Ok(!cancelled() && file.read(&mut disk[..1])? == 0 && Stamp::of(file)? == stamp)
+    Ok(!cancelled() && file.read(&mut disk[..1])? == 0 && replacement_stamp(file)? == stamp)
 }
 
 fn check_save(cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result<()> {
@@ -879,18 +903,27 @@ fn check_save(cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result
 }
 
 impl FileVersion {
+    #[cfg(test)]
+    pub fn capture(path: &Path, local_only: bool) -> io::Result<Option<Self>> {
+        Self::capture_for(path, local_only, &AtomicBool::new(false))
+    }
+
     /// Observe the destination before asking for consent, even for Save As.
     /// Missing is an explicit create-only decision. Other failures stop it.
-    pub fn capture(path: &Path, local_only: bool) -> io::Result<Option<Self>> {
+    pub fn capture_for(path: &Path, local_only: bool, cancel: &AtomicBool) -> io::Result<Option<Self>> {
+        check_save(Some(cancel), None)?;
         let path = disk_path(path)?;
-        let Some(file) = if_present(open_document(&path, local_only))? else {
-            return Ok(None);
-        };
-        let stamp = Stamp::of(&file)?;
-        let digest = Self::hash(&file, stamp.len, None, None)?;
-        if Stamp::of(&file)? != stamp || Stamp::probe(&path, local_only)? != stamp {
+        let file = if_present(open_document(&path, local_only))?;
+        check_save(Some(cancel), None)?;
+        let Some(file) = file else { return Ok(None) };
+        let stamp = replacement_stamp(&file)?;
+        let digest = Self::hash(&file, stamp.len, Some(cancel), None)?;
+        let current = Stamp::probe(&path, local_only)?;
+        replacement_identity(current)?;
+        if replacement_stamp(&file)? != stamp || current != stamp {
             return Err(io::Error::other("核對時檔案已變更，請重新儲存"));
         }
+        check_save(Some(cancel), None)?;
         Ok(Some(Self { stamp, digest: Some(digest) }))
     }
 
@@ -906,20 +939,24 @@ impl FileVersion {
             fastedit_core::source::read_full_at(file, at, &mut buf[..n])?;
             hash.update(&buf[..n])?;
             at += n as u64;
+            #[cfg(test)]
+            if tests::CANCEL_HASH.get() {
+                assert!(!cancel.unwrap().swap(true, Ordering::Relaxed), "read a block after cancellation");
+            }
         }
         check_save(cancel, until)?;
         hash.finish()
     }
 
     fn matches(&self, file: &File, cancel: Option<&AtomicBool>, until: Option<Instant>) -> io::Result<bool> {
-        if Stamp::of(file)? != self.stamp {
+        if replacement_stamp(file)? != self.stamp {
             return Ok(false);
         }
         let Some(expected) = self.digest else { return Ok(true) };
         match Self::hash(file, self.stamp.len, cancel, until) {
-            Ok(digest) => Ok(digest == expected && Stamp::of(file)? == self.stamp),
+            Ok(digest) => Ok(digest == expected && replacement_stamp(file)? == self.stamp),
             Err(e)
-                if e.kind() == io::ErrorKind::UnexpectedEof && Stamp::of(file)? != self.stamp =>
+                if e.kind() == io::ErrorKind::UnexpectedEof && replacement_stamp(file)? != self.stamp =>
             {
                 Ok(false)
             }
@@ -977,6 +1014,19 @@ fn replacement_identity(stamp: Stamp) -> io::Result<Identity> {
         return Err(io::Error::other("無法確認目的檔的識別碼，請另存新檔"));
     }
     Ok((stamp.id, stamp.identity))
+}
+
+/// A failed ID lookup cannot serve as evidence of a different file.
+fn replacement_stamp(file: &File) -> io::Result<Stamp> {
+    let stamp = Stamp::of(file)?;
+    #[cfg(test)]
+    let stamp = if tests::MISSING_ID.replace(false) {
+        Stamp { id: (0, 0), identity: None, ..stamp }
+    } else {
+        stamp
+    };
+    replacement_identity(stamp)?;
+    Ok(stamp)
 }
 
 /// The last full check may have released the original while checking the
@@ -1078,7 +1128,7 @@ impl PendingFile {
     /// An error is not proof the rename did not happen. Keep the handle
     /// open. Never reopen a name to decide what may be removed.
     fn rename(&mut self, staged: &Path, path: &Path, replace: bool) -> io::Result<()> {
-        self.rename_checked(staged, path, replace, None)
+        self.rename_checked(staged, path, replace, None, None)
     }
 
     /// A separate destination exists and the only name on our original
@@ -1105,6 +1155,7 @@ impl PendingFile {
         path: &Path,
         replace: bool,
         verified: Option<Identity>,
+        checked: Option<File>,
     ) -> io::Result<()> {
         if !self.cleanup {
             return Err(io::Error::other("無法確認暫存檔狀態"));
@@ -1125,6 +1176,15 @@ impl PendingFile {
             self.cleanup = self.separate_from(staged, path, occupied);
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        #[cfg(test)]
+        if tests::EXPECT_WRITER_DENIED.replace(false) {
+            assert!(checked.is_some());
+            let refused = OpenOptions::new().write(true).open(path).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(32));
+        }
+        // Keep the comparison handle through the final identity query.
+        // A normal replacement needs it closed before the system rename.
+        drop(checked);
         self.cleanup = false;
         let result = store::rename(&self.file, path, replace);
         #[cfg(test)]
@@ -1151,7 +1211,7 @@ impl PendingFile {
         opened: Option<Stamp>,
         pin: Option<&crate::instance::local::Parent>,
         protection: &Protection,
-        check: impl Fn(&File, Option<Instant>) -> Result<(), SaveError>,
+        check: impl Fn(&File, Option<Instant>) -> Result<Option<File>, SaveError>,
     ) -> Result<Stamp, SaveError> {
         let replace = opened.is_some();
         self.sync()?;
@@ -1162,19 +1222,20 @@ impl PendingFile {
         let mut until = None;
         for attempt in 0..10 {
             check_save(None, until)?;
-            let verified = check(&self.file, until).and_then(|()| {
+            let verified = check(&self.file, until).and_then(|checked| {
                 // A queued operation can raise the requirement during a
                 // comparison. Never insert this after the identity check.
                 if !stamp.encrypted {
                     protection.before_rename(false)?;
                 }
                 check_save(None, until)?;
-                opened.map(|original| recheck_target(path, pin, original)).transpose()
+                let identity = opened.map(|original| recheck_target(path, pin, original)).transpose()?;
+                Ok((identity, checked))
             });
             let refused = match verified {
                 Err(SaveError::Io(e)) if matches!(e.raw_os_error(), Some(32 | 33)) => e,
                 Err(e) => return Err(e),
-                Ok(identity) => match self.rename_checked(staged, path, replace, identity) {
+                Ok((identity, checked)) => match self.rename_checked(staged, path, replace, identity, checked) {
                     Ok(()) => {
                         // The switch is confirmed. A file index can change
                         // with the name. A lost follow-up reply cannot undo
@@ -1299,6 +1360,16 @@ enum Publish<'a> {
     Current,
 }
 
+/// FileBasicInfo cannot transfer these policies. Check what the newly
+/// created file inherited and what is still true at publication.
+fn require_storage(original: u32, replacement: u32) -> io::Result<()> {
+    let policy = FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
+    if (original ^ replacement) & policy.0 != 0 {
+        return Err(io::Error::other("無法保留壓縮、稀疏或雲端保留設定，請另存新檔"));
+    }
+    Ok(())
+}
+
 /// Complete and verify the whole temporary file beside the target. Only
 /// the last operation changes the name. Never open the original for writes.
 fn save_to(
@@ -1336,12 +1407,9 @@ fn save_to(
         Some(pin) => if_present(pin.shared())?,
         None => current(None)?,
     };
-    let opened = old.as_ref().map(Stamp::of).transpose()?;
+    let opened = old.as_ref().map(replacement_stamp).transpose()?;
     if expect.is_some_and(|v| Some(v.stamp) != opened) {
         return Err(SaveError::Changed);
-    }
-    if let Some(stamp) = opened {
-        replacement_identity(stamp)?;
     }
     let meta = old.as_ref().map(|f| f.metadata()).transpose()?;
     if keep_encrypted && meta.as_ref().is_some_and(|m| !is_encrypted(m)) {
@@ -1365,7 +1433,7 @@ fn save_to(
         }
         Ok(())
     };
-    let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File, mine: Option<&access::Descriptor>, until| -> Result<(), SaveError> {
+    let unchanged = |local: Option<&crate::instance::local::Parent>, pending: &File, mine: Option<&access::Descriptor>, until| -> Result<Option<File>, SaveError> {
         check_save(cancel, until)?;
         // Deny writers during the byte comparison. Hold the handle until
         // the final identity, authorization and metadata checks are over.
@@ -1406,8 +1474,9 @@ fn save_to(
             // The original keeps its own owner, whoever owns the new file.
             original.require(&now)?;
             let info = information(&now)?;
+            require_storage(info.dwFileAttributes, pending.metadata()?.file_attributes())?;
             if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0 != 0
-                || Some(Stamp::of(&now)?) != opened
+                || Some(replacement_stamp(&now)?) != opened
             {
                 return Err(SaveError::Changed);
             }
@@ -1453,9 +1522,8 @@ fn save_to(
         }
         // Without an original, the kernel enforces create-only publication.
         drop(streams);
-        drop(checked);
         check_save(cancel, until)?;
-        Ok(())
+        Ok(checked)
     };
     if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(SaveError::Io(std::io::Error::other("這個檔案設為唯讀")));
@@ -1479,6 +1547,9 @@ fn save_to(
     };
     let f = &mut pending.file;
     let staged = outside_private(f)?;
+    if let Some(m) = &meta {
+        require_storage(m.file_attributes(), f.metadata()?.file_attributes())?;
+    }
     let mut mine = None;
     if let Some(rights) = &rights {
         let accepted = match approval {
@@ -1595,6 +1666,9 @@ pub(crate) mod tests {
         /// Arming a single ordinary save asks the final access check to
         /// verify that killing the writer would still remove its output.
         pub(super) static EXPECT_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static EXPECT_WRITER_DENIED: Cell<bool> = const { Cell::new(false) };
+        pub(super) static MISSING_ID: Cell<bool> = const { Cell::new(false) };
+        pub(super) static CANCEL_HASH: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Restore the previous setting even if an assertion unwinds this test.
@@ -1627,6 +1701,17 @@ pub(crate) mod tests {
         assert_eq!(WRITABLE.get(), Some(true));
         drop(outer);
         assert_eq!(WRITABLE.get(), None);
+    }
+
+    #[test]
+    fn background_copy_and_cleanup_use_only_the_test_process_directory() {
+        let base = local_app_data().unwrap();
+        assert!(base.starts_with(crate::session::tests::test_root()));
+        let second = std::thread::spawn(local_app_data).join().unwrap().unwrap();
+        assert_eq!(second, base);
+        let area = crate::session::tests::Area::new();
+        with_test_data(&area.0, || assert_eq!(local_app_data().unwrap(), area.0));
+        assert_eq!(local_app_data().unwrap(), base);
     }
 
     #[test]
@@ -1886,6 +1971,99 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_replacement_must_preserve_storage_and_cloud_policies() {
+        for tag in [FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED] {
+            let flags = tag.0 | FILE_ATTRIBUTE_ARCHIVE.0;
+            assert!(require_storage(flags, tag.0).is_ok());
+            assert!(require_storage(flags, 0).unwrap_err().to_string().contains("另存"));
+            assert!(require_storage(0, flags).is_err());
+        }
+        assert!(require_storage(FILE_ATTRIBUTE_HIDDEN.0, FILE_ATTRIBUTE_SYSTEM.0).is_ok());
+    }
+
+    #[test]
+    fn losing_the_file_id_is_not_a_request_for_overwrite_consent() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("destination");
+        std::fs::write(&path, b"original").unwrap();
+        let version = FileVersion::capture(&path, false).unwrap().unwrap();
+        let _missing = scoped(&MISSING_ID, true);
+        let result = save(&snap(b"other".to_vec()), &path, Some(version), false);
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.to_string().contains("識別碼")));
+        assert!(!MISSING_ID.get());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(files_in(&area.0), [path]);
+    }
+
+    #[test]
+    fn a_file_without_delete_access_reports_the_native_error() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("not-deletable");
+        std::fs::write(&path, b"kept").unwrap();
+        let f = File::open(&path).unwrap();
+        assert_eq!(delete(&f).unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn the_original_stays_closed_to_writers_through_the_final_identity_check() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("writing");
+        for local in [false, true] {
+            std::fs::write(&path, b"old").unwrap();
+            let before = FileVersion::capture(&path, local).unwrap().unwrap();
+            let _test = scoped(&EXPECT_WRITER_DENIED, true);
+            let save_it = if local { save_local } else { save };
+            assert!(save_it(&snap(b"new".to_vec()), &path, Some(before), false).is_ok());
+            assert!(!EXPECT_WRITER_DENIED.get());
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            OpenOptions::new().write(true).open(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelling_destination_capture_between_blocks_never_offers_a_partial_digest() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("capture");
+        let bytes = vec![b'F'; (2 << 20) + 5];
+        std::fs::write(&path, &bytes).unwrap();
+        for local in [false, true] {
+            let cancel = AtomicBool::new(false);
+            {
+                let _stop = scoped(&CANCEL_HASH, true);
+                let result = FileVersion::capture_for(&path, local, &cancel);
+                assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+                assert!(cancel.load(Ordering::Relaxed));
+            }
+            assert!(FileVersion::capture_for(&area.0.join("absent"), local, &cancel)
+                .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+            cancel.store(false, Ordering::Relaxed);
+            let retry = FileVersion::capture_for(&path, local, &cancel).unwrap().unwrap();
+            assert!(retry.digest.is_some() && retry.matches_original(&path, local, &cancel).unwrap());
+        }
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_replaced_file_is_still_open_under_its_current_name_and_alias() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("open");
+        let alias = area.0.join("alias");
+        let moved = area.0.join("moved");
+        std::fs::write(&path, b"first").unwrap();
+        let held = [(Stamp::of_path(&path).unwrap(), Probe::new(&path, false))];
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"later").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(!held[0].0.identity_hint(&Stamp::of_path(&alias).unwrap()));
+        assert_eq!(open_elsewhere(&path, &held, vec![]), Elsewhere::Yes);
+        assert_eq!(open_elsewhere(&alias, &held, vec![]), Elsewhere::Yes);
+        assert_eq!(open_elsewhere(&moved, &held, vec![]), Elsewhere::No);
+        assert_eq!(std::fs::read(path).unwrap(), b"later");
+        assert_eq!(std::fs::read(moved).unwrap(), b"first");
+    }
+
+    #[test]
     fn a_target_probe_must_answer_before_aliases_can_be_excluded() {
         let area = crate::session::tests::Area::new();
         let path = area.0.join("held");
@@ -2130,13 +2308,18 @@ pub(crate) mod tests {
     /// Tidying runs while the program is in use, so it must pass by every copy in use.
     #[test]
     fn tidying_never_removes_a_copy_in_use() {
+        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let area = crate::session::tests::Area::new();
+        with_test_data(&area.0, || tidy_while_copying(&area.0));
+    }
+
+    fn tidy_while_copying(base: &Path) {
         struct Stop<'a>(&'a AtomicBool);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Relaxed);
             }
         }
-        let _lock = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = data_dir().unwrap().join("copies");
         std::fs::create_dir_all(&dir).unwrap();
         let before = private("copies", ".tmp");
@@ -2147,7 +2330,7 @@ pub(crate) mod tests {
         std::thread::scope(|s| {
             s.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    tidy();
+                    tidy_copies(base);
                 }
             });
             // Also stops the other thread when an assertion fails.
@@ -2166,7 +2349,7 @@ pub(crate) mod tests {
                 }
             }
         });
-        tidy();
+        tidy_copies(base);
         assert!(!stale.exists());
     }
 
@@ -2449,7 +2632,7 @@ pub(crate) mod tests {
             open_elsewhere(&link, &[(long, probe(&other))], vec![]),
             Elsewhere::No
         );
-        // No identity, no hint.
+        // No historical hint. The two live handles can still prove an alias.
         let unknown = [(
             Stamp {
                 identity: None,
@@ -2457,7 +2640,8 @@ pub(crate) mod tests {
             },
             probe(&a),
         )];
-        assert_eq!(open_elsewhere(&link, &unknown, vec![]), Elsewhere::No);
+        assert!(!unknown[0].0.identity_hint(&held[0].0));
+        assert_eq!(open_elsewhere(&link, &unknown, vec![]), Elsewhere::Yes);
         // The identity matches but the files differ, as when FAT gives a new file the
         // identity of a deleted one, or two file systems happen to agree.
         let collided = Stamp::of_path(&other).unwrap();
@@ -2499,49 +2683,86 @@ pub(crate) mod tests {
             std::fs::remove_file(&file).unwrap();
             for (what, list) in ["folder", "file"].iter().zip(lists) {
                 let list = list.unwrap();
-                writeln!(io::stderr(), "{kind} {what}: {list}").unwrap();
                 if !real {
                     continue;
                 }
                 // No list at all would let everyone in.
-                assert!(list.contains('('), "{kind} {what}: {list}");
+                assert!(list.contains('('), "{kind} {what}: missing access list");
                 for ace in list.split('(').skip(1) {
                     let field: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
                     let allows = ["A", "OA", "XA", "ZA"].contains(&field[0]);
-                    assert!(!allows || !["WD", "BU", "AU", "AN", "BG", "IU"].contains(&field[5]), "{kind} {what}: {list}");
+                    assert!(!allows || !["WD", "BU", "AU", "AN", "BG", "IU"].contains(&field[5]), "{kind} {what}: unexpected access");
                 }
             }
         }
     }
 
+    const VICTIM: [&str; 3] = ["--exact", "files::tests::save_forever", "--test-threads=1"];
+
     /// Not a test by itself: the process that gets killed below.
     #[test]
     fn save_forever() {
-        let Some(p) = std::env::var_os("FASTEDIT_VICTIM") else { return };
-        loop {
-            for c in ['A', 'B'] {
-                let _ = save(&snap(text(c)), Path::new(&p), None, false);
+        let Some(name) = std::env::var_os("FASTEDIT_VICTIM") else { return };
+        assert!(std::env::args_os().skip(1).eq(VICTIM));
+        let suffix = name.to_str().unwrap().strip_prefix("fe-session-").unwrap();
+        assert!(!suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'));
+        let area = crate::session::tests::test_root().join(name);
+        let round: u64 = std::env::var("FASTEDIT_VICTIM_ROUND").unwrap().parse().unwrap();
+        let p = area.join("files").join("target.txt");
+        with_test_data(&area, || {
+            let mut c = if std::fs::read(&p).unwrap() == text('A') { 'B' } else { 'A' };
+            let write = |value| {
+                if save(&snap(text(value)), &p, None, false).is_err() {
+                    panic!("test writer could not save in round {round}");
+                }
+            };
+            write(c);
+            assert!(std::fs::read(&p).unwrap() == text(c));
+            File::create_new(area.join(format!("ready-{round}"))).unwrap();
+            loop {
+                c = if c == 'A' { 'B' } else { 'A' };
+                write(c);
             }
-        }
+        });
     }
+
     #[test]
     fn a_killed_save_leaves_a_whole_file() {
-        let d = folder("kill");
+        let area = crate::session::tests::Area::new();
+        let d = area.0.join("files");
+        std::fs::create_dir(&d).unwrap();
         let p = d.join("target.txt");
         std::fs::write(&p, text('A')).unwrap();
         let mut seen = [0, 0];
         let mut left = 0;
         let mut empty = 0;
         for i in 0..60u64 {
+            let ready = area.0.join(format!("ready-{i}"));
             let mut c = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "files::tests::save_forever", "--test-threads=1"])
-                .env("FASTEDIT_VICTIM", &p)
+                .args(VICTIM)
+                .env("FASTEDIT_VICTIM", area.0.file_name().unwrap())
+                .env("FASTEDIT_VICTIM_ROUND", i.to_string())
                 .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
+            // A process that never opened or published the file is not
+            // evidence that its interruption preserved the document.
+            let start = Instant::now();
+            while !ready.exists() {
+                if let Some(status) = c.try_wait().unwrap() {
+                    panic!("round {i}: writer exited before confirmation ({status})");
+                }
+                if start.elapsed() >= Duration::from_secs(20) {
+                    c.kill().unwrap();
+                    let _ = c.wait().unwrap();
+                    panic!("round {i}: no completed save");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             std::thread::sleep(Duration::from_millis(40 + i * 7 % 90));
+            assert!(c.try_wait().unwrap().is_none(), "round {i}: writer stopped");
             c.kill().unwrap();
-            c.wait().unwrap();
+            assert!(!c.wait().unwrap().success(), "round {i}: writer exited normally");
             let now = std::fs::read(&p).expect("the file must always exist");
             assert!(now == text('A') || now == text('B'), "round {i}: {} bytes", now.len());
             seen[(now[0] == b'B') as usize] += 1;
@@ -2562,7 +2783,6 @@ pub(crate) mod tests {
         }
         assert!(left <= 2, "{left} temporary files left behind");
         println!("ended with A, B: {seen:?}; empty files left: {empty}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3147,7 +3367,7 @@ pub(crate) mod tests {
         assert!(pending
             .publish(&staged, &name, None, None, &Protection::new(false), |_, _| {
                 std::fs::write(&name, b"theirs")?;
-                Ok(())
+                Ok(None)
             })
             .is_err());
         assert_eq!(std::fs::read(&name).unwrap(), b"theirs");

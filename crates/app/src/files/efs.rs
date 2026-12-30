@@ -18,6 +18,26 @@ fn refused() -> io::Error {
     io::Error::other("無法確認原檔的 EFS 授權完整保留，已停止存檔。請另存新檔並確認加密授權。")
 }
 
+fn not_acquired(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!(
+        "無法確認新建的 EFS 暫存檔，未寫入文件內容。目的資料夾可能留下空白暫存檔，請先確認檔案身分。{error}"
+    ))
+}
+
+/// Retry only opening the same name, never the creation or grant checks.
+fn acquire_with_retry<T>(
+    mut open: impl FnMut() -> io::Result<T>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> io::Result<T> {
+    for ms in [10, 20, 40] {
+        match open() {
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => wait(std::time::Duration::from_millis(ms)),
+            result => return result,
+        }
+    }
+    open()
+}
+
 /// Bind a name-only operation to a live file, including its volume. A
 /// repeated identifier from another disk cannot verify a different name.
 pub(super) fn require_name(path: &Path, seen: &File) -> io::Result<()> {
@@ -62,7 +82,10 @@ pub(super) fn with_original<T>(path: &Path, seen: &File, call: impl FnOnce(&Path
             .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL).0)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
             .security_qos_flags(SECURITY_IDENTIFICATION.0)
-            .open(dir)?;
+            .open(dir)
+            .map_err(|e| if e.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(e.kind(), format!("無法列出或核對 EFS 檔案的上層資料夾，請另存至可存取的位置。{e}"))
+            } else { e })?;
         if !pin.metadata()?.is_dir() || crate::instance::local::names_another(&pin)? {
             return Err(refused());
         }
@@ -219,18 +242,20 @@ impl Grants {
     fn acquire(&self, from: &Path, to: &Path, id: (u64, [u8; 16]), shield: &Descriptor) -> io::Result<PendingFile> {
         // Do not truncate, follow a reparse point, or remove an unknown name
         // if another process interfered before we could acquire the handle.
-        let file = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC | DELETE).0)
             // EFS queries may read this file. Holding DELETE throughout
             // also requires every incoming reader to share deletion.
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
-            .security_qos_flags(SECURITY_IDENTIFICATION.0)
-            .open(to)?;
-        let file = regular(file)?;
+            .security_qos_flags(SECURITY_IDENTIFICATION.0);
+        let file = acquire_with_retry(|| options.open(to), std::thread::sleep)
+            .and_then(regular)
+            .map_err(not_acquired)?;
         // Only the one-use entry proves this is the file just created. From
         // then on every failure removes it; before that nothing is removed.
-        shield.require(&file).map_err(|_| io::Error::other("無法核對 EFS 暫存檔的建立權限"))?;
+        shield.require(&file).map_err(|_| not_acquired(io::Error::other("無法核對 EFS 暫存檔的建立權限")))?;
         let pending = PendingFile::created(file);
         let file = &pending.file;
         let meta = file.metadata()?;

@@ -13,6 +13,23 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub(super) struct Descriptor(PSECURITY_DESCRIPTOR);
 
+// All five can be queried with READ_CONTROL. Do not request the auditing
+// ACL or enable a privilege to save a file.
+const FILE_ACCESS: OBJECT_SECURITY_INFORMATION = OBJECT_SECURITY_INFORMATION(
+    DACL_SECURITY_INFORMATION.0 | OWNER_SECURITY_INFORMATION.0 | LABEL_SECURITY_INFORMATION.0
+        | ATTRIBUTE_SECURITY_INFORMATION.0 | SCOPE_SECURITY_INFORMATION.0,
+);
+
+fn require_supported_policy(kind: u32) -> io::Result<()> {
+    use windows::Win32::System::SystemServices::{
+        SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE, SYSTEM_SCOPED_POLICY_ID_ACE_TYPE,
+    };
+    if matches!(kind, SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE) {
+        return Err(io::Error::other("無法保留資源屬性或中央存取原則，請另存新檔"));
+    }
+    Ok(())
+}
+
 // SYSTEM_MANDATORY_LABEL_ACE ends in a variable-length SID. An integrity
 // level has exactly one RID (S-1-16-level), which fits the SDK's SID.
 #[repr(C)]
@@ -92,7 +109,7 @@ impl Descriptor {
             GetSecurityInfo(
                 HANDLE(file.as_raw_handle()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                FILE_ACCESS,
                 None,
                 None,
                 None,
@@ -105,6 +122,7 @@ impl Descriptor {
         }
         let captured = Self(sd);
         captured.owner()?.ok_or(io::ErrorKind::InvalidData)?;
+        captured.labels()?;
         Ok(captured)
     }
 
@@ -118,6 +136,13 @@ impl Descriptor {
         let tag = u128::from_be_bytes(super::new_id()?);
         let [a, b, c, d] = [0, 32, 64, 96].map(|n| (tag >> n) as u32);
         Self::parse(&format!("D:P(D;;FA;;;S-1-5-21-{a}-{b}-{c}-{d})(A;;FA;;;OW)(A;;FA;;;SY)"))
+    }
+
+    // Model private per-user application data under the test tree. Its
+    // parent (such as an Actions workspace) can have a much wider ACL.
+    #[cfg(test)]
+    pub(super) fn test_directory() -> io::Result<Self> {
+        Self::parse("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")
     }
 
     fn parse(sddl: &str) -> io::Result<Self> {
@@ -164,8 +189,8 @@ impl Descriptor {
         }
     }
 
-    /// LABEL alone uses READ_CONTROL. SACL string conversion can omit
-    /// mandatory labels, so compare the returned entries themselves.
+    /// SACL string conversion can omit mandatory labels. Compare the
+    /// returned entries themselves and refuse unsupported policies.
     pub(super) fn labels(&self) -> io::Result<Vec<MandatoryLabel>> {
         use windows::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_ACE_TYPE;
         let invalid = || io::Error::other("無法讀取檔案的完整性標籤");
@@ -191,6 +216,7 @@ impl Descriptor {
             let label = unsafe {
                 GetAce(acl, index, &mut entry)?;
                 let header = entry.cast::<ACE_HEADER>().read_unaligned();
+                require_supported_policy(u32::from(header.AceType))?;
                 if u32::from(header.AceType) != SYSTEM_MANDATORY_LABEL_ACE_TYPE
                     || usize::from(header.AceSize) != size_of::<MandatoryLabel>()
                 {
@@ -441,6 +467,18 @@ mod tests {
         normal.same_labels(&normal).unwrap();
         low.same_labels(&low).unwrap();
         high.same_labels(&high).unwrap();
+    }
+
+    #[test]
+    fn a_dynamic_access_policy_cannot_be_discarded_as_an_empty_label_list() {
+        use windows::Win32::System::SystemServices::{
+            SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE, SYSTEM_SCOPED_POLICY_ID_ACE_TYPE,
+        };
+        for kind in [SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE, SYSTEM_SCOPED_POLICY_ID_ACE_TYPE] {
+            assert!(require_supported_policy(kind).unwrap_err().to_string().contains("另存新檔"));
+        }
+        assert!(FILE_ACCESS.contains(ATTRIBUTE_SECURITY_INFORMATION | SCOPE_SECURITY_INFORMATION));
+        assert!(!FILE_ACCESS.contains(SACL_SECURITY_INFORMATION));
     }
 
     #[test]

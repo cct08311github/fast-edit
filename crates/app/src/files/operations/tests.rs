@@ -216,6 +216,16 @@ fn clearing_readonly_preserves_a_sparse_file_without_the_archive_bit() {
     assert_eq!(after & check.0, FILE_ATTRIBUTE_SPARSE_FILE.0);
     assert_eq!(Stamp::of_path(&path).unwrap(), stamp);
     assert_eq!(fs::read(&path).unwrap(), b"original");
+
+    // FileBasicInfo cannot give a staged regular file sparse storage.
+    let source = fastedit_core::Source::from_bytes(b"replacement".to_vec(), fastedit_core::Enc::Utf8);
+    let replacement = fastedit_core::Snapshot::from_source(source, fastedit_core::Enc::Utf8);
+    let result = crate::files::save(&replacement, &path, Some(stamp.into()), false);
+    assert!(matches!(result, Err(crate::files::SaveError::Io(e)) if e.to_string().contains("稀疏")));
+    assert_eq!(Stamp::of_path(&path).unwrap(), stamp);
+    assert_eq!(fs::metadata(&path).unwrap().file_attributes(), after);
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(fs::read_dir(&area.0).unwrap().count(), 1);
 }
 
 #[test]

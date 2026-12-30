@@ -83,13 +83,7 @@ fn copy_by_name(
             continue;
         }
         let src = reader(original, Some(from), &name)?;
-        copy(src, size, before, check, || {
-            // The caller only just cleared the temporary file's deletion
-            // mark. Check its name before creating anything through it.
-            let observed = super::attribute_options().custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(to)?;
-            require_file(target, &observed)?;
-            create_stream(target, to, &name)
-        })?;
+        copy(src, size, before, check, || create_stream(target, to, &name))?;
     }
     Ok(())
 }
@@ -98,11 +92,21 @@ fn copy_by_name(
 /// changed before creation, undo that empty stream through its own handle.
 /// Never reopen the path for cleanup or touch a pre-existing stream.
 fn create_stream(target: &File, to: &Path, name: &[u16]) -> io::Result<File> {
+    // Creating an ADS on a missing base name can also create the base.
+    let observed = super::attribute_options().custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(to)?;
+    require_file(target, &observed)?;
     let dst = stream_options().access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0)
         .create_new(true).write(true).open(named(to, name))?;
+    verify_created(target, dst, super::delete)
+}
+
+fn verify_created(target: &File, dst: File, remove: impl FnOnce(&File) -> io::Result<()>) -> io::Result<File> {
     if let Err(error) = require_file(target, &dst) {
-        super::delete(&dst)?;
-        return Err(error);
+        let cleanup = match remove(&dst) {
+            Ok(()) => "已標記移除新建的空資料流，請確認目的資料夾是否留下空白檔案。".into(),
+            Err(e) => format!("清理失敗，可能留下空白檔案或資料流。{e}"),
+        };
+        return Err(io::Error::new(error.kind(), format!("{error}。{cleanup}")));
     }
     Ok(dst)
 }
@@ -516,6 +520,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn missing_base_or_failed_stream_cleanup_does_not_hide_the_original_error() {
+        let area = crate::session::tests::Area::new();
+        let base = area.0.join("wanted");
+        let other = area.0.join("unrelated");
+        let file = File::create_new(&base).unwrap();
+        let name = utf16(":extra:$DATA");
+        assert!(create_stream(&file, &other, &name).is_err());
+        assert!(!other.try_exists().unwrap());
+        std::fs::write(&other, b"original").unwrap();
+        let named = stream(&other, "extra");
+        let output = File::create_new(&named).unwrap();
+        let failure = verify_created(&file, output, |_| Err(io::Error::from_raw_os_error(64))).unwrap_err();
+        let message = failure.to_string();
+        assert!(message.contains("無法確認附加資料流") && message.contains("清理失敗") && message.contains("64"));
+        assert_eq!(std::fs::read(&other).unwrap(), b"original");
+        assert_eq!(std::fs::metadata(&named).unwrap().len(), 0);
+    }
+
+    #[test]
     fn a_new_stream_on_the_wrong_file_is_undone_by_handle_only() {
         use std::fs;
         let area = crate::session::tests::Area::new();
@@ -524,7 +547,11 @@ pub(super) mod tests {
         fs::write(&other, b"unrelated").unwrap();
         let name = utf16(":extra:$DATA");
         let path = stream(&other, "extra");
-        let rejected = create_stream(&desired, &other, &name).unwrap_err();
+        assert!(create_stream(&desired, &other, &name).is_err());
+        let output = stream_options().access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0)
+            .create_new(true).write(true).open(&path).unwrap();
+        // Model the name changing between the precheck and creation.
+        let rejected = verify_created(&desired, output, super::super::delete).unwrap_err();
         assert!(rejected.to_string().contains("附加資料流"), "{rejected}");
         assert!(File::open(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
         fs::write(&path, b"keep").unwrap();
@@ -663,12 +690,20 @@ pub(super) mod tests {
     #[test]
     fn only_unsupported_list_operations_can_fall_back_to_volume_flags() {
         use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("named");
+        let file = File::create_new(&path).unwrap();
+        let extra = stream(&path, "note");
+        std::fs::write(&extra, b"original").unwrap();
         for code in [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER] {
             assert!(unsupported(&code.to_hresult().into()));
             assert!(check_volume(0, code.into()).is_ok());
             let rejected = check_volume(FILE_NAMED_STREAMS, code.into()).unwrap_err();
             assert_eq!(rejected.raw_os_error(), Some(code.0 as i32));
+            let refused = list_with(&file, |_| Err(code.into())).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(code.0 as i32));
         }
+        assert_eq!(std::fs::read(extra).unwrap(), b"original");
         for code in [ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_MORE_DATA] {
             assert!(!unsupported(&code.to_hresult().into()));
         }

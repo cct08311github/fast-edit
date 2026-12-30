@@ -748,8 +748,11 @@ fn retained_tabs_match_the_first_frame_after_status_and_pointer_changes() {
     assert!(locked != compare(&mut a, false));
     a.tabs[1].buf.external = None;
     assert!(locked == compare(&mut a, false));
-    // All three sources of the same padlock produce identical pixels.
+    // All sources of the same padlock produce identical pixels.
     a.tabs[1].buf.state = State::Ready;
+    a.tabs[1].buf.read_only = true;
+    assert!(locked == compare(&mut a, true));
+    a.tabs[1].buf.read_only = false;
     a.tabs[1].buf.locked = true;
     assert!(locked == compare(&mut a, true));
     a.tabs[1].buf.locked = false;

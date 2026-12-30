@@ -221,6 +221,8 @@ impl View {
         self.comp = None;
     }
     pub(crate) fn forget_frame(&mut self) {
+        // Never interpret an old row at the next frame's origin or DPI.
+        self.rows.clear();
         self.previous.clear();
         self.displayed = None;
         self.changes.clear();
@@ -765,6 +767,33 @@ mod tests {
         p.view.visible_rows(p.dpi, [(&mut row, 0.0)].into_iter());
         assert_eq!(p.view.previous.len(), 1);
         assert_eq!(p.view.rows, [(2048, 0.0)]);
+    }
+
+    #[test]
+    fn clearing_layouts_and_an_overlong_edit_log_retire_hit_geometry_until_repaint() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let source = Source::from_bytes(b"hello".to_vec(), Enc::Utf8);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let mut p = app.here();
+        for mode in ["clear", "failed", "changes"] {
+            let mut row = p.row(0).unwrap();
+            p.view.visible_rows(p.dpi, [(&mut row, 0.0)].into_iter());
+            assert!(p.hit(32, 0).is_some());
+            match mode {
+                "clear" => p.view.clear_texts(),
+                "failed" => p.view.forget_failed_texts(),
+                _ => {
+                    for revision in 0..=1024 {
+                        p.view.before_splice(Shift { revision, span: (0, 0, 1), group: None });
+                        p.view.shrunk(5);
+                    }
+                }
+            }
+            p.view.gutter += 20.0;
+            p.dpi *= 1.25;
+            assert!(p.hit(32, 0).is_none(), "{mode}");
+            assert!(p.view.previous.is_empty() && p.view.rows.is_empty() && p.view.changes.is_empty());
+        }
     }
 
     #[test]

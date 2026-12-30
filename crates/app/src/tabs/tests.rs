@@ -82,6 +82,47 @@ fn a_short_window_shows_fewer_rows_and_keeps_room_for_text() {
 }
 
 #[test]
+fn an_estimated_ellipsis_is_drawn_once_but_never_cached_as_exact() {
+    let mut a = app(2);
+    let name = format!("{}.txt", "長檔名".repeat(25));
+    a.tabs[1].buf.path = Some(name.clone().into());
+    UNLAID.set(Some(name.clone()));
+    a.lay_strip();
+    UNLAID.set(None);
+    let key = (name, None);
+    assert!(a.strip.items[1].text.is_some());
+    assert!(!a.strip.cache.contains_key(&key));
+    assert!(!a.strip.all_laid_out(&a.tabs) && a.strip.retry_after.is_some());
+    a.strip.retry_after = Some(Instant::now());
+    a.lay_strip();
+    assert!(a.strip.cache.contains_key(&key));
+    assert!(a.strip.all_laid_out(&a.tabs) && a.strip.retry_after.is_none());
+}
+
+#[test]
+fn retrying_a_wider_label_keeps_the_active_tab_in_sight_in_both_modes() {
+    for single in [false, true] {
+        let mut a = app(2);
+        let name = "MMMMMMMMMM.txt";
+        a.tabs[0].buf.path = Some(name.into());
+        a.tabs[1].buf.path = Some("a".into());
+        a.strip.set_single(single);
+        UNLAID.set(Some(name.to_owned()));
+        a.strip.update(&a.tabs, 1, 200.0, 1, &a.gfx);
+        UNLAID.set(None);
+        let active = a.tabs[1].id;
+        let before = a.strip.rect_of(active).unwrap();
+        assert!(a.strip.retry_after.is_some() && a.strip.items[0].text.is_none());
+        a.strip.retry_after = Some(Instant::now());
+        a.strip.update(&a.tabs, 1, 200.0, 1, &a.gfx);
+        let (x, y, w) = a.strip.rect_of(active).unwrap();
+        assert!(x >= 0.0 && x + w <= a.strip.view() && y == 0.0);
+        assert_ne!((x, y, w), before);
+        assert_eq!(a.strip.hit(x + 1.0, y + 2.0), Some(Hit::Tab(active)));
+    }
+}
+
+#[test]
 fn retrying_a_label_does_not_undo_wheel_or_drag_scrolling() {
     struct Reset(Option<String>);
     impl Drop for Reset {
@@ -413,6 +454,16 @@ fn the_tip_tracks_the_file_status_and_draws_in_a_narrow_window() {
     a.strip.update_tip(&a.tabs, &a.gfx);
     let name = a.tab().full_name();
     assert_eq!(a.strip.tip.as_ref().unwrap().text, name);
+    let editable = a.strip.frame(&a.tabs, 0, true);
+    a.tab_mut().buf.read_only = true;
+    a.strip.update_tip(&a.tabs, &a.gfx);
+    assert_eq!(a.strip.tip.as_ref().unwrap().text, format!("{name}\n唯讀"));
+    let locked = a.strip.frame(&a.tabs, 0, true);
+    assert!(locked != editable && locked.badges[0].locked);
+    a.tab_mut().buf.read_only = false;
+    a.strip.update_tip(&a.tabs, &a.gfx);
+    assert_eq!(a.strip.tip.as_ref().unwrap().text, name);
+    assert!(a.strip.frame(&a.tabs, 0, true) == editable);
     a.tab_mut().buf.external = Some("檔案已變更");
     a.tab_mut().buf.locked = true;
     for width in [128, 32, 1, 320] {

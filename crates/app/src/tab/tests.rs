@@ -583,19 +583,28 @@ fn typing_while_reloading_keeps_what_was_typed_without_a_question() {
 
 #[test]
 fn a_reload_older_than_a_save_is_not_put_back_over_it() {
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("late.txt");
+    std::fs::write(&path, b"from disk").unwrap();
     let (mut a, first, _) = two();
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
-    a.tabs[0].buf.path = Some("late.txt".into());
-    a.open(first, "late.txt".into(), true);
+    a.tabs[0].buf.path = Some(path.clone());
+    a.open(first, path.clone(), true);
     let of = Version::Opening(a.tabs[0].buf.opening);
     // While the save is still under way the result is refused too.
     a.tabs[0].buf.pretend_writing(None);
-    a.open_ended(0, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here);
+    crate::window::run_posted(&mut a, |a| a.tabs[0].buf.wanted().is_none());
+    assert!(a.tabs[0].buf.message.contains("正在存檔") && a.modals.is_empty());
     assert_eq!(content(&a, first), b"first");
-    a.tabs[0].buf.pretend_opening("late.txt".into(), true);
-    a.save_ended(0, Ok(STAMP.into()), "late.txt".into(), false, id, token);
+    a.tabs[0].buf.pretend_opening(path.clone(), true);
+    a.save_ended(0, Ok(STAMP.into()), path.clone(), false, id, token);
     assert!(a.tabs[0].buf.wanted().is_none());
-    a.receive(first, of, move |a, i| a.open_ended(i, Ok(reloaded()), "late.txt".into(), id, (0, 0), Load::Here));
+    a.receive(first, of, move |a, i| {
+        let opened = Opened { path: path.clone(), ..reloaded() };
+        a.open_ended(i, Ok(opened), path, id, (0, 0), Load::Here);
+    });
+    crate::watch::unwatch(first);
     assert_eq!(content(&a, first), b"first");
     assert!(!a.tabs[0].buf.doc.dirty() && a.tabs[0].buf.token == token);
 }
@@ -1115,11 +1124,18 @@ fn taking_over_a_file_is_asked_once_for_its_tab_and_path() {
 
 #[test]
 fn a_file_found_replaced_has_to_be_agreed_to_again() {
-    let (mut a, _, _) = two();
-    let path: PathBuf = "a.txt".into();
+    let _one = crate::window::posted_alone();
+    let area = crate::session::tests::Area::new();
+    let (mut a, first, _) = two();
+    let path = area.0.join("replaced.txt");
+    std::fs::write(&path, b"replacement").unwrap();
     a.tabs[0].buf.owner_consent = Some((path.clone(), files::OwnerSid::example()));
     let (id, token) = (a.tabs[0].buf.doc.revision(), a.tabs[0].buf.token);
-    a.save_ended(0, Err(SaveError::Changed), path, false, id, token);
+    a.save_ended(0, Err(SaveError::Changed), path.clone(), false, id, token);
+    crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
+    let question = asked(&mut a);
+    assert!(question.tab == first && matches!(question.ask, Ask::SaveChanged(_)));
+    assert_eq!(std::fs::read(path).unwrap(), b"replacement");
     assert!(a.tabs[0].buf.owner_consent.is_none());
 }
 

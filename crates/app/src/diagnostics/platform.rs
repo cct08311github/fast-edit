@@ -130,6 +130,44 @@ pub fn panic_report(site: Option<&Location<'_>>) -> (String, bool) {
     (at, logged)
 }
 
+// Diagnostic tests change process-wide hooks. The parent must be able to
+// time out even when a child hangs before printing the success marker.
+#[cfg(test)]
+pub(crate) fn test_output(command: &mut std::process::Command, timeout_ms: u32) -> std::io::Result<std::process::Output> {
+    use std::io::{self, Read};
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("diagnostic-test-output");
+    // Avoid pipe backpressure, even if the test runner emits a long failure.
+    let file = std::fs::File::create_new(&path)?;
+    command.stdout(file).stdin(std::process::Stdio::null());
+    let mut child = command.spawn()?;
+    command.stdout(std::process::Stdio::inherit());
+    // SAFETY: child owns this handle until after both bounded waits.
+    let handle = HANDLE(child.as_raw_handle());
+    let result = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    if result != WAIT_OBJECT_0 {
+        let why = if result == WAIT_TIMEOUT { io::ErrorKind::TimedOut.into() } else { io::Error::last_os_error() };
+        if child.try_wait()?.is_none() {
+            if let Err(e) = child.kill() {
+                if child.try_wait()?.is_none() { return Err(e); }
+            }
+            if unsafe { WaitForSingleObject(handle, 5000) } != WAIT_OBJECT_0 {
+                return Err(io::Error::other("未能確認診斷測試子行程已結束"));
+            }
+            child.wait()?;
+        }
+        return Err(why);
+    }
+    let status = child.wait()?;
+    let mut stdout = Vec::new();
+    std::fs::File::open(path)?.take(1024 * 1024 + 1).read_to_end(&mut stdout)?;
+    if stdout.len() > 1024 * 1024 { return Err(io::ErrorKind::FileTooLarge.into()) }
+    Ok(std::process::Output { status, stdout, stderr: Vec::new() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +188,52 @@ mod tests {
     }
 
     #[test]
+    fn the_parent_recovers_a_test_child_that_never_signals_completion() {
+        const ARGS: [&str; 3] = [
+            "--exact", "diagnostics::platform::tests::the_parent_recovers_a_test_child_that_never_signals_completion",
+            "--test-threads=1",
+        ];
+        if std::env::args_os().skip(1).eq(ARGS) {
+            std::thread::sleep(Duration::from_secs(5));
+            return;
+        }
+        let error = test_output(std::process::Command::new(std::env::current_exe().unwrap()).args(ARGS), 100).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn an_acknowledged_flush_leaves_only_complete_events_without_a_missed_notice() {
+        const ARGS: [&str; 4] = [
+            "--exact", "diagnostics::platform::tests::an_acknowledged_flush_leaves_only_complete_events_without_a_missed_notice",
+            "--test-threads=1", "--nocapture",
+        ];
+        const DONE: &str = "diagnostic flush verified";
+        if !std::env::args_os().skip(1).eq(ARGS) {
+            let result = test_output(std::process::Command::new(std::env::current_exe().unwrap()).args(ARGS), 30_000).unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains(DONE));
+            return;
+        }
+        let area = crate::session::tests::Area::new();
+        store::TEST_LOG_BASE.set(area.0.clone()).unwrap();
+        for code in [5, 32, 112] {
+            failure(Stage::Save, Some(code));
+        }
+        finish();
+        assert!(!missed());
+        let mut logs = String::new();
+        for item in std::fs::read_dir(area.0.join("FastEdit").join("Logs")).unwrap() {
+            let text = std::fs::read_to_string(item.unwrap().path()).unwrap();
+            assert!(text.starts_with("FastEdit log v1 error-") && text.ends_with('\n'));
+            logs.push_str(&text);
+        }
+        assert_eq!(logs.matches(" stage=Save ").count(), 3);
+        for code in [5, 32, 112] {
+            assert_eq!(logs.matches(&format!("code=0x{code:08X}")).count(), 1);
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
     fn a_stalled_writer_never_blocks_reporting_or_shutdown() {
         // WRITER, MISSED and the test log directory are process-wide.
         const ARGS: [&str; 4] = [
@@ -158,8 +242,7 @@ mod tests {
         ];
         const DONE: &str = "stalled diagnostics verified";
         if !std::env::args_os().skip(1).eq(ARGS) {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(ARGS).stderr(std::process::Stdio::inherit()).output().unwrap();
+            let result = test_output(std::process::Command::new(std::env::current_exe().unwrap()).args(ARGS), 30_000).unwrap();
             assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains(DONE));
             return;
         }

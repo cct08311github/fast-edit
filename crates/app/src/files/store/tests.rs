@@ -79,8 +79,10 @@ fn native_fault_is_logged_by_a_worker_then_chains_to_the_prior_filter() {
     }
 
     let b = Sandbox::new();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(ARGS).env(CHILD, b.0.file_name().unwrap()).status().unwrap();
+    let status = crate::diagnostics::test_output(
+        std::process::Command::new(std::env::current_exe().unwrap()).args(ARGS).env(CHILD, b.0.file_name().unwrap()),
+        30_000,
+    ).unwrap().status;
     assert_eq!(status.code(), Some(EXIT as i32));
     let logs = b.0.join("FastEdit").join("Logs");
     let mut text = String::new();
@@ -106,8 +108,9 @@ fn errors_and_panics_leave_separate_private_traces() {
     ];
     const PASSED: &str = "isolated diagnostics verified";
     if !std::env::args_os().skip(1).eq(ARGS) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(ARGS).stderr(std::process::Stdio::inherit()).output().unwrap();
+        let output = crate::diagnostics::test_output(
+            std::process::Command::new(std::env::current_exe().unwrap()).args(ARGS), 30_000,
+        ).unwrap();
         assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(PASSED));
         return;
     }

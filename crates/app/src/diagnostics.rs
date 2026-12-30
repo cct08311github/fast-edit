@@ -9,6 +9,9 @@ mod platform;
 #[cfg(test)]
 thread_local!(pub static SEEN: std::cell::RefCell<Vec<Stage>> = const { std::cell::RefCell::new(Vec::new()) });
 
+#[cfg(all(windows, test))]
+pub(crate) use platform::test_output;
+
 #[cfg(windows)]
 pub use platform::{failure, finish, install_native, missed, panic_report};
 

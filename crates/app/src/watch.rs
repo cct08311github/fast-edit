@@ -24,7 +24,7 @@ struct File {
     // A registration can be replaced even with the same path, token and stamp.
     probe: Arc<Probe>,
     due: Instant,
-    /// What the tab was last told; a new watch starts over.
+    /// Last queued observation. A lost reply sets refresh for the next probe.
     told: Option<&'static str>,
     /// A previous watch may have left a warning on the tab.
     refresh: bool,
@@ -45,7 +45,7 @@ static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
 static WAKE: Condvar = Condvar::new();
 
 fn with<R>(f: impl FnOnce(&mut Watched) -> R) -> R {
-    f(WATCHED.lock().unwrap().get_or_insert_with(Default::default))
+    f(WATCHED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
 }
 
 impl Watched {
@@ -193,7 +193,7 @@ pub fn focus(tab: u64) {
 /// Sleeps until a file of this group is due. `None` when the group has none left.
 /// `last` is when a tab behind was last looked at, which sets their pace.
 fn next(group: &str, last: &mut Instant) -> Option<(u64, Arc<Probe>)> {
-    let mut lock: MutexGuard<Option<Watched>> = WATCHED.lock().unwrap();
+    let mut lock: MutexGuard<Option<Watched>> = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let w = lock.get_or_insert_with(Default::default);
         let front = w.front;
@@ -215,7 +215,7 @@ fn next(group: &str, last: &mut Instant) -> Option<(u64, Arc<Probe>)> {
             w.probing.insert(group.to_owned(), now);
             return Some((tab, probe));
         }
-        lock = WAKE.wait_timeout(lock, at - now).unwrap().0;
+        lock = WAKE.wait_timeout(lock, at - now).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -237,7 +237,66 @@ pub(crate) fn offline(error: &io::Error) -> bool {
     error.raw_os_error().is_some_and(|code| code == 3 || watchplan::unreachable(code))
 }
 
+/// A post can be dropped by the window or rejected by the tab's version
+/// check. Retry the latest observation at the normal pace of this drive.
+struct Notice {
+    tab: u64,
+    pending: Option<Arc<Probe>>,
+}
+
+impl Notice {
+    fn apply(mut self, a: &mut crate::app::App, i: usize, note: Option<&'static str>) {
+        let Some(probe) = &self.pending else { return };
+        if !with(|w| w.current(self.tab, probe)) {
+            return;
+        }
+        let buf = &mut a.tabs[i].buf;
+        if buf.stamp != Some(probe.was) || buf.path.as_ref() != Some(&probe.path) {
+            return;
+        }
+        let note = note.or(buf.stale.then_some(CHANGED));
+        if buf.external != note {
+            buf.external = note;
+            #[cfg(feature = "bench")]
+            {
+                a.stats.external_at = note.map(|_| Instant::now());
+            }
+        }
+        self.pending = None;
+    }
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        let Some(probe) = &self.pending else { return };
+        with(|w| {
+            if let Some(f) = w.files.get_mut(&self.tab).filter(|f| Arc::ptr_eq(&f.probe, probe)) {
+                f.refresh = true;
+            }
+        });
+    }
+}
+
+struct Watching<'a>(&'a str);
+
+impl Drop for Watching<'_> {
+    fn drop(&mut self) {
+        // Normal retirement is atomic in next(). A new worker may already
+        // own this group by the time the previous one returns.
+        if std::thread::panicking() {
+            with(|w| {
+                w.probing.remove(self.0);
+                w.threads.remove(self.0);
+                for f in w.files.values_mut().filter(|f| f.probe.group == self.0) {
+                    f.refresh = true;
+                }
+            });
+        }
+    }
+}
+
 fn run(group: String) {
+    let _watching = Watching(&group);
     // Longer than usual while the drive or server does not answer.
     let mut wait = FRONT;
     let mut last = Instant::now();
@@ -255,20 +314,9 @@ fn run(group: String) {
                 crate::diagnostics::failure(crate::diagnostics::Stage::Watch, error_code(&e));
             }
         }
-        deliver(tab, Version::Content(probe.token), move |a, i| {
-            if !with(|w| w.current(tab, &probe)) {
-                return;
-            }
-            let buf = &mut a.tabs[i].buf;
-            let note = note.or(buf.stale.then_some(CHANGED));
-            if buf.stamp == Some(probe.was) && buf.path.as_ref() == Some(&probe.path) && buf.external != note {
-                buf.external = note;
-                #[cfg(feature = "bench")]
-                {
-                    a.stats.external_at = note.map(|_| Instant::now());
-                }
-            }
-        });
+        let version = Version::Content(probe.token);
+        let notice = Notice { tab, pending: Some(probe) };
+        deliver(tab, version, move |a, i| notice.apply(a, i, note));
     }
 }
 
@@ -418,6 +466,52 @@ mod tests {
         focus(id);
         run_posted(&mut a, |a| a.tab().buf.external.is_none());
         unwatch(id);
+    }
+
+    #[test]
+    fn a_dropped_notice_repeats_only_for_the_registration_that_sent_it() {
+        const ID: u64 = u64::MAX - 501;
+        let probe = Arc::new(Probe { group: "notice-test".into(), ..sample() });
+        let now = Instant::now();
+        let changed = Ok(Stamp { modified: 2, ..probe.was });
+        let mut wait = FRONT;
+        with(|w| w.register(ID, probe.clone(), now));
+        let report = |wait: &mut Duration| with(|w| w.report(ID, &probe, &changed, wait, now));
+        assert_eq!(report(&mut wait), Some(Some(CHANGED)));
+        assert_eq!(report(&mut wait), None);
+        drop(Notice { tab: ID, pending: Some(probe.clone()) });
+        assert_eq!(report(&mut wait), Some(Some(CHANGED)));
+        let stale = Notice { tab: ID, pending: Some(probe.clone()) };
+        let new = Arc::new((*probe).clone());
+        with(|w| w.register(ID, new.clone(), now));
+        let mut fresh = || with(|w| w.report(ID, &new, &Ok(new.was), &mut wait, now));
+        assert_eq!(fresh(), Some(None));
+        drop(stale);
+        assert_eq!(fresh(), None);
+        drop(Notice { tab: ID, pending: Some(new.clone()) });
+        assert_eq!(fresh(), Some(None));
+        unwatch(ID);
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn an_interrupted_watcher_releases_its_slot_and_invalidates_prior_notices() {
+        const ID: u64 = u64::MAX - 502;
+        let group = "watch-unwind-test";
+        let probe = Arc::new(Probe { group: group.into(), ..sample() });
+        let now = Instant::now();
+        with(|w| {
+            w.register(ID, probe.clone(), now);
+            w.threads.insert(group.into());
+            w.probing.insert(group.into(), now);
+        });
+        assert!(std::panic::catch_unwind(|| {
+            let _watching = Watching(group);
+            panic!("stop this worker");
+        }).is_err());
+        assert!(unavailable(ID, probe.token));
+        assert!(with(|w| !w.probing.contains_key(group) && w.files[&ID].refresh));
+        unwatch(ID);
     }
 
     #[test]

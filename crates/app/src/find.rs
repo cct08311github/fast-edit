@@ -10,6 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+const PENDING: &str = "仍有待處理的操作，請稍後再搜尋";
+
 // Capture the error on the worker. A newer edit may invalidate the UI
 // delivery while the read is already in flight.
 #[track_caller]
@@ -44,6 +46,10 @@ impl App {
         }
         if buf.parked.is_some() {
             view.find_note = "內容尚未載入，暫時無法搜尋".into();
+            return;
+        }
+        if !view.queue.is_empty() || view.comp.is_some() {
+            view.find_note = PENDING.into();
             return;
         }
         let enc = buf.doc.snapshot().enc;
@@ -100,7 +106,7 @@ impl App {
         // edit would let it outlive both its revision and its cancel flag.
         if matches!(hit, Ok(Some(_))) && (!p.view.queue.is_empty() || p.view.comp.is_some()) {
             p.view.invalidate_find();
-            p.view.find_note = "仍有待處理的操作，請稍後再搜尋".into();
+            p.view.find_note = PENDING.into();
             return;
         }
         match hit {
@@ -240,6 +246,34 @@ fn a_match_with_no_queued_input_selects_immediately_even_during_a_scan_or_copy()
         assert!(a.tab().view.queue.is_empty());
         assert_eq!(a.tab().view.selection(), (at, at + 2));
     }
+}
+
+#[test]
+fn pending_input_stops_before_spawning_and_a_new_request_can_search_normally() {
+    use crate::window::{posted_alone, run_posted};
+    use windows::Win32::Foundation::HWND;
+    let _one = posted_alone();
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    a.tab_mut().buf.doc.edit(0, 0, b"abc xyz", 0, fastedit_core::EditKind::Single);
+    a.push(Cmd::Select(0, 0));
+    a.find("xyz".into(), false);
+    let running = a.tab().view.find_cancel.clone();
+    a.tab_mut().view.queue.push_back(Cmd::Select(1, 1));
+    crate::resources::starved(|| a.find("abc".into(), true));
+    assert!(running.load(Ordering::Relaxed));
+    assert_eq!(a.tab().view.find_note, PENDING);
+    assert_eq!(a.tab().view.queue.len(), 1);
+    a.pump();
+    a.tab_mut().view.comp = Some((vec![0x4e2d], 1));
+    crate::resources::starved(|| a.find("abc".into(), false));
+    assert_eq!(a.tab().view.find_note, PENDING);
+    assert_eq!(a.tab().view.selection(), (1, 1));
+    assert_eq!(a.tab_mut().view.comp.take(), Some((vec![0x4e2d], 1)));
+    crate::resources::starved(|| a.find("abc".into(), false));
+    assert!(a.tab().view.find_note.contains("資源不足"));
+    a.find("abc".into(), false);
+    run_posted(&mut a, |a| a.tab().view.find_note.starts_with("共 1 筆"));
+    assert_eq!(a.tab().view.selection(), (0, 3));
 }
 
 #[test]

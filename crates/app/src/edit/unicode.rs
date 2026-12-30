@@ -11,6 +11,22 @@ fn bytes(a: &App) -> Vec<u8> {
 }
 
 #[test]
+fn double_click_on_an_empty_row_or_at_the_end_of_a_line_keeps_valid_offsets() {
+    let mut a = App::new(HWND::default(), 96.0).unwrap();
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+        for (line, ending) in [("", ""), ("", "\r\n"), ("人〻", ""), ("〡〢〣", "\n")] {
+            let bytes = enc.encode(&format!("{line}{ending}")).unwrap();
+            let end = enc.encode(line).unwrap().len() as u64;
+            let source = Source::from_bytes(bytes, enc);
+            a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), enc)), source);
+            a.push(Cmd::Word(Point::tracked(end)));
+            assert!(a.tab().view.queue.is_empty());
+            assert_eq!(a.tab().view.selection(), (0, end), "{line} {enc:?}");
+        }
+    }
+}
+
+#[test]
 fn double_click_and_word_moves_use_the_same_accent_and_space_boundaries() {
     let mut a = App::new(HWND::default(), 96.0).unwrap();
     for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {

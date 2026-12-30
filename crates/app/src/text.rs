@@ -128,9 +128,9 @@ pub fn class(c: u16) -> u8 {
         0x00D7 | 0x00F7 => 2,
         0x00C0..=0x024F | 0x1E00..=0x1EFF => 1,
         c if c < 128 && ((c as u8).is_ascii_alphanumeric() || c as u8 == b'_') => 1,
-        // Keep iteration marks, ideographic zero and the fullwidth low
-        // line with their script, even between neighbouring punctuation.
-        0x3005..=0x3007 | 0xFF3F => 3,
+        // Keep iteration marks, Suzhou numerals, ideographic zero and the
+        // fullwidth low line with their script, even beside punctuation.
+        0x3005..=0x3007 | 0x3021..=0x3029 | 0x3031..=0x3035 | 0x3038..=0x303B | 0xFF3F => 3,
         0x2010..=0x2027 | 0x2030..=0x205E | 0x3001..=0x303F
         | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65 => 2,
         c if c < 128 => 2,
@@ -142,6 +142,7 @@ pub fn class(c: u16) -> u8 {
 /// different script than its neighbour. Walk each run of marks only once
 /// per direction, including when the selected unit is itself a mark.
 pub(crate) fn word(text: &[u16], at: usize) -> Range<usize> {
+    if at >= text.len() { return text.len()..text.len() }
     let accent = |c| matches!(c, 0x0300..=0x034E | 0x0350..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF);
     let base = |i| text[..=i].iter().rposition(|&c| !accent(c)).unwrap_or(0);
     let mut start = base(at);
@@ -258,13 +259,26 @@ mod tests {
     fn common_chinese_punctuation_separates_words_and_iteration_marks_stay_with_them() {
         let classes = |s: &str| s.encode_utf16().map(class).collect::<Vec<_>>();
         assert_eq!(classes("你好“世界”"), [3, 3, 2, 3, 3, 2]);
-        for word in ["人々", "二〇二六", "〆切", "甲＿乙"] {
+        for word in ["人々", "二〇二六", "〆切", "甲＿乙", "〡〢〣〤〥〦〧〨〩", "〸〹〺", "人〻", "あ〱〲〳〴〵"] {
             assert!(classes(word).iter().all(|&v| v == 3), "{word}");
         }
         for c in "“”‘’…—［］｛｝～、。！【】「」".encode_utf16() {
             assert_eq!(class(c), 2, "{c:04x}");
         }
         assert_eq!(classes("a_b 1,字"), [1, 1, 1, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn word_at_or_past_the_end_has_no_units() {
+        for line in ["", "a", "尾字", "〡〢〣"] {
+            let text: Vec<_> = line.encode_utf16().collect();
+            let end = text.len();
+            assert_eq!(word(&text, end), end..end);
+            assert_eq!(word(&text, usize::MAX), end..end);
+            if end > 0 {
+                assert_eq!(word(&text, end - 1), 0..end);
+            }
+        }
     }
 
     #[test]

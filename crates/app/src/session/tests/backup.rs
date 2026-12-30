@@ -1897,10 +1897,20 @@ fn a_second_open_cannot_turn_off_recovery_or_move_the_caret_after_typing() {
     let path = PathBuf::from(d.entry(3).path.unwrap());
     let mut a = start(&d);
     a.open_file(path.clone());
-    run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted().is_none());
+    // This test needs a dispatched position, not one waiting for indexing.
+    // The document can already be editable before lines_counted arrives.
+    run_posted(&mut a, |a| {
+        let b = &a.tab().buf;
+        b.state == State::Ready && b.wanted().is_none() && b.doc.snapshot().newlines().is_some()
+    });
     insert(&mut a, "edit");
+    crate::window::pump_queued(&mut a);
+    assert!(a.tab().buf.doc.dirty());
     durable(&mut a);
     for cancel_immediately in [true, false] {
+        run_posted(&mut a, |a| a.tab().buf.doc.snapshot().newlines().is_some());
+        assert_eq!(a.tab().buf.doc.snapshot().newlines(), Some(1));
+        assert!(a.tab().view.queue.is_empty());
         a.open_requested(path.clone(), Destination { temporary: true, local_only: false, at: Some((2, 1)) });
         let pending = a.tab().buf.location_pending.expect("position dispatched");
         // No posted result runs during either edit. The pane path also
@@ -1912,8 +1922,9 @@ fn a_second_open_cannot_turn_off_recovery_or_move_the_caret_after_typing() {
         } else {
             a.here().push(Cmd::Insert("x".into(), EditKind::Typing));
             assert_eq!(a.tab().buf.location_pending, Some(pending));
-            assert_ne!(a.tab().buf.doc.revision(), pending.2);
         }
+        crate::window::pump_queued(&mut a);
+        assert_ne!(a.tab().buf.doc.revision(), pending.2);
         let caret = a.tab().view.caret;
         run_posted(&mut a, |a| a.tab().buf.location_pending.is_none());
         assert!(a.tab().buf.destination.at.is_none());

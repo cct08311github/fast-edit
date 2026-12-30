@@ -8,6 +8,15 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// A single unavailable family, face, or file must not discard other
+// paths. Preserve input order so the interface fonts keep priority.
+fn available_paths<T, E>(entries: impl IntoIterator<Item = Result<T, E>>) -> Vec<PathBuf>
+where
+    T: IntoIterator<Item = PathBuf>,
+{
+    entries.into_iter().filter_map(Result::ok).flatten().collect()
+}
+
 /// No more than this is read in all.
 const LIMIT: u64 = 64 << 20;
 
@@ -116,14 +125,11 @@ mod system {
     fn sample_files() -> Result<Vec<PathBuf>> {
         // SAFETY: the shared factory may be asked for and used on any thread.
         let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
-        let mut paths = vec![];
-        // The size does not change which fonts are used.
-        for format in [ui_format(&dw)?, body_format(&dw, 15.0)?] {
-            for face in faces(&dw, &format, SAMPLE)? {
-                paths.extend(files_of(&face).unwrap_or_default());
-            }
-        }
-        Ok(paths)
+        let formats = [ui_format(&dw), body_format(&dw, 15.0)];
+        Ok(available_paths(formats.into_iter().map(|format| {
+            let faces = faces(&dw, &format?, SAMPLE)?;
+            Ok::<_, windows::core::Error>(available_paths(faces.iter().map(files_of)))
+        })))
     }
 
     /// The font faces of the runs DirectWrite makes of `text`.
@@ -167,34 +173,42 @@ mod system {
 
     /// Where the files of a face are, for those that are files.
     fn files_of(face: &IDWriteFontFace) -> Result<Vec<PathBuf>> {
-        let mut paths = vec![];
-        // SAFETY: the array has the length the first call gave. A key belongs to its file,
-        // which lives while it is used, and each buffer has room for the terminator.
-        unsafe {
+        // SAFETY: the array has the length the first call gave.
+        let files = unsafe {
             let mut count = 0;
             face.GetFiles(&mut count, None)?;
             let mut files = file_slots(count)?;
             if files.is_empty() {
-                return Ok(paths);
+                return Ok(vec![]);
             }
             face.GetFiles(&mut count, Some(files.as_mut_ptr()))?;
             if count as usize != files.len() {
                 return Err(E_INVALIDARG.into());
             }
-            for file in files.into_iter().flatten() {
-                let (mut key, mut size) = (std::ptr::null_mut(), 0);
-                file.GetReferenceKey(&mut key, &mut size)?;
-                if key.is_null() || size == 0 {
-                    continue;
-                }
-                let Ok(local) = file.GetLoader()?.cast::<IDWriteLocalFontFileLoader>() else { continue };
-                let capacity = path_capacity(local.GetFilePathLengthFromKey(key, size)?)?;
-                let mut path = vec![0; capacity];
-                local.GetFilePathFromKey(key, size, &mut path)?;
-                paths.push(OsString::from_wide(&path[..capacity - 1]).into());
+            files
+        };
+        Ok(available_paths(files.iter().flatten().map(|f| file_path(f).map(|path| [path]))))
+    }
+
+    fn file_path(file: &IDWriteFontFile) -> Result<PathBuf> {
+        // SAFETY: the key belongs to the still-live file. The length was
+        // checked before allocation and includes room for the final NUL.
+        unsafe {
+            let (mut key, mut size) = (std::ptr::null_mut(), 0);
+            file.GetReferenceKey(&mut key, &mut size)?;
+            if key.is_null() || size == 0 {
+                return Err(E_INVALIDARG.into());
             }
+            let local = file.GetLoader()?.cast::<IDWriteLocalFontFileLoader>()?;
+            let capacity = path_capacity(local.GetFilePathLengthFromKey(key, size)?)?;
+            let mut path = vec![0; capacity];
+            local.GetFilePathFromKey(key, size, &mut path)?;
+            let name = &path[..capacity - 1];
+            if name.contains(&0) || path[capacity - 1] != 0 {
+                return Err(E_INVALIDARG.into());
+            }
+            Ok(OsString::from_wide(name).into())
         }
-        Ok(paths)
     }
 
     // A renderer that draws nothing and notes each run's face in the `Vec` that is the
@@ -445,6 +459,15 @@ mod tests {
 
     fn open(path: &Path) -> Option<File> {
         File::open(path).ok()
+    }
+
+    #[test]
+    fn an_unavailable_format_face_or_file_does_not_discard_other_paths() {
+        let one = |name| Ok::<_, &str>([PathBuf::from(name)]);
+        let interface = available_paths([one("ui"), Err("key"), one("fallback")]);
+        let families = [Ok(interface), Err("format"), Ok(available_paths([Err("face"), one("text")]))];
+        assert_eq!(available_paths(families), ["ui", "fallback", "text"].map(PathBuf::from));
+        assert!(available_paths([Err::<Vec<PathBuf>, _>("none")]).is_empty());
     }
 
     #[test]

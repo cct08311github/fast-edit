@@ -194,11 +194,7 @@ impl App {
         let (focused, blink, find_open, match_case) = (self.focused, self.blink, self.find_open, self.match_case);
         let kept = self.kept.clone();
         let closing = self.closing_after_save();
-        // A tab's own message must not hide the pending clear.
-        let (notice, kept) = match (self.journal.notice(), kept.as_deref()) {
-            (None, Some(s)) if s.starts_with(crate::session::DELAYED_CLEAR) => (Some(s), None),
-            pair => pair,
-        };
+        let (notice, kept) = (self.journal.notice(), kept.as_deref());
         let mut p = self.here();
         p.view.frame += 1;
         let loaded = p.buf.parked.is_none();
@@ -517,6 +513,24 @@ fn status_reserves_space_for_warnings_only_when_needed() {
 }
 
 #[test]
+fn pending_clear_stays_visible_with_a_session_notice_and_a_tab_message() {
+    use crate::session::DELAYED_CLEAR;
+    let mut a = App::new(Default::default(), 96.0).unwrap();
+    for notice in [None, Some("工作階段提示")] {
+        for message in ["", "頁籤提示"] {
+            a.tab_mut().buf.message = message.into();
+            let (left, mut right, urgent) = a.here().status(notice, Some(DELAYED_CLEAR), false);
+            assert_eq!(left.matches(DELAYED_CLEAR).count(), 1);
+            assert!(urgent && left.starts_with(notice.unwrap_or(DELAYED_CLEAR)));
+            assert!(left.contains(message));
+            assert!(status_width(300.0, urgent, &mut right) > 200.0 && right.is_empty());
+        }
+    }
+    let (left, _, _) = a.here().status(None, Some("一般訊息"), false);
+    assert!(left.contains("頁籤提示") && !left.contains("一般訊息"));
+}
+
+#[test]
 fn a_watch_failure_is_a_priority_notice_even_without_a_session_warning() {
     let mut a = App::new(Default::default(), 96.0).unwrap();
     let (tab, token) = (a.id(), a.tab().buf.token);
@@ -600,7 +614,10 @@ impl Pane<'_> {
             bytes * 100 / self.buf.source.len().max(1)
         };
         // First, so that no narrow window cuts it off.
-        let mut left: Vec<String> = notice.into_iter().map(String::from).collect();
+        // An ordinary tab message cannot supersede a pending clear, even
+        // when a separate session notice already has the first position.
+        let delayed = kept.filter(|s| s.starts_with(crate::session::DELAYED_CLEAR));
+        let mut left: Vec<String> = notice.into_iter().chain(delayed).map(String::from).collect();
         if closing {
             left.push("存檔完成後會關閉".into());
         }
@@ -634,7 +651,7 @@ impl Pane<'_> {
         }
         if !self.buf.message.is_empty() {
             left.push(self.buf.message.clone());
-        } else if let Some(k) = kept {
+        } else if let Some(k) = kept.filter(|_| delayed.is_none()) {
             left.push(k.to_string());
         }
         if crate::diagnostics::missed() {

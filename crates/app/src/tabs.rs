@@ -93,6 +93,10 @@ thread_local! {
     static UNLAID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+fn locked(tab: &Tab) -> bool {
+    tab.buf.read_only || tab.buf.locked || matches!(tab.buf.state, State::ReadOnly | State::Incomplete)
+}
+
 fn lay(gfx: &Gfx, label: &str) -> Option<IDWriteTextLayout> {
     #[cfg(test)]
     if UNLAID.with_borrow(|u| u.as_deref() == Some(label)) {
@@ -181,10 +185,15 @@ impl Strip {
             && self.names.iter().zip(tabs).all(|(n, t)| n.0 == t.id && n.1.as_ref() == t.file() && n.2 == t.buf.untitled && n.3 == t.buf.fixed);
         if !same || self.retry_after.is_some_and(|at| Instant::now() >= at) {
             let previous = self.version;
+            let visible = |strip: &Strip| {
+                let (x, _, w) = strip.rect_of(tabs.get(active)?.id)?;
+                Some(!strip.single || (x >= 0.0 && x + w <= strip.view()))
+            };
+            let before = visible(self);
             self.relayout(tabs, width, gfx);
-            // A label retry invalidates painted text. It is not navigation:
-            // keep the user's scroll, unless a reveal was explicitly requested.
-            if same && self.revealed.1 == previous {
+            // Retry without scrolling a manually hidden tab back into view.
+            // Reveal it if the new widths would hide a previously visible tab.
+            if same && self.revealed.1 == previous && visible(self) >= before {
                 self.revealed.1 = self.version;
             }
         }
@@ -219,21 +228,34 @@ impl Strip {
         if self.cache.len() > 2 * tabs.len() + 64 {
             self.cache.clear();
         }
-        let measure = |s: &str| gfx.ui_layout(s).map_or(8.0 * s.len() as f32, |l| gfx::width(&l));
         let mut texts = vec![];
         let mut missing = false;
         for (t, folder) in tabs.iter().zip(folders) {
             let key = (t.name(), folder.map(|f| plain(&f)));
-            if !self.cache.contains_key(&key) {
+            let (layout, w) = if let Some((layout, w)) = self.cache.get(&key) {
+                (Some(layout.clone()), *w)
+            } else {
+                let estimated = std::cell::Cell::new(false);
+                let measure = |s: &str| match lay(gfx, s) {
+                    Some(layout) => gfx::width(&layout),
+                    None => {
+                        estimated.set(true);
+                        8.0 * s.chars().count() as f32
+                    }
+                };
                 let label = tabstrip::label(&key.0, key.1.as_deref(), WIDEST - AROUND, &measure);
-                // A failure is not kept, so that the next layout tries again.
-                if let Some(layout) = lay(gfx, &label) {
-                    let w = gfx::width(&layout);
-                    self.cache.insert(key.clone(), (layout, w));
+                let layout = lay(gfx, &label);
+                let w = layout.as_ref().map_or(0.0, gfx::width);
+                // An estimated width can change the ellipsis even if the
+                // final label drew correctly. Use it for this frame only.
+                if estimated.get() {
+                    missing = true;
+                } else if let Some(l) = layout.as_ref() {
+                    self.cache.insert(key, (l.clone(), w));
                 }
-            }
+                (layout, w)
+            };
             // One entry for every tab: drawing and hitting go by position.
-            let (layout, w) = self.cache.get(&key).map_or((None, 0.0), |(l, w)| (Some(l.clone()), *w));
             missing |= layout.is_none();
             let wide = (((w + AROUND) / 4.0).ceil() * 4.0).clamp(NARROWEST, WIDEST);
             texts.push((t.id, layout, wide));
@@ -306,9 +328,9 @@ impl Strip {
     }
 
     /// Include labels outside the current viewport, which are reachable by scrolling.
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     pub fn all_laid_out(&self, tabs: &[Tab]) -> bool {
-        self.items.len() == tabs.len() && self.items.iter().zip(tabs).all(|(item, t)| item.id == t.id && item.text.is_some())
+        self.retry_after.is_none() && self.items.len() == tabs.len() && self.items.iter().zip(tabs).all(|(item, t)| item.id == t.id && item.text.is_some())
     }
 
     /// Where a tab is on screen: x, y and width.
@@ -350,7 +372,7 @@ impl Strip {
         if let Some(e) = t.buf.external {
             text = format!("{text}\n{e}");
         }
-        if t.buf.locked || matches!(t.buf.state, State::ReadOnly | State::Incomplete) {
+        if locked(t) {
             text += "\n唯讀";
         }
         let room = (self.width - 24.0).clamp(80.0, 640.0);
@@ -376,7 +398,7 @@ impl Strip {
                 mark: tab.mark,
                 dirty: tab.buf.doc.dirty(),
                 warning: tab.buf.external.is_some(),
-                locked: tab.buf.locked || matches!(tab.buf.state, State::ReadOnly | State::Incomplete),
+                locked: locked(tab),
             }).collect(),
         }
     }

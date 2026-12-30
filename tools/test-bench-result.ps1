@@ -162,8 +162,23 @@ Expect-Rejection { Get-SuiteTests $sentinels ($suite + 'first: test') } 'duplica
 Expect-Rejection { Get-SuiteTests @() $suite } 'no required tests'
 $complete = @($all | ForEach-Object { "test $_ ... ok" })
 Assert-BenchRun $all $complete
+Assert-BenchRun $all ($complete -replace '^test second ', 'test second - should panic ')
+# Same spelling in two independent executables is normal.
+foreach ($exe in @('one', 'two')) {
+    $names = @(Get-SuiteTests @('shared') @('shared: test', ($exe + ': test')))
+    Assert-BenchRun $names @('test shared ... ok', "test $exe ... ok")
+}
+Expect-Rejection { Assert-BenchRun $all ($complete + 'test unlisted ... ignored') } 'did not pass'
+Expect-Rejection { Assert-BenchRun $all ($complete + 'test unlisted ... FAILED') } 'did not pass'
+Expect-Rejection { Assert-BenchRun @('one', 'one') @('test one ... ok', 'test one ... ok') } 'duplicate'
+Expect-Rejection { Get-SuiteTests @('first', 'first') $suite } 'duplicate'
 Expect-Rejection { Assert-BenchRun $all $complete[0..1] } 'did not pass'
 Expect-Rejection { Assert-BenchRun $all ($complete -replace 'second \.\.\. ok$', 'second ... ignored') } 'did not pass'
+
+$letter = Get-TestShareDrive @('C:\', 'Y:\') @('z:', 'x:', $null)
+if ($letter -cne 'W:') { throw 'selected an occupied or disconnected drive' }
+Expect-Rejection { Get-TestShareDrive @('Y:\', 'V:\') @('Z:', 'X:', 'W:') } 'no free drive'
+if ((Get-TestShareDrive @('C:\') @()) -cne 'Z:') { throw 'unexpected spare drive' }
 
 $timer = [PSCustomObject]@{ ElapsedMilliseconds = 91L }
 if ((Get-TestTimeLeft $timer 100) -ne 9) { throw 'unexpected remaining time' }

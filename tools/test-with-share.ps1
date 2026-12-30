@@ -7,6 +7,9 @@ $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/test-bench-result.ps1"
 
 function Invoke-FullSuite([string[]]$Command, [string[]]$Required) {
+    # Command selects one executable. The same test name may be valid in
+    # another suite, but each name in this executable must run exactly once.
+    Write-Host "Checking $($Required[0]) and the rest of its suite"
     $listed = @(cargo @Command --list --color never)
     if ($LASTEXITCODE -ne 0) { throw 'cannot list tests' }
     $expected = @(Get-SuiteTests $Required $listed)
@@ -15,9 +18,12 @@ function Invoke-FullSuite([string[]]$Command, [string[]]$Required) {
     Assert-BenchRun $expected $completed
 }
 
-$letter = 'Z', 'Y', 'X', 'W', 'V' | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
-if (-not $letter) { throw 'no free drive letter' }
-$drive = "${letter}:"
+$originalShare = $env:FASTEDIT_TEST_SHARE
+$originalDrive = $env:FASTEDIT_TEST_DRIVE
+$mappedPaths = @(Get-SmbMapping -ErrorAction Stop | ForEach-Object { $_.LocalPath })
+$logical = @([Environment]::GetLogicalDrives()) + @(Get-PSDrive -PSProvider FileSystem -ErrorAction Stop |
+    ForEach-Object { $_.Name + ':' })
+$drive = Get-TestShareDrive $logical $mappedPaths
 $share = "fastedit-test-$([Guid]::NewGuid().ToString('N'))"
 $remote = "\\localhost\$share"
 $shared = $false
@@ -27,15 +33,35 @@ $code = 1
 New-Item -ItemType Directory -Path target -Force | Out-Null
 $folder = (New-Item -ItemType Directory -Path "target/$share").FullName
 try {
-    New-SmbShare -Name $share -Path $folder -Temporary -FullAccess ([Security.Principal.WindowsIdentity]::GetCurrent().Name) | Out-Null
+    New-SmbShare -Name $share -Path $folder -Temporary -FullAccess ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -ErrorAction Stop | Out-Null
     $shared = $true
     net use $drive $remote /persistent:no | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "net use failed: $LASTEXITCODE" }
     $mapped = $true
     $env:FASTEDIT_TEST_SHARE = $remote
     $env:FASTEDIT_TEST_DRIVE = "$drive\"
-    cargo test --locked --release -p fastedit -- --test-threads=1
-    $code = $LASTEXITCODE
+    # Do not silently omit a new Cargo test target when splitting the suites.
+    $meta = cargo metadata --locked --no-deps --format-version 1
+    if ($LASTEXITCODE -ne 0) { throw 'cannot identify the editor test targets' }
+    $app = @(($meta | ConvertFrom-Json).packages | Where-Object { $_.name -ceq 'fastedit' })
+    if ($app.Count -ne 1) { throw 'expected a single editor package' }
+    $targets = @($app[0].targets | Where-Object { $_.test } | ForEach-Object { $_.name } | Sort-Object)
+    if (($targets -join ',') -cne 'fastedit,requests,session_race,window_transfer') {
+        throw "review editor test targets: $($targets -join ', ')"
+    }
+    $base = @('test', '--locked', '--release', '-p', 'fastedit')
+    Invoke-FullSuite ($base + @('--bin', 'fastedit', '--')) @(
+        'files::tests::a_mapped_drive_and_its_share_are_one_file',
+        'instance::network::tests::mapped_paths_use_the_same_server_as_unc',
+        'instance::network::tests::system_drive_and_the_optional_ci_mapping',
+        'instance::listener::tests::a_confirmed_drive_request_keeps_its_unc_path_for_later_reads',
+        'instance::open::session_paths_need_direct_local_disks_or_explicit_servers'
+    )
+    $headless = 'reports_only_implemented_actions_and_no_window_is_needed'
+    $transfer = 'an_independent_window_acknowledges_only_a_current_saved_file'
+    Invoke-FullSuite ($base + @('--test', 'requests', '--')) @($headless)
+    Invoke-FullSuite ($base + @('--test', 'window_transfer', '--')) @($transfer)
+    $code = 0
     if ($code -eq 0) {
         # Run the measurement-only regressions in a separate build. No full
         # benchmark here: the measure jobs still use one shared executable.
@@ -51,14 +77,14 @@ try {
         # Real windows racing for the session, and requests answered over a state
         # folder of their own. A build of its own: the hook they need is never in
         # the program that is released.
-        Invoke-FullSuite @(
-            'test', '--locked', '--release', '-p', 'fastedit', '--features', 'test-hooks', '--target-dir', 'target/hook-tests',
-            '--test', 'session_race', '--test', 'requests', '--test', 'window_transfer', '--'
-        ) @(
-            'cold_status_is_independent_of_any_saved_session',
-            'only_one_window_takes_the_session_and_it_waits_for_a_busy_one',
-            'an_independent_window_acknowledges_only_a_current_saved_file'
+        $hooks = $base + @('--features', 'test-hooks', '--target-dir', 'target/hook-tests')
+        Invoke-FullSuite ($hooks + @('--test', 'session_race', '--')) @(
+            'only_one_window_takes_the_session_and_it_waits_for_a_busy_one'
         )
+        Invoke-FullSuite ($hooks + @('--test', 'requests', '--')) @(
+            $headless, 'cold_status_is_independent_of_any_saved_session'
+        )
+        Invoke-FullSuite ($hooks + @('--test', 'window_transfer', '--')) @($transfer)
     }
     if ($code -eq 0) {
         # Run the pipe's own tests at exactly the shared revision Cargo
@@ -78,13 +104,15 @@ try {
 }
 finally {
     # Try each cleanup independently and keep any original setup error or test exit code.
+    $env:FASTEDIT_TEST_SHARE = $originalShare
+    $env:FASTEDIT_TEST_DRIVE = $originalDrive
     if ($mapped) {
         try {
-            $mapping = Get-SmbMapping -LocalPath $drive
+            $mapping = Get-SmbMapping -LocalPath $drive -ErrorAction Stop
             if (@($mapping).Count -ne 1 -or $mapping.RemotePath -ne $remote) {
                 throw 'the drive no longer points to the test share'
             }
-            Remove-SmbMapping -InputObject $mapping -Force
+            Remove-SmbMapping -InputObject $mapping -Force -ErrorAction Stop
         } catch {
             $cleanupFailed = $true
             Write-Error "Drive cleanup failed: $_" -ErrorAction Continue
@@ -92,11 +120,11 @@ finally {
     }
     if ($shared) {
         try {
-            $current = Get-SmbShare -Name $share
+            $current = Get-SmbShare -Name $share -ErrorAction Stop
             if (@($current).Count -ne 1 -or $current.Path -ne $folder) {
                 throw 'the share no longer points to the test folder'
             }
-            Remove-SmbShare -InputObject $current -Force
+            Remove-SmbShare -InputObject $current -Force -ErrorAction Stop
             $shared = $false
         } catch {
             $cleanupFailed = $true

@@ -53,6 +53,15 @@ function Wait-TestStream([Threading.Tasks.Task]$Task, $Clock, [int]$Limit) {
     }
 }
 
+function Get-TestShareDrive([string[]]$Logical, [string[]]$Mapped) {
+    # Remembered mappings can be offline. Do not probe or reconnect them.
+    $occupied = @($Logical + $Mapped | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+    foreach ($candidate in 'Z:', 'Y:', 'X:', 'W:', 'V:') {
+        if ($occupied -notcontains $candidate) { return $candidate }
+    }
+    throw 'no free drive letter'
+}
+
 function Get-SuiteTests([string[]]$Required, [string[]]$Listed) {
     if (-not $Required.Count) { throw 'no required tests' }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -62,7 +71,9 @@ function Get-SuiteTests([string[]]$Required, [string[]]$Listed) {
             $Matches[1]
         }
     }
+    $mustRun = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($name in $Required) {
+        if (-not $mustRun.Add($name)) { throw "duplicate required test: $name" }
         if (-not $seen.Contains($name)) { throw "missing test: $name" }
     }
 }
@@ -98,14 +109,19 @@ function Get-BenchSelection([string[]]$Listed) {
 }
 
 function Assert-BenchRun([string[]]$Expected, [string[]]$Lines) {
-    $passed = @(foreach ($line in $Lines) {
-        if ($line -cmatch '^test (\S+) \.\.\. ok$') { $Matches[1] }
-    })
     if (-not $Expected.Count) { throw 'no benchmark tests selected' }
+    $pending = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($name in $Expected) {
-        if ($passed -cnotcontains $name) { throw "benchmark test did not pass: $name" }
+        if (-not $pending.Add($name)) { throw "duplicate expected test: $name" }
     }
-    if ($passed.Count -ne $Expected.Count) { throw 'unexpected or duplicate test result' }
+    foreach ($line in $Lines) {
+        if ($line -cmatch '^test (\S+)(?: - should panic)? \.\.\. (.*)$') {
+            $name = $Matches[1]
+            if ($Matches[2] -cne 'ok') { throw "test did not pass: $name" }
+            if (-not $pending.Remove($name)) { throw "unexpected or duplicate test result: $name" }
+        }
+    }
+    if ($pending.Count) { throw "test did not pass: $($pending -join ', ')" }
 }
 
 function Get-DemoTabNames([string]$Folder) {

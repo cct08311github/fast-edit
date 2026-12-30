@@ -1225,8 +1225,11 @@ fn exiting_while_verifying_a_dormant_draft_leaves_no_session_temporary() {
         panic!("the retiring draft was not checked");
     }
     let b = Sandbox::new();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(ARGS).env(CHILD, b.0.file_name().unwrap()).status().unwrap();
+    // Keep the child harness output out of the parent suite's test list.
+    let status = crate::diagnostics::test_output(
+        std::process::Command::new(std::env::current_exe().unwrap()).args(ARGS).env(CHILD, b.0.file_name().unwrap()),
+        30_000,
+    ).unwrap().status;
     assert_eq!(status.code(), Some(77));
     let mut store = Store::at(b.0.join("writer")).unwrap();
     assert!(store.load().warning.is_empty());

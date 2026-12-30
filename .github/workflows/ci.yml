@@ -52,13 +52,16 @@ jobs:
           FASTEDIT_EFS_RUNNER: ${{ runner.environment }}
           FASTEDIT_EFS_ISOLATED: '1'
 
-  # A skipped dependent job would not block a merge. Keep build required
-  # even when the test runner fails, and package only a tested revision.
-  build:
+  # Package only a tested revision. All measurement runners use this pair.
+  package:
     needs: [engine, supply-chain, windows-tests]
     if: always()
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      editor: ${{ steps.binaries.outputs.editor }}
+      bench: ${{ steps.binaries.outputs.bench }}
+      build_id: ${{ steps.binaries.outputs.build_id }}
     steps:
       - name: Require successful tests and dependency checks
         if: always()
@@ -93,6 +96,12 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
+      - id: binaries
+        shell: pwsh
+        run: |
+          "editor=$((Get-FileHash -Algorithm SHA256 dist/fastedit.exe).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "bench=$((Get-FileHash -Algorithm SHA256 target/fastedit-bench.exe).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "build_id=$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fastedit
@@ -111,11 +120,16 @@ jobs:
           path: ui-gallery/
 
   measure:
-    needs: build
+    needs: package
     # Compare the same build on three independent runners for issue 4.
     strategy: { fail-fast: false, matrix: { run: [1, 2, 3] } }
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      EDIT_SHA256: ${{ needs.package.outputs.editor }}
+      BENCH_SHA256: ${{ needs.package.outputs.bench }}
+      PACKAGE_RUN: ${{ needs.package.outputs.build_id }}
+      MACHINE: ${{ matrix.run }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
@@ -123,11 +137,45 @@ jobs:
         with: { name: fastedit, path: exe }
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with: { name: fastedit-bench, path: exe }
+      - run: python tools/measurements.py check
       - shell: pwsh
         env:
           FASTEDIT_BENCH_RUNNER: ${{ runner.environment }}
           FASTEDIT_BENCH_ISOLATED: '1'
         run: tools/bench-ci.ps1
+      - run: python tools/measurements.py seal
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
-        with: { name: 'measurements-${{ matrix.run }}', path: out/ }
+        with: { name: 'measurements-${{ matrix.run }}', path: out/, if-no-files-found: error }
+
+  # This is the required check, including failed or skipped dependencies.
+  build:
+    needs: [engine, supply-chain, windows-tests, package, measure]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require successful tests, package and measurements
+        if: always()
+        shell: bash
+        env:
+          ENGINE: ${{ needs.engine.result }}
+          SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
+          WINDOWS_TESTS: ${{ needs.windows-tests.result }}
+          PACKAGE: ${{ needs.package.result }}
+          MEASURE: ${{ needs.measure.result }}
+        run: |
+          test "$ENGINE" = success
+          test "$SUPPLY_CHAIN" = success
+          test "$WINDOWS_TESTS" = success
+          test "$PACKAGE" = success
+          test "$MEASURE" = success
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: { pattern: 'measurements-*', path: runs }
+      - run: python3 tools/measurements.py aggregate
+        env:
+          EDIT_SHA256: ${{ needs.package.outputs.editor }}
+          BENCH_SHA256: ${{ needs.package.outputs.bench }}
+          PACKAGE_RUN: ${{ needs.package.outputs.build_id }}

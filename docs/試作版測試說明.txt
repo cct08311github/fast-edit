@@ -16,7 +16,7 @@ fastedit-bench.exe  同一個程式，多了「量測」選單
   Get-FileHash -Algorithm SHA256 .\fastedit.exe
   Get-FileHash -Algorithm SHA256 .\fastedit-bench.exe
 
-請到專案官方 GitHub Actions 核對同一次建置、同一個提交的 build 記錄，
+請到專案官方 GitHub Actions 核對同一次建置、同一個提交的 package 記錄，
 逐字比對對應檔名的 SHA256。找不到可信的記錄或數字不符時，請不要執行。
 
 自動量測指令稿 tools/bench-ci.ps1 使用 PowerShell 7，限專案的拋棄式 GitHub 託管

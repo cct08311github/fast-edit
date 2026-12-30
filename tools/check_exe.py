@@ -1,4 +1,7 @@
-"""Fails unless the program is hardened, links only known Windows libraries, and has no network ones."""
+"""Check PE flags, import allowlists and known network library names.
+
+Literal name checks in ASCII and UTF-16LE cannot establish runtime behaviour.
+"""
 import argparse, hashlib, re, struct, sys
 from pathlib import Path
 
@@ -15,7 +18,7 @@ DEFERRED = {
 # The program uses none of them, so there is no exception to list.
 NETWORK = (
     "ws2_32", "wsock32", "mswsock", "winhttp", "winhttpcom", "wininet", "urlmon", "webio",
-    "iphlpapi", "dnsapi", "netapi32",
+    "iphlpapi", "dnsapi", "netapi32", "httpapi", "websocket", "wldap32", "rasapi32", "msquic",
 )
 # Three letters turn up by chance: the full file name anywhere, the bare name only
 # as a whole string. Strings in the program may run into each other.

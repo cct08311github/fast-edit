@@ -751,7 +751,7 @@ impl App {
                             a.kept = Some(match report.left.take() {
                                 Some(Remaining { drafts, copies, parts, folder }) if (drafts, copies, parts) != (0, 0, 0) => {
                                     format!(
-                                        "已停用備份。待檢查的舊備份有 {drafts} 份草稿、{copies} 份副本、{parts} 份未完成的暫存檔（.part），位置：{}",
+                                        "已停用備份。仍有舊備份沒有刪除，請檢查 {drafts} 份草稿、{copies} 份副本、{parts} 份未完成的暫存檔（.part）。位置：{}",
                                         folder.display()
                                     )
                                 }

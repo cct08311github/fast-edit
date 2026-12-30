@@ -75,7 +75,10 @@
 
 **共用元件（2026-12-27 紀錄）**：Fable 兩輪已審；最後一批修正（含 `d2d.rs` 的 unsafe 與輸入法模組）未複查；Gemini 未審；`look` 未審。不支援螢幕閱讀器。編輯器改引用 fast-common 後要刪掉 `crates/ui`，不留兩份。PR 4 的 `readers` 紅燈是文字辨識測試 `ContainerTests.Reads(Strict)`，在 `8d2e342` 就失敗，與元件無關。深色的 `edge` 不可放在選取列上，對比只有 2.61。
 
-## 4. 編輯器換用輸入法模組的作法（依兩輪審查定案）
+## 4. 編輯器換用共用元件與輸入法模組
+先核對 fast-common 定案版的修正複查、全版審查及交接紀錄。第 3 節是當時的狀態。用同一個完整提交釘選相依項目，核對 Cargo.lock、授權清單及兩種功能組合的相依檢查。逐一比對替換前的動作、焦點、鍵盤、縮放、淺色與深色圖庫及輸入法。確認沒有引用且取得移除同意後，才移除 `crates/ui`，再驗收 Windows 版本和整合結果。
+
+輸入法依下列順序接入。
 1. `IME` 放在 `APP` 旁的 `thread_local`，不放進 `App`，因為 commit 期間會重入視窗程序。
 2. 在 `handle()` 開頭呼叫 `ime.message`，保留 `note_input`／`is_work`／`carry_on`。
 3. 事件先進 `thread_local` 佇列再依序套用；拿不到 `App` 就留著並 `PostMessageW(WM_APP)`，不可丟掉。
@@ -110,7 +113,7 @@ cargo deny --locked --all-features check
 
 - 以上五組 Windows 型別檢查也用相同參數執行 `cargo clippy`。修正或更新依賴前，分清原有警告與新增警告。
 - Windows CI 用 `tools/test-with-share.ps1` 在測試機建立與清理僅限測試帳號的暫時分享及對應磁碟機，並測試鎖定的共用管道。`tools/test-efs-users.ps1` 只在經授權的一次性 GitHub 託管 Windows 環境執行。兩個身分先後核對自造檔案，臨時帳號、測試檔及設定檔都要清除，不能匯出私鑰。
-- 正式版和量測版各自建置，正式版須通過 `python tools/check_exe.py target/release/fastedit.exe`。量測版另須通過 `python tools/check_exe.py --bench target/fastedit-bench.exe`。兩者都檢查必要的防護、匯入與測試專用標記。
+- 正式版和量測版各自建置，正式版須通過 `python tools/check_exe.py target/release/fastedit.exe`。量測版另須通過 `python tools/check_exe.py --bench target/fastedit-bench.exe`。兩者都檢查必要的防護、匯入與測試專用標記。已知網路程式庫名稱只查 ASCII 與 UTF-16LE 明文，無法單靠這項檢查確認執行時的行為。
 - 普通版視窗移交只在授權的一次性隔離環境執行，明確設定 `FASTEDIT_TRANSFER_ISOLATED=1`。在 GitHub Actions 還要由執行環境提供 `FASTEDIT_TRANSFER_RUNNER`，確認為 `github-hosted`。另跑 `test-hooks` 隔離版，兩版均需通過。
 - `tools/bench-ci.ps1` 限 GitHub 託管的 Windows 量測機。由工作流程提供 `FASTEDIT_BENCH_ISOLATED=1` 及實際的 `FASTEDIT_BENCH_RUNNER`。不在個人桌面模擬託管機。
 - fast-common 另外要過 `cargo fmt --check` 與 `cargo clippy --locked --workspace --all-targets -- -D warnings`。
@@ -128,9 +131,9 @@ cargo deny --locked --all-features check
 
 ## 7. CI 注意事項
 - job 名稱 `engine`、`supply-chain`、`build` 不可更改（main 的保護規則會用到）。
-- `windows-tests` 先跑主程式、共用路徑、管道和雙使用者 EFS。`build` 先確認 `windows-tests` 成功，再從同一提交建置正式版與量測版，驗證元件和圖庫。兩份工作分別限 30 分鐘。若要重跑，核對同一次建置上傳及三台下載的摘要，不混用前次產物。
+- `windows-tests` 先跑主程式、共用路徑、管道和雙使用者 EFS。建置工作 `package` 先確認測試及相依檢查成功，再從同一提交建置正式版與量測版，驗證元件和圖庫。兩份工作分別限 30 分鐘。若要重跑，整批重跑並核對同一次建置上傳及三台下載的摘要，不混用前次產物。
 - PR、main 和 `ci.yml` 的 `push` 清單列出的分支會觸發，`wip/` 分支不會跑；沒開 PR 時的做法見 [AGENTS.md](../AGENTS.md)。成組再推，節省用量。
-- 合併前由負責合併的人核對同一提交的全部檢查與三份量測，將結果記在 PR。主線規則列出的三項檢查未涵蓋全部驗收。缺報告、未通過或無法確認都不可合併。
+- 合併前由負責合併的人核對同一提交的全部檢查與三份量測，將結果記在 PR。必要檢查 `build` 彙整五項工作，重讀三台報告、截圖與摘要，核對提交、執行編號、嘗試次數、機號及兩版執行檔的 SHA-256。每台完整量測須有 110 項達標、未量測及未達標各 0 項。仍要人工驗收畫面與實機。缺報告、未通過或無法確認都不可合併。
 - `measure` 由三台 Windows 下載同一建置，先核對下載摘要一致。逐份看 `measurements-1`、`measurements-2`、`measurements-3` 的「未達標或未完成的項目」是否都是 0，再搜尋「未量測」，每一項都要核對原因；再核對兩種大視窗的打字數據、是否漏畫及重讀結果，依 [#25 的重開條件](HANDOFF.md#未解決與待確認)處理。打開 `ui-gallery` 和各份報告的截圖核對畫面。
 - 失敗先找根本原因，不跳過測試、不放寬斷言。
 - 雲端機器的數字不等於使用者電腦；多個編譯同時跑時的本機速度數字不可靠。

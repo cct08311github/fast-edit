@@ -50,7 +50,7 @@ function Shot($name, [IntPtr]$handle, $process) {
         } finally { $g.Dispose() }
         Assert-BenchWindow $name $handle ([Win]::GetForegroundWindow()) (-not $process.HasExited -and [Win]::OwnedWindow($handle, $process.Id))
         Assert-BenchImage $name $b
-        $b.Save("$dir/$name.png")
+        $b.Save("$dir/$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
         # A small copy in the log, so the picture can be checked without a download.
         $small = New-Object System.Drawing.Bitmap $b, ([int]($b.Width * 0.8)), ([int]($b.Height * 0.8))
         $m = New-Object System.IO.MemoryStream

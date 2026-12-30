@@ -232,7 +232,8 @@ class Program(unittest.TestCase):
         self.assertEqual(ALLOWED - bootstrap - fixtures, set())
 
     def test_network_libraries_are_found_with_or_without_extension(self):
-        for name in ["ws2_32", "WinHTTP.dll", "dnsapi", "IPHLPAPI", "netapi32", "mpr.dll"]:
+        for name in ["ws2_32", "WinHTTP.dll", "dnsapi", "IPHLPAPI", "netapi32", "mpr.dll",
+                     "HttpApi", "websocket.DLL", "WLDAP32", "RasApi32.dll", "MsQuic"]:
             for data in [name.encode() + b"\0", (name + "\0").encode("utf-16le")]:
                 with self.subTest(data=data):
                     self.assertTrue(network(data))

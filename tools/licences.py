@@ -36,6 +36,12 @@ OWN_FILES = {("encoding_rs", "BSD-3-Clause"): "license-whatwg"}
 # Accepted when a crate has one licence only.
 SINGLE = ["license", "license.txt", "license.md"]
 NOTICE_PREFIXES = ("copyright", "notice")
+NOTICE_NAME = re.compile(r"(?:^|[._ -])(?:unlicen[cs]e|licen[cs]e|copying|notices?|copyright)", re.I)
+# Exactly these two pinned wrappers explain the declared choice, with no
+# additional terms. Keep the selected full text and recheck any change.
+CHOICE_ONLY = {"aho-corasick 1.1.5", "memchr 2.8.4"}
+CHOICE_TEXT = ("This project is dual-licensed under the Unlicense and MIT licenses.\n\n"
+               "You may use this code under the terms of either license.")
 
 
 class Problem(Exception):
@@ -102,21 +108,35 @@ def notices(name, expression, files, allowed):
     adopted = choose(expression, allowed)
     if adopted is None:
         raise Problem(f"{name}: licence '{expression}' is not allowed by deny.toml")
-    low = {f.lower(): t for f, t in files.items()}
-    texts = []
-    for licence in adopted:
-        names = [OWN_FILES[name.split()[0], licence]] if (name.split()[0], licence) in OWN_FILES else FILES.get(licence, [])
-        if re.fullmatch(r"[\w.-]+", expression):
+    # Only declared alternatives may be omitted. A second file for an
+    # option, even a case-only variant, needs a deliberate decision.
+    choices = {}
+    for licence in set(re.findall(r"[\w.-]+", expression)) - {"AND", "OR", "WITH"}:
+        own = OWN_FILES.get((name.split()[0], licence))
+        names = [own] if own else FILES.get(licence, [])
+        if expression == licence:
             names = names + SINGLE
-        found = next((low[n] for n in names if n in low), None)
-        if not found or not clean(found):
-            raise Problem(f"{name}: no licence file for {licence}")
-        texts.append(clean(found))
-    # Distinct files in a case-sensitive package can share a lowercase name.
+        for filename in names:
+            choices[filename] = licence
+
+    sources, attributions = {}, []
     for n in sorted(files, key=lambda n: (n.lower(), n)):
-        if n.lower().startswith(NOTICE_PREFIXES) and (text := clean(files[n])):
-            texts.append(text)
-    return adopted, texts
+        text = clean(files[n])
+        if n.lower().startswith(NOTICE_PREFIXES):
+            if text:
+                attributions.append(text)
+            continue
+        if (n == "COPYING" and name in CHOICE_ONLY and expression == "Unlicense OR MIT"
+                and text == CHOICE_TEXT):
+            continue
+        licence = choices.get(n.lower())
+        if licence is None or licence in sources:
+            raise Problem(f"{name}: review additional notice {n}")
+        sources[licence] = text
+    for licence in adopted:
+        if not sources.get(licence):
+            raise Problem(f"{name}: no licence file for {licence}")
+    return adopted, [sources[licence] for licence in adopted] + attributions
 
 
 def render(sections):
@@ -192,10 +212,18 @@ def data_notices(package, folder):
             path = Path(root) / name
             if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
                 raise Problem(f"{package}: unexpected link {path.relative_to(folder).as_posix()}")
+        for name in dirs:
+            if NOTICE_NAME.search(name):
+                entry = (Path(root) / name).relative_to(folder).as_posix()
+                # This is the Win32 API namespace. Continue walking its
+                # contents, so any actual additional terms are checked.
+                if package in {"windows", "windows-sys"} and entry == "src/Windows/Win32/Security/LicenseProtection":
+                    continue
+                raise Problem(f"{package}: review additional notice directory {entry}")
         if Path(root) == folder:
             continue
         for name in files:
-            if not re.search(r"(?:^|[._ -])(?:unlicen[cs]e|licen[cs]e|copying|notices?|copyright)", name, re.I):
+            if not NOTICE_NAME.search(name):
                 continue
             entry = (Path(root) / name).relative_to(folder).as_posix()
             if entry != relative:
@@ -219,6 +247,21 @@ def licence_dir(package, folder):
     return folder.parent.parent
 
 
+def package_notices(package, folder):
+    root = licence_dir(package, folder)
+    files = {}
+    for directory in ([folder, root] if folder != root else [folder]):
+        for path in directory.iterdir():
+            if not NOTICE_NAME.search(path.name):
+                continue
+            label = f"{package['name']} {package['version']}"
+            if (directory != root or path.is_symlink() or not path.is_file()
+                    or (hasattr(path, "is_junction") and path.is_junction())):
+                raise Problem(f"{label}: review additional notice {path.name}")
+            files[path.name] = read_notice(path, f"{label}: {path.name}")
+    return files
+
+
 def crates(allowed):
     args = ("cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", TARGET)
     packages = linked_packages(json.loads(run(*args)))
@@ -229,12 +272,7 @@ def crates(allowed):
     for p in packages:
         folder = Path(p["manifest_path"]).parent
         extra = data_notices(p["name"], folder)
-        files = {
-            f.name: read_notice(f, f"{p['name']} {p['version']}: {f.name}")
-            for f in licence_dir(p, folder).iterdir()
-            if f.name.lower().startswith(("licen", "unlicen", "unicode") + NOTICE_PREFIXES)
-            and not f.is_symlink() and f.is_file()
-        }
+        files = package_notices(p, folder)
         name = f"{p['name']} {p['version']}"
         adopted, texts = notices(name, p["license"], files, allowed)
         texts.extend(extra)

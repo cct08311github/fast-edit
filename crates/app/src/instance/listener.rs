@@ -763,8 +763,12 @@ mod tests {
     #[test]
     fn every_server_is_shown_before_the_first_open() {
         let _one = posted_alone();
+        let area = crate::session::tests::Area::new();
+        let local = area.entry(1).path.unwrap();
         let mut a = App::new(Default::default(), 96.0).unwrap();
-        let files = (0..9).map(|n| opened(&format!(r"\\host{n}\share\file"))).collect();
+        let files = std::iter::once(opened(&local))
+            .chain((0..9).map(|n| opened(&format!(r"\\host{n}\share\file"))))
+            .collect();
         assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
         run_posted(&mut a, |a| !a.requests.is_empty());
         for n in [0, 8] {
@@ -774,10 +778,23 @@ mod tests {
             assert!(text.contains(&format!("host{n}")));
             assert_eq!(a.tabs.len(), 1);
             assert!(a.tab().buf.is_blank());
+            assert!(a.tab().buf.wanted().is_none() && a.recent_files.files.is_empty());
             if n == 0 {
                 a.requests.push_front(batch);
             }
         }
+        // The window drops a declined batch. Even the first local item
+        // stays unopened and a new, independent request can be admitted.
+        assert!(a.requests.is_empty() && a.modals.is_empty());
+        Permit::assert_empty();
+        let files = vec![opened(&local)];
+        assert_eq!(Listener.take(request(Action::Open(Open { files, temporary: false }))).code, Code::TAKEN);
+        run_posted(&mut a, |a| !a.requests.is_empty());
+        assert!(!a.open_requests(None));
+        run_posted(&mut a, |a| a.tab().buf.state == crate::tab::State::Ready && a.tab().buf.path.is_some());
+        assert_eq!(a.tab().buf.path.as_deref(), Some(std::path::Path::new(&local)));
+        assert!(a.requests.is_empty() && a.modals.is_empty() && a.recent_files.files.len() == 1);
+        Permit::assert_empty();
     }
 
     #[test]

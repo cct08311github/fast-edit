@@ -267,6 +267,9 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
         exercise_control_characters(h);
 
+        APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
+        exercise_delayed_open(h);
+
         // A blank isolated app, so WM_CLOSE has no save questions.
         APP.set(Some(App::new(h, GetDpiForWindow(h) as f32).unwrap()));
         assert_eq!(Listener.take(request(Action::Show {})).code, Code::TAKEN);
@@ -300,6 +303,68 @@ fn show_restores_the_minimized_window_and_updates_the_editor() {
         assert!(JOBS.lock().unwrap().is_none());
     }
     println!("{DONE}");
+}
+
+fn exercise_delayed_open(h: HWND) {
+    use fast_protocol::{FileRef, Open, Place};
+    use fastedit_core::Access;
+    let area = crate::session::tests::Area::new();
+    let path = area.0.join("deferred.txt");
+    std::fs::write(&path, b"opened").unwrap();
+    let place = Place { file: FileRef::new(path.to_str().unwrap()), line: None, column: None, page: None };
+    let open = request(Action::Open(Open { files: vec![place], temporary: true }));
+    let old_key = KEY.replace(None);
+    let original = with(|a| {
+        start_composition(a);
+        a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        a.id()
+    }).unwrap();
+    assert_eq!(Listener.take(open.clone()).code, Code::TAKEN);
+    let mut delayed = MSG::default();
+    // SAFETY: hold the posted message for this thread's isolated window.
+    unsafe {
+        assert!(PeekMessageW(&mut delayed, Some(h), WM_APP, WM_APP, PM_REMOVE).as_bool());
+    }
+    let tick = || assert_eq!(handle(h, WM_TIMER, WPARAM(0), LPARAM(0)), Some(0));
+    tick();
+    with(|a| {
+        assert!(a.requests.len() == 1 && a.tabs.len() == 1);
+        assert!(a.tab().view.comp.is_some() && a.tab().buf.wanted().is_none());
+    }).unwrap();
+    assert_eq!(Listener.take(open.clone()).code, Code::TAKEN);
+    tick();
+    with(|a| {
+        assert_eq!(a.requests.len(), 1);
+        apply_composition(a, GCS_RESULTSTR.0, Some("中".into()), None);
+        end_composition(a);
+        assert!(!a.tab().view.pending_edits());
+    }).unwrap();
+    KEY.set(None);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        tick();
+        if with(|a| a.tab().buf.path.as_deref() == Some(&path) && a.tab().buf.state == crate::tab::State::Ready) == Some(true) {
+            break;
+        }
+        assert!(Instant::now() < until, "timer did not finish the deferred open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // SAFETY: dispatch the old, pointer-free wake after the timer did the work.
+    unsafe { DispatchMessageW(&delayed) };
+    assert_eq!(Listener.take(open).code, Code::TAKEN);
+    tick();
+    with(|a| {
+        assert!(a.requests.is_empty() && a.modals.is_empty() && a.tabs.len() == 2);
+        let old = &a.tabs[a.at(original).unwrap()];
+        let text = old.buf.doc.snapshot();
+        assert_eq!(text.read(0, text.len(), Access::Block).unwrap(), "中".as_bytes());
+        let opened = a.tab().buf.doc.snapshot();
+        assert_eq!(opened.read(0, opened.len(), Access::Block).unwrap(), b"opened");
+        assert!(a.tab().buf.temporary && a.recent_files.files.is_empty());
+    }).unwrap();
+    assert_eq!(Listener::queue_usage(), (0, 0, 0, 0));
+    KEY.set(old_key);
+    drop(APP.take());
 }
 
 fn exercise_reopening(h: HWND) {

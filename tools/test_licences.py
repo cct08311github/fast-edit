@@ -1,5 +1,5 @@
 """python3 -m unittest discover -s tools"""
-import contextlib, io, sys, tempfile, unittest
+import contextlib, io, os, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -63,6 +63,49 @@ class Licences(unittest.TestCase):
         files = {"license-mit": "M\r\n", "LICENSE-APACHE": "A", "COPYRIGHT": "C"}
         self.assertEqual(notices("a 1.0.0", "MIT OR Apache-2.0", files, ALLOWED), (["MIT"], ["M", "C"]))
 
+    def test_unknown_licences_cannot_hide_behind_a_declared_choice(self):
+        for name in ("COPYING", "LICENSE-THIRD-PARTY", "LICENSE-BSD", ".license", "data.licence",
+                     "third-party-notices.txt", "LiCeNsE-MiT"):
+            with self.subTest(name=name):
+                files = {"LICENSE-MIT": "MIT terms", "LICENSE-APACHE": "A", name: "extra"}
+                with self.assertRaisesRegex(Problem, "sample 1: review additional notice"):
+                    notices("sample 1", "MIT OR Apache-2.0", files, ALLOWED)
+        for name in ("memchr 2.8.4", "aho-corasick 1.1.5"):
+            files = {"LICENSE-MIT": "M", "UNLICENSE": "U", "COPYING": "other terms"}
+            with self.assertRaisesRegex(Problem, "review additional notice COPYING"):
+                notices(name, "Unlicense OR MIT", files, ALLOWED)
+
+    def test_package_scan_rejects_extra_terms_in_files_and_directories(self):
+        for name in ("LICENSE-EXTRA", "COPYING", "NOTES.license", "Unicode-License.txt", "LICENSES/Zlib.txt",
+                     "src/LICENCES/Zlib.txt", "third-party-notices.md", "LICENSE.md"):
+            with self.subTest(name=name), scratch() as d:
+                folder = Path(d)
+                package = dict(id="a", name="sample", version="1", license="MIT", targets=[],
+                               manifest_path=str(folder / "Cargo.toml"))
+                (folder / "LICENSE").write_text("terms", encoding="utf-8")
+                extra = folder / name
+                extra.parent.mkdir(parents=True, exist_ok=True)
+                extra.write_text("unreviewed", encoding="utf-8")
+                with patch.object(licences, "run", return_value="{}"), patch.object(
+                        licences, "linked_packages", return_value=[package]):
+                    with self.assertRaisesRegex(Problem, "review additional notice"):
+                        licences.crates(ALLOWED)
+
+    def test_inheriting_a_repository_licence_does_not_hide_package_notices(self):
+        with scratch() as d:
+            folder = Path(d) / "protocol" / "rust"
+            folder.mkdir(parents=True)
+            (Path(d) / "LICENSE").write_text("terms", encoding="utf-8")
+            (folder / "COPYING").write_text("extra", encoding="utf-8")
+            rev = "a" * 40
+            package = dict(id="p", name="fast-protocol", version="1", license="MIT", targets=[],
+                           source=f"git+https://github.com/cct08311github/fast-common?rev={rev}#{rev}",
+                           manifest_path=str(folder / "Cargo.toml"))
+            with patch.object(licences, "run", return_value="{}"), patch.object(
+                    licences, "linked_packages", return_value=[package]):
+                with self.assertRaisesRegex(Problem, "review additional notice COPYING"):
+                    licences.crates(ALLOWED)
+
     def test_a_missing_file_fails_and_names_the_crate(self):
         for files in [{}, {"LICENSE-APACHE": "A"}, {"LICENSE-MIT": " \n"}]:
             with self.assertRaisesRegex(Problem, "a 1.0.0: no licence file for MIT"):
@@ -106,11 +149,29 @@ class Licences(unittest.TestCase):
                 with self.assertRaisesRegex(Problem, "sample:.*src/data/"):
                     data_notices("sample", folder)
 
+    def test_win32_licence_api_is_still_walked(self):
+        with scratch() as d:
+            folder = Path(d)
+            api = folder / "src/Windows/Win32/Security/LicenseProtection"
+            api.mkdir(parents=True)
+            (api / "mod.rs").write_text("// bindings", encoding="utf-8")
+            for package in ("windows", "windows-sys"):
+                self.assertEqual(data_notices(package, folder), [])
+            (api / "LICENSE").write_text("extra terms", encoding="utf-8")
+            with self.assertRaisesRegex(Problem, "LicenseProtection/LICENSE"):
+                data_notices("windows", folder)
+
     def test_nested_licence_check_does_not_follow_links(self):
         with scratch() as d:
             folder = Path(d)
             (folder / "src").mkdir()
-            (folder / "src/alias").symlink_to(folder, target_is_directory=True)
+            try:
+                (folder / "src/alias").symlink_to(folder, target_is_directory=True)
+            except OSError as error:
+                if (sys.platform == "win32" and getattr(error, "winerror", None) == 1314
+                        and not os.environ.get("CI") and not os.environ.get("GITHUB_ACTIONS")):
+                    self.skipTest("Windows does not grant symlink creation to this user (1314)")
+                raise
             with self.assertRaisesRegex(Problem, "sample:.*alias"):
                 data_notices("sample", folder)
 

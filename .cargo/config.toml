@@ -1,0 +1,9 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  "-Ctarget-feature=+crt-static",
+  "-Ccontrol-flow-guard=yes",
+  "-Clink-arg=/CETCOMPAT",
+  "-Clink-arg=/HIGHENTROPYVA",
+  # Libraries this program links to may only come from the Windows system folder.
+  "-Clink-arg=/DEPENDENTLOADFLAG:0x800",
+]

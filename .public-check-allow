@@ -1,0 +1,5 @@
+# 看過、可以公開的內容。寫法見 fast-common 的 public-check/README.md。
+# 自造的測試資料
+private-address crates/core/tests/* 10\.0\.0\.1
+# 已逐項核對至下列提交。
+reviewed 9e7fc28fd64ec50f7ce4c9e50aa05dff7a4e9c36

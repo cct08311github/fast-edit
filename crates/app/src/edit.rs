@@ -31,7 +31,17 @@ const CUTTING: &str = "正在剪下…";
 
 thread_local! {
     // All tabs submit copies and receive their results on one window thread.
-    static LAST_COPY: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static LAST_COPY: std::cell::Cell<CopyTicket> = const {
+        std::cell::Cell::new(CopyTicket { serial: 0, tab: 0, pending: None })
+    };
+}
+
+#[derive(Clone, Copy)]
+struct CopyTicket {
+    serial: u64,
+    tab: u64,
+    // Only a reply for this content token could still replace the clipboard.
+    pending: Option<u64>,
 }
 
 struct CopyRequest {
@@ -167,6 +177,14 @@ pub enum Cmd {
 }
 
 impl Cmd {
+    fn copies(&self) -> bool {
+        match self {
+            Cmd::Copy { .. } => true,
+            Cmd::StopAfter(last) => last.copies(),
+            _ => false,
+        }
+    }
+
     fn point(&mut self) -> Option<&mut Point> {
         match self {
             Cmd::Click { point, .. } | Cmd::Word(point) => Some(point),
@@ -231,6 +249,20 @@ pub(crate) enum Insertion {
 }
 
 impl App {
+    /// Check before opening the shared clipboard, including copies in other tabs.
+    /// Do not paste automatically into a destination that may change while waiting.
+    pub(crate) fn ready_for_paste(&mut self) -> bool {
+        let ticket = LAST_COPY.get();
+        let pending = ticket.pending.is_some_and(|token| {
+            self.at(ticket.tab).is_some_and(|i| self.tabs[i].is(Version::Content(token)))
+        });
+        if pending || self.tabs.iter().any(|t| t.view.queue.iter().any(Cmd::copies)) {
+            self.tab_mut().buf.message = "複製或剪下尚未完成，本次未貼上。請在完成後再貼上".into();
+            return false;
+        }
+        true
+    }
+
     /// The text of a large paste has been converted. The command it belongs to is gone
     /// if the paste was cancelled or the document replaced.
     fn pasted(&mut self, i: usize, ticket: u64, ready: Result<Vec<u8>, String>) {
@@ -707,8 +739,8 @@ impl Pane<'_> {
                     }
                 };
                 let tab = self.tab;
-                let ticket = LAST_COPY.get().0.wrapping_add(1);
-                LAST_COPY.set((ticket, tab));
+                let ticket = CopyTicket { serial: LAST_COPY.get().serial.wrapping_add(1), tab, pending: None };
+                LAST_COPY.set(ticket);
                 let sequence = (b - a >= 1 << 20).then(clipboard_sequence);
                 let request = CopyRequest { a, b, token: self.buf.token, revision: self.buf.doc.revision(), cut, sequence };
                 if sequence == Some(0) {
@@ -723,6 +755,7 @@ impl Pane<'_> {
                     self.copied(put(bytes, checked), request);
                 } else {
                     self.buf.message = if cut { CUTTING } else { COPYING }.into();
+                    LAST_COPY.set(CopyTicket { pending: Some(request.token), ..ticket });
                     let started = background::spawn(move || {
                         let mut v = vec![];
                         // Check both edges on the same immutable snapshot,
@@ -735,13 +768,14 @@ impl Pane<'_> {
                         // progress notice. Discard its success and errors alike.
                         deliver(tab, Version::Content(request.token), move |app, i| {
                             let mut p = app.pane(i);
-                            let (latest, owner) = LAST_COPY.get();
-                            if latest != ticket {
-                                if owner != tab && matches!(p.buf.message.as_str(), COPYING | CUTTING) {
+                            let latest = LAST_COPY.get();
+                            if latest.serial != ticket.serial {
+                                if latest.tab != tab && matches!(p.buf.message.as_str(), COPYING | CUTTING) {
                                     p.buf.message = "已有較新的剪貼簿操作，本次沒有複製或剪下".into();
                                 }
                                 return;
                             }
+                            LAST_COPY.set(ticket);
                             match t {
                                 Ok(t) => p.copied(t, request),
                                 Err(e) => {
@@ -756,6 +790,7 @@ impl Pane<'_> {
                         crate::window::post(|_| copying::FINISHED.set(copying::FINISHED.get() + 1));
                     });
                     if let Err(e) = started {
+                        LAST_COPY.set(ticket);
                         crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, e.raw_os_error());
                         self.buf.message = format!("{e}沒有複製");
                     }

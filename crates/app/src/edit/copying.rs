@@ -59,6 +59,48 @@ fn finish(a: &mut App, count: usize) {
 }
 
 #[test]
+fn a_paste_during_copy_or_cut_never_reads_the_previous_clipboard() {
+    let _one = posted_alone();
+    for (cut, across, fail) in [(false, false, false), (true, false, false), (false, true, false), (true, true, true)] {
+        let mut a = large();
+        CONTENTS.replace(vec![66]);
+        copy(&mut a, cut);
+        if across {
+            a.new_tab();
+        }
+        let before = a.tab().buf.doc.snapshot().clone();
+        if a.ready_for_paste() {
+            CONTENTS.with(|old| a.push(Cmd::Paste(Arc::new(old.borrow().clone()))));
+        }
+        assert!(a.tab().buf.message.contains("未貼上"));
+        assert!(a.tab().buf.doc.snapshot().same_as(&before));
+        assert_eq!(SEQUENCE.get(), 1);
+        BUSY.set(fail);
+        finish(&mut a, 1);
+        assert!(a.ready_for_paste());
+        if fail {
+            assert_eq!(CONTENTS.take(), [66]);
+        } else {
+            assert_eq!(CONTENTS.take(), vec![97; LARGE]);
+        }
+        assert_eq!(a.tabs[0].buf.doc.dirty(), cut && !fail);
+        if across {
+            assert!(a.tab().buf.doc.snapshot().same_as(&before));
+        }
+    }
+}
+
+#[test]
+fn a_queued_copy_also_precedes_a_paste_in_another_tab() {
+    let mut a = large();
+    a.tab_mut().view.queue.push_back(Cmd::StopAfter(Box::new(Cmd::Copy { cut: false })));
+    a.new_tab();
+    assert!(!a.ready_for_paste());
+    a.tabs[0].view.queue.clear();
+    assert!(a.ready_for_paste());
+}
+
+#[test]
 fn late_clipboard_replies_leave_parked_replaced_and_closed_tabs_alone() {
     use crate::memory::Parked;
     use crate::tab::State;
@@ -88,6 +130,7 @@ fn late_clipboard_replies_leave_parked_replaced_and_closed_tabs_alone() {
                 _ => a.remove_tabs(&[id], id),
             }
             assert!(a.id() != id || a.tab().buf.token != token);
+            assert!(a.ready_for_paste());
             a.tab_mut().buf.message = "new notice".into();
             let before = a.tab().buf.doc.snapshot().clone();
             finish(&mut a, 1);
@@ -123,6 +166,7 @@ fn a_smaller_copy_supersedes_a_background_cut() {
     copy(&mut a, true);
     a.push(Cmd::Select(LARGE as u64, LARGE as u64 + 3));
     a.push(Cmd::Copy { cut: false });
+    assert!(a.ready_for_paste());
     finish(&mut a, 1);
     assert_eq!(CONTENTS.take(), "new".encode_utf16().collect::<Vec<_>>());
     assert_eq!(SEQUENCE.get(), 2);
@@ -310,6 +354,7 @@ fn a_failed_read_or_unavailable_worker_never_offers_text_or_cuts() {
     assert!(CONTENTS.take().is_empty() && !a.tab().buf.doc.dirty());
     let mut a = large();
     crate::resources::starved(|| a.push(Cmd::Copy { cut: true }));
+    assert!(a.ready_for_paste());
     assert!(a.tab().buf.message.contains("沒有複製"));
     assert!(CONTENTS.take().is_empty() && !a.tab().buf.doc.dirty());
 }

@@ -3,10 +3,26 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import measurements as check
+
+
+def sample():
+    # Fill every declared target with a successful synthetic observation.
+    rows = ["FastEdit 0.1.0 量測結果", "測試位置：本機磁碟，檔案大小比例 1"]
+    group = ""
+    for (title, mode), targets in check.catalog().items():
+        if title != group:
+            rows.append(f"== {title} ==")
+            group = title
+        if mode:
+            rows.append(mode + "：")
+        rows.extend("達標  " + target.format(value="1.0", frames=997, parked=79, reloaded=100)
+                    for target in targets)
+    return "\r\n".join(rows + ["未量測：0 項", "未達標或未完成的項目：0", ""])
 
 
 class Measurements(unittest.TestCase):
@@ -25,8 +41,7 @@ class Measurements(unittest.TestCase):
                          "bench": check.digest(self.exe / "fastedit-bench.exe")}
         self.runs = self.root / "runs"
         self.report = "FastEdit-量測結果-24.txt"
-        self.text = ("FastEdit 0.1.0 量測結果\r\n測試位置：本機磁碟，檔案大小比例 1\r\n"
-                     + "達標  測試項目\r\n" * 110 + "未量測：0 項\r\n未達標或未完成的項目：0\r\n")
+        self.text = sample()
         for i in (1, 2, 3):
             folder = self.runs / f"measurements-{i}"
             folder.mkdir(parents=True)
@@ -76,18 +91,43 @@ class Measurements(unittest.TestCase):
         footer = "未達標或未完成的項目：0\r\n"
         for text in ("", footer, self.text + footer, self.text + "stale", self.text[:-4],
                      self.text.replace("：0 項", "：1 項"), self.text.replace("：0\r", "：1\r"),
-                     self.text.replace("達標  ", "未達  ", 1), self.text.replace("達標  測試項目\r\n", "", 1),
+                     self.text.replace("達標  ", "未達  ", 1), self.text.replace("達標  內容正確\r\n", "", 1),
                      self.text.replace("本機", "網路"), self.text.replace("比例 1", "比例 0.1"),
                      self.text + self.text):
             (self.one / self.report).write_bytes(text.encode())
             with self.subTest(tail=text[-46:]), self.assertRaises(ValueError):
                 check.evidence(self.one)
-        (self.one / self.report).write_bytes(self.text.replace("測試項目", "測試修改").encode())
+        (self.one / self.report).write_bytes(self.text.replace("1.0 毫秒", "1.5 毫秒").encode())
         with self.assertRaises(ValueError):
             check.aggregate(self.runs, self.identity)
         (self.one / "FastEdit-量測結果-7.txt").write_bytes(self.text.encode())
         with self.assertRaises(ValueError):
             check.evidence(self.one)
+
+    def test_check_names_modes_units_and_limits_even_when_all_110_lines_pass(self):
+        rows = self.text.splitlines()
+        counts = Counter(s for s in rows if s.startswith("達標  "))
+        self.assertEqual(sum(counts.values()), 110)
+        self.assertEqual(counts["達標  大視窗工作集：1.0 MiB（目標 150 以內）"], 4)
+        self.assertEqual(counts["達標  前景內容與選取位置正確"], 1)
+        for before, after in [
+                ("內容正確", "沒有留下暫存檔"), ("存取權限不變", "其他檢查"),
+                ("一般記錄檔，顯示卡：", "一般記錄檔，軟體："),
+                ("UTF-16 記錄檔", "Big5 記錄檔"), ("MiB", "MB"),
+                ("目標 16 以內", "目標 18 以內"), ("1.0 毫秒", "301 毫秒"),
+                ("1.0 毫秒", "NaN 毫秒"), ("1.0 毫秒", "-1 毫秒"),
+                ("997 個畫面", "99 個畫面"), ("997 個畫面", "1001 個畫面"),
+                ("已釋放 79", "已釋放 78"), ("重讀 100", "重讀 78"), ("重讀 100", "重讀 101")]:
+            changed = self.text.replace(before, after, 1)
+            self.assertNotEqual(self.text, changed)
+            self.assertEqual(changed.count("達標  "), 110)
+            (self.one / self.report).write_bytes(changed.encode())
+            with self.subTest(change=(before, after)), self.assertRaises(ValueError):
+                check.record(self.one, self.identity, 1)
+        for frames in [100, 1000]:
+            varied = self.text.replace("997 個畫面", f"{frames} 個畫面").replace("重讀 100", "重讀 79")
+            (self.one / self.report).write_bytes(varied.encode())
+            self.assertEqual(len(check.evidence(self.one)), 6)
 
     def test_reject_changed_or_missing_image(self):
         path = self.one / "tabs.png"

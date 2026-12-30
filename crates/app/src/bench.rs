@@ -493,15 +493,28 @@ impl Report {
 }
 
 fn call<R: Send + 'static>(f: impl FnOnce(&mut App) -> R + Send + 'static) -> Result<R, String> {
-    let (tx, rx) = channel();
-    post(move |a| {
-        let _ = tx.send(f(a));
-    });
-    reply(rx)
+    call_before("量測視窗", Instant::now() + LIMIT, f)
 }
 
-fn reply<R>(rx: Receiver<R>) -> Result<R, String> {
-    rx.recv().map_err(|_| "量測視窗已關閉".to_string())
+fn call_before<R: Send + 'static>(
+    what: &str, deadline: Instant, f: impl FnOnce(&mut App) -> R + Send + 'static,
+) -> Result<R, String> {
+    let (tx, rx) = channel();
+    post(move |a| {
+        if Instant::now() < deadline {
+            let _ = tx.send(f(a));
+        }
+    });
+    reply(rx, what, deadline)
+}
+
+fn reply<R>(rx: Receiver<R>, what: &str, deadline: Instant) -> Result<R, String> {
+    let result = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    match result {
+        Ok(value) if Instant::now() < deadline => Ok(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if Instant::now() < deadline => Err("量測視窗已關閉".into()),
+        _ => Err(format!("等候「{what}」逾時")),
+    }
 }
 
 fn wait(what: &str, limit: Duration, mut f: impl FnMut(&mut App) -> bool + Send + Clone + 'static) -> Result<(), String> {
@@ -511,24 +524,32 @@ fn wait(what: &str, limit: Duration, mut f: impl FnMut(&mut App) -> bool + Send 
 fn wait_for<R: Send + 'static>(
     what: &str, limit: Duration, f: impl FnMut(&mut App) -> Option<R> + Send + Clone + 'static,
 ) -> Result<R, String> {
-    until(what, limit, || {
+    wait_before(what, Instant::now() + limit, f)
+}
+
+fn wait_before<R: Send + 'static>(
+    what: &str, deadline: Instant, f: impl FnMut(&mut App) -> Option<R> + Send + Clone + 'static,
+) -> Result<R, String> {
+    until(what, deadline, |deadline| {
         continuing()?;
         let mut g = f.clone();
-        call(move |a| g(a))
+        call_before(what, deadline, move |a| g(a))
     })
 }
 
-fn until<R>(what: &str, limit: Duration, mut check: impl FnMut() -> Result<Option<R>, String>) -> Result<R, String> {
-    let t = Instant::now();
-    loop {
-        if let Some(value) = check()? {
+fn until<R>(what: &str, deadline: Instant, mut check: impl FnMut(Instant) -> Result<Option<R>, String>) -> Result<R, String> {
+    while Instant::now() < deadline {
+        let result = check(deadline)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Some(value) = result {
             return Ok(value);
         }
-        if t.elapsed() > limit {
-            return Err(format!("等候「{what}」逾時"));
-        }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(left.min(Duration::from_millis(5)));
     }
+    Err(format!("等候「{what}」逾時"))
 }
 
 /// Scrolling can deliberately leave the caret outside the viewport.
@@ -560,29 +581,29 @@ fn measure_checked(
 fn measure_with_limit(
     act: impl FnOnce(&mut App) -> Result<(), String> + Send + 'static, ready: fn(&App, bool) -> bool, limit: Duration,
 ) -> Result<(f64, f64), String> {
-    let (sent, started) = start_action(act, ready)?;
+    let (sent, started) = start_action(act, ready, limit)?;
     await_frame(sent, started, limit)
 }
 
 /// An action can run successfully even when its frame never arrives.
 fn start_action(
-    act: impl FnOnce(&mut App) -> Result<(), String> + Send + 'static, ready: fn(&App, bool) -> bool,
+    act: impl FnOnce(&mut App) -> Result<(), String> + Send + 'static, ready: fn(&App, bool) -> bool, limit: Duration,
 ) -> Result<(Instant, Instant), String> {
     continuing()?;
     let sent = Instant::now();
-    let t = call(move |a| {
+    let t = call_before("畫面", sent + limit, move |a| {
         let t = Instant::now();
         a.stats.shown = None;
         a.stats.want = Some(ready);
         act(a).inspect_err(|_| a.stats.want = None).map(|_| t)
-    })??;
+    }).inspect_err(|_| post(|a| a.stats.want = None))??;
     Ok((sent, t))
 }
 
 fn await_frame(sent: Instant, t: Instant, limit: Duration) -> Result<(f64, f64), String> {
-    let s = wait_for("畫面", limit, |a| a.stats.shown).inspect_err(|_| {
-        // The worker is the sole issuer of actions. Clear before its next action.
-        let _ = call(|a| a.stats.want = None);
+    let s = wait_before("畫面", sent + limit, |a| a.stats.shown).inspect_err(|_| {
+        // FIFO puts this before our next action. Do not wait on a stalled dispatcher.
+        post(|a| a.stats.want = None);
     })?;
     crate::key_timing::action_ms(sent, t, s).ok_or("指令與畫面時間不符".into())
 }
@@ -1289,12 +1310,10 @@ impl DrivenInput {
     }
 
     fn drain(self, limit: Duration) -> Result<(), String> {
-        use std::sync::mpsc::RecvTimeoutError;
-        let deadline = Instant::now() + limit;
         let input = std::sync::Arc::new(self);
         // Ignore cancellation during cleanup, but bound even a nonresponding
         // window. A late job cannot authorize discarding anything.
-        until("量測輸入", limit, || {
+        until("量測輸入", Instant::now() + limit, |deadline| {
             let input = input.clone();
             let (tx, rx) = channel();
             post(move |a| {
@@ -1308,10 +1327,7 @@ impl DrivenInput {
                     }
                 }
             });
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|e| match e {
-                RecvTimeoutError::Disconnected if Instant::now() < deadline => "量測視窗已關閉".to_string(),
-                _ => "等候「量測輸入」逾時".to_string(),
-            })?
+            reply(rx, "量測輸入", deadline)?
         }).map(|_| ())
     }
 
@@ -1521,7 +1537,7 @@ fn draw_keys(mut sample: DrivenInput, limit: Duration) -> Result<(Vec<f64>, Vec<
                     return Err("大視窗未能輸入測試按鍵".into());
                 }
                 Ok(())
-            }, located)?;
+            }, located, limit)?;
             sample.expected.push(c);
             let (drawing, total) = await_frame(sent, started, limit)?;
             typing.push(drawing);
@@ -2017,9 +2033,9 @@ fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), S
     })?.ok_or("存檔量測已中斷或檔案已變更")?;
     // Even on close, collect the stamp from the save already in flight.
     // Never adopt the path's current occupant or a different tab's file.
-    let stamp = until("存檔", LIMIT, || {
+    let stamp = until("存檔", Instant::now() + LIMIT, |deadline| {
         let expected = p.clone();
-        call(move |a| {
+        call_before("存檔", deadline, move |a| {
             let Some(i) = a.at(id) else { return Some(None) };
             let b = &a.tabs[i].buf;
             if b.token != token || b.path.as_ref() != Some(&expected) {
@@ -2033,9 +2049,18 @@ fn attributes(r: &mut Report, dir: &Path, samples: &mut Samples) -> Result<(), S
     r.fact("內容正確", std::fs::read(&p).map_err(e)? == "新增 原始內容\r\n".as_bytes());
     r.fact("建立時間與屬性不變", look(&p)? == before);
     r.fact("存取權限不變", own && files::access_list(&p).ok() == acl);
-    let left = std::fs::read_dir(dir).map_err(e)?.flatten().any(|f| f.file_name().to_string_lossy().starts_with('~'));
+    let entries = std::fs::read_dir(dir).map_err(e)?;
+    let left = has_temporary(entries.map(|f| f.map(|entry| entry.file_name()))).map_err(e)?;
     r.fact("沒有留下暫存檔", !left);
     Ok(())
+}
+
+fn has_temporary(entries: impl IntoIterator<Item = io::Result<std::ffi::OsString>>) -> io::Result<bool> {
+    let mut found = false;
+    for name in entries {
+        found |= name?.to_string_lossy().starts_with('~');
+    }
+    Ok(found)
 }
 
 // ---- Other editors ---------------------------------------------------------------------
@@ -2269,15 +2294,52 @@ mod tests {
     }
 
     #[test]
+    fn a_late_success_or_an_undispatched_window_never_completes_a_measurement() {
+        let _one = crate::window::posted_alone();
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let late = until("檢查", Instant::now() + Duration::from_millis(10), |deadline| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(2));
+            Ok(Some(1))
+        });
+        assert_eq!(late.unwrap_err(), "等候「檢查」逾時");
+        // Keep the window queue alive but deliberately withhold its dispatcher.
+        let (tx, rx) = channel();
+        let task = std::thread::spawn(move || {
+            let result = measure_with_limit(|app| {
+                app.quit = true;
+                Ok(())
+            }, |_, _| true, Duration::from_millis(50));
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        post(|app| app.stats.shown = Some(Instant::now()));
+        crate::window::run_posted(&mut a, |app| app.stats.shown.is_some());
+        task.join().unwrap();
+        assert_eq!(result.unwrap().unwrap_err(), "等候「畫面」逾時");
+        assert!(!a.quit);
+    }
+
+    #[test]
+    fn a_partial_directory_listing_is_not_a_successful_cleanup() {
+        let failed = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(!has_temporary([Ok("main.txt".into())]).unwrap());
+        assert!(has_temporary([Ok("~other".into())]).unwrap());
+        for name in ["main.txt", "~other"] {
+            let result = has_temporary([Ok(name.into()), failed()]);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
     fn failed_actions_and_timeouts_release_the_pending_frame() {
         let _one = crate::window::posted_alone();
         let mut a = App::new(HWND::default(), 96.0).unwrap();
         for rejected in [true, false] {
             a.stats.shown = Some(Instant::now());
             let worker = std::thread::spawn(move || {
-                measure_with_limit(move |_| if rejected { Err("rejected".into()) } else { Ok(()) }, |_, _| false, Duration::ZERO)
+                measure_with_limit(move |_| if rejected { Err("rejected".into()) } else { Ok(()) }, |_, _| false, Duration::from_secs(1))
             });
-            crate::window::run_posted(&mut a, |_| worker.is_finished());
+            crate::window::run_posted(&mut a, |a| worker.is_finished() && a.stats.want.is_none());
             let error = worker.join().unwrap().unwrap_err();
             assert_eq!(error, if rejected { "rejected" } else { "等候「畫面」逾時" });
             assert!(a.stats.want.is_none() && a.stats.shown.is_none());
@@ -2352,7 +2414,7 @@ mod tests {
         let _one = crate::window::posted_alone();
         for change in ["none", "extra", "selection", "token", "path"] {
             let (mut a, input) = driven_sample();
-            let worker = std::thread::spawn(move || draw_keys(input, Duration::ZERO));
+            let worker = std::thread::spawn(move || draw_keys(input, Duration::from_secs(1)));
             crate::window::run_posted(&mut a, |a| a.tab().buf.doc.dirty() || worker.is_finished());
             // Acknowledge only the first key's frame. The second insert still runs.
             a.stats.shown = Some(Instant::now());
@@ -2385,7 +2447,7 @@ mod tests {
     fn a_rejected_draw_action_is_not_counted_as_an_executed_key() {
         let _one = crate::window::posted_alone();
         let (mut a, input) = driven_sample();
-        let worker = std::thread::spawn(move || draw_keys(input, Duration::ZERO));
+        let worker = std::thread::spawn(move || draw_keys(input, Duration::from_secs(1)));
         crate::window::run_posted(&mut a, |a| a.tab().buf.doc.dirty() || worker.is_finished());
         a.stats.shown = Some(Instant::now());
         a.tab_mut().buf.read_only = true;
@@ -2896,12 +2958,13 @@ mod tests {
         let _run = control.begin().unwrap();
         assert!(control.defer_close());
         let mut pending = true;
-        let saved = until("save", Duration::from_secs(1), || {
+        let saved = until("save", Instant::now() + Duration::from_secs(1), |_| {
             assert!(control.cancelled());
             Ok((!std::mem::take(&mut pending)).then_some(42))
         });
         assert_eq!(saved, Ok(42));
-        assert!(until::<()>("save", Duration::ZERO, || Ok(None)).is_err());
+        assert!(until::<()>("save", Instant::now(), |_| Ok(None)).is_err());
+        assert!(until("save", Instant::now(), |_| Ok(Some(42))).is_err());
     }
 
     #[test]
@@ -2924,7 +2987,7 @@ mod tests {
     fn disconnected_window_is_an_error_not_a_panic() {
         let (tx, rx) = channel::<u32>();
         drop(tx);
-        assert!(reply(rx).is_err());
+        assert_eq!(reply(rx, "視窗", Instant::now() + LIMIT).unwrap_err(), "量測視窗已關閉");
     }
 
     #[test]

@@ -124,8 +124,10 @@ pub struct LineIndex {
     pub total: u64,
     /// More than one of CRLF, LF and CR occurred in the source.
     pub mixed: bool,
-    /// At least one CR and no LF. Only these sources index CR as a line break.
+    /// True when standalone CR is the line separator.
     pub cr_only: bool,
+    /// A flattened draft may contain CR as text after its last LF was removed.
+    pub(crate) literal_cr: bool,
     /// Whether the first line ending is CRLF. None if the source has no breaks.
     pub first_crlf: Option<bool>,
 }
@@ -364,8 +366,12 @@ fn first_not_utf8(blocks: impl Iterator<Item = Utf8Edges>) -> Option<u64> {
 
 impl Source {
     pub fn from_bytes(bytes: Vec<u8>, enc: Enc) -> Arc<Source> {
+        Self::indexed_bytes(bytes, enc, false)
+    }
+
+    pub(crate) fn indexed_bytes(bytes: Vec<u8>, enc: Enc, literal_cr: bool) -> Arc<Source> {
         let s = Self::resident(Arc::new(bytes));
-        s.build_index(enc, 1, &AtomicBool::new(false), &|_| {});
+        s.build_index_for(enc, 1, &AtomicBool::new(false), &|_| {}, &s, literal_cr);
         s
     }
 
@@ -521,12 +527,16 @@ impl Source {
     /// memory or duplicate the held handle. A later read failure can use only
     /// the original identity and check. A pinned source always stays pinned.
     pub fn reinterpret(&self, enc: Enc, cancel: &AtomicBool) -> io::Result<Arc<Source>> {
+        self.reindex(enc, cancel, false)
+    }
+
+    pub(crate) fn reindex(&self, enc: Enc, cancel: &AtomicBool, literal_cr: bool) -> io::Result<Arc<Source>> {
         let copy = if let Some((p, file)) = self.disk() {
             Self::with_handle(&p.path, file.try_clone()?, self.len, p.on_page.clone(), p.was.clone())
         } else {
             Self::resident(self.mem.get().ok_or(io::ErrorKind::NotFound)?.clone())
         };
-        if cancel.load(Ordering::Relaxed) || !copy.build_index_for(enc, 1, cancel, &|_| {}, self) {
+        if cancel.load(Ordering::Relaxed) || !copy.build_index_for(enc, 1, cancel, &|_| {}, self, literal_cr) {
             return Err(if cancel.load(Ordering::Relaxed) {
                 io::ErrorKind::Interrupted.into()
             } else {
@@ -900,7 +910,7 @@ impl Source {
         cancel: &AtomicBool,
         progress: &(dyn Fn(u64) + Sync),
     ) -> bool {
-        self.build_index_for(enc, threads, cancel, progress, self)
+        self.build_index_for(enc, threads, cancel, progress, self, false)
     }
 
     fn build_index_for(
@@ -910,6 +920,7 @@ impl Source {
         cancel: &AtomicBool,
         progress: &(dyn Fn(u64) + Sync),
         visible: &Source,
+        literal_cr: bool,
     ) -> bool {
         if self.len > i64::MAX as u64 || cancel.load(Ordering::Relaxed) || !self.compatible_lines(enc)
             || (enc.mbcs() && self.characters.get().is_some_and(|map| !map.is_for(enc)))
@@ -981,6 +992,14 @@ impl Source {
             return false;
         }
         let Some(mut index) = LineIndex::from_pages(&counts) else { return false };
+        if literal_cr && index.cr_only {
+            // The scan found CR and no LF. No page contains a logical break.
+            index.before.fill(0);
+            index.total = 0;
+            index.cr_only = false;
+            index.first_crlf = None;
+            index.literal_cr = true;
+        }
         index.head = head.into_inner().unwrap_or_default();
         let map = if let Some(scan) = characters {
             let Some(map) = scan.finish() else { return false };
@@ -1138,7 +1157,7 @@ impl LineIndex {
             total += c;
             total - c
         }));
-        LineIndex { before, total, head: [0; 3], mixed: false, cr_only: false, first_crlf: (total > 0).then_some(false) }
+        LineIndex { before, total, head: [0; 3], mixed: false, cr_only: false, literal_cr: false, first_crlf: (total > 0).then_some(false) }
     }
 }
 

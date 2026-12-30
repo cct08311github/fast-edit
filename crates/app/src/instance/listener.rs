@@ -100,6 +100,11 @@ impl Permit {
         Self::take(2, request.from.path.len().checked_add(request.to.path.len())?)
     }
 
+    pub(super) fn for_open(open: &fast_protocol::Open) -> Option<Self> {
+        let names = open.files.iter().fold(0usize, |n, p| n.saturating_add(p.file.path.len()));
+        Self::take(open.files.len(), names)
+    }
+
     fn take(files: usize, bytes: usize) -> Option<Self> {
         Self::acquire(files, bytes, false)
     }
@@ -182,8 +187,7 @@ impl Pending {
         match action {
             Action::Show {} => Permit::take(0, 0).map(Self::Show).ok_or(Code::BUSY),
             Action::Open(open) => {
-                let names = open.files.iter().fold(0usize, |n, p| n.saturating_add(p.file.path.len()));
-                let slot = Permit::take(open.files.len(), names).ok_or(Code::BUSY)?;
+                let slot = Permit::for_open(&open).ok_or(Code::BUSY)?;
                 Batch::checked(open, slot, until).map(Self::Open)
             }
             _ => Err(Code::ACTION),

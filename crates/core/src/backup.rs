@@ -18,6 +18,9 @@ const MAGIC: &[u8; 8] = b"FEDIT-P\x01";
 // even after a full backup flattens the pieces into a new source.
 const CR: u8 = 0x40;
 const LITERAL: u8 = 0x20;
+// A CR that must stay text in a flattened draft or its later delta base.
+// Earlier drafts and pending indexes keep autodetection.
+const LITERAL_CR: u8 = 0x80;
 const ABSENT: u64 = u64::MAX;
 // A format limit, independent of future changes to the page cache.
 const CHUNK: usize = 256 << 10;
@@ -209,6 +212,28 @@ fn check_breaks(flags: u8, enc: Enc, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Only the ambiguous case needs a new flag. Most drafts have a known
+/// positive LF count. Unresolved pieces may still contain an LF.
+fn needs_literal_cr(snap: &Snapshot) -> io::Result<bool> {
+    let count = snap.newlines();
+    if count.is_some_and(|n| n > 0) {
+        return Ok(false);
+    }
+    let mut found = false;
+    let mut buf = Vec::new();
+    for off in (0..snap.len()).step_by(CHUNK) {
+        snap.read_into(off, (off + CHUNK as u64).min(snap.len()), &mut buf)?;
+        if count.is_none() && snap.enc.after_nth_newline(&buf, 1).is_some() {
+            return Ok(false);
+        }
+        found |= snap.enc.after_nth_break(&buf, 1, true).is_some();
+        if found && count == Some(0) {
+            break;
+        }
+    }
+    Ok(found)
+}
+
 /// Stream a complete small document, or just the edits to `base`. The caller
 /// must discard the partial output on any failure.
 pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Result<()> {
@@ -219,7 +244,17 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
         return Err(invalid());
     }
     let code = ENCODINGS.iter().position(|&e| e == Some(snap.enc)).ok_or_else(invalid)?;
-    let mut flags = if snap.cr_only() { CR } else { 0 };
+    let mut flags = match snap.cr_mode() {
+        Some(true) => CR,
+        Some(false) => {
+            let retain = match base {
+                Some(s) => s.line_index(snap.enc).is_some_and(|ix| ix.literal_cr),
+                None => needs_literal_cr(snap)?,
+            };
+            if retain { LITERAL_CR } else { 0 }
+        }
+        _ => 0,
+    };
     if (base.is_none() || snap.format().is_some()) && !snap.enc.is_legacy() && snap.signature() == Some(0) {
         let mut head = Vec::new();
         snap.read_into(0, snap.len().min(3), &mut head)?;
@@ -263,14 +298,15 @@ pub fn write(out: impl Write, snap: &Snapshot, base: Option<&Source>) -> io::Res
 /// Supply a verified, indexed copy for deltas and no base for full backups.
 pub fn read(input: impl Read, bytes: u64, base: Option<Arc<Source>>) -> io::Result<(Snapshot, Arc<Source>)> {
     let parsed = parse(input, bytes, Mode::Restore(base.as_ref()))?;
-    let (mut snap, src) = if let Some(src) = base {
+    let (mut snap, src) = if let Some(src) = parsed.snap.base().cloned() {
         (parsed.snap, src)
     } else {
         let enc = parsed.snap.enc;
-        let src = Source::from_bytes(parsed.buf, enc);
+        let src = Source::indexed_bytes(parsed.buf, enc, parsed.flags & LITERAL_CR != 0);
+        src.line_index(enc).ok_or_else(invalid)?;
         (Snapshot::from_source(src.clone(), enc), src)
     };
-    if parsed.flags != 0 {
+    if parsed.flags & (CR | LITERAL) != 0 {
         snap.format = None;
         let ix = src.index().ok_or_else(invalid)?;
         let start = if parsed.flags & LITERAL != 0 {
@@ -327,9 +363,9 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
         return Err(invalid());
     }
     let [code] = input.get()?;
-    let flags = code & (CR | LITERAL);
+    let flags = code & (CR | LITERAL | LITERAL_CR);
     let enc = ENCODINGS.get((code & !flags) as usize).copied().flatten().ok_or_else(invalid)?;
-    if flags & LITERAL != 0 && enc.is_legacy() {
+    if (flags & LITERAL != 0 && enc.is_legacy()) || (flags & CR != 0 && flags & LITERAL_CR != 0) {
         return Err(invalid());
     }
     let len = u64::from_le_bytes(input.get()?);
@@ -347,6 +383,29 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
     if len > MAX_OFFSET || original != base_len.unwrap_or(ABSENT) {
         return Err(invalid());
     }
+    // A fresh copy was indexed without knowing the line mode of the draft
+    // it came from. Only a flattened small draft can need this correction.
+    let corrected;
+    let source = if flags & LITERAL_CR != 0 && base_len.is_some() {
+        if original > SMALL_FILE {
+            return Err(invalid());
+        }
+        if let Some(src) = source {
+            let ix = src.line_index(enc).ok_or_else(invalid)?;
+            if ix.cr_only {
+                corrected = src.reindex(enc, &Default::default(), true)?;
+                Some(&corrected)
+            } else if ix.literal_cr {
+                Some(src)
+            } else {
+                return Err(invalid());
+            }
+        } else {
+            None
+        }
+    } else {
+        source
+    };
     let mut buf = Vec::new();
     let mut snap = Snapshot::empty(enc);
     snap.base = source.cloned();
@@ -388,6 +447,7 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
             return Err(invalid());
         }
         let keep = matches!(mode, Mode::Restore(_));
+        let mut has_cr = false;
         let capacity = if keep { len as usize } else { CHUNK.min(len as usize) };
         buf.try_reserve_exact(capacity).map_err(|_| io::ErrorKind::OutOfMemory)?;
         while remaining > 0 {
@@ -396,7 +456,16 @@ fn parse(input: impl Read, bytes: u64, mode: Mode<'_>) -> io::Result<Parsed> {
             buf.resize(at + n, 0);
             input.fill(&mut buf[at..])?;
             check_breaks(flags, enc, &buf[at..])?;
+            if flags & LITERAL_CR != 0 {
+                if enc.after_nth_newline(&buf[at..], 1).is_some() {
+                    return Err(invalid());
+                }
+                has_cr |= enc.after_nth_break(&buf[at..], 1, true).is_some();
+            }
             remaining -= n as u64;
+        }
+        if flags & LITERAL_CR != 0 && !has_cr {
+            return Err(invalid());
         }
     }
     if input.io.limit() != 0 {

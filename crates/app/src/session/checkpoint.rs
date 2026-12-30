@@ -491,8 +491,9 @@ impl App {
                         // Even a reusable plain receipt may need upgrading
                         // after a save discovers EFS on the destination.
                         let current = !check_receipts && b.protected();
-                        if current {
-                            e.backup = b.receipt.map(|r| r.saved.id);
+                        if let Some(receipt) = b.receipt.filter(|_| current) {
+                            e.backup = Some(receipt.saved.id);
+                            unverified.reuse(receipt.saved, &b.cancel);
                         }
                         let fallback = match old {
                             Some(old) => Some(retained_entry(tab, old, &mut number)),

@@ -258,6 +258,10 @@ pub const COMMANDS: &[Command] = commands! { [
     first(command(12, "edit.cut", Group::Edit, "剪下", |h| act(h, |a| a.push(Cmd::Copy { cut: true })))),
     command(13, "edit.copy", Group::Edit, "複製", |h| act(h, |a| a.push(Cmd::Copy { cut: false }))),
     command(14, "edit.paste", Group::Edit, "貼上", |h| {
+        if with(App::ready_for_paste) != Some(true) {
+            invalidate(h);
+            return;
+        }
         if let Some(t) = clipboard(h) {
             act(h, |a| a.push(Cmd::Paste(t.into())));
         }

@@ -769,6 +769,11 @@ fn a_receipt_cannot_be_satisfied_by_another_valid_payload() {
     assert_eq!(replacement.snap.read(0, 5, Access::Block).unwrap(), b"other");
     assert!(s.check_backup(saved, Enc::Utf8, false).is_err());
     s.check_backup(replacement.saved, Enc::Utf8, false).unwrap();
+    // A live receipt must also be checked when the timer would retire the older draft.
+    let mut pending = Unverified::default();
+    pending.reuse(saved, &Arc::default());
+    let latest = session(saved);
+    assert!(s.needs_fallback(&session(second), &latest, &latest, &pending).unwrap());
 }
 
 #[test]

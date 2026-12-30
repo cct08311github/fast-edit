@@ -1370,6 +1370,12 @@ fn require_storage(original: u32, replacement: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Metadata copied from the old file but not covered by its content stamp.
+fn carried(meta: &std::fs::Metadata) -> (u64, u32) {
+    let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    (meta.creation_time(), meta.file_attributes() & keep.0)
+}
+
 /// Complete and verify the whole temporary file beside the target. Only
 /// the last operation changes the name. Never open the original for writes.
 fn save_to(
@@ -1510,6 +1516,11 @@ fn save_to(
                 return Err(SaveError::Changed);
             }
         }
+        if let (Some(before), Some(now)) = (&meta, &seen) {
+            if carried(before) != carried(&now.metadata()?) {
+                return Err(SaveError::Changed);
+            }
+        }
         drop(seen);
         // Ordinary files need only the handle for the access check. Keep
         // the deletion mark until that check is over. Count links after the
@@ -1573,11 +1584,10 @@ fn save_to(
         } else {
             streams::copy_named(original, path, f, &tmp, &|| persist(f), &|| check_save(cancel, None))?;
         }
-        let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
-        let flags = m.file_attributes() & keep.0;
+        let (created, flags) = carried(m);
         let info = FILE_BASIC_INFO {
             FileAttributes: if flags == 0 { FILE_ATTRIBUTE_NORMAL.0 } else { flags },
-            CreationTime: m.creation_time() as i64,
+            CreationTime: created as i64,
             ..Default::default()
         };
         // SAFETY: the file and the fixed-size information are live for the call.
@@ -1651,6 +1661,7 @@ pub(crate) mod tests {
 
     thread_local! {
         static CHANGE_STREAM: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static CHANGE_METADATA: Cell<Option<bool>> = const { Cell::new(None) };
         pub(super) static CHANGE_ACCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static MOVE_ORIGINAL: Cell<Option<bool>> = const { Cell::new(None) };
         /// Stands in for a user who may not give a file to someone else.
@@ -1816,6 +1827,20 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
     pub(super) fn try_writing(path: &Path) {
+        if let Some(creation) = CHANGE_METADATA.take() {
+            let before = std::fs::metadata(path).unwrap();
+            let info = if creation {
+                FILE_BASIC_INFO { CreationTime: before.creation_time() as i64 - 60_000_000, ..Default::default() }
+            } else {
+                let attrs = before.file_attributes() ^ FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0;
+                FILE_BASIC_INFO { FileAttributes: attrs, ..Default::default() }
+            };
+            let file = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).open(path).unwrap();
+            // SAFETY: this handle and the fixed-size buffer belong to the isolated fixture.
+            unsafe {
+                SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileBasicInfo, (&info as *const FILE_BASIC_INFO).cast(), std::mem::size_of_val(&info) as u32)
+            }.unwrap();
+        }
         if let Some(action) = CHANGE_STREAM.take() {
             let modified = std::fs::metadata(path).unwrap().modified().unwrap();
             match action {
@@ -1838,8 +1863,8 @@ pub(crate) mod tests {
     static PRIVATE: Mutex<()> = Mutex::new(());
 
     fn folder(name: &str) -> PathBuf {
-        let d = crate::session::tests::test_root().join(format!("fastedit-test-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::session::tests::test_root().join(format!("fastedit-test-{name}-{}", unique()));
+        std::fs::create_dir(&d).unwrap();
         d
     }
     fn text(c: char) -> Vec<u8> {
@@ -1854,13 +1879,20 @@ pub(crate) mod tests {
             GetProcAddress(GetModuleHandleW(windows::core::w!("ntdll.dll")).unwrap(), windows::core::s!("wine_get_version")).is_some()
         }
     }
+    fn list_files(d: &Path) -> io::Result<Vec<PathBuf>> {
+        std::fs::read_dir(d)?.map(|item| item.map(|f| f.path())).collect()
+    }
     fn files_in(d: &Path) -> Vec<PathBuf> {
-        std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect()
+        list_files(d).unwrap()
     }
     /// What this process has in a private folder under a name ending in `end`.
     fn private(kind: &str, end: &str) -> Vec<PathBuf> {
         let start = format!("{:x}-", std::process::id());
-        let mut v = files_in(&data_dir().unwrap().join(kind));
+        let folder = data_dir().unwrap().join(kind);
+        if !folder.try_exists().unwrap() {
+            return Vec::new();
+        }
+        let mut v = files_in(&folder);
         v.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&start) && n.to_string_lossy().ends_with(end)));
         v.sort();
         v
@@ -2359,10 +2391,7 @@ pub(crate) mod tests {
     }
     /// An empty stand-in for LocalAppData.
     fn base(name: &str) -> PathBuf {
-        let d = folder(name);
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        folder(name)
     }
 
     #[test]
@@ -2822,6 +2851,39 @@ pub(crate) mod tests {
         s.push(":");
         s.push(name);
         s.into()
+    }
+
+    #[test]
+    fn a_change_to_creation_time_or_indexing_only_stops_publication() {
+        for local in [false, true] {
+            for creation in [false, true] {
+                let area = crate::session::tests::Area::new();
+                let path = area.0.join("original");
+                std::fs::write(&path, b"old").unwrap();
+                let before = carried(&std::fs::metadata(&path).unwrap());
+                let expected = FileVersion::capture(&path, local).unwrap().unwrap();
+                let update = snap(b"new".to_vec());
+                let options = SaveOptions { local_only: local, ..Default::default() };
+                let _change = scoped(&CHANGE_METADATA, Some(creation));
+                let reply = save_checked(&update, &path, expected, None, &Protection::new(false), options);
+                assert!(CHANGE_METADATA.take().is_none());
+                assert!(matches!(reply, Err(SaveError::Changed)), "{local} {creation}");
+                assert_ne!(before, carried(&std::fs::metadata(&path).unwrap()));
+                assert_eq!(Stamp::of_path(&path).unwrap(), expected.stamp);
+                assert_eq!(std::fs::read(&path).unwrap(), b"old");
+                assert_eq!(files_in(&area.0), [path]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_listing_failure_does_not_count_as_an_empty_directory() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("regular");
+        std::fs::write(&path, b"original").unwrap();
+        assert!(list_files(&path).is_err());
+        assert!(list_files(&area.0.join("missing")).is_err());
+        assert_eq!(list_files(&area.0).unwrap(), [path]);
     }
 
     #[test]

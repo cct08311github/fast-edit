@@ -725,6 +725,49 @@ fn a_draft_compares_the_saved_revision_even_after_more_typing_and_a_same_stamp_c
 }
 
 #[test]
+fn an_idle_checkpoint_keeps_the_last_readable_revision_of_a_live_draft() {
+    let _one = posted_alone();
+    for damaged in [true, false] {
+        let d = Area::new();
+        let mut a = start(&d);
+        insert(&mut a, "original");
+        durable(&mut a);
+        let old = a.tab().buf.receipt.unwrap().saved;
+        insert(&mut a, " newer");
+        durable(&mut a);
+        let current = a.tab().buf.receipt.unwrap().saved;
+        assert_ne!(old.id, current.id);
+        let file = |id| draft_dir(&d).join(format!("{:032x}.draft", u128::from_be_bytes(id)));
+        if damaged {
+            let path = file(current.id);
+            let mut data = fs::read(&path).unwrap();
+            let last = data.len() - 5;
+            data[last] ^= 1;
+            fs::write(&path, data).unwrap();
+        }
+        a.new_tab();
+        insert(&mut a, "other tab");
+        assert!(a.tabs[0].buf.protected());
+        a.checkpoint_at(false, false, Instant::now() + Duration::from_secs(10));
+        assert!(a.journal.writing);
+        finish(&mut a);
+        assert_eq!(a.journal.last.as_ref().unwrap().tabs[0].backup, Some(current.id));
+        assert_eq!(file(old.id).exists(), damaged);
+        drop(a);
+        let mut a = start(&d);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
+        assert_eq!(bytes(&a), b"other tab");
+        a.journal.store.as_ref().unwrap().lock().unwrap().clean_backups().unwrap();
+        if damaged {
+            assert_eq!(read_generation(&a, old.id, false), b"original");
+        } else {
+            assert_eq!(read_generation(&a, current.id, false), b"original newer");
+            assert!(!file(old.id).exists());
+        }
+    }
+}
+
+#[test]
 fn a_damaged_draft_is_never_replaced_with_an_empty_document() {
     let _one = posted_alone();
     let d = Area::new();
@@ -3219,6 +3262,31 @@ fn enabling_backup_again_cannot_acknowledge_a_lost_settings_reply() {
     let mut a = start(&d);
     run_posted(&mut a, |a| !a.tab().buf.restoring());
     assert!(a.backup_enabled() && bytes(&a) == b"still here");
+}
+
+#[test]
+fn pressing_enter_after_restoring_a_remaining_literal_cr_still_inserts_lf() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    let path = d.0.join("mixed.txt");
+    fs::write(&path, b"a\rb\n").unwrap();
+    a.open_file(path);
+    run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
+    assert!(!a.tab().buf.crlf);
+    let v = &mut a.tab_mut().view;
+    (v.anchor, v.caret) = (3, 4);
+    a.push(Cmd::Delete);
+    assert_eq!(bytes(&a), b"a\rb");
+    durable(&mut a);
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
+    assert_eq!(a.tab().buf.doc.snapshot().newlines(), Some(0));
+    assert_eq!(a.tab().view.selection(), (3, 3));
+    a.push(Cmd::Insert("\n".into(), EditKind::Single));
+    assert_eq!(bytes(&a), b"a\rb\n");
+    assert_eq!(a.tab().buf.doc.snapshot().newlines(), Some(1));
 }
 
 #[test]

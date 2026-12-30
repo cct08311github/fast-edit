@@ -211,6 +211,31 @@ fn a_confirmation_requires_the_exact_saved_bytes_and_an_unchanged_path() {
 }
 
 #[test]
+fn pinning_or_coloring_the_receiving_tab_keeps_the_original_open() {
+    let _one = posted_alone();
+    let (_area, parent) = fixture();
+    let origin = Origin::capture(parent.tab()).unwrap();
+    for pin in [true, false] {
+        let mut child = app();
+        REPLY.set(None);
+        child.accept_window(decode(&origin.encode().unwrap()).unwrap());
+        if pin {
+            child.toggle_pin(child.id());
+        } else {
+            child.tab_mut().mark.color = 2;
+        }
+        let changed = child.tab().mark;
+        assert_ne!(changed, origin.entry.mark);
+        run_posted(&mut child, |a| a.tab().buf.wanted().is_none());
+        assert_eq!(REPLY.get(), Some(Answer::Retained));
+        assert_eq!(child.tab().mark, changed);
+        assert!(child.window_request.is_none());
+        assert_eq!(child.tab().buf.doc.snapshot().read(0, TEXT.len() as u64, fastedit_core::Access::Cached).unwrap(), TEXT);
+        crate::watch::unwatch(child.id());
+    }
+}
+
+#[test]
 fn the_actual_scan_restores_encoding_selection_and_read_only_before_replying() {
     let _one = posted_alone();
     let (_area, parent) = fixture();

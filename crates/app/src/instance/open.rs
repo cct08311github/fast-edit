@@ -126,6 +126,31 @@ fn a_later_mapping_cannot_supply_missing_evidence_from_the_question() {
 }
 
 #[test]
+fn a_batch_keeps_the_resolved_local_mapping_through_the_network_prompt() {
+    use super::resolve::Walk;
+    use fast_protocol::{FileRef, Place};
+    let _one = crate::window::posted_alone();
+    let names = [r"X:\one.txt", r"\\host\share\remote", r"Z:\two.txt", r"Y:\three.txt"];
+    let open = Open {
+        files: names.map(|name| Place { file: FileRef::new(name), line: None, column: None, page: None }).to_vec(),
+        temporary: false,
+    };
+    let mut drives = Drives::simulated(b'X', r"\Device\HarddiskVolume1");
+    drives.set(b'Y', r"\Device\HarddiskVolume2");
+    drives.set(b'Z', r"\??\X:\dir");
+    let slot = Permit::for_open(&open).unwrap();
+    let until = Instant::now() + Duration::from_secs(4);
+    let mut batch = Batch::checked_with(open, slot, until, &mut drives, |_, _| Walk::Direct).ok().unwrap();
+    assert_eq!(batch.questions.len(), 1);
+    assert_eq!(batch.pending[2].path, Path::new(r"X:\dir\two.txt"));
+    drives.set(b'X', r"\Device\HarddiskVolume3");
+    let results: Vec<_> = batch.pending.drain(..).map(|request| request.confirmed(&mut drives)).collect();
+    assert_eq!(results, [Err(names[0].into()), Ok(names[1].into()), Err(r"X:\dir\two.txt".into()), Ok(names[3].into())]);
+    drop(batch);
+    Permit::assert_empty();
+}
+
+#[test]
 fn only_unchanged_protocol_paths_can_be_queued() {
     for path in [r"C:\folder\item", r"\\host\share\item"] {
         assert_eq!(checked_path(path).unwrap().as_os_str(), path);
@@ -161,8 +186,14 @@ pub(crate) struct Batch {
 impl Batch {
     /// `Code::BUSY` once `until` has passed: by then the sender has been, or is
     /// about to be, told that nothing was taken.
-    pub(super) fn checked(open: Open, mut slot: Permit, until: Instant) -> Result<Self, Code> {
-        let mut drives = Drives::default();
+    pub(super) fn checked(open: Open, slot: Permit, until: Instant) -> Result<Self, Code> {
+        Self::checked_with(open, slot, until, &mut Drives::default(), |path, drives| local::walk(path, drives, until))
+    }
+
+    fn checked_with(
+        open: Open, mut slot: Permit, until: Instant, drives: &mut Drives,
+        mut walk: impl FnMut(&str, &mut Drives) -> super::resolve::Walk,
+    ) -> Result<Self, Code> {
         let mut servers = BTreeSet::new();
         let mut unsure = Vec::new();
         let mut pending = VecDeque::with_capacity(open.files.len());
@@ -189,7 +220,7 @@ impl Batch {
                     servers.insert(host.clone());
                 }
                 // This runs on the pipe's thread, never the window's.
-                None => match resolve(name, &mut drives, |path, drives| local::walk(path, drives, until), network::volume_letter) {
+                None => match resolve(name, drives, &mut walk, network::volume_letter) {
                     Resolved::Local(actual) => {
                         local_only = true;
                         if actual != *name {
@@ -218,6 +249,12 @@ impl Batch {
                     unsure.push(format!("{}（{why}，無法核對磁碟對應，本次將略過）", plain(name)));
                     DriveCheck::Unavailable
                 }
+            } else if local_only {
+                // Even two local disks can contain the same name. Check the drive
+                // actually used by the worker after resolving SUBST and links.
+                let mapping = drives.mapping(path.to_str().ok_or(Code::PATH)?).ok_or(Code::PATH)?;
+                slot.reserve(mapping.iter().map(|s| s.len()).sum())?;
+                DriveCheck::Exact(mapping)
             } else {
                 DriveCheck::NotRequired
             };

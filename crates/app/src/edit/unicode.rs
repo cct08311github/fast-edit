@@ -236,7 +236,7 @@ fn paged(text: &[u8]) -> (App, std::sync::Arc<Source>) {
     use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
     let mut a = App::new(HWND::default(), 96.0).unwrap();
-    let path = std::env::temp_dir().join(format!("fastedit-mouse-{}-{}", std::process::id(), a.id()));
+    let path = crate::session::tests::test_root().join(format!("fastedit-mouse-{}", crate::files::unique()));
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

@@ -348,9 +348,10 @@ impl App {
                     for l in rows {
                         let r = &l.row;
                         if a < b && a <= r.to && b > r.start && composing.is_none() {
-                            let (x1, x2) = (r.x(a.max(r.from)), r.x(b.min(r.to)));
                             let eol = if r.next.is_some_and(|n| b >= n && n > r.to) { lh * 0.35 } else { 0.0 };
-                            c.rect(tx + x1, l.y, x2 - x1 + eol, lh, rgb(COLOR.selection));
+                            r.text.line.selection(r.unit(a), r.unit(b), eol, |x, width| {
+                                c.rect(tx + x, l.y, width, lh, rgb(COLOR.selection));
+                            });
                         }
                         match &composing {
                             Some((s, layout)) if *s == r.start => c.layout(tx, l.y, layout, ink),

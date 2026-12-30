@@ -553,6 +553,70 @@ fn a_cr_delta_checks_its_added_bytes_even_with_a_valid_checksum() {
 }
 
 #[test]
+fn a_lone_cr_left_after_editing_stays_text_across_full_and_delta_restores() {
+    for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be, Enc::Big5] {
+        let u = enc.unit() as u64;
+        let base = Source::from_bytes(enc.encode("a\rb\n").unwrap(), enc);
+        let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
+        doc.try_edit(3 * u, 4 * u, b"", 3 * u, EditKind::Single).unwrap();
+        let expected = enc.encode("a\rb").unwrap();
+        assert_eq!(doc.snapshot().newlines(), Some(0));
+        for original in [None, Some(&base)] {
+            let data = encode(doc.snapshot(), original.map(Arc::as_ref));
+            let (s, src) = decode(&data, original).unwrap();
+            assert_eq!(s.read(0, s.len(), Access::Block).unwrap(), expected);
+            assert!(!s.cr_only());
+            assert_eq!(s.newlines(), Some(0));
+            assert_eq!(s.line_of(2 * u, Access::Block), Some(0));
+            assert_eq!(s.line_start(1, Access::Block), None);
+            assert_eq!(src.newlines_before(2 * u, enc, Access::Block), Some(0));
+            round_trip(&s, None);
+            let mut again = Document::new(s);
+            again.try_edit(3 * u, 3 * u, &enc.encode("\n").unwrap(), 3 * u, EditKind::Single).unwrap();
+            let next = again.snapshot();
+            assert_eq!(next.newlines(), Some(1));
+            round_trip(next, None);
+            let delta = encode(next, Some(&src));
+            // The application reindexes the saved base from its bytes on a later launch.
+            let bytes = if original.is_some() { enc.encode("a\rb\n").unwrap() } else { expected.clone() };
+            let fresh = Source::from_bytes(bytes, enc);
+            let (restored, _) = decode(&delta, Some(&fresh)).unwrap();
+            assert_eq!(restored.newlines(), Some(1));
+            assert_eq!(restored.line_start(1, Access::Block), Some(4 * u));
+            assert!(!restored.cr_only());
+        }
+    }
+}
+
+#[test]
+fn ordinary_drafts_keep_their_header_and_inconsistent_break_flags_are_rejected() {
+    for (text, flags) in [("ordinary", 0), ("", 0), ("a\rb\n", 0), ("a\rb", 0x40)] {
+        let snap = Snapshot::from_source(Source::from_bytes(text.into(), Enc::Utf8), Enc::Utf8);
+        let mut data = encode(&snap, None);
+        assert_eq!(data[8] & 0xe0, flags);
+        data[8] |= 0x80;
+        let body = data.len() - 4;
+        let sum = checksum(&data[..body]);
+        data[body..].copy_from_slice(&sum.to_le_bytes());
+        assert!(decode(&data, None).is_err());
+        assert!(backup::verify(&data[..], data.len() as u64, None, Enc::Utf8).is_err());
+    }
+}
+
+#[test]
+fn an_unindexed_cr_source_is_not_a_confirmed_lf_document() {
+    let bytes = b"a\rb";
+    let path = support::TempFile::new("pending-cr", bytes);
+    let src = Source::from_file(&path, std::fs::File::open(&path).unwrap(), 3, Arc::new(|| {}));
+    let s = Snapshot::from_source(src, Enc::Utf8);
+    let data = encode(&s, None);
+    assert_eq!(data[8] & 0xe0, 0);
+    let (loaded, _) = decode(&data, None).unwrap();
+    assert!(loaded.cr_only());
+    assert_eq!(loaded.line_start(1, Access::Block), Some(2));
+}
+
+#[test]
 fn a_late_lf_in_the_base_keeps_both_backup_formats_readable() {
     for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
         let bytes = enc.encode(&format!("\r{}\n", "a".repeat(PAGE / enc.unit()))).unwrap();

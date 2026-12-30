@@ -432,10 +432,33 @@ mod tests {
 
     /// Files of these sizes in a folder of their own, removed on drop.
     struct Fonts(PathBuf, Vec<PathBuf>);
+    #[test]
+    fn a_second_fixture_never_reuses_or_cleans_the_first_directory() {
+        let first = Fonts::new("collision", &[5]);
+        let marker = first.0.join("keep");
+        std::fs::write(&marker, b"unrelated").unwrap();
+        {
+            let other = Fonts::new("collision", &[1]);
+            assert_ne!(first.0, other.0);
+            assert_eq!(std::fs::read(&other.1[0]).unwrap(), [7]);
+        }
+        assert_eq!(std::fs::read(&first.1[0]).unwrap(), [7; 5]);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated");
+        std::fs::remove_file(marker).unwrap();
+    }
+
     impl Fonts {
         fn new(name: &str, sizes: &[usize]) -> Self {
-            let folder = std::env::temp_dir().join(format!("fastedit-fonts-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(&folder).unwrap();
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join(".work");
+            std::fs::create_dir_all(&root).unwrap();
+            let folder = (0..).find_map(|n| {
+                let path = root.join(format!("fonts-{}-{name}-{n}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("creating font fixture: {e}"),
+                }
+            }).unwrap();
             let paths = sizes
                 .iter()
                 .enumerate()

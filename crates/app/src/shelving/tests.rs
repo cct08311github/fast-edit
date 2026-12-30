@@ -132,9 +132,8 @@ fn a_pinned_tab_returns_among_the_pinned() {
 
 #[test]
 fn a_file_that_changed_since_is_not_written_over() {
-    let dir = crate::session::tests::test_root().join(format!("fastedit-reopen-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("a.txt");
+    let area = crate::session::tests::Area::new();
+    let file = area.0.join("a.txt");
     std::fs::write(&file, "theirs").unwrap();
     let was = crate::files::Stamp::of_path(&file).unwrap();
     let mut a = app();
@@ -163,7 +162,6 @@ fn a_file_that_changed_since_is_not_written_over() {
     assert!(a.tab().buf.path.is_none() && a.tab().buf.doc.dirty());
     assert_eq!(text(&a), b"mine");
     crate::watch::unwatch(kept);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

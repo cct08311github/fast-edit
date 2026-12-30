@@ -300,7 +300,7 @@ impl Snapshot {
         }
     }
 
-    fn cr_mode(&self) -> Option<bool> {
+    pub(crate) fn cr_mode(&self) -> Option<bool> {
         match (self.format, self.base()) {
             (Some(f), _) => Some(f.eol == Eol::Cr),
             (None, Some(src)) if !src.is_empty() => src.line_index(self.enc).map(|ix| ix.cr_only),

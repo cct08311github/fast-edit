@@ -26,20 +26,29 @@ use crate::files::new_id;
 
 pub type Id = [u8; 16];
 
-/// Track the live document that requested each dormant check. A
-/// background handoff with no open document uses independent checks.
+struct PendingCheck {
+    cancel: Arc<AtomicBool>,
+    receipt: Option<Saved>,
+}
+
+/// Reused drafts are verified only when discarding their predecessor.
+/// A live receipt additionally identifies the exact expected contents.
 #[derive(Default)]
-pub(crate) struct Unverified(HashMap<Id, Arc<AtomicBool>>);
+pub(crate) struct Unverified(HashMap<Id, PendingCheck>);
 
 impl Unverified {
     pub(crate) fn track(&mut self, id: Id, cancel: &Arc<AtomicBool>) {
-        self.0.insert(id, cancel.clone());
+        self.0.entry(id).or_insert_with(|| PendingCheck { cancel: cancel.clone(), receipt: None });
+    }
+
+    pub(crate) fn reuse(&mut self, saved: Saved, cancel: &Arc<AtomicBool>) {
+        self.0.insert(saved.id, PendingCheck { cancel: cancel.clone(), receipt: Some(saved) });
     }
 }
 
 impl FromIterator<Id> for Unverified {
     fn from_iter<I: IntoIterator<Item = Id>>(ids: I) -> Self {
-        Self(ids.into_iter().map(|id| (id, Arc::default())).collect())
+        Self(ids.into_iter().map(|id| (id, PendingCheck { cancel: Arc::default(), receipt: None })).collect())
     }
 }
 
@@ -731,7 +740,7 @@ impl Store {
         Ok(())
     }
 
-    /// Only read dormant content if rotating out this slot would discard
+    /// Only read reused content if rotating out this slot would discard
     /// the last reference to a different revision of the same document.
     pub(super) fn needs_fallback(&self, old: &Session, current: &Session, next: &Session, unverified: &Unverified) -> io::Result<bool> {
         if unverified.0.is_empty() {
@@ -774,14 +783,19 @@ impl Store {
             .collect();
         for e in &next.tabs {
             let Some(id) = e.backup else { continue };
-            let Some(cancel) = unverified.0.get(&id) else { continue };
+            let Some(PendingCheck { cancel, receipt }) = unverified.0.get(&id) else { continue };
             if !previous_matches.contains(&id) && !related(e) {
                 continue;
             }
             check_cancel(cancel)?;
             let Some(enc) = e.enc else { return Ok(true) };
-            match self.verify_draft(id, enc, e.stamp.is_some_and(|s| s.encrypted), cancel) {
-                Ok(_) => check_cancel(cancel)?,
+            let encrypted = e.stamp.is_some_and(|s| s.encrypted);
+            let checked = match receipt {
+                Some(saved) => self.check_backup_while(*saved, enc, encrypted, cancel),
+                None => self.verify_draft(id, enc, encrypted, cancel).map(|_| ()),
+            };
+            match checked {
+                Ok(()) => check_cancel(cancel)?,
                 // A cancelled check is not evidence of damage. Do not
                 // rotate, create an archive, or touch either generation.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),

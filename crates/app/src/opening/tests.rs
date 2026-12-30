@@ -522,8 +522,8 @@ fn another_spelling_of_a_path_goes_to_its_tab_without_asking_the_disk() {
 #[test]
 fn a_second_file_differing_only_in_case_is_said_to_be_refused() {
     let _one = crate::window::posted_alone();
-    let dir = std::env::current_dir().unwrap().join(format!("spelling-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let area = Area::new();
+    let dir = &area.0;
     let (one, two) = (dir.join("one"), dir.join("two"));
     std::fs::write(&one, b"1").unwrap();
     std::fs::write(&two, b"2").unwrap();
@@ -537,7 +537,6 @@ fn a_second_file_differing_only_in_case_is_said_to_be_refused() {
     a.tell_if_another(tab, Probe::new(&one, false), two, false);
     crate::window::run_posted(&mut a, |a| !a.modals.is_empty());
     assert!(matches!(&a.modals[0].ask, Ask::Error(why) if why.contains("大小寫")));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

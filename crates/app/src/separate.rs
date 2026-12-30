@@ -184,6 +184,7 @@ impl App {
             || !b.local_only
             || !settled(t)
             || b.read_only != request.read_only
+            || t.mark != e.mark
             || b.start != request.start
             || b.stamp.map(Into::into) != e.stamp
             || b.path.as_deref() != local_name(e)

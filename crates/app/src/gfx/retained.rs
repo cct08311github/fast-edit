@@ -1013,6 +1013,34 @@ fn colours(a: &crate::app::App, pixels: &[u32], columns: std::ops::Range<f32>, t
 }
 
 #[test]
+fn mixed_direction_selection_pixels_match_the_deleted_bytes_in_both_directions() {
+    for (anchor, caret) in [(2, 6), (6, 2)] {
+        let mut owned = editor(96.0, "abc אבגד xyz\nnext");
+        let a = &mut owned.app;
+        a.focused = false;
+        let v = &mut a.tab_mut().view;
+        (v.anchor, v.caret) = (anchor, caret);
+        assert_eq!(v.selection(), (2, 6));
+        a.paint();
+        assert!(a.frame_complete);
+        let pixels = read_pixels(&a.gfx);
+        let row = a.here().row(0).unwrap();
+        let layout = row.text.line.layout(0).unwrap();
+        for unit in 0..row.text.line.text.len() {
+            let (_, m) = hit_position(layout, unit).unwrap();
+            let x = a.tab().view.text_origin() + m.left + m.width / 2.0;
+            // GetPixel returns a COLORREF with red in the low byte.
+            let colours = colours(a, &pixels, x - 1.5..x + 1.5, a.head());
+            assert_eq!(colours.contains(&(COLOR.selection.swap_bytes() >> 8)), (2..5).contains(&unit), "{unit}");
+        }
+        a.here().push(crate::edit::Cmd::Delete);
+        a.paint();
+        let snap = a.tab().buf.doc.snapshot();
+        assert_eq!(snap.read(0, snap.len(), crate::view::UI).unwrap(), "abבגד xyz\nnext".as_bytes());
+    }
+}
+
+#[test]
 fn a_caret_scrolled_off_to_the_left_is_not_drawn() {
     // Only spaces: whatever is dark in the row is the caret.
     let mut owned = editor(96.0, &" ".repeat(400));

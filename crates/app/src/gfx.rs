@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 use windows::core::{w, Interface, Result};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -425,6 +425,45 @@ fn hit_position(l: &IDWriteTextLayout, unit: usize) -> Option<(f32, DWRITE_HIT_T
     unsafe { l.HitTestTextPosition(unit as u32, false, &mut x, &mut y, &mut m) }.ok()?;
     Some((x, m))
 }
+
+/// Logical neighbours may occupy several disjoint visual ranges. Use the
+/// same layout that draws the text, including its resolved reading order.
+fn highlight(
+    layout: &IDWriteTextLayout,
+    start: usize,
+    len: usize,
+    fill: &mut impl FnMut(f32, f32),
+) -> Option<()> {
+    let (start, len) = (u32::try_from(start).ok()?, u32::try_from(len).ok()?);
+    let hit = |out: &mut [DWRITE_HIT_TEST_METRICS], count: &mut u32| {
+        // SAFETY: the binding supplies the slice length. Both outputs stay
+        // live for the call and only the reported entries are read.
+        unsafe { layout.HitTestTextRange(start, len, 0.0, 0.0, Some(out), count) }
+    };
+    let mut small = [DWRITE_HIT_TEST_METRICS::default(); 8];
+    let mut extra = Vec::new();
+    let mut count = 0;
+    let ranges = match hit(&mut small, &mut count) {
+        Ok(()) => &small[..],
+        Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+            && count as usize > small.len() && count <= len => {
+            extra.try_reserve_exact(count as usize).ok()?;
+            extra.resize(count as usize, DWRITE_HIT_TEST_METRICS::default());
+            hit(&mut extra, &mut count).ok()?;
+            &extra[..]
+        }
+        Err(_) => return None,
+    };
+    for m in ranges.get(..count as usize)? {
+        if !m.left.is_finite() || !m.width.is_finite() || m.width < 0.0 {
+            return None;
+        }
+        if m.width > 0.0 {
+            fill(m.left, m.width);
+        }
+    }
+    Some(())
+}
 fn locate(l: &IDWriteTextLayout, unit: usize) -> (f32, usize, usize) {
     if let Some((x, m)) = hit_position(l, unit) {
         return (x, m.textPosition as usize, (m.length as usize).max(1));
@@ -526,6 +565,7 @@ pub struct Line {
     cache: Vec<PieceCache>,
     /// X of the pieces measured so far, then of the end of the last of them.
     starts: RefCell<Vec<f32>>,
+    selection_failed: Cell<bool>,
     /// What is drawn differently; empty unless the view sets it.
     pub marks: Marks,
 }
@@ -537,7 +577,10 @@ impl Line {
         if pieces.len() == 1 {
             let _ = cache[0].layout.set(shaper.layout(&text).ok());
         }
-        Line { shaper, text, pieces, cache, starts: RefCell::new(vec![0.0]), marks: Marks::default() }
+        Line {
+            shaper, text, pieces, cache, starts: RefCell::new(vec![0.0]),
+            selection_failed: Cell::new(false), marks: Marks::default(),
+        }
     }
 
     /// A narrow repaint needs a bound on the ink of every row, including
@@ -606,7 +649,29 @@ impl Line {
     }
 
     pub fn layout_failed(&self) -> bool {
-        self.cache.iter().any(|entry| matches!(entry.layout.get(), Some(None)))
+        self.selection_failed.get() || self.cache.iter().any(|entry| matches!(entry.layout.get(), Some(None)))
+    }
+
+    /// The row supplies ordered, clipped UTF-16 positions. Segmentation
+    /// excludes reordered rows, so it never requires shaping hidden pieces.
+    pub fn selection(&self, from: usize, to: usize, eol: f32, mut fill: impl FnMut(f32, f32)) {
+        if self.pieces.len() > 1 || self.pieces[0].simple {
+            let x = self.x_of(from);
+            let width = self.x_of(to) - x + eol;
+            if width > 0.0 {
+                fill(x, width);
+            }
+            return;
+        }
+        if from < to && self.layout(0).and_then(|l| highlight(l, from, to - from, &mut fill)).is_none() {
+            self.selection_failed.set(true);
+            return;
+        }
+        // The paragraph break follows the visual row, even if the last
+        // logical character is inside a right-to-left run.
+        if eol > 0.0 {
+            fill(self.start(1), eol);
+        }
     }
 
     /// X of piece `k`, or of the end of the row if there are `k` pieces.
@@ -932,6 +997,34 @@ mod tests {
 
     fn gfx() -> Gfx {
         Gfx::new(HWND::default(), 15.0).unwrap()
+    }
+
+    #[test]
+    fn selected_runs_cover_exactly_the_selected_character_centres() {
+        let many = "abc אבגד ".repeat(24);
+        for size in [12.0, 17.5, 30.0] {
+            let g = Gfx::new(HWND::default(), size).unwrap();
+            for (text, from, to) in [
+                ("abc אבגד xyz", 2, 5), ("אבגד", 1, 3), ("中 אבגד", 2, 6),
+                (many.as_str(), 2, many.encode_utf16().count() - 4),
+            ] {
+                let line = g.line(text.encode_utf16().collect());
+                let mut spans = vec![];
+                line.selection(from, to, 0.0, |x, w| spans.push((x, x + w)));
+                assert!(!line.layout_failed());
+                let layout = line.layout(0).unwrap();
+                for unit in 0..line.text.len() {
+                    let (_, m) = hit_position(layout, unit).unwrap();
+                    let x = m.left + m.width / 2.0;
+                    let painted = spans.iter().filter(|&&(a, b)| a <= x && x < b).count();
+                    assert_eq!(painted, usize::from((from..to).contains(&unit)), "{size} {text} {unit}");
+                }
+                let end = line.text.len();
+                let mut newline = vec![];
+                line.selection(end, end, 5.0, |x, w| newline.push((x, w)));
+                assert_eq!(newline, [(width(layout), 5.0)]);
+            }
+        }
     }
 
     #[test]

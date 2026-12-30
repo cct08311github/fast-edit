@@ -1,6 +1,6 @@
 # FastEdit 交接
 
-**接力棒：** 可接手（Codex 主責，Claude 於 2026-12-30 02:20 UTC+8 交棒）。接手範圍是**下面「下一步」的全部項目，做到 1.0 正式版發佈為止**，不是只做一項。每完成一項就更新本檔並推送，接著做下一項。
+**接力棒：** 進行中（Codex，2026-12-30 11:29 UTC+8，[#37 登記 8208672342](https://github.com/cct08311github/fast-edit/issues/37#issuecomment-8208672342)，含 #30、#35、#36）。接手範圍是**下面「下一步」的全部項目，做到 1.0 正式版發佈為止**，不是只做一項。每完成一項就更新本檔並推送，接著做下一項。
 
 **接續分支：** `claude/project-thread-7lzq1r`。它包含 `claude/project-thread-6waowu` 到 `7f9b69c` 的全部內容，再加上頁籤狀態的整理。[PR #1](https://github.com/cct08311github/fast-edit/pull/1) 仍以 `claude/project-thread-6waowu` 為來源，取得審查收據並經使用者同意後，再把它快轉到接續分支的審過提交。PR #1 併入主線後，從最新的 `origin/main` 接續。原登記見 #30、#35、#36、#37 各議題的擁有者留言，頁籤整理的登記是 #37 留言 8191028879。
 

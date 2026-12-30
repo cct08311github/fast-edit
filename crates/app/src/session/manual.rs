@@ -275,7 +275,7 @@ impl App {
 
     fn import_tabs(&mut self, session: Session) {
         if session.tabs.is_empty() {
-            self.tab_mut().buf.message = "工作階段中的檔案都已開啟".into();
+            self.tab_mut().buf.message = "工作階段中的路徑都已有頁籤使用，未另開檔案（檔名不區分大小寫）".into();
             return;
         }
         let before = self.id();

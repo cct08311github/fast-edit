@@ -387,7 +387,11 @@ pub fn invoke_on(h: HWND, c: &Command, on: Option<u64>) {
     if on.is_some() {
         invalidate(h);
     }
-    if enabled {
+    if enabled && on.is_some() && c.name == "recent.open_all" {
+        // A background open can change the live list while the menu is up.
+        // The whole-list command follows the same snapshot as numbered items.
+        act(h, |a| a.open_shown_recent());
+    } else if enabled {
         (c.run)(h);
     }
 }

@@ -5,6 +5,7 @@ use crate::files::{self, operations, Stamp};
 use crate::memory::Parked;
 use crate::tab::{Act, Op, State, Tab, Version};
 use crate::watch;
+use fastedit_core::shelf::RecentGeneration;
 use std::collections::VecDeque;
 #[cfg(test)]
 use std::io;
@@ -37,6 +38,7 @@ impl Item {
 /// One save at a time, so a folder full of changed tabs neither exhausts
 /// handles nor creates competing Save As dialogs.
 pub(crate) struct Saves {
+    pub(crate) list: RecentGeneration,
     todo: VecDeque<Item>,
     current: Option<Item>,
     saved: usize,
@@ -93,7 +95,7 @@ impl App {
                 });
             }
         }
-        self.saves = Some(Saves { todo, current: None, saved: 0, remaining: 0, names: Vec::new() });
+        self.saves = Some(Saves { list: self.recent_files.generation(), todo, current: None, saved: 0, remaining: 0, names: Vec::new() });
         self.continue_saves();
     }
 
@@ -179,7 +181,7 @@ impl App {
                 continue;
             }
             let tab = t.id;
-            self.save(tab, None, false);
+            self.save_for_list(tab, None, false, batch.list);
             if self.tabs[i].buf.writing() || self.being_asked(tab) {
                 batch.current = Some(item);
                 self.saves = Some(batch);
@@ -256,11 +258,12 @@ impl App {
             self.ask(tab, Ask::error(crate::diagnostics::Stage::FileAction, None, "目標已在其他頁籤開啟或正在儲存，未改名".into()));
             return;
         }
+        let list = self.recent_files.generation();
         let b = &mut self.tab_mut().buf;
         let (Some(from), Some(stamp)) = (b.path.clone(), b.stamp) else { return };
         b.message = if new.is_some() { "正在重新命名…" } else { "正在變更 Windows 唯讀屬性…" }.into();
         let change = new.map_or(Change::ReadOnly(!b.locked), Change::Rename);
-        let op = b.begin_file_action(change.clone());
+        let op = b.begin_file_action(change.clone(), list);
         let started = background::spawn(move || {
             let result = match &change {
                 Change::Rename(to) => operations::rename(&from, to, stamp).map_err(operations::ChangeError::Rejected),
@@ -290,7 +293,7 @@ impl App {
         let b = &mut t.buf;
         // A reply still merits a notice, but what is under way and its
         // reserved name may now belong to a different document.
-        let Some(omit_recent) = b.settle_file_action(op) else {
+        let Some(list) = b.settle_file_action(op) else {
             let (code, why) = match result {
                 Ok(_) => (None, match change {
                     Change::Rename(to) => format!("檔案已從「{}」重新命名為「{}」。頁籤在操作期間已更換，請確認目前的檔案。",
@@ -330,9 +333,7 @@ impl App {
         };
         let path = match change {
             Change::Rename(to) => {
-                if !omit_recent {
-                    self.recent_files.add(&to);
-                }
+                self.recent_files.add_if_current(&to, list);
                 b.path = Some(to.clone());
                 b.message = "已重新命名，編輯內容不變".into();
                 to

@@ -553,6 +553,10 @@ impl App {
     }
 
     fn run_checkpoint(&mut self, exiting: bool, check_receipts: bool) -> bool {
+        self.checkpoint_at(exiting, check_receipts, Instant::now())
+    }
+
+    pub(super) fn checkpoint_at(&mut self, exiting: bool, check_receipts: bool, now: Instant) -> bool {
         if self.journal.loading.is_some() || self.journal.writing {
             return false;
         }
@@ -563,7 +567,6 @@ impl App {
         if exiting && self.journal.allow_failed_exit {
             return true;
         }
-        let now = Instant::now();
         if !exiting {
             let due = self.backup_due(now);
             if self.journal.retry.blocked(now) {
@@ -861,7 +864,7 @@ impl App {
     }
 
     fn ask_unprotected(&mut self) {
-        if self.tabs.iter().any(|t| t.buf.doc.dirty() && !t.buf.protected()) {
+        if self.tabs.iter().any(|t| t.view.pending_edits() || (t.buf.doc.dirty() && !t.buf.protected())) {
             self.in_background(|a| a.quit_asked());
         }
     }

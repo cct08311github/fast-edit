@@ -215,7 +215,7 @@ impl App {
         // A background backup never confers permission to close the window.
         if self.backup_enabled() {
             self.checkpoint_for_sign_out();
-        } else if self.tabs.iter().any(|t| t.buf.doc.dirty()) {
+        } else if self.tabs.iter().any(|t| t.buf.doc.dirty() || t.view.pending_edits()) {
             self.in_background(|a| a.quit_asked());
         }
     }

@@ -258,7 +258,7 @@ fn rechecking_a_different_save_as_name_uses_the_scope_of_that_name() {
     assert!(b.restrict_destination(&old));
     assert!(!b.restrict_destination(&new));
     let version = Version::Revision(b.token, b.doc.revision());
-    a.changed_target(0, new.clone(), version);
+    a.changed_target(0, new.clone(), version, a.recent_files.generation());
     crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     let Ask::SaveChanged(request) = asked(&mut a).ask else { panic!() };
     assert_eq!(request.original, Some(old));
@@ -521,6 +521,34 @@ fn an_older_version_is_dropped() {
     assert!(!ran(&mut a, first, opening));
     a.new_file(first);
     assert!(!ran(&mut a, first, held) && ran(&mut a, first, Version::Any));
+}
+
+#[test]
+fn even_a_discarded_reply_advances_a_waiting_quit_without_applying_its_result() {
+    for closed in [false, true] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let tab = a.id();
+        let version = Version::Content(a.tab().buf.token);
+        if closed {
+            let remaining = a.add_tab();
+            a.activate(remaining);
+            a.close_tab(tab);
+            assert!(a.at(tab).is_none());
+        } else {
+            a.new_file(tab);
+            assert!(!a.tab().is(version));
+        }
+        a.tab_mut().buf.pretend_writing(None);
+        assert!(a.unsaved());
+        a.quit_asked();
+        assert!(a.closing_after_save() && !a.quit);
+        a.tab_mut().buf.pretend_idle();
+        assert!(!a.unsaved());
+        assert!(!ran(&mut a, tab, version));
+        assert!(a.quit && a.may_quit());
+        assert_eq!(a.tabs.len(), 1);
+        assert!(a.modals.is_empty() && !a.unsaved());
+    }
 }
 
 #[test]
@@ -1105,7 +1133,7 @@ fn an_approved_target_found_replaced_has_to_be_agreed_to_again() {
     a.tabs[0].buf.path = Some(path.clone());
     a.tabs[0].buf.owner_consent = Some((path.clone(), files::OwnerSid::example()));
     let version = Version::Revision(a.tabs[0].buf.token, a.tabs[0].buf.doc.revision());
-    let request = Replacement { path: path.clone(), target: Some(STAMP.into()), owner: None, original: Some(path), version };
+    let request = Replacement { path: path.clone(), target: Some(STAMP.into()), owner: None, original: Some(path), version, list: a.recent_files.generation() };
     a.replace_named_file(first, request);
     crate::window::run_posted(&mut a, |a| !a.tabs[0].buf.writing());
     assert!(a.tabs[0].buf.owner_consent.is_none());

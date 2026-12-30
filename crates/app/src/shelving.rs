@@ -156,6 +156,10 @@ pub fn shelve(closed: &mut Shelf<Gone>, tabs: &[Tab], gone: &[u64]) {
 impl App {
     /// Brings back the tab closed last, where it was.
     pub fn reopen(&mut self) {
+        // An untouched empty tab, alone, gives way. The room calculation
+        // has already excluded a pristine tab, but counts a marked one.
+        let only = &self.tabs[0];
+        let blank = (self.tabs.len() == 1 && only.is_unused() && !only.mark.pinned).then_some(only.id);
         // Asked before anything is taken off the shelf. Going to a tab that has the
         // file, or saying that nothing is left, takes no room.
         if let Some((g, content)) = self.closed.peek() {
@@ -164,7 +168,7 @@ impl App {
             let opens = kept || !held && !(g.path.is_none() && *content == Content::Lost);
             // Kept content whose file is taken comes back unnamed.
             let path = g.path.as_deref().filter(|_| !held).unwrap_or(Path::new("")).to_path_buf();
-            if opens && !self.room().take(!self.pristine(), &path) {
+            if opens && !self.room().take(blank.is_none() || self.pristine(), &path) {
                 return self.refuse_full();
             }
         }
@@ -185,9 +189,6 @@ impl App {
             }
             return;
         }
-        // An untouched empty tab, alone, gives way.
-        let only = &self.tabs[0];
-        let blank = (self.tabs.len() == 1 && only.is_unused() && !only.mark.pinned).then_some(only.id);
         let mut tab = Tab::new();
         tab.mark = g.mark;
         let id = tab.id;
@@ -334,11 +335,19 @@ impl App {
             self.open_file(p);
         }
     }
-    /// The newest ends up on screen.
+    /// Outside a menu there is no displayed list to refer to.
     pub fn open_all_recent(&mut self) {
+        self.open_recent_list(self.recent_files.files.clone());
+    }
+
+    pub fn open_shown_recent(&mut self) {
+        self.open_recent_list(self.recent_shown.clone());
+    }
+
+    /// The newest ends up on screen.
+    fn open_recent_list(&mut self, mut recent: Vec<PathBuf>) {
         // Let the normal batch handle duplicate detection whenever even
         // the worst case fits. Only a tight budget needs individual checks.
-        let mut recent = self.recent_files.files.clone();
         let mut room = self.room();
         if recent.iter().all(|p| room.take(true, p)) {
             recent.reverse();

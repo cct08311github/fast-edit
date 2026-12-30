@@ -279,6 +279,36 @@ fn the_last_slot_goes_to_the_newest_recent_file_that_needs_it() {
 }
 
 #[test]
+fn open_all_from_the_menu_uses_only_the_names_it_showed() {
+    let _one = crate::window::posted_alone();
+    let dir = crate::session::tests::Area::new();
+    for menu in [true, false] {
+        let mut a = app();
+        let [old, newest, later] = ["old", "newest", "later"].map(|name| dir.0.join(name));
+        for name in [&old, &newest, &later] {
+            std::fs::write(name, name.file_name().unwrap().to_string_lossy().as_bytes()).unwrap();
+            a.recent_files.add(name);
+            if name == &newest {
+                a.recent_shown = a.recent_files.files.clone();
+            }
+        }
+        if menu {
+            a.open_shown_recent();
+        } else {
+            a.open_all_recent();
+        }
+        assert_eq!(a.tab().buf.wanted(), Some(if menu { &newest } else { &later }));
+        assert_eq!(a.tabs.len(), if menu { 2 } else { 3 });
+        assert_eq!(a.holder_path(&later).is_some(), !menu);
+        crate::window::run_posted(&mut a, |a| a.tabs.iter().all(|t| t.buf.wanted().is_none() && t.buf.state == State::Ready));
+        assert_eq!(text(&a), if menu { b"newest".as_slice() } else { b"later" });
+        for t in &a.tabs {
+            crate::watch::unwatch(t.id);
+        }
+    }
+}
+
+#[test]
 fn the_recent_list_opens_what_was_shown() {
     let mut a = app();
     a.open_recent(0);
@@ -467,31 +497,27 @@ fn a_late_reopen_that_no_longer_fits_is_retryable_without_losing_input() {
 
 #[test]
 fn a_file_brought_back_gets_its_caret_and_scroll_again() {
-    let dir = crate::session::tests::test_root().join(format!("fastedit-back-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("a.txt");
+    let _one = crate::window::posted_alone();
+    let dir = crate::session::tests::Area::new();
+    let file = dir.0.join("a.txt");
     std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-    let read = || crate::files::open(&file, std::sync::Arc::new(|| {}));
     let mut a = app();
-    let was = read().unwrap();
-    (a.tab_mut().buf.path, a.tab_mut().buf.stamp) = (Some(file.clone()), Some(was.stamp));
-    a.tab_mut().buf.doc = fastedit_core::Document::new(fastedit_core::Snapshot::from_source(was.source.clone(), was.enc));
+    a.open_file(file.clone());
+    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!(text(&a), b"one\ntwo\nthree\n");
     let v = &mut a.tab_mut().view;
     (v.top, v.caret, v.anchor) = (4, 9, 5);
     let tab = a.id();
     a.close_tab(tab);
-    let (g, content) = a.closed.pop().unwrap();
-    let back = g.back(false, a.closed.generation());
-    a.closed.push(g, content);
     a.reopen();
     let id = a.id();
     assert_eq!(a.tab().buf.wanted(), Some(&file));
-    let i = a.at(id).unwrap();
-    a.open_ended(i, read(), file.clone(), 0, (0, 0), Load::Back(back));
+    crate::window::run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&file));
+    assert_eq!(text(&a), b"one\ntwo\nthree\n");
     let v = &a.tab().view;
     assert_eq!((a.id(), v.top, v.caret, v.anchor), (id, 4, 9, 5));
     crate::watch::unwatch(id);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -638,6 +664,33 @@ fn going_to_an_open_tab_takes_no_room() {
     a.modals.clear();
     a.reopen();
     assert!(a.id() == held && a.modals.is_empty() && a.closed.is_empty());
+}
+
+#[test]
+fn a_pristine_tab_reserves_one_entry_at_the_exact_reopen_limit() {
+    use fastedit_core::session::{fits, MAX_BYTES, SPARE_TABS};
+    let mut limit = MAX_BYTES;
+    while !fits(SPARE_TABS + 1, limit) {
+        limit -= 1;
+    }
+    for extra in [0, 1] {
+        let mut a = app();
+        a.recent_files.set_on(false);
+        let path = format!(r"C:\{}", "x".repeat(limit + extra - 3));
+        // Bring back an in-memory draft. No synthetic oversized name is opened.
+        a.tab_mut().buf.path = Some(path.into());
+        typed(&mut a, "kept");
+        discard(&mut a);
+        assert!(a.pristine() && !a.closed.is_empty());
+        a.reopen();
+        if extra == 0 {
+            assert!(a.closed.is_empty() && a.modals.is_empty());
+            assert_eq!(text(&a), b"kept");
+        } else {
+            assert!(a.pristine() && !a.closed.is_empty());
+            assert!(matches!(&a.modals.front().unwrap().ask, Ask::Error(why) if why.contains("最多同時開啟")));
+        }
+    }
 }
 
 #[test]

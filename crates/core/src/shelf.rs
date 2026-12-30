@@ -115,20 +115,40 @@ impl<T> Shelf<T> {
     }
 }
 
+/// The list an outstanding operation may update. Never stored in the session.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct RecentGeneration(u64);
+
 /// Files opened lately, newest first. Only recordable names go into a session.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RecentFiles {
     pub on: bool,
     pub files: Vec<PathBuf>,
+    generation: RecentGeneration,
 }
 
 impl Default for RecentFiles {
     fn default() -> Self {
-        RecentFiles { on: true, files: vec![] }
+        RecentFiles { on: true, files: vec![], generation: RecentGeneration::default() }
     }
 }
 
 impl RecentFiles {
+    pub fn generation(&self) -> RecentGeneration {
+        self.generation
+    }
+    pub fn clear(&mut self) {
+        self.files.clear();
+        self.generation.0 = self.generation.0.wrapping_add(1);
+    }
+    /// A save can cross several background jobs and confirmation dialogs.
+    /// Only its original request can select the list it will update.
+    pub fn add_if_current(&mut self, path: &Path, requested: RecentGeneration) {
+        if self.generation == requested {
+            self.add(path);
+        }
+    }
+
     /// Puts a file first; the one opened longest ago makes room.
     pub fn add(&mut self, path: &Path) {
         // A name that cannot be written down exactly would open something else.
@@ -142,10 +162,10 @@ impl RecentFiles {
     }
     /// Turned off, it also forgets.
     pub fn set_on(&mut self, on: bool) {
-        self.on = on;
-        if !on {
-            self.files.clear();
+        if self.on != on || !on {
+            self.clear();
         }
+        self.on = on;
     }
 }
 

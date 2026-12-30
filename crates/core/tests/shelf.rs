@@ -134,3 +134,41 @@ fn restored_content_stays_unsaved_until_written() {
     d.saved(d.revision());
     assert!(!d.dirty());
 }
+
+#[test]
+fn recent_names_keep_distinct_letters_that_lowercase_to_the_same_string() {
+    let mut files = RecentFiles::default();
+    let names = [r"C:\test\K.txt", r"C:\test\k.txt", r"C:\test\İ.txt", "C:\\test\\i\u{307}.txt"];
+    for name in names {
+        files.add(Path::new(name));
+    }
+    assert_eq!(files.files, names.into_iter().rev().map(PathBuf::from).collect::<Vec<_>>());
+    files.add(Path::new(r"C:\test\K.txt"));
+    assert_eq!(files.files.len(), 4);
+    assert_eq!(files.files[0], Path::new(r"C:\test\K.txt"));
+    assert_eq!(files.files[3], Path::new(r"C:\test\K.txt"));
+}
+
+#[test]
+fn clearing_recent_invalidates_old_requests_even_across_a_disable_and_enable() {
+    let mut files = RecentFiles::default();
+    let first = files.generation();
+    let path = Path::new("kept");
+    files.add_if_current(path, first);
+    assert_eq!(files.files, [path]);
+    files.clear();
+    let second = files.generation();
+    files.add_if_current(path, first);
+    assert!(files.files.is_empty());
+    files.add_if_current(path, second);
+    assert_eq!(files.files, [path]);
+    files.set_on(false);
+    let while_off = files.generation();
+    files.set_on(true);
+    for stale in [first, second, while_off] {
+        files.add_if_current(path, stale);
+        assert!(files.files.is_empty());
+    }
+    files.add_if_current(path, files.generation());
+    assert_eq!(files.files, [path]);
+}

@@ -63,6 +63,84 @@ fn clearing_recent_covers_background_opens_and_saves_already_in_flight() {
 }
 
 #[test]
+fn clearing_recent_during_a_save_covers_each_wait_and_its_overwrite_answer() {
+    let _one = posted_alone();
+    #[derive(Debug, Clone, Copy)]
+    enum Wait { Copy, Compare, Target, Answer }
+    for wait in [Wait::Copy, Wait::Compare, Wait::Target, Wait::Answer] {
+        let d = Area::new();
+        let mut a = start(&d);
+        let path = d.0.join("original.txt");
+        fs::write(&path, b"original").unwrap();
+        a.open_file(path.clone());
+        run_posted(&mut a, |a| a.tab().buf.wanted().is_none() && a.tab().buf.state == State::Ready);
+        let tab = a.id();
+        for n in [1, 2] {
+            a.recent_files.add(Path::new(&d.entry(n).path.unwrap()));
+            durable(&mut a);
+        }
+        let records = |a: &App| a.journal.store.as_ref().unwrap().lock().unwrap().generations().unwrap();
+        let before = records(&a);
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|s| !s.recent.is_empty()));
+        let destination = match wait {
+            Wait::Copy => {
+                a.tab_mut().buf.state = State::ReadOnly;
+                d.0.join("saved-copy.txt")
+            }
+            Wait::Compare => {
+                insert(&mut a, "new ");
+                a.tab_mut().buf.pretend_comparing();
+                d.0.join("saved-move.txt")
+            }
+            Wait::Target | Wait::Answer => {
+                insert(&mut a, "new ");
+                a.tab_mut().buf.confirm_original = true;
+                path.clone()
+            }
+        };
+        let expected = bytes(&a);
+        a.save(tab, Some(destination.clone()), false);
+        assert_eq!(a.tab().buf.saving_to(), Some(&destination));
+        if !matches!(wait, Wait::Answer) {
+            a.forget();
+        }
+        if matches!(wait, Wait::Compare) {
+            a.compared(0, true);
+        }
+        run_posted(&mut a, |a| !a.tab().buf.writing());
+        if matches!(wait, Wait::Target | Wait::Answer) {
+            let m = a.next_question(None).unwrap();
+            assert!(a.present(tab, &m.ask));
+            let Ask::SaveChanged(request) = m.ask else { panic!("missing confirmation") };
+            if matches!(wait, Wait::Answer) {
+                a.forget();
+            }
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            a.answer(|a| a.replace_named_file(tab, *request));
+            run_posted(&mut a, |a| !a.tab().buf.writing());
+        }
+        assert!(a.modals.is_empty() && !a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&destination));
+        assert_eq!(fs::read(&destination).unwrap(), expected);
+        if destination != path {
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+        }
+        assert!(a.recent_files.on && a.recent_files.files.is_empty(), "{wait:?}");
+        durable(&mut a);
+        let after = records(&a);
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|s| s.recent.is_empty()), "{wait:?}");
+        insert(&mut a, "again");
+        a.save(tab, None, false);
+        run_posted(&mut a, |a| !a.tab().buf.writing());
+        assert_eq!(fs::read(&destination).unwrap(), bytes(&a));
+        assert_eq!(a.recent_files.files, [destination]);
+        watch::unwatch(tab);
+    }
+}
+
+#[test]
 fn a_clean_restored_piece_tree_is_not_the_older_base_file() {
     let _one = posted_alone();
     let mut a = app();
@@ -762,10 +840,11 @@ fn an_undo_before_the_save_reply_survives_a_checkpoint_and_restart() {
         if lost {
             before_reply(|| a.session_ending());
         } else {
-            // Two real timer ticks, without dispatching the pending reply.
-            assert!(!a.checkpoint(false) && !a.journal.writing);
-            std::thread::sleep(Duration::from_millis(530));
-            before_reply(|| { assert!(!a.checkpoint(false)); });
+            // Delivery stays paused across both ticks, including the idle boundary.
+            let tick = Instant::now();
+            assert!(!a.checkpoint_at(false, false, tick) && !a.journal.writing);
+            assert!(!a.checkpoint_at(false, false, tick + Duration::from_millis(499)) && !a.journal.writing);
+            before_reply(|| { assert!(!a.checkpoint_at(false, false, tick + Duration::from_millis(530))); });
         }
         assert!(a.tab().buf.writing() && a.journal.writing);
         let recorded = a.journal.store.as_ref().unwrap().lock().unwrap().load();
@@ -1813,11 +1892,26 @@ fn a_second_open_cannot_turn_off_recovery_or_move_the_caret_after_typing() {
     run_posted(&mut a, |a| a.tab().buf.state == State::Ready && a.tab().buf.wanted().is_none());
     insert(&mut a, "edit");
     durable(&mut a);
-    a.open_requested(path, Destination { temporary: true, local_only: false, at: Some((2, 1)) });
-    insert(&mut a, "x");
-    let caret = a.tab().view.caret;
-    durable(&mut a);
-    assert_eq!(a.tab().view.caret, caret);
+    for cancel_immediately in [true, false] {
+        a.open_requested(path.clone(), Destination { temporary: true, local_only: false, at: Some((2, 1)) });
+        let pending = a.tab().buf.location_pending.expect("position dispatched");
+        // No posted result runs during either edit. The pane path also
+        // exercises the reply's own checks without App::push cancelling it.
+        if cancel_immediately {
+            insert(&mut a, "x");
+            assert!(a.tab().buf.location_pending.is_none());
+            assert_ne!(a.tab().buf.location_ticket, pending.0);
+        } else {
+            a.here().push(Cmd::Insert("x".into(), EditKind::Typing));
+            assert_eq!(a.tab().buf.location_pending, Some(pending));
+            assert_ne!(a.tab().buf.doc.revision(), pending.2);
+        }
+        let caret = a.tab().view.caret;
+        run_posted(&mut a, |a| a.tab().buf.location_pending.is_none());
+        assert!(a.tab().buf.destination.at.is_none());
+        durable(&mut a);
+        assert_eq!((a.tab().view.caret, a.tab().view.anchor), (caret, caret));
+    }
     assert_eq!(a.tabs.len(), 1);
     assert!(a.tab().buf.protected() && !a.tab().buf.temporary);
     assert!(a.journal.last.as_ref().unwrap().tabs[0].backup.is_some());
@@ -1847,8 +1941,28 @@ fn disabling_backup_cleans_both_generations_and_keeps_the_editor_dirty() {
     assert!(!loaded.settings.backup && loaded.session.tabs.is_empty());
 }
 
+fn draft_count(dir: &Path) -> io::Result<usize> {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.try_fold(0, |n, entry| entry.map(|_| n + 1)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 fn count(d: &Area) -> usize {
-    fs::read_dir(draft_dir(d)).unwrap().count()
+    draft_count(&draft_dir(d)).unwrap()
+}
+
+#[test]
+fn only_an_absent_or_empty_draft_directory_counts_as_empty() {
+    let d = Area::new();
+    let path = d.0.join("backups");
+    assert_eq!(draft_count(&path).unwrap(), 0);
+    fs::create_dir(&path).unwrap();
+    assert_eq!(draft_count(&path).unwrap(), 0);
+    fs::write(path.join("one"), []).unwrap();
+    assert_eq!(draft_count(&path).unwrap(), 1);
+    assert!(draft_count(&path.join("one")).is_err());
 }
 
 fn write_ends(a: &mut App) {
@@ -2133,6 +2247,7 @@ fn a_broken_preferences_file_does_not_unprotect_anything() {
     fs::write(d.0.join("FastEdit").join(files::store::FOLDER).join(files::store::SETTINGS), b"not settings").unwrap();
     a.zoom(1.0);
     insert(&mut a, " more");
+    let requested = Instant::now();
     a.checkpoint(true);
     write_ends(&mut a);
     assert!(a.tab().buf.protected() && a.tab().buf.backup_warning.is_none() && !a.journal.failed);
@@ -2141,10 +2256,10 @@ fn a_broken_preferences_file_does_not_unprotect_anything() {
         said.contains("設定") && said.contains("不受影響") && !said.contains("清除最近檔案"),
         "{said}"
     );
-    // Check both retry schedules at the same instant.
-    let now = Instant::now();
-    assert!(a.journal.prefs_retry.blocked(now) && !a.journal.retry.blocked(now));
-    assert!(!a.journal.prefs_retry.blocked(now + Duration::from_secs(5)));
+    // Bound the failure time by the request and reply, even on a paused runner.
+    let received = Instant::now();
+    assert!(a.journal.prefs_retry.blocked(requested) && !a.journal.retry.blocked(requested));
+    assert!(!a.journal.prefs_retry.blocked(received + Duration::from_secs(5)));
 
     // A simultaneous preferences error must not hide a pending clear.
     a.forget();
@@ -2968,6 +3083,79 @@ fn enabling_backup_again_cannot_acknowledge_a_lost_settings_reply() {
 }
 
 #[test]
+fn a_draft_without_newlines_keeps_its_preferred_line_end_through_undo_and_restart() {
+    let _one = posted_alone();
+    for (crlf, expected) in [(false, b"one\ntwo".as_slice()), (true, b"one\r\ntwo")] {
+        let d = Area::new();
+        let mut a = start(&d);
+        a.tab_mut().buf.crlf = crlf;
+        insert(&mut a, "one");
+        a.push(Cmd::Insert("\ntwo".into(), EditKind::Single));
+        assert_eq!(bytes(&a), expected);
+        a.push(Cmd::Undo);
+        assert_eq!(bytes(&a), b"one");
+        durable(&mut a);
+        let entry = &a.journal.last.as_ref().unwrap().tabs[0];
+        assert_eq!(entry.crlf, crlf);
+        assert_eq!(read_generation(&a, entry.backup.unwrap(), false), b"one");
+        drop(a);
+        let mut a = start(&d);
+        run_posted(&mut a, |a| !a.tab().buf.restoring());
+        assert_eq!(a.tab().buf.crlf, crlf);
+        assert_eq!(bytes(&a), b"one");
+        a.push(Cmd::Insert("\ntwo".into(), EditKind::Single));
+        assert_eq!(bytes(&a), expected);
+        a.push(Cmd::Undo);
+        assert_eq!(bytes(&a), b"one");
+        a.push(Cmd::Redo);
+        assert_eq!(bytes(&a), expected);
+        assert_eq!(a.tab().buf.crlf, crlf);
+    }
+}
+
+#[test]
+fn retry_after_an_unanswered_save_as_checkpoint_keeps_later_input_on_the_new_path() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let (mut a, original) = open_before_change(&d);
+    let target = d.0.join("new.txt");
+    insert(&mut a, "first ");
+    durable(&mut a);
+    let first = a.tab().buf.receipt.unwrap().saved.id;
+    assert_eq!(read_generation(&a, first, false), b"first before");
+    a.save(a.id(), Some(target.clone()), false);
+    run_posted(&mut a, |a| !a.tab().buf.writing());
+    assert!(!a.tab().buf.doc.dirty());
+    assert_eq!(fs::read(&target).unwrap(), b"first before");
+    insert(&mut a, "next ");
+    fail_at(Point::Published, 64, || {
+        a.checkpoint(true);
+        write_ends(&mut a);
+    });
+    assert!(a.journal.failed && !a.tab().buf.protected());
+    let uncertain = a.tab().buf.unconfirmed.unwrap().saved.id;
+    assert_ne!(first, uncertain);
+    assert_eq!(read_generation(&a, uncertain, false), b"first next before");
+    insert(&mut a, "last ");
+    durable(&mut a);
+    let latest = a.tab().buf.receipt.unwrap().saved.id;
+    assert_ne!(latest, uncertain);
+    assert_eq!(read_generation(&a, latest, false), b"first next last before");
+    let record = a.journal.store.as_ref().unwrap().lock().unwrap().load().session;
+    assert_eq!(record.tabs.len(), 1);
+    assert_eq!(record.tabs[0].path.as_deref(), target.to_str());
+    assert_eq!(record.tabs[0].backup, Some(latest));
+    a.quit_asked();
+    finish(&mut a);
+    assert!(a.quit && a.modals.is_empty() && a.may_quit());
+    watch::unwatch(a.id());
+    drop(a);
+    restored_draft(&d, &target, b"first next last before", b"first before");
+    assert_eq!(fs::read(original).unwrap(), b"before");
+}
+
+#[test]
 fn save_as_detaches_a_failed_or_unread_fallback_from_its_old_file() {
     use files::interruption::{fail_at, Point};
     let _one = posted_alone();
@@ -3044,6 +3232,49 @@ fn a_late_efs_result_survives_the_probe_window_and_the_next_checkpoint() {
     assert_eq!(bytes(&a), b"private again");
     assert!(a.tab().buf.stamp.unwrap().encrypted && a.tab().buf.confirm_original);
     watch::unwatch(a.id());
+}
+
+#[test]
+fn a_busy_draft_cancels_only_its_own_close_and_can_be_read_again() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "first");
+    a.new_tab();
+    insert(&mut a, "second");
+    durable(&mut a);
+    let id = a.tabs[0].buf.receipt.unwrap().saved.id;
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
+    let first = a.tabs[0].id;
+    let second = a.tabs[1].id;
+    assert_eq!(a.id(), second);
+    assert!(a.tabs[0].buf.dormant_draft());
+    let path = draft_dir(&d).join(format!("{:032x}.draft", u128::from_be_bytes(id)));
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    a.close_tab(first);
+    assert!(a.round.is_some() && a.tab().buf.restoring());
+    let request = a.tab().buf.opening;
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
+    assert!(a.round.is_none() && !a.quit && a.tab().buf.dormant_draft());
+    assert_eq!(a.tab().buf.opening, request);
+    let m = a.modals.pop_front().unwrap();
+    assert!(m.tab == first && matches!(m.ask, Ask::Unrestorable { disabling: false, .. }));
+    a.advance();
+    assert!(a.modals.is_empty() && !a.tab().buf.restoring());
+    drop(lock);
+    a.close_tab(first);
+    assert!(a.round.is_some() && a.tab().buf.restoring());
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
+    assert_eq!(a.tab().buf.opening, request + 1);
+    let m = a.modals.pop_front().unwrap();
+    assert!(m.tab == first && matches!(m.ask, Ask::Dirty(After::Close)));
+    assert_eq!(bytes(&a), b"first");
+    a.stay(first);
+    a.activate(second);
+    assert_eq!(bytes(&a), b"second");
+    assert!(a.tabs.len() == 2 && a.tabs.iter().all(|t| t.buf.protected()));
 }
 
 #[test]

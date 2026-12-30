@@ -266,6 +266,31 @@ fn removing_an_earlier_duplicate_preserves_the_imported_selection_if_the_window_
 }
 
 #[test]
+fn importing_similar_spellings_keeps_the_current_file_and_the_distinct_unicode_name() {
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = app();
+    let first = a.id();
+    let existing = d.0.join("k.txt");
+    let distinct = d.0.join("K.txt");
+    a.tab_mut().buf.path = Some(existing.clone());
+    a.push(Cmd::Insert("kept".into(), EditKind::Typing));
+    let list = d.0.join("letters.fes");
+    let entries = [d.0.join("K.txt"), distinct.clone()].map(|p| Entry {
+        path: Some(p.to_str().unwrap().to_owned()), enc: Some(Enc::Utf8), ..Default::default()
+    });
+    fs::write(&list, Session { tabs: entries.into(), ..Default::default() }.encode().unwrap()).unwrap();
+    a.load_session_file(list);
+    run_posted(&mut a, idle);
+    assert_eq!((a.id(), a.tabs.len()), (first, 2));
+    assert_eq!(a.tab().buf.path.as_ref(), Some(&existing));
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 4, Access::Cached).unwrap(), b"kept");
+    assert!(a.tabs[1].buf.parked.is_some() && a.tabs[1].buf.opening == 0);
+    assert_eq!(a.tabs[1].buf.path.as_ref(), Some(&distinct));
+    assert!(a.modals.is_empty());
+}
+
+#[test]
 fn reading_preserves_new_input_and_all_names_claimed_in_the_meantime() {
     let _one = posted_alone();
     let d = Area::new();

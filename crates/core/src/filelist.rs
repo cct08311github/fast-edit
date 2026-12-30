@@ -11,15 +11,32 @@ pub fn chosen(buf: &[u16]) -> Vec<(&[u16], Option<&[u16]>)> {
     }
 }
 
-/// Whether two full Windows paths are spelled for the same place. Only the text is
-/// compared; another route to the same file is found by its identity instead.
+/// Whether two full paths compete for one spelling in the tab list.
+/// A match is not proof of identity: a directory can be case-sensitive.
 pub fn same_path(a: &str, b: &str) -> bool {
     path_key(a) == path_key(b)
 }
 
-/// The same spelling test for sets of tabs and recent files.
+/// Fold only reversible, single-character case pairs. Unicode lowercasing
+/// alone would merge the Kelvin sign with K or expand İ into two characters.
+/// Neither spelling should silently redirect a recent file or a stored draft.
+fn fold_letter(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    let mut lower = c.to_lowercase();
+    let Some(one) = lower.next() else { return c };
+    if one == c || lower.next().is_some() {
+        return c;
+    }
+    let mut upper = one.to_uppercase();
+    if upper.next() == Some(c) && upper.next().is_none() { one } else { c }
+}
+
+/// The same spelling test for sets of tabs and recent files. Use file
+/// identity separately, including before replacing any existing file.
 pub fn path_key(p: &str) -> String {
-    let p = p.replace('/', "\\").to_lowercase();
+    let p: String = p.chars().map(|c| if c == '/' { '\\' } else { fold_letter(c) }).collect();
     match p.strip_prefix(r"\\?\unc\") {
         Some(share) => format!(r"\\{share}"),
         None => p.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(p),

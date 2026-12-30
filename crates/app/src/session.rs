@@ -412,13 +412,12 @@ impl App {
     }
 
     pub fn clear_recent(&mut self) {
-        self.recent_files.files.clear();
+        self.recent_files.clear();
         // Results delivered after a clear belong to the older list.
         for t in &mut self.tabs {
             if t.buf.wanted().is_some() {
                 t.buf.omit_open = Some(t.buf.opening);
             }
-            t.buf.omit_recent();
         }
         if self.journal.settings_unavailable {
             self.kept = Some("設定無法讀取，未清除磁碟上的最近檔案紀錄，也未寫入新備份。".into());
@@ -485,9 +484,10 @@ impl App {
             .collect()
     }
 
-    /// A tab that shows this path and holds nothing of the person's.
-    fn untouched(&self, key: &str) -> Option<usize> {
-        self.tabs.iter().position(|t| t.buf.held_paths().any(|p| p.to_str().is_some_and(|s| path_key(s) == key)) && self.holds_nothing(t))
+    /// Only the precise name asked for can give way to a session's draft.
+    /// A spelling collision alone must never replace a different tab.
+    fn untouched(&self, path: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| t.buf.held_paths().any(|p| p.to_str() == Some(path)) && self.holds_nothing(t))
     }
 
     fn holds_nothing(&self, t: &Tab) -> bool {
@@ -564,18 +564,18 @@ impl App {
         let mut free = 1..=u32::MAX;
         let mut added = Vec::with_capacity(s.tabs.len());
         let mut front = None;
-        let early: HashSet<_> = std::mem::take(&mut self.journal.early).iter().filter_map(|p| p.to_str().map(path_key)).collect();
+        let early: HashSet<_> = std::mem::take(&mut self.journal.early).into_iter().collect();
         // Tabs that only show a file of the command line, and give way to
         // what the session has for it.
         let mut replaced = Vec::new();
         let (mut marked, mut successor) = (false, None);
         for (i, e) in s.tabs.iter().enumerate() {
             let mut duplicate = e.path.as_ref().is_some_and(|p| !known.insert(path_key(p)));
-            let untouched = e.path.as_ref().filter(|_| duplicate).map(|p| path_key(p)).filter(|key| early.contains(key));
+            let untouched = e.path.as_deref().filter(|p| duplicate && early.contains(Path::new(p)));
             let mut in_front = false;
             let mut early_mark = None;
             let mut read_only = false;
-            if let Some(n) = untouched.and_then(|key| self.untouched(&key)) {
+            if let Some(n) = untouched.and_then(|path| self.untouched(path)) {
                 let id = self.tabs[n].id;
                 if (e.backup.is_some() || as_opened(&self.tabs[n], e)) && !replaced.contains(&id) {
                     // The session's entry takes this place, as it would have at startup.

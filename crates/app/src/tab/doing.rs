@@ -6,6 +6,7 @@ use crate::conversion::Pending;
 use crate::file_actions::Change;
 #[cfg(test)]
 use crate::files::{self, SaveError};
+use fastedit_core::shelf::RecentGeneration;
 use std::path::PathBuf;
 
 /// Identifies one operation of a tab. Never reused while the tab lives.
@@ -20,14 +21,14 @@ pub(crate) enum Doing {
     /// A change of encoding or line ends, being worked out or asked about.
     Converting(Op, Pending),
     /// A save that starts once a private copy exists.
-    CopyFirst { to: PathBuf, copy: bool },
+    CopyFirst { to: PathBuf, copy: bool, list: RecentGeneration },
     /// A save that starts once the moved file has been compared.
-    CompareFirst { path: PathBuf, to: Option<PathBuf>, revision: u64 },
+    CompareFirst { path: PathBuf, to: Option<PathBuf>, revision: u64, list: RecentGeneration },
     /// Looking at the target before asking whether to replace it.
     CheckingTarget { op: Op, to: PathBuf },
     Saving(Saving),
     /// A rename or an attribute change.
-    FileAction { op: Op, change: Change, omit_recent: bool },
+    FileAction { op: Op, change: Change, list: RecentGeneration },
 }
 
 /// The original being read in the background. A save may run beside it.
@@ -165,7 +166,7 @@ pub(crate) struct Saving {
     /// whether protection was already required before this attempt.
     /// A copy, attribute change or rename cannot replace this document's bytes.
     pub(super) publishing: Option<(u64, bool)>,
-    pub(super) omit_recent: bool,
+    pub(super) list: RecentGeneration,
 }
 
 impl Doing {
@@ -347,19 +348,19 @@ impl Buffer {
         converting
     }
 
-    pub(crate) fn begin_file_action(&mut self, change: Change) -> Op {
+    pub(crate) fn begin_file_action(&mut self, change: Change, list: RecentGeneration) -> Op {
         let op = self.next_op();
-        self.doing = Doing::FileAction { op, change, omit_recent: false };
+        self.doing = Doing::FileAction { op, change, list };
         op
     }
 
-    pub(super) fn begin_copy_first(&mut self, to: PathBuf, copy: bool) {
-        self.doing = Doing::CopyFirst { to, copy };
+    pub(super) fn begin_copy_first(&mut self, to: PathBuf, copy: bool, list: RecentGeneration) {
+        self.doing = Doing::CopyFirst { to, copy, list };
     }
 
-    pub(super) fn begin_compare_first(&mut self, path: PathBuf, to: Option<PathBuf>) {
+    pub(super) fn begin_compare_first(&mut self, path: PathBuf, to: Option<PathBuf>, list: RecentGeneration) {
         let revision = self.doc.revision();
-        self.doing = Doing::CompareFirst { path, to, revision };
+        self.doing = Doing::CompareFirst { path, to, revision, list };
     }
 
     pub(super) fn begin_checking(&mut self, to: PathBuf) -> Op {
@@ -368,10 +369,10 @@ impl Buffer {
         op
     }
 
-    pub(super) fn begin_saving(&mut self, to: PathBuf, copy: bool, publishing: Option<(u64, bool)>) -> Op {
+    pub(super) fn begin_saving(&mut self, to: PathBuf, copy: bool, publishing: Option<(u64, bool)>, list: RecentGeneration) -> Op {
         let op = self.next_op();
         let (revision, token) = (self.doc.revision(), self.token);
-        self.doing = Doing::Saving(Saving { op, to, copy, revision, token, publishing, omit_recent: false });
+        self.doing = Doing::Saving(Saving { op, to, copy, revision, token, publishing, list });
         op
     }
 
@@ -387,22 +388,22 @@ impl Buffer {
     }
 
     /// The save that waits for a private copy, which is now over.
-    pub(super) fn take_copy_first(&mut self) -> Option<(PathBuf, bool)> {
+    pub(super) fn take_copy_first(&mut self) -> Option<(PathBuf, bool, RecentGeneration)> {
         if !matches!(self.doing, Doing::CopyFirst { .. }) {
             return None;
         }
-        let Doing::CopyFirst { to, copy } = std::mem::take(&mut self.doing) else { return None };
-        Some((to, copy))
+        let Doing::CopyFirst { to, copy, list } = std::mem::take(&mut self.doing) else { return None };
+        Some((to, copy, list))
     }
 
     /// The save that waits for the comparison, which is now over: where to, and the
     /// revision it was asked for.
-    pub(super) fn take_compare_first(&mut self) -> Option<(Option<PathBuf>, u64)> {
+    pub(super) fn take_compare_first(&mut self) -> Option<(Option<PathBuf>, u64, RecentGeneration)> {
         if !matches!(self.doing, Doing::CompareFirst { .. }) {
             return None;
         }
-        let Doing::CompareFirst { to, revision, .. } = std::mem::take(&mut self.doing) else { return None };
-        Some((to, revision))
+        let Doing::CompareFirst { to, revision, list, .. } = std::mem::take(&mut self.doing) else { return None };
+        Some((to, revision, list))
     }
 
     /// Takes what is under way, leaving nothing, for the reply that belongs to it.
@@ -411,23 +412,10 @@ impl Buffer {
         (self.doing.op() == Some(op)).then(|| std::mem::take(&mut self.doing))
     }
 
-    /// Ends a file action; whether its new name is to be kept off the recent list.
-    pub(crate) fn settle_file_action(&mut self, op: Op) -> Option<bool> {
-        let Doing::FileAction { omit_recent, .. } = self.settle(op)? else { return None };
-        Some(omit_recent)
-    }
-
-    /// The recent list was cleared: what is under way does not add to it again.
-    pub(crate) fn omit_recent(&mut self) {
-        match &mut self.doing {
-            // The save they lead to starts over with the list.
-            Doing::Idle
-            | Doing::Converting(..)
-            | Doing::CopyFirst { .. }
-            | Doing::CompareFirst { .. }
-            | Doing::CheckingTarget { .. } => {}
-            Doing::Saving(Saving { omit_recent, .. }) | Doing::FileAction { omit_recent, .. } => *omit_recent = true,
-        }
+    /// A rename only updates the list that existed when it was requested.
+    pub(crate) fn settle_file_action(&mut self, op: Op) -> Option<RecentGeneration> {
+        let Doing::FileAction { list, .. } = self.settle(op)? else { return None };
+        Some(list)
     }
 
     /// Ends what was meant for the bytes that are being replaced.
@@ -452,7 +440,7 @@ impl Buffer {
     }
 
     pub(crate) fn pretend_saving(&mut self, to: PathBuf, copy: bool) -> Op {
-        self.begin_saving(to, copy, None)
+        self.begin_saving(to, copy, None, RecentGeneration::default())
     }
 
     pub(crate) fn pretend_opening(&mut self, path: PathBuf, reload: bool) {
@@ -481,12 +469,12 @@ impl Buffer {
     }
 
     pub(crate) fn pretend_copy_first(&mut self, to: PathBuf, copy: bool) {
-        self.begin_copy_first(to, copy);
+        self.begin_copy_first(to, copy, RecentGeneration::default());
     }
 
     pub(crate) fn pretend_compare_first(&mut self, to: Option<PathBuf>) {
         let path = to.clone().or_else(|| self.path.clone()).unwrap_or_default();
-        self.begin_compare_first(path, to);
+        self.begin_compare_first(path, to, RecentGeneration::default());
     }
 
     pub(crate) fn pretend_checking(&mut self, to: PathBuf) -> Op {

@@ -11,6 +11,7 @@ use crate::files::{self, Elsewhere, Probe, SaveError, Stamp};
 use crate::text::plain;
 use crate::view::View;
 use crate::watch;
+use fastedit_core::shelf::RecentGeneration;
 use fastedit_core::tabs::Mark;
 use fastedit_core::timing::Retry;
 use fastedit_core::{Document, Enc, Snapshot, Source};
@@ -28,6 +29,7 @@ pub(crate) struct Replacement {
     owner: Option<files::OwnerSid>,
     original: Option<PathBuf>,
     version: Version,
+    list: RecentGeneration,
 }
 
 impl Replacement {
@@ -608,12 +610,12 @@ impl App {
         }
         self.after_copy(i, same);
         let b = &mut self.tabs[i].buf;
-        if let Some((to, copy)) = b.take_copy_first() {
+        if let Some((to, copy, list)) = b.take_copy_first() {
             let id = self.tabs[i].id;
             if !same || self.tabs[i].buf.state != State::Ready || self.tabs[i].view.pending_edits() {
                 return self.give_up_saving(id, "無法確認大型檔案在複製期間沒有變動，未寫入目標。".into());
             }
-            self.save(id, Some(to), copy);
+            self.save_for_list(id, Some(to), copy, list);
         }
     }
 
@@ -696,19 +698,24 @@ impl App {
         } else {
             "無法確認移動前後內容相同，存檔前需確認".into()
         };
-        let Some((to, revision)) = b.take_compare_first() else { return };
+        let Some((to, revision, list)) = b.take_compare_first() else { return };
         if revision != b.doc.revision() || self.tabs[i].view.comp.is_some() {
             self.tabs[i].buf.message = "等候比對時內容已變更，請重新儲存".into();
             return self.cancel_pending_save(tab);
         }
-        self.save(tab, to, false);
+        self.save_for_list(tab, to, false, list);
     }
 
     // ---- Saving --------------------------------------------------------------------
 
     /// Saving a copy writes a new name and never marks any revision as saved.
     pub fn save(&mut self, tab: u64, to: Option<PathBuf>, copy: bool) {
-        self.start_save(tab, to, if copy { SaveMode::Copy } else { SaveMode::Normal });
+        let list = self.saves.as_ref().filter(|b| b.is_current(tab)).map_or(self.recent_files.generation(), |b| b.list);
+        self.save_for_list(tab, to, copy, list);
+    }
+
+    pub(crate) fn save_for_list(&mut self, tab: u64, to: Option<PathBuf>, copy: bool, list: RecentGeneration) {
+        self.start_save(tab, to, if copy { SaveMode::Copy } else { SaveMode::Normal }, list);
     }
 
     pub(crate) fn replace_named_file(&mut self, tab: u64, request: Replacement) {
@@ -717,7 +724,7 @@ impl App {
         if !t.is(request.version) || t.buf.path != request.original || !t.can_start(Act::Replace) || t.buf.state != State::Ready {
             return self.give_up_saving(tab, "確認時文件或位置已變更，未取代檔案。".into());
         }
-        self.start_save(tab, Some(request.path), SaveMode::Approved(request.target));
+        self.start_save(tab, Some(request.path), SaveMode::Approved(request.target), request.list);
     }
 
     /// The answer "go on" to `Ask::Owner`.
@@ -735,12 +742,12 @@ impl App {
         };
         self.tabs[i].buf.owner_consent = Some((request.path.clone(), owner));
         let mode = request.target.map_or(SaveMode::Normal, |target| SaveMode::Approved(Some(target)));
-        self.start_save(tab, Some(request.path), mode);
+        self.start_save(tab, Some(request.path), mode, request.list);
     }
 
     /// Probe on a worker before the question. A Yes can never mean
     /// "whatever happens to be there by the time the answer is processed".
-    fn changed_target(&mut self, i: usize, path: PathBuf, version: Version) {
+    fn changed_target(&mut self, i: usize, path: PathBuf, version: Version, list: RecentGeneration) {
         let t = &mut self.tabs[i];
         let tab = t.id;
         if !t.is(version) {
@@ -755,7 +762,7 @@ impl App {
         let started = background::spawn(move || {
             let observed = file_read(|| files::FileVersion::capture(&path, local));
             deliver(tab, Version::Any, move |a, i| match observed {
-                Ok(target) => a.offer_replacement(i, op, Replacement { path, target, owner: None, original, version }, true),
+                Ok(target) => a.offer_replacement(i, op, Replacement { path, target, owner: None, original, version, list }, true),
                 Err(e) => a.cannot_confirm(i, op, e),
             });
         });
@@ -798,7 +805,7 @@ impl App {
         self.ask(tab, if changed { Ask::SaveChanged(request) } else { Ask::Replace(request) });
     }
 
-    fn start_save(&mut self, tab: u64, to: Option<PathBuf>, mode: SaveMode) {
+    fn start_save(&mut self, tab: u64, to: Option<PathBuf>, mode: SaveMode, list: RecentGeneration) {
         let copy = matches!(mode, SaveMode::Copy);
         let approved = matches!(mode, SaveMode::Approved(_));
         let Some(i) = self.at(tab) else { return };
@@ -859,14 +866,14 @@ impl App {
                 return self.refuse_save(tab, &path);
             }
             let buf = &mut self.tabs[i].buf;
-            buf.begin_copy_first(path, copy);
+            buf.begin_copy_first(path, copy, list);
             return self.make_copy(tab);
         }
         if (copy && buf.comparing()) || (to.is_some() && buf.state != State::Ready) {
             return self.give_up_saving(tab, "請先完成讀取、比對或建立本機副本，再另存複本。".into());
         }
         if buf.comparing() {
-            buf.begin_compare_first(path, to);
+            buf.begin_compare_first(path, to, list);
             buf.message = "正在比對移動後的檔案，核對完再儲存…".into();
             return;
         }
@@ -883,7 +890,7 @@ impl App {
         let saved = if needs_bytes { buf.doc.saved_snapshot().cloned() } else { None };
         if same && !approved && (buf.confirm_original || buf.stamp.is_none() || (needs_bytes && saved.is_none())) {
             let version = Version::Revision(buf.token, buf.doc.revision());
-            return self.changed_target(i, path, version);
+            return self.changed_target(i, path, version, list);
         }
         if same && !buf.doc.dirty() && !approved {
             self.finish(tab);
@@ -926,7 +933,7 @@ impl App {
         let local_only = buf.local_only;
         let source_protection = buf.protection.clone();
         let publishing = (!copy).then(|| (buf.doc.revision(), source_protection.required()));
-        let op = buf.begin_saving(path.clone(), copy, publishing);
+        let op = buf.begin_saving(path.clone(), copy, publishing, list);
         // A copy inherits the source requirement but cannot change it.
         let protection = if copy {
             Arc::new(crate::protection::Protection::new(buf.protection.required()))
@@ -972,7 +979,7 @@ impl App {
             if !same && !approved && !copy {
                 match files::FileVersion::capture(&path, false) {
                     Ok(Some(target)) => {
-                        let request = Replacement { path, target: Some(target), owner: None, original: own, version: Version::Revision(token, id) };
+                        let request = Replacement { path, target: Some(target), owner: None, original: own, version: Version::Revision(token, id), list };
                         deliver(tab, Version::Any, move |a, i| a.offer_replacement(i, op, request, false));
                         return;
                     }
@@ -1082,7 +1089,7 @@ impl App {
     fn save_result(&mut self, i: usize, op: Op, r: Result<files::FileVersion, SaveError>, source_unavailable: bool) {
         let notice = if source_unavailable { "，無法確認原檔目前的加密狀態，已沿用原有保護要求" } else { "" };
         let (tab, buf) = (self.tabs[i].id, &mut self.tabs[i].buf);
-        let Some(Saving { to: path, copy, revision: id, token, publishing, omit_recent, .. }) = buf.settle_saving(op) else { return };
+        let Some(Saving { to: path, copy, revision: id, token, publishing, list, .. }) = buf.settle_saving(op) else { return };
         let backup_stamp = buf.backup_stamp();
         if !copy {
             buf.end_publication(publishing);
@@ -1120,8 +1127,8 @@ impl App {
                 }
                 buf.local_only &= buf.same_name(&path);
                 buf.path = Some(path.clone());
-                if !omit_recent && !buf.temporary {
-                    self.recent_files.add(&path);
+                if !buf.temporary {
+                    self.recent_files.add_if_current(&path, list);
                 }
                 buf.stamp = Some(stamp);
                 buf.digest = digest;
@@ -1152,12 +1159,12 @@ impl App {
                 self.advance();
             }
             Err(SaveError::Changed) if copy => self.give_up_saving(tab, "複本目標已存在或已變更，沒有寫入。請換一個名稱。".into()),
-            Err(SaveError::Changed) => self.changed_target(i, path, Version::Revision(token, id)),
+            Err(SaveError::Changed) => self.changed_target(i, path, Version::Revision(token, id), list),
             Err(SaveError::Owner(target, owner)) => {
                 buf.owner_consent = None;
                 let version = Version::Revision(token, id);
                 let original = buf.path.clone();
-                self.ask(tab, Ask::Owner(Box::new(Replacement { path, target: target.map(|v| *v), owner: Some(owner), original, version })));
+                self.ask(tab, Ask::Owner(Box::new(Replacement { path, target: target.map(|v| *v), owner: Some(owner), original, version, list })));
             }
             Err(e @ SaveError::Unconfirmed(..)) => {
                 // The old saved revision might no longer be on disk,

@@ -100,7 +100,7 @@ fn new_bytes_end_what_was_meant_for_the_old_ones() {
             t.buf.pretend_saving("a.txt".into(), false);
         }, true),
         ("file action", |t| {
-            t.buf.begin_file_action(Change::ReadOnly(true));
+            t.buf.begin_file_action(Change::ReadOnly(true), Default::default());
         }, false),
         ("checking the original", |t| t.buf.pretend_checking_original(), false),
     ];
@@ -117,7 +117,7 @@ fn new_bytes_end_what_was_meant_for_the_old_ones() {
 fn a_save_still_reports_after_the_bytes_are_replaced() {
     let mut t = Tab::new();
     let publishing = Some((t.buf.doc.revision(), false));
-    let op = t.buf.begin_saving("a.txt".into(), false, publishing);
+    let op = t.buf.begin_saving("a.txt".into(), false, publishing, Default::default());
     assert!(t.buf.publishing().is_some());
     new_bytes(&mut t);
     assert!(t.buf.writing() && t.buf.publishing().is_none());

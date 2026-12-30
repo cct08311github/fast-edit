@@ -203,6 +203,24 @@ fn spellings_of_one_path_are_the_same() {
 }
 
 #[test]
+fn a_spelling_conflict_is_not_proof_of_identity_or_a_unicode_normalization() {
+    use fastedit_core::filelist::{one_file, same_path};
+    let (first, second) = (r"C:\dir\A.txt", r"C:\dir\a.txt");
+    assert!(same_path(first, second));
+    let (first, second) = (r"\Device\HarddiskVolume1\dir\A.txt", r"\Device\HarddiskVolume1\dir\a.txt");
+    assert_eq!(one_file(Some(false), first, second), Some(false));
+    assert_eq!(one_file(None, first, second), None);
+    for (first, second) in [
+        (r"C:\dir\K.txt", r"C:\dir\k.txt"),
+        (r"C:\dir\İ.txt", "C:\\dir\\i\u{307}.txt"),
+        (r"C:\dir\ß.txt", r"C:\dir\ss.txt"),
+        (r"C:\dir\É.txt", "C:\\dir\\e\u{301}.txt"),
+    ] {
+        assert!(!same_path(first, second), "{first} vs {second}");
+    }
+}
+
+#[test]
 fn a_copied_disk_is_not_mistaken_for_the_original() {
     use fastedit_core::filelist::one_file;
     let one = r"\Device\HarddiskVolume1\a\f.txt";

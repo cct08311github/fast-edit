@@ -342,6 +342,62 @@ fn save_all_continues_after_either_answer_to_an_external_change() {
 }
 
 #[test]
+fn save_all_keeps_the_finished_file_and_reports_both_later_changes() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let first = named(&mut a, &dir, "finished.txt");
+    let second = named(&mut a, &dir, "asking.txt");
+    let tab = a.id();
+    let third = named(&mut a, &dir, "waiting.txt");
+    fs::write(&second, b"outside").unwrap();
+    a.save_all();
+    run_posted(&mut a, |a| !a.modals.is_empty());
+    let m = a.next_question(None).unwrap();
+    assert!(m.tab == tab && a.present(tab, &m.ask));
+    let Ask::SaveChanged(request) = m.ask else { panic!("missing conflict") };
+    assert_eq!(fs::read(&first).unwrap(), b"edited");
+    assert!(!a.tabs[0].buf.doc.dirty());
+    a.tab_mut().view.queue.push_back(Cmd::Insert("late ".into(), EditKind::Typing));
+    a.tabs[2].buf.doc.edit(0, 0, b"new ", 0, EditKind::Single);
+    a.answer(|a| a.replace_named_file(tab, *request));
+    run_posted(&mut a, |a| a.saves.is_none());
+    assert_eq!(fs::read(first).unwrap(), b"edited");
+    assert_eq!(fs::read(second).unwrap(), b"outside");
+    assert_eq!(fs::read(third).unwrap(), b"initial");
+    assert!(a.tabs[1].view.pending_edits());
+    a.pump();
+    assert_eq!(bytes(&a.tabs[1]), b"late edited");
+    assert_eq!(bytes(&a.tabs[2]), b"new edited");
+    assert!(a.tabs[1..].iter().all(|t| t.buf.doc.dirty() && !t.buf.writing()));
+    let Ask::Error(note) = a.modals.pop_front().unwrap().ask else { panic!("missing summary") };
+    assert!(note.contains("已儲存 1 份，仍需處理 2 份"));
+    assert!(note.contains("asking.txt") && note.contains("waiting.txt") && !note.contains("finished.txt"));
+    assert!(a.modals.is_empty());
+    watch::unwatch(a.tabs[0].id);
+}
+
+#[test]
+fn clearing_during_the_first_save_applies_to_the_rest_of_the_batch() {
+    let _one = posted_alone();
+    let dir = Area::new();
+    let mut a = app();
+    let first = named(&mut a, &dir, "one.txt");
+    let second = named(&mut a, &dir, "two.txt");
+    a.save_all();
+    assert!(a.tabs[0].buf.writing() && !a.tabs[1].buf.writing());
+    a.forget();
+    run_posted(&mut a, |a| a.saves.is_none());
+    assert!(a.recent_files.files.is_empty());
+    assert_eq!(fs::read(first).unwrap(), b"edited");
+    assert_eq!(fs::read(second).unwrap(), b"edited");
+    for t in &a.tabs {
+        assert!(!t.buf.doc.dirty());
+        watch::unwatch(t.id);
+    }
+}
+
+#[test]
 fn save_all_rejects_an_overwrite_answer_if_input_arrives_during_the_question() {
     let _one = posted_alone();
     for composing in [false, true] {
@@ -1047,7 +1103,7 @@ fn replacing_a_document_releases_only_its_own_file_action() {
         let mut t = Tab::new();
         match &action {
             Some(change) => {
-                t.buf.begin_file_action(change.clone());
+                t.buf.begin_file_action(change.clone(), Default::default());
             }
             None => t.buf.pretend_writing(Some("reserved.txt".into())),
         }
@@ -1121,10 +1177,10 @@ fn stale_reply(dir: &Area, stale: StaleBy, action: Option<Change>, reply: Change
     let locked = matches!(reply, Change::ReadOnly(false));
     let b = &mut a.tab_mut().buf;
     // The reply belongs to an earlier operation than the one now under way.
-    let earlier = b.begin_file_action(reply.clone());
+    let earlier = b.begin_file_action(reply.clone(), Default::default());
     match &action {
         Some(change) => {
-            b.begin_file_action(change.clone());
+            b.begin_file_action(change.clone(), Default::default());
         }
         None => b.pretend_writing(reserved.clone()),
     }
@@ -1166,7 +1222,7 @@ fn a_file_actions_own_reply_leaves_the_document_that_replaced_its_own_alone() {
         let mut a = app();
         let from = named(&mut a, &dir, "old.txt");
         let stamp = a.tab().buf.stamp.unwrap();
-        let op = a.tab_mut().buf.begin_file_action(change.clone());
+        let op = a.tab_mut().buf.begin_file_action(change.clone(), Default::default());
 
         let source = Source::from_bytes(b"new".to_vec(), Enc::Utf8);
         a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
@@ -1205,7 +1261,7 @@ fn a_successful_attribute_write_without_confirmation_protects_the_document() {
         let change = Change::ReadOnly(target);
         let b = &mut a.tab_mut().buf;
         b.locked = !target;
-        let op = b.begin_file_action(change.clone());
+        let op = b.begin_file_action(change.clone(), Default::default());
         let e = io::Error::other("test");
         let error = if unconfirmed {
             operations::ChangeError::Unconfirmed(e)

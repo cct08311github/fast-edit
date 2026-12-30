@@ -601,6 +601,33 @@ fn a_background_failure_is_scoped_to_the_call_even_when_it_panics() {
 }
 
 #[test]
+fn a_case_conflict_cannot_put_a_saved_draft_over_a_newly_opened_file() {
+    let d = Area::new();
+    for backup in [None, Some([7; 16])] {
+        let mut a = app();
+        let first = a.id();
+        let current = d.0.join("A.txt");
+        let saved = d.0.join("a.txt");
+        a.tab_mut().buf.path = Some(current.clone());
+        a.journal.early.push(current.clone());
+        let entry = Entry {
+            path: Some(saved.to_str().unwrap().into()), enc: Some(Enc::Utf8), backup,
+            mark: Mark { pinned: true, color: 1 }, ..Default::default()
+        };
+        a.merge_tabs(&Session { tabs: vec![entry], ..Default::default() });
+        assert_eq!(a.id(), first);
+        assert_eq!(a.tab().buf.path.as_ref(), Some(&current));
+        assert_eq!(a.tab().mark, Mark::default());
+        assert_eq!(a.tabs.len(), 1 + usize::from(backup.is_some()));
+        if backup.is_some() {
+            let other = a.tabs.iter().find(|t| t.id != first).unwrap();
+            assert!(other.buf.path.is_none() && other.buf.dormant_draft());
+            assert!(other.buf.stamp.is_none() && other.buf.digest.is_none());
+        }
+    }
+}
+
+#[test]
 fn a_read_only_early_tab_retains_its_choice_and_a_composing_tab_cannot_be_replaced() {
     let _one = posted_alone();
     let d = Area::new();

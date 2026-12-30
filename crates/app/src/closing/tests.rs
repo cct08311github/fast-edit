@@ -57,6 +57,34 @@ fn composition_survives_a_close_and_blocks_logoff_until_the_result_arrives() {
 }
 
 #[test]
+fn a_sign_out_without_backups_explains_pending_input_even_in_a_clean_document() {
+    use crate::edit::Cmd;
+    for composing in [false, true] {
+        let (mut a, ids) = five(&[]);
+        assert!(!a.backup_enabled() && !a.unsaved());
+        if composing {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        } else {
+            a.tabs[2].view.queue.push_back(Cmd::Insert("late".into(), EditKind::Typing));
+        }
+        assert!(a.unsaved() && a.tabs.iter().all(|t| !t.buf.doc.dirty()));
+        a.session_ending();
+        assert_eq!(open_ids(&a), ids);
+        assert!(!a.quit && a.round.is_none() && a.modals.is_empty());
+        assert!(a.tab().buf.message.contains("輸入尚未完成"));
+        assert!(!a.finish_sign_out(std::time::Duration::from_secs(1)));
+        if composing {
+            assert_eq!(a.tab_mut().view.comp.take(), Some((vec![0x3105], 1)));
+        } else {
+            assert_eq!(a.tabs[2].view.queue.len(), 1);
+            a.activate(ids[2]);
+            a.pump();
+            assert_eq!(text(&a, ids[2]), b"late");
+        }
+    }
+}
+
+#[test]
 fn composition_starting_after_the_close_round_still_prevents_window_destruction() {
     let (mut a, ids) = five(&[]);
     a.quit_asked();
@@ -284,6 +312,44 @@ fn a_dirty_answer_cannot_discard_or_save_input_arriving_in_the_dialog() {
                 assert_eq!(text(&a, tab), b"late text 1");
             }
         }
+    }
+}
+
+#[test]
+fn save_as_after_choosing_save_on_close_does_not_take_later_input() {
+    use crate::edit::Cmd;
+    let _one = crate::window::posted_alone();
+    for composing in [true, false] {
+        let dir = crate::session::tests::Area::new();
+        let path = dir.0.join("later.txt");
+        let (mut a, ids) = five(&[1]);
+        let tab = ids[1];
+        a.close_tab(tab);
+        let m = a.next_question(None).unwrap();
+        assert!(a.present(tab, &m.ask));
+        let Ask::Dirty(after @ After::Close) = m.ask else { panic!("expected close") };
+        let shown = a.document_question(tab);
+        a.answer(|a| a.answer_document(tab, shown, |a| a.save_then(tab, after)));
+        let m = a.next_question(None).unwrap();
+        assert!(matches!(m.ask, Ask::SaveAs) && a.present(tab, &m.ask));
+        let shown = a.document_question(tab);
+        if composing {
+            a.tab_mut().view.comp = Some((vec![0x3105], 1));
+        } else {
+            a.push(Cmd::Insert("late ".into(), EditKind::Typing));
+        }
+        a.answer(|a| a.answer_document(tab, shown, |a| a.save(tab, Some(path.clone()), false)));
+        assert_eq!(open_ids(&a), ids);
+        assert!(a.round.is_none() && !a.quit && a.modals.is_empty());
+        assert!(a.tab().buf.path.is_none() && a.tab().buf.after.is_none() && !a.tab().buf.writing());
+        assert!(!path.try_exists().unwrap());
+        if composing {
+            assert_eq!(a.tab().view.comp, Some((vec![0x3105], 1)));
+            assert_eq!(text(&a, tab), b"text 1");
+        } else {
+            assert_eq!(text(&a, tab), b"late text 1");
+        }
+        assert!(a.tab().buf.doc.dirty());
     }
 }
 

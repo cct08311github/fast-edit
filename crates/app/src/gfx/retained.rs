@@ -1047,6 +1047,9 @@ fn a_row_that_cannot_be_laid_out_says_so_and_the_rows_below_are_shown() {
     for row in [1, 2] {
         assert!(colours(a, &pixels, gutter..432.0, a.head() + row as f32 * lh).len() > 1, "row {row}");
     }
+    let y = (a.head() + 2.5 * lh) as i32;
+    let point = a.here().hit(gutter as i32, y).expect("third row before retry");
+    assert_eq!(a.here().hit_byte(&point), Some("first\nbad ¤\n".len() as u64));
     // The next frame tries again, and succeeds.
     a.paint();
     assert!(a.frame_complete);

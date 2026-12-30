@@ -54,6 +54,60 @@ struct Slot {
     decoded: io::Result<(u64, Session)>,
 }
 
+/// Keep the original open while inspecting the replacement. The target
+/// and the other session generation can have different EFS settings.
+struct Prior {
+    file: File,
+    path: PathBuf,
+    stamp: super::Stamp,
+    access: super::access::Descriptor,
+    grants: Option<super::efs::Grants>,
+    replacing: bool,
+}
+
+impl Prior {
+    fn observe(folder: &PrivateFolder, name: &str, file: &File, replacing: bool) -> io::Result<Self> {
+        check_file(file, &folder.expected.join(name))?;
+        let stamp = super::replacement_stamp(file)?;
+        let path = folder.path.join(name);
+        let access = super::access::Descriptor::of(file)?;
+        let grants = if stamp.encrypted {
+            super::efs::require_name(&path, file)?;
+            Some(super::efs::Grants::read(&path)?)
+        } else {
+            None
+        };
+        Ok(Self { file: file.try_clone()?, path, stamp, access, grants, replacing })
+    }
+
+    fn verify(&self, pending: &File, path: &Path) -> io::Result<()> {
+        // A descriptor mismatch needs a human decision. Native errors
+        // such as a sharing conflict still follow the usual retry path.
+        let policy = |e: io::Error| {
+            if e.raw_os_error().is_none() && e.kind() == io::ErrorKind::Other {
+                io::Error::new(io::ErrorKind::Unsupported, e)
+            } else {
+                e
+            }
+        };
+        if self.replacing {
+            super::streams::require_private_record(&self.file)?;
+            super::require_storage(self.file.metadata()?.file_attributes(), pending.metadata()?.file_attributes())
+                .map_err(policy)?;
+        }
+        self.access.require(&self.file).map_err(policy)?;
+        self.access.require(pending).map_err(policy)?;
+        if let Some(grants) = &self.grants {
+            if !super::is_encrypted(&pending.metadata()?) {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "無法保留私用紀錄的加密保護"));
+            }
+            super::efs::require_name(&self.path, &self.file)?;
+            grants.verify(&self.path, path, pending).map_err(policy)?;
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     pub fn acquire() -> io::Result<Self> {
         Self::at(local_app_data()?)
@@ -161,10 +215,10 @@ impl Store {
 
     #[cfg(test)]
     pub fn write_session(&mut self, s: &Session) -> io::Result<()> {
-        self.write_checked(s, &std::collections::HashSet::new())
+        self.write_checked(s, &backup::Unverified::default())
     }
 
-    pub fn write_checked(&mut self, s: &Session, unverified: &std::collections::HashSet<backup::Id>) -> io::Result<()> {
+    pub fn write_checked(&mut self, s: &Session, unverified: &backup::Unverified) -> io::Result<()> {
         self.write_if(s, unverified, || Ok(()))
     }
 
@@ -173,7 +227,7 @@ impl Store {
     pub(crate) fn write_if(
         &mut self,
         s: &Session,
-        unverified: &std::collections::HashSet<backup::Id>,
+        unverified: &backup::Unverified,
         claim: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         // Re-check both generations and keep the best one open throughout
@@ -221,12 +275,20 @@ impl Store {
         // reference, using the same handles that chose the target.
         let archive = match (&slots[1 - target], &slots[target]) {
             (Some(Slot { decoded: Ok((_, current)), .. }), Some(Slot { decoded: Ok((_, old)), .. })) => {
-                self.needs_fallback(old, current, s, unverified)
+                self.needs_fallback(old, current, s, unverified)?
             }
             _ => false,
         };
+        let mut prior = Vec::new();
+        for (i, slot) in slots.iter().enumerate() {
+            if let Some(slot) = slot {
+                let replacing = i == target && slot.decoded.is_ok() && !archive;
+                prior.push(Prior::observe(&self.folder, SLOTS[i], &slot.file, replacing)?);
+            }
+        }
         let sent = self.publish(
             SLOTS[target],
+            prior,
             |f| f.write_all(&bytes),
             || {
                 claim()?;
@@ -273,6 +335,7 @@ impl Store {
             match self.clear_archive(&name) {
                 Ok(true) => continue,
                 Ok(false) => unknown += 1,
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => unknown += 1,
                 Err(e) => {
                     failure.get_or_insert(e);
                 }
@@ -285,7 +348,7 @@ impl Store {
             return Err(io::Error::new(e.kind(), format!("封存的最近檔案紀錄可能尚未清除（{e}）")));
         }
         Ok((unknown > 0).then(|| format!(
-            "有 {unknown} 份無法辨識的封存可能仍含最近檔案紀錄，已保留原檔。請檢查 {}",
+            "有 {unknown} 份封存無法辨識或無法保留原有保護，可能仍含最近檔案紀錄，已保留原檔。請人工檢查 {}",
             self.folder.path.display()
         )))
     }
@@ -309,25 +372,14 @@ impl Store {
         session.recent.clear();
         let bytes = session.encode_generation(generation)?;
         let file = slot.file;
-        let stamp = super::Stamp::of(&file)?;
-        let held = file.try_clone()?;
+        let prior = Prior::observe(&self.folder, name, &file, true)?;
         self.publish(
             name,
-            move |pending| {
-                // A private record never owns other streams. Do not discard
-                // one, publish with different access, or downgrade EFS.
-                if stamp.encrypted && !super::is_encrypted(&pending.metadata()?) {
-                    return Err(io::Error::other("無法保留封存的加密保護"));
-                }
-                super::access::Descriptor::of(&held)?.require(pending)?;
-                super::streams::copy_held(&held, pending, &|| Err(io::Error::other("封存另有附加資料流")), &|| Ok(()))?;
-                pending.write_all(&bytes)
-            },
+            vec![prior],
+            |pending| pending.write_all(&bytes),
             move || {
                 check_file(&file, &self.folder.expected.join(name))?;
                 drop(file);
-                super::recheck_target(&self.folder.path.join(name), None, stamp)
-                    .map_err(|_| io::Error::other("封存已變動或無法核對"))?;
                 Ok(true)
             },
         )?;
@@ -397,6 +449,7 @@ impl Store {
         let bytes = session.encode_generation(generation)?;
         self.publish(
             name,
+            vec![Prior::observe(&self.folder, name, &file, true)?],
             |f| f.write_all(&bytes),
             move || {
                 drop(file);
@@ -415,8 +468,10 @@ impl Store {
         if old.as_ref().map(|(_, b, _)| b) != self.settings.as_ref() {
             return Err(io::Error::other("設定檔已變動，請重新載入。原檔已保留"));
         }
+        let prior = old.as_ref().map(|(file, _, _)| Prior::observe(&self.folder, SETTINGS, file, true)).transpose()?;
         let sent = self.publish(
             SETTINGS,
+            prior.into_iter().collect(),
             |f| f.write_all(&bytes),
             move || {
                 let replace = old.is_some();
@@ -520,25 +575,45 @@ impl Store {
     fn publish(
         &self,
         name: &str,
+        prior: Vec<Prior>,
         write: impl FnOnce(&mut File) -> io::Result<()>,
         prepare: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<()> {
         self.lost.set(false);
         let tmp = format!("{}.tmp", unique());
+        let path = self.folder.path.join(&tmp);
+        let target = self.folder.path.join(name);
+        let encrypted = prior.iter().any(|record| record.stamp.encrypted);
+        let observed = prior.iter().find(|p| p.replacing && p.path == target).map(|p| p.stamp);
         let mut opts = options();
         opts.access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0)
             .write(true)
             .create_new(true)
-            .share_mode(FILE_SHARE_NONE.0);
-        let mut pending = PendingFile::created(super::create(&mut opts, &self.folder.path.join(&tmp), false)?);
+            .share_mode(if encrypted { FILE_SHARE_READ.0 } else { FILE_SHARE_NONE.0 });
+        let mut pending = PendingFile::created(super::create(&mut opts, &path, encrypted)?);
         let staged = check_file(&pending.file, &self.folder.expected.join(&tmp))?;
+        for record in &prior {
+            record.verify(&pending.file, &path)?;
+        }
         delete(&pending.file)?;
         write(&mut pending.file)?;
         pending.sync()?;
         // Only a complete, flushed file may survive the gap before its rename.
         spare(&pending.file)?;
+        for record in prior {
+            record.verify(&pending.file, &path)?;
+        }
+        check_file(&pending.file, &self.folder.expected.join(&tmp))?;
         let replace = prepare()?;
-        let renamed = pending.rename(&staged, &self.folder.path.join(name), replace);
+        if replace {
+            let stamp = observed.ok_or_else(|| io::Error::other("無法確認私用紀錄的原檔"))?;
+            super::recheck_target(&target, None, stamp)
+                .map_err(|e| match e {
+                    super::SaveError::Io(e) => e,
+                    _ => io::Error::other("私用紀錄已變動或無法核對"),
+                })?;
+        }
+        let renamed = pending.rename(&staged, &target, replace);
         #[cfg(test)]
         let renamed =
             renamed.and_then(|()| crate::files::interruption::at(crate::files::interruption::Point::Published));
@@ -676,20 +751,23 @@ fn crash_at(base: &Path, at: &str) -> io::Result<()> {
     let name = "crash.txt";
     let expected = private_path(&base, name)?;
     let root = base.join("FastEdit");
-    let _pin = pin(&root, expected.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    let mut file = options()
+    let parent = expected.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let _pin = pin(&root, parent)?;
+    let tmp = format!("crash-{}.tmp", unique());
+    let file = options()
         .access_mode((FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE).0)
         .write(true)
         .create_new(true)
         .share_mode(FILE_SHARE_NONE.0)
-        .open(root.join(name))?;
-    let saved = check_file(&file, &expected)
-        .and_then(|_| writeln!(file, "FastEdit {}\n{at}", env!("CARGO_PKG_VERSION")))
-        .and_then(|()| file.sync_all());
-    if saved.is_err() {
-        let _ = delete(&file);
-    }
-    saved
+        .open(root.join(&tmp))?;
+    let mut pending = PendingFile::created(file);
+    let staged = check_file(&pending.file, &parent.join(&tmp))?;
+    delete(&pending.file)?;
+    writeln!(pending.file, "FastEdit {}\n{at}", env!("CARGO_PKG_VERSION"))?;
+    pending.sync()?;
+    spare(&pending.file)?;
+    // A partial report can never occupy the one name we must not replace.
+    pending.rename(&staged, &root.join(name), false)
 }
 
 fn local_base(base: &Path) -> io::Result<PathBuf> {

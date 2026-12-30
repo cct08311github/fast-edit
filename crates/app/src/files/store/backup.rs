@@ -8,7 +8,7 @@ use fastedit_core::backup::{self, Checksum};
 use fastedit_core::filelist::path_key;
 use fastedit_core::session::{Entry, Session};
 use fastedit_core::{Enc, Snapshot, Source, SMALL_FILE};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -26,6 +26,23 @@ use crate::files::new_id;
 
 pub type Id = [u8; 16];
 
+/// Track the live document that requested each dormant check. A
+/// background handoff with no open document uses independent checks.
+#[derive(Default)]
+pub(crate) struct Unverified(HashMap<Id, Arc<AtomicBool>>);
+
+impl Unverified {
+    pub(crate) fn track(&mut self, id: Id, cancel: &Arc<AtomicBool>) {
+        self.0.insert(id, cancel.clone());
+    }
+}
+
+impl FromIterator<Id> for Unverified {
+    fn from_iter<I: IntoIterator<Item = Id>>(ids: I) -> Self {
+        Self(ids.into_iter().map(|id| (id, Arc::default())).collect())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Base {
     id: Id,
@@ -40,16 +57,32 @@ pub struct Base {
 pub struct Saved {
     pub id: Id,
     pub base: Option<Base>,
+    // Actual draft protection. A copy can be encrypted independently
+    // after the session was committed.
     pub encrypted: bool,
     // Bind a live receipt to the payload actually encoded or restored.
     // A different, internally valid payload is not the same draft.
     payload_crc: [u8; 4],
 }
 
+impl Saved {
+    pub(crate) fn requires_encryption(self) -> bool {
+        self.encrypted || self.base.and_then(|b| b.stamp).is_some_and(|s| s.encrypted)
+    }
+}
+
 pub struct Recovered {
     pub saved: Saved,
     pub snap: Snapshot,
     pub source: Arc<Source>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Remaining {
+    pub drafts: usize,
+    pub copies: usize,
+    pub parts: usize,
+    pub folder: PathBuf,
 }
 
 const FOLDER: &str = "backups";
@@ -216,17 +249,23 @@ fn inspect(file: &mut File, key: Key, encrypted: bool) -> io::Result<(Saved, u64
 struct Synced<'a> {
     file: &'a mut File,
     pending: usize,
+    cancel: &'a AtomicBool,
 }
 
 impl Write for Synced<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // write_all retries Interrupted. Return a terminal error to the
+        // codec and translate it once, at the checkpoint boundary.
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("已取消寫入備份"));
+        }
         // Flush before accepting the next chunk. An interrupted flush
         // may be retried by write_all without repeating a completed write.
         if self.pending == SYNC {
             self.file.sync_data()?;
             self.pending = 0;
         }
-        let n = self.file.write(&buf[..buf.len().min(SYNC - self.pending)])?;
+        let n = self.file.write(&buf[..buf.len().min(SYNC - self.pending).min(1 << 20)])?;
         self.pending += n;
         Ok(n)
     }
@@ -265,6 +304,10 @@ fn scan(source: &Source, cancel: &AtomicBool, mut consume: impl FnMut(&[u8]) -> 
     source.scan_blocks(cancel, |part| {
         consume(part)?;
         sum.update(part);
+        #[cfg(test)]
+        if tests::CANCEL_SCAN.replace(false) {
+            cancel.store(true, Ordering::Relaxed);
+        }
         Ok(())
     })?;
     Ok(sum.finish())
@@ -278,7 +321,7 @@ struct Backups {
 
 fn check_count(index: usize) -> io::Result<()> {
     if index >= 32_768 {
-        return Err(io::Error::other("備份資料夾的檔案過多，已暫停列舉"));
+        return Err(io::Error::other("備份資料夾的檔案過多，無法一次核對全部檔案"));
     }
     Ok(())
 }
@@ -304,13 +347,14 @@ impl Backups {
 
     #[cfg(test)]
     fn publish<T>(&self, key: Key, encrypted: bool, write: impl FnOnce(&mut File, bool) -> io::Result<T>) -> io::Result<T> {
-        self.publish_tracked(key, encrypted, &mut BatchFiles::default(), write)
+        self.publish_tracked(key, encrypted, &mut BatchFiles::default(), &AtomicBool::new(false), write)
     }
 
     fn publish_tracked<T>(
-        &self, key: Key, encrypted: bool, batch: &mut BatchFiles,
+        &self, key: Key, encrypted: bool, batch: &mut BatchFiles, cancel: &AtomicBool,
         write: impl FnOnce(&mut File, bool) -> io::Result<T>,
     ) -> io::Result<T> {
+        check_cancel(cancel)?;
         batch.attempted.insert(key);
         let name = key.name();
         let tmp = format!("{name}.part");
@@ -337,8 +381,11 @@ impl Backups {
         let f = &mut pending.file;
         let actual = observed_efs(&f.metadata()?);
         require_encryption(encrypted, actual)?;
-        let result = write(f, actual)?;
+        let result = write(f, actual);
+        check_cancel(cancel)?;
+        let result = result?;
         pending.sync()?;
+        check_cancel(cancel)?;
         // Only a complete, flushed file may survive the gap before its rename.
         spare(&pending.file)?;
         let f = &pending.file;
@@ -347,9 +394,15 @@ impl Backups {
         let sent = pending.rename(&staged, &self.path.join(&name), false);
         // A collision never grants ownership of the destination. After a
         // lost response, ask the original handle where its only name is.
-        if sent.is_ok() || super::single_name(&pending.file)
-            .is_ok_and(|now| now.as_os_str() == staged.with_file_name(&name).as_os_str())
-        {
+        let confirmed = || {
+            #[cfg(test)]
+            if tests::NAME_UNAVAILABLE.replace(false) {
+                return false;
+            }
+            super::single_name(&pending.file)
+                .is_ok_and(|now| now.as_os_str() == staged.with_file_name(&name).as_os_str())
+        };
+        if sent.is_ok() || confirmed() {
             batch.created.push(key);
         } else if !pending.cleanup && matches!(key, Key::Draft(_)) {
             batch.uncertain_draft = true;
@@ -376,7 +429,6 @@ impl Backups {
         let Some(b) = saved.base else { return Ok(None) };
         let (base, file) = self.open_base(b, saved.encrypted)?;
         saved.base = Some(base);
-        saved.encrypted |= base.stamp.is_some_and(|s| s.encrypted);
         Ok(Some((base, file)))
     }
 
@@ -404,7 +456,15 @@ impl Backups {
         Ok(Some(src))
     }
 
+    #[cfg(test)]
     fn save_base(&self, src: &Source, encrypted: bool, reuse: Option<Base>, batch: &mut BatchFiles) -> io::Result<(Base, File)> {
+        self.save_base_while(src, encrypted, reuse, batch, &AtomicBool::new(false))
+    }
+
+    fn save_base_while(
+        &self, src: &Source, encrypted: bool, reuse: Option<Base>, batch: &mut BatchFiles, cancel: &AtomicBool,
+    ) -> io::Result<(Base, File)> {
+        check_cancel(cancel)?;
         let len = src.len();
         if len > MAX_BASE {
             return Err(io::Error::other("本機副本超過 1 TiB，無法備份"));
@@ -419,10 +479,10 @@ impl Backups {
         }
         let id = new_id()?;
         let key = Key::Copy(id);
-        let base = self.publish_tracked(key, encrypted, batch, |file, actual| {
+        let base = self.publish_tracked(key, encrypted, batch, cancel, |file, actual| {
             file.set_len(len + HEADER as u64)?;
-            let mut out = Synced { file, pending: 0 };
-            let crc = scan(src, &AtomicBool::new(false), |b| out.write_all(b))?;
+            let mut out = Synced { file, pending: 0, cancel };
+            let crc = scan(src, cancel, |b| out.write_all(b))?;
             let base = Base { id, len, crc, stamp: None };
             out.write_all(&record(key, Some(base), actual, len))?;
             Ok(base)
@@ -439,48 +499,87 @@ impl Backups {
         Ok((saved, f, bytes))
     }
 
-    // First retire idle drafts. An open draft may still need its base even
-    // if the session has already rotated past it. In that case defer copies.
-    fn collect(&self, keep: &HashSet<Key>, known: bool, fresh: &mut HashSet<Key>, mut copies_safe: bool) -> io::Result<()> {
-        let mut candidates = Vec::new();
-        for (i, entry) in fs::read_dir(&self.path)?.enumerate() {
-            check_count(i)?;
-            let Some(name) = entry?.file_name().into_string().ok() else { continue };
-            let Some(key) = Key::parse(name.strip_suffix(".part").unwrap_or(&name)) else { continue };
-            if !keep.contains(&key) && (known || fresh.contains(&key)) {
-                candidates.push((key, name));
-            }
+    // Never remove through a name alone. An incomplete, exclusively
+    // held part cannot have been published. Keep it for inspection, but
+    // it does not pin unrelated copies. A damaged final draft does.
+    fn retire(&self, key: Key, name: &str, fresh: &mut HashSet<Key>) -> io::Result<bool> {
+        let mut file = match self.open(name, true) {
+            Ok(file) => file,
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let part = name.ends_with(".part");
+        if inspect(&mut file, key, false).is_err() {
+            return Ok(part);
         }
-        candidates.sort_unstable_by_key(|(k, _)| matches!(k, Key::Copy(_)));
-        for (key, name) in candidates {
-            if !copies_safe && matches!(key, Key::Copy(_)) {
-                break;
-            }
-            let mut file = match self.open(&name, true) {
-                Ok(file) => file,
-                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => {
-                    copies_safe &= !matches!(key, Key::Draft(_));
+        delete(&file)?;
+        if !part {
+            // Removing a sibling part says nothing about the final file.
+            fresh.remove(&key);
+        }
+        Ok(true)
+    }
+
+    fn collect(&self, keep: &HashSet<Key>, known: bool, fresh: &mut HashSet<Key>, copies_safe: bool) -> io::Result<()> {
+        let names = fs::read_dir(&self.path)?.map(|e| e.map(|e| e.file_name()));
+        self.collect_names(names, keep, known, fresh, copies_safe)
+    }
+
+    fn collect_names(
+        &self, names: impl Iterator<Item = io::Result<OsString>>, keep: &HashSet<Key>, known: bool,
+        fresh: &mut HashSet<Key>, mut copies_safe: bool,
+    ) -> io::Result<()> {
+        let mut first = None;
+        let mut drafts: Vec<(Key, String)> = Vec::new();
+        let mut copies = Vec::new();
+        for entry in names {
+            let name = match entry {
+                Ok(n) => n,
+                Err(e) => {
+                    first.get_or_insert(e);
+                    copies_safe = false;
                     continue;
                 }
-                Err(e) => return Err(e),
             };
-            // A name alone never authorizes deletion. Check the record and
-            // remove through the same exclusive, non-reparse handle.
-            if inspect(&mut file, key, false).is_ok() {
-                delete(&file)?;
-                // Only final names were recorded. Removing a sibling
-                // .part does not establish that the final file is gone.
-                if !name.ends_with(".part") {
-                    fresh.remove(&key);
+            let Some(name) = name.into_string().ok() else { continue };
+            let Some(key) = Key::parse(name.strip_suffix(".part").unwrap_or(&name)) else { continue };
+            if keep.contains(&key) || (!known && !fresh.contains(&key)) {
+                continue;
+            }
+            // Keep the queue bounded. Once we must modify the directory
+            // during enumeration, a complete list can no longer be proven.
+            // Continue retiring verified drafts, but defer every copy.
+            if let Err(e) = check_count(drafts.len() + copies.len()) {
+                first.get_or_insert(e);
+                copies_safe = false;
+                copies.clear();
+                for (key, name) in drafts.drain(..) {
+                    let _ = self.retire(key, &name, fresh);
                 }
-            } else if !name.ends_with(".part") {
-                // An incomplete, exclusively held part was never readable
-                // as a draft. Preserve it, but it cannot refer to a copy.
-                // A damaged published draft may still need manual recovery.
-                copies_safe &= !matches!(key, Key::Draft(_));
+            }
+            match key {
+                Key::Draft(_) => drafts.push((key, name)),
+                Key::Copy(_) if copies_safe => copies.push((key, name)),
+                _ => {}
             }
         }
-        Ok(())
+        for (key, name) in drafts {
+            match self.retire(key, &name, fresh) {
+                Ok(safe) => copies_safe &= safe,
+                Err(e) => {
+                    first.get_or_insert(e);
+                    copies_safe = false;
+                }
+            }
+        }
+        if copies_safe {
+            for (key, name) in copies {
+                if let Err(e) = self.retire(key, &name, fresh) {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -522,12 +621,21 @@ impl Store {
         self.stage_backup(snap, source, encrypted, reuse, &mut BatchFiles::default())
     }
 
+    #[cfg(test)]
     pub fn stage_backup(
         &self, snap: &Snapshot, source: &Source, encrypted: bool, reuse: Option<Base>, batch: &mut BatchFiles,
     ) -> io::Result<Saved> {
+        self.stage_backup_while(snap, source, encrypted, reuse, batch, &AtomicBool::new(false))
+    }
+
+    pub fn stage_backup_while(
+        &self, snap: &Snapshot, source: &Source, encrypted: bool, reuse: Option<Base>, batch: &mut BatchFiles,
+        cancel: &AtomicBool,
+    ) -> io::Result<Saved> {
+        check_cancel(cancel)?;
         let dir = Backups::at(self, true)?;
         let start = batch.created.len();
-        let result = Self::stage_in(&dir, snap, source, encrypted, reuse, batch);
+        let result = Self::stage_in(&dir, snap, source, encrypted, reuse, batch, cancel);
         // A base can have reached its final name even when no draft was
         // prepared. Do not re-register names from older attempts.
         self.since.borrow_mut().fresh.extend(&batch.created[start..]);
@@ -536,24 +644,25 @@ impl Store {
 
     fn stage_in(
         dir: &Backups, snap: &Snapshot, source: &Source, encrypted: bool, reuse: Option<Base>, batch: &mut BatchFiles,
+        cancel: &AtomicBool,
     ) -> io::Result<Saved> {
         let encrypted =
             encrypted || reuse.and_then(|b| b.stamp).is_some_and(|s| s.encrypted) || observed_efs(&dir.folder.metadata()?);
         let large = snap.len() > SMALL_FILE;
         // Keep the base open without write/delete sharing through publication.
-        let copy = large.then(|| dir.save_base(source, encrypted, reuse, batch)).transpose()?;
+        let copy = large.then(|| dir.save_base_while(source, encrypted, reuse, batch, cancel)).transpose()?;
         let base = copy.as_ref().map(|(b, _)| *b);
         let encrypted = encrypted || base.and_then(|b| b.stamp).is_some_and(|s| s.encrypted);
         let id = new_id()?;
         let key = Key::Draft(id);
-        dir.publish_tracked(key, encrypted, batch, |file, actual| {
+        dir.publish_tracked(key, encrypted, batch, cancel, |file, actual| {
             // Directory encryption may have changed since the copy opened.
             if let Some(b) = base {
                 require_encryption(actual, b.stamp.is_some_and(|s| s.encrypted))?;
             }
             file.seek(SeekFrom::Start(HEADER as u64))?;
             {
-                let mut out = BufWriter::with_capacity(64 << 10, Synced { file, pending: 0 });
+                let mut out = BufWriter::with_capacity(64 << 10, Synced { file, pending: 0, cancel });
                 backup::write(&mut out, snap, large.then_some(source))?;
                 out.flush()?;
             }
@@ -591,23 +700,32 @@ impl Store {
 
     // Check the on-disk bytes and encoding without opening the original,
     // materializing the document or counting lines in the base again.
-    fn verify_draft(&self, id: Id, enc: Enc, encrypted: bool) -> io::Result<Saved> {
+    fn verify_draft(&self, id: Id, enc: Enc, encrypted: bool, cancel: &AtomicBool) -> io::Result<Saved> {
+        check_cancel(cancel)?;
         let dir = Backups::at(self, false)?;
         let (mut saved, file, bytes) = dir.draft(id, encrypted)?;
         #[cfg(test)]
         if tests::STOP_CHECK.get() {
             std::process::exit(77);
         }
-        let len = backup::verify(BufReader::new(&file), bytes, saved.base.map(|b| b.len), enc)?;
+        let mut payload = Payload { file, cancel };
+        let verified = backup::verify(BufReader::new(&mut payload), bytes, saved.base.map(|b| b.len), enc);
+        check_cancel(cancel)?;
+        let len = verified?;
         if (len > SMALL_FILE) != saved.base.is_some() {
             return Err(invalid());
         }
-        dir.checked_base(&mut saved, &AtomicBool::new(false), Arc::new(|| {}))?;
+        dir.checked_base(&mut saved, cancel, Arc::new(|| {}))?;
         Ok(saved)
     }
 
+    #[cfg(test)]
     pub fn check_backup(&self, saved: Saved, enc: Enc, encrypted: bool) -> io::Result<()> {
-        if self.verify_draft(saved.id, enc, encrypted || saved.encrypted)? != saved {
+        self.check_backup_while(saved, enc, encrypted, &AtomicBool::new(false))
+    }
+
+    pub fn check_backup_while(&self, saved: Saved, enc: Enc, encrypted: bool, cancel: &AtomicBool) -> io::Result<()> {
+        if self.verify_draft(saved.id, enc, encrypted || saved.encrypted, cancel)? != saved {
             return Err(invalid());
         }
         Ok(())
@@ -615,9 +733,9 @@ impl Store {
 
     /// Only read dormant content if rotating out this slot would discard
     /// the last reference to a different revision of the same document.
-    pub(super) fn needs_fallback(&self, old: &Session, current: &Session, next: &Session, unverified: &HashSet<Id>) -> bool {
-        if unverified.is_empty() {
-            return false;
+    pub(super) fn needs_fallback(&self, old: &Session, current: &Session, next: &Session, unverified: &Unverified) -> io::Result<bool> {
+        if unverified.0.is_empty() {
+            return Ok(false);
         }
         let key = |e: &Entry| (e.path.as_deref().map(path_key), e.path.is_none().then_some(e.untitled));
         // If the rename and a new revision were published together, neither
@@ -637,7 +755,7 @@ impl Store {
             }
         }
         if retired.is_empty() {
-            return false;
+            return Ok(false);
         }
         // Both name and file identity can change in a cross-volume
         // move. The hint can only require extra verification of a live
@@ -652,16 +770,25 @@ impl Store {
         let previous_matches: HashSet<_> = current
             .tabs
             .iter()
-            .filter_map(|e| e.backup.filter(|id| unverified.contains(id) && related(e)))
+            .filter_map(|e| e.backup.filter(|id| unverified.0.contains_key(id) && related(e)))
             .collect();
-        next.tabs.iter().any(|e| {
-            let Some(id) = e.backup else { return false };
-            if !unverified.contains(&id) || !(previous_matches.contains(&id) || related(e)) {
-                return false;
+        for e in &next.tabs {
+            let Some(id) = e.backup else { continue };
+            let Some(cancel) = unverified.0.get(&id) else { continue };
+            if !previous_matches.contains(&id) && !related(e) {
+                continue;
             }
-            let Some(enc) = e.enc else { return true };
-            self.verify_draft(id, enc, e.stamp.is_some_and(|s| s.encrypted)).is_err()
-        })
+            check_cancel(cancel)?;
+            let Some(enc) = e.enc else { return Ok(true) };
+            match self.verify_draft(id, enc, e.stamp.is_some_and(|s| s.encrypted), cancel) {
+                Ok(_) => check_cancel(cancel)?,
+                // A cancelled check is not evidence of damage. Do not
+                // rotate, create an archive, or touch either generation.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 
     pub fn clean_backups(&self) -> io::Result<()> {
@@ -747,8 +874,9 @@ impl Store {
             result => result?,
         };
         let mut bytes = 0u64;
-        for (i, entry) in fs::read_dir(&dir.path)?.enumerate() {
-            check_count(i)?;
+        // Only metadata is accumulated. The collector's queue limit
+        // must not prevent a size notice on the next startup.
+        for entry in fs::read_dir(&dir.path)? {
             let entry = entry?;
             let name = entry.file_name();
             if name.to_str().and_then(|n| Key::parse(n.strip_suffix(".part").unwrap_or(n))).is_some() {
@@ -762,24 +890,27 @@ impl Store {
         Ok(bytes)
     }
 
-    /// How many backups are still there, and where: drafts, or the copies
-    /// alone if there is no draft left.
-    pub fn left_backups(&self) -> io::Result<(usize, PathBuf)> {
+    /// This is a count of names for a manual check, not a claim that
+    /// an unfinished part or even a complete-looking draft is restorable.
+    pub fn left_backups(&self) -> io::Result<Remaining> {
+        let mut left = Remaining { folder: self.folder.path.join(FOLDER), ..Default::default() };
         let dir = match Backups::at(self, false) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, self.folder.path.join(FOLDER))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(left),
             result => result?,
         };
-        let (mut drafts, mut copies) = (0, 0);
-        for (i, entry) in fs::read_dir(&dir.path)?.enumerate() {
-            check_count(i)?;
+        for entry in fs::read_dir(&dir.path)? {
             let name = entry?.file_name();
-            match name.to_str().and_then(|n| Key::parse(n.strip_suffix(".part").unwrap_or(n))) {
-                Some(Key::Draft(_)) => drafts += 1,
-                Some(Key::Copy(_)) => copies += 1,
-                None => {}
-            }
+            let Some(name) = name.to_str() else { continue };
+            let part = name.strip_suffix(".part");
+            let Some(key) = Key::parse(part.unwrap_or(name)) else { continue };
+            let count = match key {
+                _ if part.is_some() => &mut left.parts,
+                Key::Draft(_) => &mut left.drafts,
+                Key::Copy(_) => &mut left.copies,
+            };
+            *count = count.checked_add(1).ok_or_else(invalid)?;
         }
-        Ok((if drafts > 0 { drafts } else { copies }, dir.path))
+        Ok(left)
     }
 
     /// Whether an attempt to encrypt failed because this computer or the

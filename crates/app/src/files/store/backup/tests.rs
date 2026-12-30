@@ -378,7 +378,7 @@ fn efs_protects_both_objects_or_refuses_both_writes() {
             };
             let recovered = dir.checked_base(&mut prior, &AtomicBool::new(false), Arc::new(|| {})).unwrap().unwrap();
             assert_eq!(recovered.len(), src.len());
-            assert!(prior.encrypted && prior.base.unwrap().stamp.unwrap().encrypted);
+            assert!(!prior.encrypted && prior.requires_encryption() && prior.base.unwrap().stamp.unwrap().encrypted);
             for requested in [false, true] {
                 let got = read(&s, saved.id, requested).unwrap();
                 assert!(got.saved.encrypted);
@@ -466,7 +466,7 @@ fn checking_remaining_files_or_efs_does_not_create_the_backup_directory() {
     let b = Sandbox::new();
     let s = b.store();
     let root = s.folder.path.join(FOLDER);
-    assert_eq!(s.left_backups().unwrap(), (0, root.clone()));
+    assert_eq!(s.left_backups().unwrap(), Remaining { folder: root.clone(), ..Default::default() });
     let _ = s.cannot_encrypt(&io::ErrorKind::PermissionDenied.into());
     assert!(!root.try_exists().unwrap());
     assert!(check_count(32_767).is_ok());
@@ -483,16 +483,80 @@ fn an_unfinished_part_does_not_pin_unrelated_copies() {
     let (base, held) = dir.save_base(&source, false, None, &mut BatchFiles::default()).unwrap();
     drop(held);
     let copy = path(&s, Key::Copy(base.id));
-    assert_eq!(s.left_backups().unwrap(), (1, dir.path.clone()));
+    assert_eq!(s.left_backups().unwrap(), Remaining { copies: 1, folder: dir.path.clone(), ..Default::default() });
     let part = dir.path.join(format!("{}.part", Key::Draft(new_id().unwrap()).name()));
     fs::write(&part, [0; HEADER]).unwrap();
+    let unfinished = dir.path.join(format!("{}.part", Key::Copy(new_id().unwrap()).name()));
+    File::create_new(&unfinished).unwrap().set_len(HEADER as u64 + source.len()).unwrap();
     s.clean_backups().unwrap();
     assert!(!copy.try_exists().unwrap());
     assert_eq!(fs::read(&part).unwrap(), [0; HEADER]);
+    assert_eq!(fs::read(&unfinished).unwrap(), [0; HEADER + 4]);
+    assert_eq!(s.left_backups().unwrap(), Remaining { parts: 2, folder: dir.path.clone(), ..Default::default() });
+}
+
+#[test]
+fn partial_lists_do_not_retire_copies_or_stop_reclaiming_known_orphans() {
+    let b = Sandbox::new();
+    let s = b.store();
+    let dir = Backups::at(&s, true).unwrap();
+    let source = Source::from_bytes(b"copy".to_vec(), Enc::Utf8);
+    let (base, held) = dir.save_base(&source, false, None, &mut BatchFiles::default()).unwrap();
+    drop(held);
+    let copy = Key::Copy(base.id);
+    let before = fs::read(path(&s, copy)).unwrap();
+    let live = Key::Draft(save(&s, b"saved", false).unwrap().id);
+    for overflow in [false, true] {
+        let first = Key::Draft(save(&s, b"old", false).unwrap().id);
+        let last = Key::Draft(save(&s, b"another", false).unwrap().id);
+        let names = [copy, live, first].into_iter().map(|k| Ok(k.name().into()))
+            .chain((0..if overflow { 32_768u128 } else { 1 }).map(|i| {
+                if overflow {
+                    Ok(Key::Copy(i.to_le_bytes()).name().into())
+                } else {
+                    Err(io::Error::from_raw_os_error(5))
+                }
+            }))
+            .chain([Ok(last.name().into())]);
+        let error = dir.collect_names(names, &HashSet::from([live]), true, &mut HashSet::new(), true).unwrap_err();
+        if overflow {
+            assert!(error.to_string().contains("過多"));
+        } else {
+            assert_eq!(error.raw_os_error(), Some(5));
+        }
+        for key in [first, last] {
+            assert!(!path(&s, key).try_exists().unwrap());
+        }
+        assert!(path(&s, live).try_exists().unwrap());
+        assert_eq!(fs::read(path(&s, copy)).unwrap(), before);
+    }
+    dir.collect(&HashSet::from([live]), true, &mut HashSet::new(), true).unwrap();
+    assert!(!path(&s, copy).try_exists().unwrap());
+}
+
+#[test]
+fn a_failed_exclusive_open_preserves_the_copy_and_does_not_block_other_drafts() {
+    let b = Sandbox::new();
+    let s = b.store();
+    let dir = Backups::at(&s, true).unwrap();
+    let (base, held) = dir.save_base(
+        &Source::from_bytes(b"base".to_vec(), Enc::Utf8), false, None, &mut BatchFiles::default(),
+    ).unwrap();
+    drop(held);
+    let copy = Key::Copy(base.id);
+    let linked = Key::Draft(save(&s, b"keep", false).unwrap().id);
+    let orphan = Key::Draft(save(&s, b"old", false).unwrap().id);
+    fs::hard_link(path(&s, linked), b.0.join("alias")).unwrap();
+    let names = [copy, linked, orphan].into_iter().map(|k| Ok(k.name().into()));
+    assert!(dir.collect_names(names, &HashSet::new(), true, &mut HashSet::new(), true).is_err());
+    assert!(path(&s, linked).try_exists().unwrap());
+    assert!(path(&s, copy).try_exists().unwrap());
+    assert!(!path(&s, orphan).try_exists().unwrap());
 }
 
 #[test]
 fn an_uncertain_draft_keeps_its_batch_copy_even_if_no_draft_was_observed() {
+    use crate::files::interruption::{fail_at, Point};
     let b = Sandbox::new();
     let s = b.store();
     let dir = Backups::at(&s, true).unwrap();
@@ -503,8 +567,14 @@ fn an_uncertain_draft_keeps_its_batch_copy_even_if_no_draft_was_observed() {
     let copy = path(&s, Key::Copy(base.id));
     let before = fs::read(&copy).unwrap();
     assert!(batch.created.contains(&Key::Copy(base.id)));
-    batch.uncertain_draft = true;
+    let snap = Snapshot::from_source(src.clone(), Enc::Utf8);
+    let _missing = crate::files::tests::scoped(&NAME_UNAVAILABLE, true);
+    let reply = fail_at(Point::AfterRename, 64, || s.stage_backup(&snap, &src, false, None, &mut batch));
+    assert!(reply.is_err_and(|e| e.raw_os_error() == Some(64)));
+    assert!(batch.uncertain_draft && !NAME_UNAVAILABLE.get());
+    assert!(batch.created.iter().all(|k| matches!(k, Key::Copy(_))));
     s.discard(batch);
+    assert_eq!(s.left_backups().unwrap().drafts, 1);
     assert_eq!(fs::read(&copy).unwrap(), before);
 }
 
@@ -584,6 +654,17 @@ fn a_large_draft_shares_one_checked_copy_without_exposing_the_footer() {
     // The base may land even before the first draft can be attempted.
     use crate::files::interruption::{fail_at, Point};
     let mut attempt = BatchFiles::default();
+    let cancel = AtomicBool::new(false);
+    let _scan = crate::files::tests::scoped(&CANCEL_SCAN, true);
+    let stopped = s.stage_backup_while(doc.snapshot(), &src, false, None, &mut attempt, &cancel);
+    assert!(stopped.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+    assert!(cancel.load(Ordering::Relaxed) && attempt.created.is_empty());
+    assert_eq!(fs::read_dir(s.folder.path.join(FOLDER)).unwrap().count(), 0);
+    let mut before_start = BatchFiles::default();
+    let stopped = s.stage_backup_while(doc.snapshot(), &src, false, None, &mut before_start, &cancel);
+    assert!(stopped.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+    assert!(before_start.attempted.is_empty());
+    cancel.store(false, Ordering::Relaxed);
     let lost = fail_at(Point::AfterRename, 64, || s.stage_backup(doc.snapshot(), &src, false, None, &mut attempt));
     assert!(lost.is_err_and(|e| e.raw_os_error() == Some(64)));
     let made = *attempt.created.first().unwrap();
@@ -609,6 +690,24 @@ fn a_large_draft_shares_one_checked_copy_without_exposing_the_footer() {
     s.clean_backups().unwrap();
     assert!(copy_path.exists() && path(&s, Key::Draft(a.id)).exists());
 
+    CANCEL_SCAN.set(true);
+    let stopped = s.check_backup_while(z, Enc::Utf8, false, &cancel);
+    assert!(stopped.is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(s.check_backup_while(a, Enc::Utf8, false, &cancel).is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+    assert_eq!(s.generations().unwrap().len(), 2);
+    let original_slots = SLOTS.map(|name| fs::read(s.folder.path.join(name)).unwrap());
+    let mut next = session(z);
+    next.tabs[0].caret = 1;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut unchecked = Unverified::default();
+    unchecked.track(z.id, &cancelled);
+    CANCEL_SCAN.set(true);
+    assert!(s.write_checked(&next, &unchecked).is_err_and(|e| e.kind() == io::ErrorKind::Interrupted));
+    assert!(cancelled.load(Ordering::Relaxed) && !s.unsure());
+    assert!(s.archived().unwrap().is_empty());
+    assert_eq!(SLOTS.map(|name| fs::read(s.folder.path.join(name)).unwrap()), original_slots);
+    assert_eq!(s.left_backups().unwrap().drafts, 2);
     let got = read(&s, z.id, false).unwrap();
     assert_eq!(got.saved, z);
     s.check_backup(z, Enc::Utf8, false).unwrap();
@@ -693,7 +792,7 @@ fn rotating_past_a_damaged_dormant_draft_preserves_the_previous_session() {
         let last = data.len() - 5;
         data[last] ^= 1; // Outer header and trailing CRC remain untouched.
         fs::write(&p, &data).unwrap();
-        let unchecked = HashSet::from([dormant.id]);
+        let unchecked = [dormant.id].into_iter().collect();
         s.write_checked(&latest, &unchecked).unwrap();
         assert_eq!(s.generations().unwrap(), [prior.clone(), latest.clone()]);
         let other = save(&s, b"new work", false).unwrap();
@@ -734,7 +833,7 @@ fn a_healthy_or_unrelated_dormant_draft_does_not_stop_cleanup() {
         // Unrelated dormant content must never be read during publication.
         let held = (!same).then(|| OpenOptions::new().read(true).share_mode(0).open(path(&s, Key::Draft(current.id))).unwrap());
         latest.tabs[0].caret = 1;
-        s.write_checked(&latest, &HashSet::from([current.id])).unwrap();
+        s.write_checked(&latest, &[current.id].into_iter().collect()).unwrap();
         drop(held);
         s.clean_backups().unwrap();
         assert!(!path(&s, Key::Draft(old.id)).exists());
@@ -790,8 +889,8 @@ fn renamed_draft(cross_volume: bool) {
     let held = [other_file, other_volume].map(|d| {
         OpenOptions::new().read(true).share_mode(0).open(path(&s, Key::Draft(d.id))).unwrap()
     });
-    let unchecked = HashSet::from([other_file.id, other_volume.id, damaged.id]);
-    assert!(!s.needs_fallback(&prior, &latest, &latest, &unchecked));
+    let unchecked = [other_file.id, other_volume.id, damaged.id].into_iter().collect();
+    assert!(!s.needs_fallback(&prior, &latest, &latest, &unchecked).unwrap());
     drop(held);
 
     let p = path(&s, Key::Draft(damaged.id));
@@ -809,8 +908,8 @@ fn renamed_draft(cross_volume: bool) {
         // The retiring draft is identified even if only the current
         // generation retained the hint. An unrelated hint is never read.
         next.tabs[2].previous_backup = Some([77; 16]);
-        assert!(!s.needs_fallback(&prior, &next, &next, &unchecked));
-        assert!(s.needs_fallback(&prior, &latest, &next, &unchecked));
+        assert!(!s.needs_fallback(&prior, &next, &next, &unchecked).unwrap());
+        assert!(s.needs_fallback(&prior, &latest, &next, &unchecked).unwrap());
     }
     s.write_checked(&next, &unchecked).unwrap();
     assert_eq!(s.load().session, next);
@@ -855,7 +954,7 @@ fn moving_a_dormant_draft_checks_the_retiring_revision_under_either_name() {
         moved.tabs[0].path = Some(to.into());
         // A match on the old name must not extend to an unrelated ID.
         let held = OpenOptions::new().read(true).share_mode(0).open(path(&s, Key::Draft(other.id))).unwrap();
-        s.write_checked(&moved, &HashSet::from([second.id, other.id])).unwrap();
+        s.write_checked(&moved, &[second.id, other.id].into_iter().collect()).unwrap();
         drop(held);
         assert_eq!(s.load().session, moved);
         if damaged {
@@ -894,7 +993,7 @@ fn a_readable_set_aside_record_protects_only_what_it_names() {
     s.clean_backups().unwrap();
     assert!(path(&s, Key::Draft(named.id)).exists() && path(&s, Key::Draft(current.id)).exists());
     assert!(!path(&s, Key::Draft(orphan.id)).exists());
-    assert_eq!(s.left_backups().unwrap().0, 2);
+    assert_eq!(s.left_backups().unwrap().drafts, 2);
 }
 
 #[test]
@@ -1032,7 +1131,7 @@ fn clearing_recent_preserves_the_recoverable_archive_and_its_draft_after_a_faile
     damaged[at] ^= 1;
     fs::write(&path, &damaged).unwrap();
     let next = session(later);
-    let unchecked = HashSet::from([later.id]);
+    let unchecked = [later.id].into_iter().collect();
     let failed = fail_at(Point::BeforeRename, 112, || store.write_checked(&next, &unchecked));
     assert!(failed.is_err() && !store.unsure());
     assert!(store.clean_backups().is_err());
@@ -1085,6 +1184,8 @@ fn unreadable_archives_explain_why_older_backups_can_accumulate_across_restarts(
 }
 
 thread_local! {
+    pub(super) static NAME_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static CANCEL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static STOP_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1118,7 +1219,7 @@ fn exiting_while_verifying_a_dormant_draft_leaves_no_session_temporary() {
         }
         let mut next = store.load().session;
         next.recent = vec![r"C:\sample\new.txt".into()];
-        let unchecked = HashSet::from([next.tabs[0].backup.unwrap()]);
+        let unchecked = [next.tabs[0].backup.unwrap()].into_iter().collect();
         STOP_CHECK.set(true);
         store.write_checked(&next, &unchecked).unwrap();
         panic!("the retiring draft was not checked");

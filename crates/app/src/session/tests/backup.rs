@@ -2044,6 +2044,53 @@ fn an_unanswered_session_publication_is_adopted_and_its_draft_used_again() {
 }
 
 #[test]
+fn a_lost_checkpoint_then_a_locked_slot_keeps_both_drafts_until_reconciled() {
+    use files::interruption::{fail_at, Point};
+    let _one = posted_alone();
+    let d = Area::new();
+    let mut a = start(&d);
+    insert(&mut a, "one");
+    durable(&mut a);
+    let old = a.tab().buf.receipt.unwrap().saved.id;
+    insert(&mut a, " two");
+    fail_at(Point::Published, 64, || {
+        a.checkpoint(true);
+        write_ends(&mut a);
+    });
+    assert!(a.journal.failed && !a.tab().buf.protected());
+    let sent = a.tab().buf.unconfirmed.unwrap().saved.id;
+    assert_ne!(sent, old);
+    let state = d.0.join("FastEdit").join(files::store::FOLDER);
+    let read_slots = || files::store::SLOTS.map(|name| fs::read(state.join(name)).unwrap());
+    let before = read_slots();
+    let ids = before.each_ref().map(|b| Session::decode_generation(b).unwrap().1.tabs[0].backup);
+    assert!(ids.contains(&Some(old)) && ids.contains(&Some(sent)));
+    let slot = files::store::SLOTS[ids.iter().position(|id| *id == Some(sent)).unwrap()];
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(state.join(slot)).unwrap();
+    a.checkpoint(true);
+    write_ends(&mut a);
+    assert!(a.journal.failed && !a.tab().buf.protected());
+    assert_eq!(a.tab().buf.unconfirmed.unwrap().saved.id, sent);
+    assert_eq!(a.tab().buf.receipt.unwrap().saved.id, old);
+    assert_eq!(count(&d), 2);
+    assert_eq!(read_generation(&a, old, false), b"one");
+    assert_eq!(read_generation(&a, sent, false), b"one two");
+    drop(held);
+    assert_eq!(read_slots(), before);
+    durable(&mut a);
+    assert!(a.tab().buf.protected() && a.tab().buf.unconfirmed.is_none());
+    assert_eq!(a.tab().buf.receipt.unwrap().saved.id, sent);
+    assert_eq!(read_slots(), before);
+    assert_eq!(count(&d), 2);
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
+    assert_eq!(bytes(&a), b"one two");
+    assert_eq!(read_generation(&a, old, false), b"one");
+    assert_eq!(read_generation(&a, sent, false), b"one two");
+}
+
+#[test]
 fn a_draft_that_cannot_be_written_keeps_its_predecessor_and_not_the_others() {
     use files::interruption::{before_reply, fail_at, Point};
     let _one = posted_alone();
@@ -2771,15 +2818,19 @@ fn a_damaged_archive_warns_about_recent_paths_even_when_backups_are_switched_off
     let state = d.0.join("FastEdit").join(files::store::FOLDER);
     let archive = state.join(format!("session.0.{}.bad", files::unique()));
     fs::write(&archive, b"unknown").unwrap();
+    let part = draft_dir(&d).join(format!("{:032x}.draft.part", 41));
+    fs::write(&part, b"unfinished").unwrap();
     a.forget();
     a.set_backup(false);
     finish(&mut a);
     assert_eq!(fs::read(&archive).unwrap(), b"unknown");
     let notice = a.kept.as_deref().unwrap();
     assert!(notice.contains("最近檔案") && notice.contains("已停用備份") && notice.contains("舊備份"), "{notice}");
+    assert!(notice.contains("1 份草稿") && notice.contains("1 份未完成") && notice.contains(".part"), "{notice}");
+    assert_eq!(fs::read(part).unwrap(), b"unfinished");
     let store = a.journal.store.as_ref().unwrap().lock().unwrap();
     assert!(store.generations().unwrap().iter().all(|s| s.recent.is_empty()));
-    assert_eq!(count(&d), 1);
+    assert_eq!(count(&d), 2);
     assert_eq!(bytes(&a), b"kept");
 }
 
@@ -2953,6 +3004,75 @@ fn a_retained_draft_losing_its_name_gets_a_distinct_number_on_disk() {
     let unnamed = &a.journal.last.as_ref().unwrap().tabs;
     assert_ne!(unnamed[0].untitled, unnamed[1].untitled);
     assert!(a.checkpoint(true));
+}
+
+#[test]
+fn a_plain_draft_with_a_later_encrypted_copy_is_upgraded_before_new_receipts() {
+    use std::io::Write;
+    let _one = posted_alone();
+    let d = Area::new();
+    let old = {
+        let a = start(&d);
+        let path = d.0.join("large.txt");
+        let len = fastedit_core::SMALL_FILE + 1;
+        let mut file = fs::File::create_new(&path).unwrap();
+        file.set_len(len).unwrap();
+        file.write_all(b"old\n").unwrap();
+        let source = Source::from_file(&path, file, len, Arc::new(|| {}));
+        assert!(source.build_index(Enc::Utf8, 1, &AtomicBool::new(false), &|_| {}));
+        let mut doc = Document::new(Snapshot::from_source(source.clone(), Enc::Utf8));
+        doc.edit(0, 3, b"draft", 0, EditKind::Single);
+        let mut s = a.journal.store.as_ref().unwrap().lock().unwrap();
+        let saved = s.write_backup(doc.snapshot(), &source, false, None).unwrap();
+        let entry = Entry { backup: Some(saved.id), enc: Some(Enc::Utf8), ..Default::default() };
+        s.write_session(&Session { tabs: vec![entry], ..Default::default() }).unwrap();
+        saved
+    };
+    let copy = fs::read_dir(draft_dir(&d)).unwrap().map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "base")).unwrap();
+    if old.encrypted {
+        // A volume encrypting all new files cannot supply this fixture.
+        assert!(Stamp::of_path(&copy).unwrap().encrypted);
+        return;
+    }
+    if !encrypt_fixture(&copy) {
+        assert!(!Stamp::of_path(&copy).unwrap().encrypted);
+        return;
+    }
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
+    let b = &a.tab().buf;
+    assert_eq!(b.doc.snapshot().read(0, 6, Access::Block).unwrap(), b"draft\n");
+    let mixed = b.receipt.unwrap().saved;
+    assert_eq!(mixed.id, old.id);
+    assert!(!mixed.encrypted && mixed.requires_encryption() && !b.protected());
+    assert!(b.backup_stamp().is_some_and(|s| s.encrypted));
+    {
+        let s = a.journal.store.as_ref().unwrap().lock().unwrap();
+        s.check_backup(mixed, Enc::Utf8, false).unwrap();
+        assert!(s.check_backup(mixed, Enc::Utf8, true).is_err());
+    }
+    durable(&mut a);
+    let rebuilt = a.tab().buf.receipt.unwrap().saved;
+    assert!(rebuilt.encrypted && a.tab().buf.protected());
+    assert_ne!(rebuilt.id, mixed.id);
+    assert_eq!(rebuilt.base, mixed.base);
+    {
+        let s = a.journal.store.as_ref().unwrap().lock().unwrap();
+        s.check_backup(mixed, Enc::Utf8, false).unwrap();
+        s.check_backup(rebuilt, Enc::Utf8, true).unwrap();
+    }
+    insert(&mut a, "new ");
+    crate::window::pump_queued(&mut a);
+    durable(&mut a);
+    let edited = a.tab().buf.receipt.unwrap().saved;
+    assert_ne!(edited.id, rebuilt.id);
+    assert!(edited.encrypted && a.tab().buf.protected());
+    drop(a);
+    let mut a = start(&d);
+    run_posted(&mut a, |a| !a.tab().buf.restoring());
+    assert_eq!(a.tab().buf.receipt.unwrap().saved, edited);
+    assert_eq!(a.tab().buf.doc.snapshot().read(0, 10, Access::Block).unwrap(), b"new draft\n");
 }
 
 #[test]

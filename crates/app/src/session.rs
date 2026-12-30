@@ -680,7 +680,9 @@ impl App {
 
     fn record_error(&mut self, e: io::Error, recorded: bool) {
         crate::diagnostics::failure(crate::diagnostics::Stage::Session, e.raw_os_error());
-        let why = if recorded {
+        let why = if !recorded && e.kind() == io::ErrorKind::Interrupted {
+            "工作階段更新已中斷，保留上次的紀錄，將重新核對".to_owned()
+        } else if recorded {
             format!("已寫入工作階段，清理舊紀錄未完成，將重試（{e}）")
         } else {
             format!("無法更新工作階段或設定。請檢查可用空間與寫入權限（{e}）")

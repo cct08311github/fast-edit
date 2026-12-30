@@ -121,6 +121,17 @@ fn reader(file: &File, path: Option<&Path>, name: &[u16]) -> io::Result<File> {
     }
 }
 
+/// Session and preference records only own the unnamed stream. Never
+/// replace a file that would discard data we cannot account for.
+pub(super) fn require_private_record(file: &File) -> io::Result<()> {
+    for (name, _) in list(file)? {
+        if is_named(&name)? {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "私用紀錄另有附加資料流"));
+        }
+    }
+    Ok(())
+}
+
 fn catalog(file: &File) -> io::Result<Vec<(Vec<u16>, i64)>> {
     let mut streams = Vec::new();
     for (name, size) in list(file)? {

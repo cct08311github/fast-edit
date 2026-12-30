@@ -1396,7 +1396,8 @@ fn save_all_reads_a_waiting_draft_back_before_saving_it() {
         assert!(a.may_quit());
         drop(a);
 
-        let (count, drafts) = crate::files::store::Store::at(dir.0.clone()).unwrap().left_backups().unwrap();
+        let left = crate::files::store::Store::at(dir.0.clone()).unwrap().left_backups().unwrap();
+        let (count, drafts) = (left.drafts, left.folder);
         assert!(count > 0);
         let mut a = app();
         a.begin_session(Some(dir.0.clone()));

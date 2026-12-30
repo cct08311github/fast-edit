@@ -148,6 +148,13 @@ impl App {
         t.replace_bytes(doc, source);
         let b = &mut t.buf;
         b.stamp = stamp;
+        // A once-plain draft might now rely on an encrypted copy.
+        // Keep the old receipt readable until its replacement commits.
+        // Directory encryption alone says nothing about the original.
+        if !saved.encrypted && saved.requires_encryption() {
+            b.protection.require();
+            b.confirm_original |= b.path.is_some();
+        }
         b.parked = None;
         b.state = State::Ready;
         b.start = start;

@@ -298,6 +298,23 @@ fn diagnostics_refuse_redirected_roots_and_subdirectories() {
 }
 
 #[test]
+fn an_interrupted_crash_report_cannot_occupy_the_first_report_name() {
+    use crate::files::interruption::{fail_at, Point};
+    let b = Sandbox::new();
+    let root = b.0.join("FastEdit");
+    for point in [Point::Sync, Point::BeforeRename] {
+        let error = fail_at(point, 112, || crash_at(&b.0, "partial.rs:1")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(112));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+    crash_at(&b.0, "complete.rs:2").unwrap();
+    assert!(crash_at(&b.0, "next.rs:3").is_err());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(root.join("crash.txt")).unwrap(),
+        format!("FastEdit {}\ncomplete.rs:2\n", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
 fn crash_report_never_replaces_an_existing_file_or_follows_links() {
     let b = Sandbox::new();
     let root = b.0.join("FastEdit");
@@ -761,7 +778,7 @@ fn a_collision_cleans_only_the_observed_temporary_name() {
     let before = fs::read(b.dir().join(SETTINGS)).unwrap();
     // A pinned directory can have a different spelling from the expected one.
     alternate_case(&mut s.folder.expected);
-    let collision = s.publish(SETTINGS, |file| file.write_all(b"other"), || Ok(false));
+    let collision = s.publish(SETTINGS, vec![], |file| file.write_all(b"other"), || Ok(false));
     assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(b.dir().join(SETTINGS)).unwrap(), before);
     let mut names: Vec<_> = fs::read_dir(b.dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -863,6 +880,7 @@ fn errors_before_the_rename_leave_both_generations_untouched() {
     let replacement = session(3).encode_generation(3).unwrap();
     let result = store.publish(
         SLOTS[0],
+        vec![],
         |partial| {
             partial.write_all(&replacement[..8])?;
             Err(io::ErrorKind::StorageFull.into())
@@ -872,7 +890,7 @@ fn errors_before_the_rename_leave_both_generations_untouched() {
     assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::StorageFull));
     assert_eq!(snapshot(), before);
     // If the destination unexpectedly exists the no-replace rename fails.
-    assert!(store.publish(SLOTS[0], |f| f.write_all(&replacement), || Ok(false)).is_err());
+    assert!(store.publish(SLOTS[0], vec![], |f| f.write_all(&replacement), || Ok(false)).is_err());
     assert_eq!(snapshot(), before);
     assert_eq!(fs::read_dir(b.dir()).unwrap().count(), 3);
     let busy = OpenOptions::new().read(true).share_mode(0).open(b.dir().join(SLOTS[1])).unwrap();
@@ -1064,6 +1082,84 @@ fn a_busy_linked_or_interrupted_archive_keeps_its_original_and_can_be_retried() 
 }
 
 #[test]
+fn individual_encryption_survives_settings_both_slots_and_archive_cleanup() {
+    use crate::files::interruption::{fail_at, Point};
+    use crate::session::tests::encrypt_fixture;
+    let b = Sandbox::new();
+    let mut store = b.store();
+    store.load();
+    store.write_settings(&Settings::default()).unwrap();
+    store.write_session(&session(1)).unwrap();
+    let settings = b.dir().join(SETTINGS);
+    let slots = SLOTS.map(|name| b.dir().join(name));
+    let archive = b.dir().join(format!("session.1.{}.bad", unique()));
+    fs::write(&archive, session(9).encode_generation(7).unwrap()).unwrap();
+    for path in [&settings, &slots[0], &archive] {
+        if !encrypt_fixture(path) {
+            eprintln!("EFS unavailable on the test volume");
+            return;
+        }
+    }
+    let preferences = Settings { recent: false, font_size: 19, ..Default::default() };
+    let before = fs::read(&settings).unwrap();
+    assert!(fail_at(Point::Encrypt, 5, || store.write_settings(&preferences)).is_err());
+    assert_eq!(fs::read(&settings).unwrap(), before);
+    store.write_settings(&preferences).unwrap();
+    store.write_session(&session(2)).unwrap();
+    store.write_session(&session(3)).unwrap();
+    assert_eq!(store.forget_old_recent().unwrap(), None);
+    let mut older = session(2);
+    older.recent.clear();
+    let mut archived = session(9);
+    archived.recent.clear();
+    assert_eq!(fs::read(&archive).unwrap(), archived.encode_generation(7).unwrap());
+    assert_eq!(store.generations().unwrap(), [session(3), older]);
+    for path in [&settings, &slots[0], &slots[1], &archive] {
+        assert!(super::super::Stamp::of_path(path).unwrap().encrypted);
+    }
+    drop(store);
+    let loaded = b.store().load();
+    assert_eq!(loaded.settings, preferences);
+    assert_eq!(loaded.session, session(3));
+}
+
+#[test]
+fn private_publications_never_discard_a_custom_access_list_or_an_extra_stream() {
+    let b = Sandbox::new();
+    let mut store = b.store();
+    store.load();
+    store.write_settings(&Settings::default()).unwrap();
+    let settings = b.dir().join(SETTINGS);
+    let old = fs::read(&settings).unwrap();
+    let archive = b.dir().join(format!("session.0.{}.bad", unique()));
+    let archived = session(5).encode_generation(8).unwrap();
+    fs::write(&archive, &archived).unwrap();
+    for path in [&settings, &archive] {
+        let file = OpenOptions::new().access_mode((READ_CONTROL | WRITE_DAC).0).open(path).unwrap();
+        crate::files::access::Descriptor::private().unwrap().copy_to(&file, false).unwrap();
+    }
+    let access = crate::files::access_list(&settings).unwrap();
+    assert!(store.write_settings(&Settings { backup: false, ..Default::default() }).is_err());
+    assert_eq!(fs::read(&settings).unwrap(), old);
+    assert_eq!(crate::files::access_list(&settings).unwrap(), access);
+    store.write_session(&session(1)).unwrap();
+    store.write_session(&session(2)).unwrap();
+    for _ in 0..2 {
+        let warning = store.forget_old_recent().unwrap().unwrap();
+        assert!(warning.contains("人工") && warning.contains("最近檔案"));
+        assert_eq!(fs::read(&archive).unwrap(), archived);
+    }
+    let target = b.dir().join(SLOTS[0]);
+    let mut stream = target.as_os_str().to_owned();
+    stream.push(":note");
+    fs::write(&stream, b"kept").unwrap();
+    let before = SLOTS.map(|n| fs::read(b.dir().join(n)).unwrap());
+    assert!(store.write_session(&session(3)).is_err());
+    assert_eq!(SLOTS.map(|n| fs::read(b.dir().join(n)).unwrap()), before);
+    assert_eq!(fs::read(stream).unwrap(), b"kept");
+}
+
+#[test]
 fn a_private_archive_with_extra_streams_is_never_silently_replaced() {
     let b = Sandbox::new();
     let mut store = b.store();
@@ -1074,7 +1170,11 @@ fn a_private_archive_with_extra_streams_is_never_silently_replaced() {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":evidence");
     fs::write(&stream, b"kept").unwrap();
-    assert!(store.forget_old_recent().is_err());
+    for _ in 0..2 {
+        let warning = store.forget_old_recent().unwrap().unwrap();
+        assert!(warning.contains("人工") && warning.contains("最近檔案"));
+        assert!(warning.contains(&b.dir().display().to_string()));
+    }
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::read(&stream).unwrap(), b"kept");
 }

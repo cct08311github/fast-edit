@@ -325,7 +325,11 @@ impl View {
 
     pub fn forget_failed_texts(&mut self) {
         self.retain_texts(|_, row| !row.line.layout_failed());
-        self.forget_frame();
+        // This paint actually displayed the other rows. Keep their hit
+        // positions together with the origin and scale used to draw them,
+        // but never reuse the incomplete frame on the next paint.
+        self.previous.clear();
+        self.changes.clear();
     }
 
     pub(crate) fn before_splice(&mut self, shift: Shift) {
@@ -775,13 +779,12 @@ mod tests {
         let source = Source::from_bytes(b"hello".to_vec(), Enc::Utf8);
         app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
         let mut p = app.here();
-        for mode in ["clear", "failed", "changes"] {
+        for mode in ["clear", "changes"] {
             let mut row = p.row(0).unwrap();
             p.view.visible_rows(p.dpi, [(&mut row, 0.0)].into_iter());
             assert!(p.hit(32, 0).is_some());
             match mode {
                 "clear" => p.view.clear_texts(),
-                "failed" => p.view.forget_failed_texts(),
                 _ => {
                     for revision in 0..=1024 {
                         p.view.before_splice(Shift { revision, span: (0, 0, 1), group: None });
@@ -794,6 +797,27 @@ mod tests {
             assert!(p.hit(32, 0).is_none(), "{mode}");
             assert!(p.view.previous.is_empty() && p.view.rows.is_empty() && p.view.changes.is_empty());
         }
+    }
+
+    #[test]
+    fn a_partial_paint_keeps_the_actual_origin_and_scale_until_the_next_frame() {
+        let mut app = App::new(HWND::default(), 96.0).unwrap();
+        let source = Source::from_bytes(b"hello".to_vec(), Enc::Utf8);
+        app.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        let mut p = app.here();
+        let mut row = p.row(0).unwrap();
+        p.view.visible_rows(p.dpi, [(&mut row, 0.0)].into_iter());
+        let Some(Point::Row { start, x }) = p.hit(88, 1) else { panic!("missing row") };
+        p.view.forget_failed_texts();
+        p.view.gutter += 20.0;
+        p.dpi *= 1.25;
+        let Some(Point::Row { start: same, x: offset }) = p.hit(88, 1) else { panic!("lost painted row") };
+        assert_eq!((same, offset), (start, x));
+        assert!(p.view.previous.is_empty() && p.view.changes.is_empty());
+        p.view.visible_rows(p.dpi, [(&mut row, 0.0)].into_iter());
+        assert!(matches!(p.hit(88, 1), Some(Point::Row { x: next, .. }) if next != x));
+        p.view.clear_texts();
+        assert!(p.hit(88, 1).is_none());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! A backup belongs to one immutable revision of one tab. A prepared
 //! file is not a receipt until the referencing session has been synced.
 use super::*;
-use crate::files::{self, store::backup::{BatchFiles, Saved}};
+use crate::files::{self, store::backup::{BatchFiles, Remaining, Saved, Unverified}};
 use fastedit_core::session::recordable;
 use crate::tab::{Buffer, Version};
 use fastedit_core::SMALL_FILE;
@@ -25,7 +25,8 @@ impl Buffer {
             || (self.backup_warning.is_none()
                 && self.receipt.is_some_and(|r| {
                     r.revision == self.doc.revision() && r.source == self.source.id()
-                        && (!self.backup_stamp().is_some_and(|s| s.encrypted) || r.saved.encrypted)
+                        && (r.saved.encrypted
+                            || (!self.backup_stamp().is_some_and(|s| s.encrypted) && !r.saved.requires_encryption()))
                 }))
     }
 }
@@ -117,6 +118,7 @@ struct Work {
     /// The look at the original did not say whether it is encrypted now.
     unknown: bool,
     probing: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     protection: Arc<crate::protection::Protection>,
     current: bool,
     snap: Snapshot,
@@ -130,7 +132,7 @@ struct Work {
 struct Batch {
     record: Session,
     work: Vec<Work>,
-    unverified: HashSet<[u8; 16]>,
+    unverified: Unverified,
     unrecorded: Vec<(u64, &'static str)>,
 }
 
@@ -149,7 +151,7 @@ struct Report {
     cleanup: Option<String>,
     recent_warning: Option<String>,
     unsure: bool,
-    left: Option<(usize, PathBuf)>,
+    left: Option<Remaining>,
 }
 
 /// Held by the one look at an original that has not come back yet.
@@ -250,37 +252,51 @@ impl Batch {
                 entry.stamp.get_or_insert_default().encrypted = true;
                 entry.confirm_original |= entry.path.is_some() && !w.stamp.is_some_and(|s| s.encrypted);
             }
-            let encrypted = w.encrypted || required;
+            let inherited = w.previous.is_some_and(|r| r.saved.requires_encryption());
+            let encrypted = w.encrypted || required || inherited;
             if blocked.is_none() && w.current && (!encrypted || w.previous.is_some_and(|r| r.saved.encrypted)) {
                 continue;
             }
+            let verify = |previous| store.check_backup_while(previous, w.snap.enc, encrypted, &w.cancel);
+            let mut stage = |protect, reuse| {
+                store.stage_backup_while(&w.snap, &w.source, protect, reuse, files, &w.cancel)
+            };
             let mut saved = if let Some(e) = blocked {
                 Err(e)
-            } else if let Some(previous) = w.previous.filter(|r| r.revision == w.revision).map(|r| r.saved) {
+            } else if let Some(previous) = w.previous
+                .filter(|r| r.revision == w.revision && (!encrypted || r.saved.encrypted))
+                .map(|r| r.saved)
+            {
                 // A receipt alone cannot prove that the file still exists.
-                match store.check_backup(previous, w.snap.enc, encrypted) {
+                match verify(previous) {
                     Ok(()) => Ok(previous),
-                    Err(_) => store.stage_backup(&w.snap, &w.source, encrypted, None, files),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e),
+                    Err(_) => stage(encrypted, None),
                 }
             } else {
                 // A new revision can still refer to an older base. Do
                 // not trust its timestamps as the last check before exit.
                 let reuse = w.previous.and_then(|r| {
                     let base = r.saved.base?;
-                    if w.verify_base && store.check_backup(r.saved, w.snap.enc, encrypted).is_err() {
+                    // Verify the old pair under its actual protection.
+                    // save_base_while enforces the new requirement before
+                    // reusing a copy, even when the draft was plain.
+                    if w.verify_base && store.check_backup_while(r.saved, w.snap.enc, false, &w.cancel).is_err() {
                         return None;
                     }
                     Some(base)
                 });
-                store.stage_backup(&w.snap, &w.source, encrypted, reuse, files)
+                stage(encrypted, reuse)
             };
             // Only a guess asked for encryption, and this computer or disk
             // cannot provide it: a plain draft is better than none.
-            if w.unknown && w.opened_plain && !required && saved.as_ref().is_err_and(|e| store.cannot_encrypt(e)) {
+            if w.unknown && w.opened_plain && !required && !inherited
+                && saved.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::Interrupted && store.cannot_encrypt(e))
+            {
                 match w.protection.checkpoint() {
                     Ok(Some(guard)) => {
                         plain.push(guard);
-                        saved = store.stage_backup(&w.snap, &w.source, false, None, files);
+                        saved = stage(false, None);
                     }
                     Ok(None) => {}
                     Err(e) => saved = Err(e),
@@ -296,11 +312,15 @@ impl Batch {
                     report.receipts.push((w.tab, w.token, Receipt { revision: w.revision, source: w.source.id(), saved }));
                 }
                 Err(e) => {
-                    crate::diagnostics::failure(crate::diagnostics::Stage::Backup, e.raw_os_error());
-                    report.failed.push((w.tab, w.token, format!("未能備份最新修改，請先存檔（{e}）")));
+                    // The old document may have been closed or replaced
+                    // while we scanned it. Keep its last committed entry.
+                    if e.kind() != io::ErrorKind::Interrupted || !w.cancel.load(Ordering::Relaxed) {
+                        crate::diagnostics::failure(crate::diagnostics::Stage::Backup, e.raw_os_error());
+                        report.failed.push((w.tab, w.token, format!("未能備份最新修改，請先存檔（{e}）")));
+                    }
                     if let Some(mut old) = w.fallback.clone() {
                         if let Some(id) = old.backup {
-                            self.unverified.insert(id);
+                            self.unverified.track(id, &w.cancel);
                         }
                         let new = &self.record.tabs[w.index];
                         old.mark = new.mark;
@@ -375,7 +395,7 @@ impl App {
     fn prepare(&self, check_receipts: bool) -> io::Result<Batch> {
         let mut record = Session::default();
         let mut work = vec![];
-        let mut unverified = HashSet::new();
+        let mut unverified = Unverified::default();
         let mut unrecorded = vec![];
         // Numbers for drafts that lose their name here, unlike any in use.
         let mut taken: HashSet<u32> = self.tabs.iter()
@@ -422,7 +442,7 @@ impl App {
                     && !given_up && !b.dormant_draft()
             });
             if let Some(kept) = retained {
-                unverified.extend(kept.backup);
+                if let Some(id) = kept.backup { unverified.track(id, &b.cancel); }
                 entry = Some(retained_entry(tab, kept, &mut number));
             } else if draft && b.parked.is_some() && !b.dormant_draft() {
                 // Nothing has been read, so there is nothing to draft. Keep
@@ -431,7 +451,7 @@ impl App {
                 let last = self.journal.last.iter().flat_map(|s| &s.tabs);
                 let kept = old.or_else(|| last.into_iter().find(|e| path.is_some() && e.path.as_deref() == path));
                 if let Some(kept) = kept {
-                    unverified.extend(kept.backup);
+                    if let Some(id) = kept.backup { unverified.track(id, &b.cancel); }
                     entry = Some(retained_entry(tab, kept, &mut number));
                 }
                 if !b.protected() {
@@ -460,7 +480,7 @@ impl App {
                 e.previous_backup = old.and_then(|e| e.previous_backup);
                 match b.parked {
                     Some(Parked::Draft(id)) => {
-                        unverified.insert(id);
+                        unverified.track(id, &b.cancel);
                         e.backup = Some(id);
                         e.encrypt_next = b.protection.required() && !stamp.is_some_and(|s| s.encrypted);
                         e.confirm_original |= e.encrypt_next && e.path.is_some();
@@ -491,6 +511,7 @@ impl App {
                             opened_plain: b.stamp.is_some_and(|s| !s.encrypted),
                             unknown: false,
                             probing: b.probing.clone(),
+                            cancel: b.cancel.clone(),
                             protection: b.protection.clone(),
                             current,
                             snap: b.doc.snapshot().clone(),
@@ -728,10 +749,12 @@ impl App {
                         }
                         if purge {
                             a.kept = Some(match report.left.take() {
-                                Some((n, folder)) if n > 0 => format!(
-                                    "已停用備份。仍有 {n} 份待檢查的舊備份沒有刪除，位置：{}",
-                                    folder.display()
-                                ),
+                                Some(Remaining { drafts, copies, parts, folder }) if (drafts, copies, parts) != (0, 0, 0) => {
+                                    format!(
+                                        "已停用備份。待檢查的舊備份有 {drafts} 份草稿、{copies} 份副本、{parts} 份未完成的暫存檔（.part），位置：{}",
+                                        folder.display()
+                                    )
+                                }
                                 _ => "已停用備份並清理未使用的檔案，關閉時會詢問未儲存的修改".into(),
                             });
                         }

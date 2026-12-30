@@ -95,11 +95,13 @@ impl Snapshot {
     pub fn can_splice(&self, start: u64, end: u64, text: &[u8], access: Access) -> Option<bool> {
         let enc = self.enc;
         let unit = enc.unit() as u64;
-        if (self.cr_only() && enc.after_nth_newline(text, 1).is_some())
-            || start > end || end > self.len() || !start.is_multiple_of(unit)
+        if start > end || end > self.len() || !start.is_multiple_of(unit)
             || (end != self.len() && !end.is_multiple_of(unit)) || (start < 3 && start < self.signature()?)
         {
             return Some(false);
+        }
+        if let Err(e) = self.check_breaks(text) {
+            return (e.kind() != io::ErrorKind::WouldBlock).then_some(false);
         }
         let edge = |at: u64, after: Option<&[u8]>| {
             let base = at.saturating_sub(16);
@@ -161,13 +163,11 @@ impl Snapshot {
         let mut original = Vec::new();
         for change in changes.iter().rev() {
             check_cancel(cancel)?;
-            if self.cr_only() && change.text.contains('\n') {
-                return Err(invalid("純 CR 文件請先統一換行格式"));
-            }
             if change.text.len() as u64 > HISTORY_BYTES {
                 return Err(invalid("取代文字超過復原容量"));
             }
             let bytes = self.enc.encode(change.text).map_err(|_| invalid("取代文字無法以目前編碼無損表示"))?;
+            self.check_breaks(&bytes)?;
             if change.end - change.start == bytes.len() as u64 {
                 self.read_into(change.start, change.end, &mut original)?;
                 if original == bytes {

@@ -489,14 +489,34 @@ fn a_late_cr_index_cannot_publish_a_contradictory_backup() {
         let src = Source::from_file(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
         let mut doc = Document::new(Snapshot::from_source(src.clone(), enc));
         let at = enc.unit() as u64;
-        doc.try_edit(at, at, &enc.encode("x\ny").unwrap(), at, EditKind::Single).unwrap();
+        let change = fastedit_core::batch::Change { start: at, end: at, text: "x\ny" };
+        let insert = enc.encode(change.text).unwrap();
+        let revision = doc.revision();
+        assert_eq!(doc.try_edit(at, at, &insert, at, EditKind::Single).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(doc.snapshot().can_splice(at, at, &insert, Access::Block), None);
+        assert!(doc.snapshot().prepare(&[change], &Default::default()).is_err());
+        assert_eq!(doc.revision(), revision);
+        assert!(!doc.dirty() && !doc.has_history());
         assert!(src.build_index(enc, 1, &AtomicBool::new(false), &|_| {}));
         assert!(doc.snapshot().cr_only());
-        for original in [None, Some(src.as_ref())] {
-            assert!(backup::write(io::sink(), doc.snapshot(), original).is_err());
+        assert_eq!(doc.try_edit(at, at, &insert, at, EditKind::Single).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(doc.snapshot().can_splice(at, at, &insert, Access::Block), Some(false));
+        assert!(doc.snapshot().prepare(&[change], &Default::default()).is_err());
+        assert_eq!(doc.revision(), revision);
+        doc.try_edit(at, at, &enc.encode("x\ry").unwrap(), at, EditKind::Single).unwrap();
+        let expected = enc.encode("ax\ry\rb").unwrap();
+        for original in [None, Some(&src)] {
+            let data = encode(doc.snapshot(), original.map(Arc::as_ref));
+            let (restored, _) = decode(&data, original).unwrap();
+            assert_eq!(restored.read(0, restored.len(), Access::Block).unwrap(), expected);
+            assert!(restored.cr_only());
+            assert_eq!(restored.newlines(), Some(2));
         }
         assert!(doc.undo(0).is_some());
+        assert_eq!(doc.snapshot().read(0, doc.snapshot().len(), Access::Block).unwrap(), bytes);
         assert!(backup::write(io::sink(), doc.snapshot(), None).is_ok());
+        assert!(doc.redo(0).is_some());
+        assert_eq!(doc.snapshot().read(0, doc.snapshot().len(), Access::Block).unwrap(), expected);
     }
 }
 
@@ -539,9 +559,14 @@ fn a_late_lf_in_the_base_keeps_both_backup_formats_readable() {
         let path = support::TempFile::new("late-lf", &bytes);
         let base = Source::from_file(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
         let mut doc = Document::new(Snapshot::from_source(base.clone(), enc));
-        doc.try_edit(0, 0, &enc.encode("added\n").unwrap(), 0, EditKind::Single).unwrap();
+        let added = enc.encode("added\n").unwrap();
+        assert_eq!(doc.try_edit(0, 0, &added, 0, EditKind::Single).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(!doc.has_history());
         assert!(base.build_index(enc, 2, &AtomicBool::new(false), &|_| {}));
         assert!(!doc.snapshot().cr_only());
+        doc.try_edit(0, 0, &added, 0, EditKind::Single).unwrap();
+        let expected = [added, bytes].concat();
+        assert_eq!(doc.snapshot().read(0, doc.snapshot().len(), Access::Block).unwrap(), expected);
         round_trip(doc.snapshot(), Some(&base));
         round_trip(doc.snapshot(), None);
     }

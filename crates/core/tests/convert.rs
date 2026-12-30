@@ -253,6 +253,36 @@ fn private_and_extended_big5_codes_are_flagged_in_both_directions() {
 }
 
 #[test]
+fn a_signature_split_across_output_characters_is_reported_before_any_write() {
+    for (to, text, signature) in [
+        (Enc::Windows1252, "ï»¿text", b"\xef\xbb\xbf".as_slice()),
+        (Enc::Windows1252, "ÿþtext", b"\xff\xfe"),
+        (Enc::Windows1252, "þÿtext", b"\xfe\xff"),
+        (Enc::Utf16Le, "\u{bbef}\u{00bf}text", b"\xef\xbb\xbf"),
+        (Enc::Utf16Be, "\u{efbb}\u{bf00}text", b"\xef\xbb\xbf"),
+    ] {
+        let expected = to.encode(text).unwrap();
+        assert!(expected.starts_with(signature));
+        for marked in [false, true] {
+            let s = snapshot(Enc::Utf8, encoded(Enc::Utf8, marked, text));
+            let (r, out) = run(&s, encoding(to), [0; 3]);
+            assert_eq!((r.errors, r.irreversible), (1, 1), "{to:?}");
+            assert_eq!(r.samples, [Problem { offset: if marked { 3 } else { 0 }, kind: ProblemKind::Irreversible }]);
+            assert!(out.is_empty());
+            if !to.is_legacy() {
+                let (r, out) = run(&s, Target::Encoding { enc: to, bom: true }, [0; 3]);
+                assert_eq!(r.errors, 0);
+                assert_eq!(out, encoded(to, true, text));
+            }
+        }
+        let inside = format!("a{text}");
+        let (r, out) = run(&snapshot(Enc::Utf8, inside.as_bytes().to_vec()), encoding(to), [0; 3]);
+        assert_eq!(r.errors, 0);
+        assert_eq!(out, to.encode(&inside).unwrap());
+    }
+}
+
+#[test]
 fn aliases_and_unintended_signatures_cannot_silently_change_text() {
     let s = snapshot(Enc::Utf8, "\u{e843}\u{e5e5}".as_bytes().to_vec());
     let (r, _) = run(&s, encoding(Enc::Gb18030), [0; 3]);

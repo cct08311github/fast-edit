@@ -133,10 +133,7 @@ impl Document {
         if start > end || end > self.cur.len() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "修改範圍錯誤或超出文件，已保留原文"));
         }
-        if self.cur.cr_only() && self.cur.enc.after_nth_newline(text, 1).is_some() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "純 CR 文件請先統一換行格式"));
-        }
-        Ok(())
+        self.cur.check_breaks(text)
     }
 
     /// Replace `[start, end)` or report invalid input before changing any state.

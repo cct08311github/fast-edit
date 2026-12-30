@@ -288,7 +288,7 @@ impl Snapshot {
     /// Only the original leading bytes can be a signature. An edit may
     /// expose U+FEFF in the text or insert one before the first character.
     pub fn signature(&self) -> Option<u64> {
-        if self.format.is_some_and(|f| f.start == 0) {
+        if self.enc.is_legacy() || self.format.is_some_and(|f| f.start == 0) {
             return Some(0);
         }
         match self.parts().next() {
@@ -310,6 +310,19 @@ impl Snapshot {
 
     pub fn cr_only(&self) -> bool {
         self.cr_mode().unwrap_or(false)
+    }
+
+    /// An edit containing LF cannot be committed until we know whether
+    /// the original uses CR alone. Other edits need not wait for the index.
+    pub(crate) fn check_breaks(&self, text: &[u8]) -> io::Result<()> {
+        let mode = self.cr_mode();
+        if mode == Some(false) || self.enc.after_nth_newline(text, 1).is_none() {
+            return Ok(());
+        }
+        if mode.is_none() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "尚未完成換行索引"));
+        }
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "純 CR 文件請先統一換行格式"))
     }
 
     pub(crate) fn parts(&self) -> impl Iterator<Item = Part<'_>> {
@@ -691,6 +704,41 @@ mod tests {
         s.append_part(Part::File(&src, 0, 4)).unwrap();
         assert_eq!(s.newlines(), Some(2));
         assert_eq!(s.line_start(1, Access::Block), Some(2));
+    }
+
+    #[test]
+    fn mixed_edits_keep_every_subtrees_bytes_height_and_line_counts() {
+        fn check(link: &Link) -> (u32, u64, u64, u64, u64) {
+            let Some(node) = link else { return (0, 0, 0, 0, 0) };
+            let (lh, ll, lp, ln, la) = check(&node.left);
+            let (rh, rl, rp, rn, ra) = check(&node.right);
+            let p = &node.piece;
+            assert!(p.len > 0 && lh.abs_diff(rh) <= 1);
+            let n = ln + p.newlines.unwrap() + rn;
+            let actual = (lh.max(rh) + 1, ll + p.len + rl, lp + 1 + rp, n, la + p.text.retained() + ra);
+            assert_eq!((node.height, node.len, node.pieces, node.newlines.unwrap(), node.added), actual);
+            actual
+        }
+        let mut bytes = b"abcd\n".repeat(160);
+        let mut s = Snapshot::from_source(Source::from_bytes(bytes.clone(), Enc::Utf8), Enc::Utf8);
+        let mut seed = 42_u64;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize % n
+        };
+        for step in 0..2048 {
+            let start = pick(bytes.len() + 1);
+            let end = if step % 3 == 0 { start } else { (start + 1 + pick(9)).min(bytes.len()) };
+            let text = [b"add\nhere".as_slice(), b"", b"x\n"][step % 3];
+            let old_bound = s.added_bound;
+            s = s.replace(start as u64, end as u64, text).0;
+            bytes.splice(start..end, text.iter().copied());
+            let (_, len, _, lines, retained) = check(&s.root);
+            assert_eq!(len as usize, bytes.len());
+            assert_eq!(lines as usize, bytes.iter().filter(|&&c| c == b'\n').count());
+            assert!(s.added_bound <= retained && s.added_bound <= old_bound + 1024);
+            assert_eq!(s.read(0, len, Access::Cached).unwrap(), bytes);
+        }
     }
 
     #[test]

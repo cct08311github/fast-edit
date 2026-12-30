@@ -342,10 +342,14 @@ pub fn scan(o: &Opened, cancel: &AtomicBool, progress: &(dyn Fn(u64) + Sync)) ->
                     return Err(io::ErrorKind::InvalidData.into());
                 }
             }
+            // Validate the name before publishing bytes to the screen, even
+            // when an identical replacement has the same initial contents.
+            if Stamp::probe(&o.path, o.local_only)? != o.stamp {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             Ok(())
         };
-        let same = |a: io::Result<Stamp>| a.is_ok_and(|s| s == o.stamp);
-        if o.source.load_all_checked(cancel, verify).is_err() || !same(Stamp::probe(&o.path, o.local_only)) {
+        if o.source.load_all_checked(cancel, verify).is_err() {
             return Scan::Failed;
         }
     }
@@ -1906,6 +1910,24 @@ pub(crate) mod tests {
         assert_eq!(open_elsewhere(&area.0.join("missing"), &held, vec![]), Elsewhere::No);
         assert_eq!(open_elsewhere(&path, &held, vec![]), Elsewhere::Yes);
         assert_eq!(std::fs::read(path).unwrap(), b"held");
+    }
+
+    #[test]
+    fn an_open_replaced_before_scanning_cannot_publish_a_full_buffer() {
+        let area = crate::session::tests::Area::new();
+        let path = area.0.join("replaced-before-scan");
+        let bytes = b"same head\n";
+        std::fs::write(&path, bytes).unwrap();
+        let original = open(&path, Arc::new(|| {})).unwrap();
+        std::fs::rename(&path, area.0.join("original")).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(scan(&original, &AtomicBool::new(false), &|_| {}), Scan::Failed));
+        assert!(!original.source.in_memory());
+        assert!(original.source.index().is_none());
+        assert_eq!(&*original.source.chunk(0, Access::Cached).unwrap(), bytes);
+        let new = open(&path, Arc::new(|| {})).unwrap();
+        assert!(matches!(scan(&new, &AtomicBool::new(false), &|_| {}), Scan::Done { .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

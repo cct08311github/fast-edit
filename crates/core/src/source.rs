@@ -144,6 +144,8 @@ struct Pager {
     /// What the file looked like when it was opened.
     was: Option<(Identity, SameFile)>,
     file: RwLock<Option<Arc<File>>>,
+    // An index and a later complete buffer must describe the same version.
+    scanned: OnceLock<Identity>,
     cache: Mutex<PageCache>,
     group: String,
     /// For the readers, so that dropping the source ends what is asked for it.
@@ -436,6 +438,7 @@ impl Source {
                 path: path.to_owned(),
                 was,
                 file: RwLock::new(Some(Arc::new(file))),
+                scanned: OnceLock::new(),
                 cache: Mutex::new(PageCache {
                     map: HashMap::new(),
                     clock: 0,
@@ -472,6 +475,46 @@ impl Source {
     fn disk(&self) -> Option<(&Pager, Arc<File>)> {
         let p = self.pager.as_ref().filter(|_| !self.in_memory())?;
         p.file.read().unwrap().clone().map(|f| (p, f))
+    }
+
+    /// For background scans only. Do not hold a handle lock during metadata I/O.
+    fn scan_version(&self) -> io::Result<Option<Identity>> {
+        let Some((_, file)) = self.disk() else { return Ok(None) };
+        Ok(Some(identity(&file).ok_or(io::ErrorKind::InvalidData)?))
+    }
+
+    fn unchanged(&self, version: &Option<Identity>) -> bool {
+        let Some(before) = version else { return self.in_memory() };
+        match self.scan_version() {
+            Ok(Some(now)) => &now == before,
+            // Another complete read may have retired the handle during this scan.
+            Ok(None) => self.pager.as_ref().and_then(|p| p.scanned.get()) == Some(before),
+            Err(_) => false,
+        }
+    }
+
+    fn bind_version(&self, version: Option<Identity>) -> bool {
+        let Some(version) = version else { return self.in_memory() };
+        self.pager.as_ref().is_some_and(|p| p.scanned.get_or_init(|| version.clone()) == &version)
+    }
+
+    // A timestamp alone cannot tell that a displayed page changed in place.
+    // Clone at most one batch of references and compare outside the cache lock.
+    fn agrees_with_view(&self, first: usize, batch: &[u8]) -> bool {
+        let Some(p) = &self.pager else { return true };
+        let mut cached = [const { None }; PER_JOB];
+        {
+            let c = p.cache.lock().unwrap();
+            if let Some(mem) = self.mem.get() {
+                drop(c);
+                let at = first * PAGE;
+                return mem.get(at..at + batch.len()) == Some(batch);
+            }
+            for (i, slot) in cached.iter_mut().enumerate() {
+                *slot = c.map.get(&((first + i) as u64)).map(|(bytes, _)| bytes.clone());
+            }
+        }
+        batch.chunks(PAGE).zip(cached).all(|(page, seen)| seen.is_none_or(|v| v.as_slice() == page))
     }
 
     /// Build an independent index over exactly the same bytes. Share immutable
@@ -520,6 +563,9 @@ impl Source {
                 return;
             }
             c.pending.remove(&page);
+            if self.in_memory() || c.map.contains_key(&page) {
+                return;
+            }
             if c.failed.insert(page, Instant::now()).is_none() {
                 // Retried lookups already counted the earlier failure.
                 FAILED_LOOKUPS.with(|n| n.set(n.get().wrapping_add(1)));
@@ -597,6 +643,7 @@ impl Source {
             let mut c = p.cache.lock().unwrap();
             c.generation = c.generation.wrapping_add(1);
             c.pending.clear();
+            c.failed.clear();
             let pages = std::mem::take(&mut c.map);
             drop(c);
             drop(pages);
@@ -612,10 +659,11 @@ impl Source {
         let res = self.read_at(page * PAGE as u64, &mut buf);
         let mut c = p.cache.lock().unwrap();
         let current = c.generation == generation;
-        if current {
+        if access == Access::Cached {
+            if !current {
+                return None;
+            }
             c.pending.remove(&page);
-        } else if access == Access::Cached {
-            return None;
         }
         if let Some(mem) = self.mem.get() {
             // This request started before the full read finished. Prefer
@@ -628,10 +676,18 @@ impl Source {
         }
         if !current {
             // A blocking caller still needs its bytes, independent of caching.
+            drop(c);
             return res.ok().map(|_| Arc::new(buf));
         }
+        // A parallel reader may already have published this page. Its
+        // bytes are now part of the visible document, even if our read failed.
+        if let Some((data, _)) = c.map.get(&page) {
+            return Some(data.clone());
+        }
         if res.is_err() {
-            c.failed.insert(page, Instant::now());
+            if !c.pending.contains(&page) {
+                c.failed.insert(page, Instant::now());
+            }
             return None;
         }
         c.failed.remove(&page);
@@ -641,7 +697,9 @@ impl Source {
         c.map.insert(page, (data.clone(), clock));
         if c.map.len() > CACHE_PAGES {
             if let Some(old) = c.map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
-                c.map.remove(&old);
+                let evicted = c.map.remove(&old);
+                drop(c);
+                drop(evicted);
             }
         }
         Some(data)
@@ -658,6 +716,9 @@ impl Source {
         let page = off / PAGE as u64;
         let start = (off % PAGE as u64) as usize;
         let mut c = p.cache.lock().unwrap();
+        if let Some(m) = self.mem.get() {
+            return Some(Chunk { data: m.clone(), start: off as usize, end: m.len() });
+        }
         c.clock += 1;
         let clock = c.clock;
         if let Some(e) = c.map.get_mut(&page) {
@@ -736,7 +797,8 @@ impl Source {
         check()
     }
 
-    /// Reads everything into memory. Call from a background thread.
+    /// For immutable inputs only. Metadata checks cannot detect a same-stamp
+    /// rewrite of an uncached page. Use load_all_checked for user files.
     pub fn load_all(&self, cancel: &AtomicBool) -> io::Result<()> {
         self.load_all_checked(cancel, |_| Ok(()))
     }
@@ -753,6 +815,7 @@ impl Source {
         }
         let mut v = Vec::new();
         v.try_reserve_exact(self.len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let version = self.scan_version()?;
         v.resize(self.len as usize, 0);
         let mut waiting = None;
         for (i, part) in v.chunks_mut(BATCH).enumerate() {
@@ -765,6 +828,9 @@ impl Source {
         verify(&v)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
+        }
+        if !self.unchanged(&version) {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         // A user may have scrolled while this read was in flight. Check
         // the displayed pages too, even with an unchanged file stamp.
@@ -780,13 +846,19 @@ impl Source {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
+        if !self.bind_version(version) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         // All publishers for this paged source hold its cache lock.
         self.mem.set(Arc::new(v)).map_err(|_| io::ErrorKind::AlreadyExists)?;
+        cache.pending.clear();
+        cache.failed.clear();
         let pages = std::mem::take(&mut cache.map);
         drop(cache);
         drop(pages);
-        // Retire the handle outside the cache lock. A close can block.
-        *p.file.write().unwrap() = None;
+        // Retire the handle outside both locks. A close can block.
+        let retired = p.file.write().unwrap().take();
+        drop(retired);
         Ok(())
     }
 
@@ -845,6 +917,7 @@ impl Source {
             return false;
         }
         let pages = self.len.div_ceil(PAGE as u64) as usize;
+        let Ok(version) = self.scan_version() else { return false };
         let Some(counts) = index_slots(pages) else { return false };
         let head = OnceLock::new();
         let characters = if enc.mbcs() {
@@ -872,7 +945,7 @@ impl Source {
                     }
                     let bytes = if let Some(source) = mem {
                         &source[off as usize..off as usize + n]
-                    } else if self.read_at(off, &mut buf[..n]).is_ok() {
+                    } else if self.read_at(off, &mut buf[..n]).is_ok() && visible.agrees_with_view(first, &buf[..n]) {
                         &buf[..n]
                     } else {
                         jobs.fail();
@@ -915,7 +988,9 @@ impl Source {
         } else {
             None
         };
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || !self.unchanged(&version)
+            || !visible.bind_version(version.clone()) || !self.bind_version(version)
+        {
             return false;
         }
         // Two successful scans may have started with no index. Only the
@@ -1444,7 +1519,10 @@ mod tests {
         assert!(Arc::ptr_eq(&second, pager.file.read().unwrap().as_ref().unwrap()));
         let generation = t.pending().generation;
         t.pending().pending.insert(1);
+        t.pending().failed.insert(0, Instant::now());
         t.src.load_all(&AtomicBool::new(false)).unwrap();
+        assert!(t.pending().pending.is_empty());
+        assert!(t.pending().failed.is_empty());
         std::fs::write(&t.path, b"changed").unwrap();
         pager.reconnected(&second, open_shared(&t.path).unwrap());
         assert!(pager.file.read().unwrap().is_none());
@@ -1481,6 +1559,58 @@ mod tests {
         assert_eq!(too_big.load_all(&cancel).unwrap_err().kind(), io::ErrorKind::OutOfMemory);
         t.src.load_all(&cancel).unwrap();
         assert!(t.src.in_memory());
+    }
+
+    #[test]
+    fn a_full_load_refuses_a_change_during_the_read_or_after_indexing() {
+        use std::fs::FileTimes;
+        let no = AtomicBool::new(false);
+        for indexed in [true, false] {
+            let t = Temp::new("changing-full-load", BATCH + 13);
+            let file = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+            let after = file.metadata().unwrap().modified().unwrap() + Duration::from_secs(10);
+            let change = move || {
+                use std::io::Write;
+                (&file).write_all(b"\n").unwrap();
+                file.set_times(FileTimes::new().set_modified(after)).unwrap();
+            };
+            if indexed {
+                assert!(t.build(&no));
+                change();
+            } else {
+                let p = t.src.pager.as_ref().unwrap();
+                assert!(p.before_read.set(Box::new(move |offset| {
+                    if offset == BATCH as u64 {
+                        change();
+                    }
+                    Ok(())
+                })).is_ok());
+            }
+            assert_eq!(t.src.load_all(&no).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(!t.src.in_memory());
+            assert_eq!(t.src.index().is_some(), indexed);
+            assert!(t.src.disk().is_some());
+        }
+    }
+
+    #[test]
+    fn indexing_cannot_contradict_a_displayed_page_even_if_the_stamp_matches() {
+        use std::io::{Seek, SeekFrom, Write};
+        for offset in [0, PAGE + 23] {
+            let t = Temp::new("changing-index", PAGE + 37);
+            let file = std::fs::OpenOptions::new().write(true).open(&t.path).unwrap();
+            let time = file.metadata().unwrap().modified().unwrap();
+            let original = t.src.chunk(offset as u64, Access::Block).unwrap()[0];
+            (&file).seek(SeekFrom::Start(offset as u64)).unwrap();
+            (&file).write_all(b"\n").unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(time)).unwrap();
+            drop(file);
+            assert_ne!(original, b'\n');
+            assert!(!t.build(&AtomicBool::new(false)));
+            assert!(t.src.index().is_none() && t.src.line_unit.get().is_none());
+            assert_eq!(t.src.chunk(offset as u64, Access::Cached).unwrap()[0], original);
+            assert!(t.src.reinterpret(Enc::Big5, &AtomicBool::new(false)).is_err());
+        }
     }
 
     #[test]
@@ -1576,6 +1706,81 @@ mod tests {
         fn completed(&self) {
             self.notified.recv_timeout(Duration::from_secs(5)).unwrap();
         }
+    }
+
+    #[test]
+    fn the_first_published_page_wins_over_a_late_read_or_failure() {
+        for screen_first in [false, true] {
+            for late_fails in [false, true] {
+                let t = PausedPage::new();
+                let src = &t.file.src;
+                std::thread::scope(|scope| {
+                    assert!(src.chunk(0, Access::Cached).is_none());
+                    let screen = t.started();
+                    let worker = scope.spawn(|| src.chunk(0, Access::Block));
+                    let blocking = t.started();
+                    let mut worker = Some(worker);
+                    let (first, late) = if screen_first { (screen, blocking) } else { (blocking, screen) };
+                    first.send(Ok(())).unwrap();
+                    if screen_first {
+                        t.completed();
+                    } else {
+                        assert_eq!(worker.take().unwrap().join().unwrap().unwrap()[0], b'a');
+                    }
+                    let shown = src.chunk(0, Access::Cached).unwrap();
+                    assert_eq!(shown[0], b'a');
+                    std::fs::write(&t.file.path, vec![b'b'; PAGE]).unwrap();
+                    late.send(if late_fails { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }).unwrap();
+                    if let Some(worker) = worker {
+                        let page = worker.join().unwrap().unwrap();
+                        assert!(Arc::ptr_eq(&page.data, &shown.data));
+                    } else {
+                        t.completed();
+                    }
+                    let current = src.chunk(0, Access::Cached).unwrap();
+                    assert!(Arc::ptr_eq(&current.data, &shown.data));
+                    assert_eq!(current[PAGE - 1], b'a');
+                    assert!(t.file.pending().failed.is_empty());
+                    assert!(t.file.pending().pending.is_empty());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocking_failure_leaves_the_screen_request_in_charge() {
+        let t = PausedPage::new();
+        let src = &t.file.src;
+        assert!(src.chunk(0, Access::Cached).is_none());
+        let screen = t.started();
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| src.chunk(0, Access::Block));
+            t.started().send(Err(io::ErrorKind::Interrupted.into())).unwrap();
+            assert!(other.join().unwrap().is_none());
+        });
+        let pending = t.file.pending().pending.contains(&0);
+        let (bytes, failed) = cached_read(|| src.chunk(0, Access::Cached));
+        screen.send(Ok(())).unwrap();
+        t.completed();
+        assert!(pending && bytes.is_none() && !failed);
+        assert!(t.reading.try_recv().is_err());
+        assert_eq!(src.chunk(0, Access::Cached).unwrap()[0], b'a');
+    }
+
+    #[test]
+    fn a_retired_failure_does_not_delay_the_next_screen_request() {
+        let t = PausedPage::new();
+        let src = &t.file.src;
+        assert!(src.chunk(0, Access::Cached).is_none());
+        t.started().send(Err(io::ErrorKind::UnexpectedEof.into())).unwrap();
+        t.completed();
+        assert!(t.file.pending().failed.contains_key(&0));
+        src.drop_pages();
+        let (bytes, failed) = cached_read(|| src.chunk(0, Access::Cached));
+        assert!(bytes.is_none() && !failed);
+        t.started().send(Ok(())).unwrap();
+        t.completed();
+        assert_eq!(src.chunk(0, Access::Cached).unwrap()[0], b'a');
     }
 
     #[test]

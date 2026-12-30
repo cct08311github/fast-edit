@@ -416,6 +416,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_legacy_inconsistent_snapshot_cannot_be_published_as_a_cr_backup() {
+        use crate::source::support::TempFile;
+        for enc in [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be] {
+            let bytes = enc.encode("a\rb").unwrap();
+            let path = TempFile::new("old-inconsistent", &bytes);
+            let src = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+            let before = Snapshot::from_source(src.clone(), enc);
+            let at = enc.unit() as u64;
+            // Reproduce the pre-validation tree without using Document's checked edit.
+            let (changed, _) = before.replace(at, at, &enc.encode("x\ny").unwrap());
+            assert!(src.build_index(enc, 1, &Default::default(), &|_| {}));
+            assert!(changed.cr_only());
+            for original in [None, Some(src.as_ref())] {
+                assert!(write(io::sink(), &changed, original).is_err());
+                assert!(write(io::sink(), &before, original).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn a_cr_delta_rejects_an_unindexed_or_conflicting_base_before_writing() {
         use crate::source::support::TempFile;
         use std::sync::atomic::AtomicBool;

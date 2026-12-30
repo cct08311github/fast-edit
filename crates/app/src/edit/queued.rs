@@ -36,6 +36,34 @@ fn bytes(a: &App, i: usize) -> Vec<u8> {
 }
 
 #[test]
+fn a_paste_waits_for_the_original_line_endings_then_preserves_the_following_key() {
+    let _one = posted_alone();
+    let area = Area::new();
+    for (original, expected) in [("a\rb", "x\ry!a\rb"), ("a\nb", "x\ny!a\nb")] {
+        let mut a = App::new(HWND::default(), 96.0).unwrap();
+        let path = area.0.join(format!("paste-{}", a.id()));
+        std::fs::write(&path, original).unwrap();
+        let source = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), original.len() as u64, Arc::new(|| {}));
+        a.tab_mut().reset(Document::new(Snapshot::from_source(source.clone(), Enc::Utf8)), source);
+        a.tab_mut().buf.state = State::Loading;
+        a.tab_mut().buf.crlf = false;
+        a.push(Cmd::Paste(Arc::new("x\ny".encode_utf16().collect())));
+        a.push(Cmd::Insert("!".into(), EditKind::Typing));
+        assert!(!a.tab().buf.doc.has_history());
+        assert!(a.tab().view.pending_edits());
+        ready(&mut a);
+        assert_eq!(bytes(&a, 0), expected.as_bytes());
+        assert_eq!(a.tab().buf.doc.snapshot().cr_only(), original.contains('\r'));
+        let mut backup = Vec::new();
+        fastedit_core::backup::write(&mut backup, a.tab().buf.doc.snapshot(), None).unwrap();
+        let (snap, _) = fastedit_core::backup::read(&backup[..], backup.len() as u64, None).unwrap();
+        assert_eq!(snap.read(0, snap.len(), Access::Block).unwrap(), expected.as_bytes());
+        assert_eq!(snap.newlines(), Some(2));
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+}
+
+#[test]
 fn queued_edits_exclude_attribute_changes_until_they_finish() {
     let mut a = App::new(HWND::default(), 96.0).unwrap();
     let src = Source::from_bytes(b"abc".to_vec(), Enc::Utf8);

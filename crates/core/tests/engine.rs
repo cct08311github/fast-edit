@@ -1,4 +1,6 @@
 mod support;
+#[path = "support/iterations.rs"]
+mod iterations;
 use support::TempFile;
 use fastedit_core::source::{open_shared, PAGE};
 use fastedit_core::{search::Query, Access, Document, EditKind, Enc, Snapshot, Source};
@@ -55,13 +57,25 @@ fn paged(name: &str, data: &[u8]) -> (TempFile, Arc<Source>) {
 fn check(s: &Snapshot, m: &[u8], r: &mut Rng) {
     assert_eq!(all(s), m);
     let e = s.enc;
-    assert_eq!(s.newlines(), Some(e.count_newlines(m)));
+    // These fixtures keep LF as the line delimiter. Build the reference
+    // offsets independently of both the codec and the page index.
+    let lf: &[u8] = match e {
+        Enc::Utf16Le => b"\n\0",
+        Enc::Utf16Be => b"\0\n",
+        _ => b"\n",
+    };
+    let ends: Vec<_> = m.chunks_exact(lf.len()).enumerate()
+        .filter_map(|(i, b)| (b == lf).then_some(((i + 1) * lf.len()) as u64)).collect();
+    assert_eq!(s.newlines(), Some(ends.len() as u64));
+    assert_eq!(s.line_start(0, B), Some(0));
+    assert_eq!(s.line_of(m.len() as u64, B), Some(ends.len() as u64));
+    assert_eq!(s.line_start(ends.len() as u64 + 1, B), None);
     for _ in 0..8 {
         let u = e.unit() as u64;
         let at = r.below(m.len() as u64 / u + 1) * u;
-        assert_eq!(s.line_of(at, B), Some(e.count_newlines(&m[..at as usize])));
-        let n = r.below(e.count_newlines(m) + 2);
-        let want = if n == 0 { Some(0) } else { e.after_nth_newline(m, n).map(|i| i as u64) };
+        assert_eq!(s.line_of(at, B), Some(ends.partition_point(|&p| p <= at) as u64));
+        let n = r.below(ends.len() as u64 + 2);
+        let want = if n == 0 { Some(0) } else { ends.get(n as usize - 1).copied() };
         assert_eq!(s.line_start(n, B), want);
     }
 }
@@ -99,11 +113,31 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
         let text = match r.below(4) {
             0 => vec![],
             1 => enc.encode("\n").unwrap(),
-            2 => enc.encode("許a").unwrap(),
-            _ => enc.encode(&"字x\n".repeat(r.below(9) as usize)).unwrap(),
+            2 => enc.encode(match enc { Enc::ShiftJis => "あa", Enc::EucKr => "가a", _ => "許a" }).unwrap(),
+            _ => {
+                let row = if enc == Enc::EucKr { "한x\n" } else { "字x\n" };
+                enc.encode(&row.repeat(r.below(9) as usize)).unwrap()
+            }
         };
         // Keep the model's size steady.
         let text = if m.len() > 5 * PAGE { vec![] } else { text };
+        // The original's line mode is unknown during these first edits.
+        // Check that LF waits without changing history, then make the
+        // same-size CR edit so that both sides of indexing are exercised.
+        let text = if i < index_at && enc.after_nth_newline(&text, 1).is_some() {
+            let before = (doc.revision(), doc.history_bytes());
+            let failure = doc.try_edit(a, b, &text, a, EditKind::Single).unwrap_err();
+            assert_eq!(failure.kind(), std::io::ErrorKind::WouldBlock);
+            assert_eq!((doc.revision(), doc.history_bytes()), before);
+            let (lf, cr) = (enc.encode("\n").unwrap(), enc.encode("\r").unwrap());
+            let mut early = text;
+            for c in early.chunks_exact_mut(enc.unit()) {
+                if c == lf.as_slice() {
+                    c.copy_from_slice(&cr);
+                }
+            }
+            early
+        } else { text };
         // Add one complete group just after the index arrives, including
         // short UTF-16BE runs. Keep all original 5,000-edit checkpoints.
         let extra = index_at >= 20 && (index_at..index_at + 20).contains(&i);
@@ -142,8 +176,9 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
                 doc.undo(0).unwrap();
                 assert_eq!(&all(doc.snapshot()), h);
             }
-            for _ in 0..history.len() {
+            for expected in history.iter().skip(1).chain([&now]) {
                 doc.redo(0).unwrap();
+                assert_eq!(&all(doc.snapshot()), expected);
             }
             assert_eq!(all(doc.snapshot()), now);
             history.clear();
@@ -159,7 +194,24 @@ fn random_edits(enc: Enc, edits: u64, seed: u64) {
 }
 
 fn edits() -> u64 {
-    std::env::var("FASTEDIT_EDITS").ok().and_then(|v| v.parse().ok()).unwrap_or(6_000)
+    iterations::get("FASTEDIT_EDITS", 6_000)
+}
+
+#[test]
+fn only_an_absent_iteration_count_uses_the_default() {
+    use std::env::VarError;
+    assert_eq!(iterations::parse(Err(VarError::NotPresent), 123), Some(123));
+    assert_eq!(iterations::parse(Err(VarError::NotUnicode("bad".into())), 123), None);
+    for value in ["", "0", "000", "1 ", "3.5", "many", "-1", "18446744073709551616"] {
+        assert_eq!(iterations::parse(Ok(value.into()), 123), None);
+    }
+    assert_eq!(iterations::parse(Ok("300000".into()), 123), Some(300000));
+}
+
+#[test]
+fn random_edits_shift_jis_and_euc_kr() {
+    random_edits(Enc::ShiftJis, edits(), 6);
+    random_edits(Enc::EucKr, edits(), 7);
 }
 #[test]
 fn random_edits_utf8() {
@@ -620,6 +672,18 @@ fn line_counts_wait_for_the_original_cr_mode_even_after_splits_and_merges() {
 }
 
 #[test]
+fn legacy_encodings_have_no_signature_even_before_indexing() {
+    for enc in [Enc::Big5, Enc::Gb18030, Enc::ShiftJis, Enc::EucKr, Enc::Windows1252] {
+        let (_file, src) = paged("legacy-head", b"\xef\xbb\xbfabc");
+        let snap = Snapshot::from_source(src.clone(), enc);
+        assert_eq!(snap.signature(), Some(0));
+        assert!(src.index().is_none() && src.cached_bytes() == 0);
+        assert!(src.build_index(enc, 1, &no(), &|_| {}));
+        assert_eq!(snap.signature(), Some(0));
+    }
+}
+
+#[test]
 fn replacing_every_byte_before_indexing_keeps_the_newlines_pending() {
     let (_file, src) = paged("pending-cr", b"a\rb");
     let mut doc = Document::new(Snapshot::from_source(src.clone(), Enc::Utf8));
@@ -752,6 +816,52 @@ fn very_long_folded_text_is_literal_and_keeps_character_boundaries() {
         assert_eq!(q.next(&s, 0, &no()).unwrap(), Some(expected), "{enc:?}");
         assert_eq!(q.prev(&s, s.len(), &no()).unwrap(), Some(expected), "{enc:?}");
         assert_eq!(q.count(&s, 4, &no()).unwrap(), Some(1));
+    }
+}
+
+#[test]
+fn long_multibyte_matches_cross_a_worker_boundary_before_a_truncated_tail() {
+    const STEP: usize = 4 << 20;
+    for (enc, ch, pair) in [
+        (Enc::Big5, '中', [0xa4, 0xa4]),
+        (Enc::Gb18030, '中', [0xd6, 0xd0]),
+        (Enc::ShiftJis, 'あ', [0x82, 0xa0]),
+        (Enc::EucKr, '가', [0xb0, 0xa1]),
+    ] {
+        let pattern = format!("{}a", ch.to_string().repeat(2050));
+        let needle = Query::new(&pattern, enc, false).unwrap();
+        assert_eq!(needle.len(), 4101);
+        let mut data = vec![b'-'; STEP - 1];
+        // First character split over both a 256 KiB page and a 4 MiB worker boundary.
+        let first = data.len() as u64;
+        data.extend(pair.repeat(2050));
+        data.extend(b"A-");
+        let second = data.len() as u64;
+        data.extend(pair.repeat(2050));
+        data.extend([b'a', pair[0]]);
+        let (_path, src) = paged("split-long-query", &data);
+        let s = Snapshot::from_source(src.clone(), enc);
+        let verify = |snap: &Snapshot| {
+            assert_eq!(needle.next(snap, 0, &no()).unwrap(), Some(first));
+            assert_eq!(needle.next(snap, first + 1, &no()).unwrap(), Some(second));
+            assert_eq!(needle.next(snap, second + 1, &no()).unwrap(), None);
+            assert_eq!(needle.prev(snap, snap.len(), &no()).unwrap(), Some(second));
+            assert_eq!(needle.prev(snap, second, &no()).unwrap(), Some(first));
+            for threads in [1, 4] {
+                assert_eq!(needle.count(snap, threads, &no()).unwrap(), Some(2));
+            }
+            assert_eq!(all(snap), data);
+        };
+        verify(&s);
+        src.drop_pages();
+        assert!(src.build_index(enc, 3, &no(), &|_| {}));
+        verify(&s);
+        let mut doc = Document::new(s);
+        doc.edit(first, second, b"!", first, EditKind::Single);
+        assert_eq!(needle.count(doc.snapshot(), 3, &no()).unwrap(), Some(1));
+        assert_eq!(doc.undo(0), Some(first));
+        src.drop_pages();
+        verify(doc.snapshot());
     }
 }
 

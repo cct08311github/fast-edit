@@ -1,5 +1,9 @@
 //! Malformed and changing files must never crash, hang or alter bytes.
 mod support;
+#[path = "support/iterations.rs"]
+mod iterations;
+#[path = "support/deadline.rs"]
+mod deadline;
 use fastedit_core::backup;
 use fastedit_core::convert::{convert, Eol, Target};
 use fastedit_core::encoding::detect;
@@ -35,7 +39,7 @@ fn garbage(r: &mut Rng, len: usize) -> Vec<u8> {
         .collect()
 }
 fn rounds(n: u64) -> u64 {
-    std::env::var("FASTEDIT_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(n).max(1)
+    iterations::get("FASTEDIT_ROUNDS", n)
 }
 
 #[test]
@@ -79,10 +83,19 @@ fn garbage_in_every_encoding() {
                 let Ok(q) = Query::new(text, enc, false) else { continue };
                 let mut from = 0;
                 let mut n = 0;
+                let mut ascii = d.text.iter().zip(&d.offsets).filter_map(|(&c, &offset)| {
+                    (c == u16::from(b'a') || c == u16::from(b'A')).then_some(u64::from(offset))
+                });
                 while let Some(h) = q.next(&s, from, &no).unwrap() {
                     assert!(h >= from && h + q.len() <= len as u64);
+                    if text == "a" {
+                        assert_eq!(Some(h), ascii.next(), "{enc:?} round {round}");
+                    }
                     from = h + q.len().max(1);
                     n += 1;
+                }
+                if text == "a" {
+                    assert_eq!(ascii.next(), None, "{enc:?} round {round}");
                 }
                 assert_eq!(q.count(&s, 3, &no).unwrap(), Some(n), "{enc:?} {text:?} round {round}");
             }
@@ -102,6 +115,10 @@ fn garbage_in_every_encoding() {
 
 #[test]
 fn a_file_cut_short_while_open() {
+    deadline::within(Duration::from_secs(20), read_after_truncation);
+}
+
+fn read_after_truncation() {
     let data = "一行文字 line\r\n".repeat(200_000);
     let p = support::TempFile::new("cut", data.as_bytes());
     let src = Source::from_file(&p, open_shared(&p).unwrap(), data.len() as u64, Arc::new(|| {}));
@@ -142,6 +159,10 @@ fn a_file_cut_short_while_open() {
 
 #[test]
 fn hostile_queries_are_plain_text() {
+    deadline::within(Duration::from_secs(10), check_literal_queries);
+}
+
+fn check_literal_queries() {
     let no = AtomicBool::new(false);
     let text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!".repeat(20_000);
     let s = Snapshot::from_source(Source::from_bytes(text.into_bytes(), Enc::Utf8), Enc::Utf8);
@@ -204,6 +225,9 @@ fn a_file_rewritten_after_indexing() {
         src.drop_pages();
         assert_eq!(&src.chunk(0, B).unwrap()[..2], after.as_bytes());
         let mut doc = Document::new(Snapshot::from_source(src, Enc::Utf8));
+        let mut bytes = after.repeat(700_000).into_bytes();
+        assert_eq!(doc.snapshot().line_start(0, B), Some(0));
+        assert_eq!(doc.snapshot().line_of(0, B), Some(0));
         for i in 0..300 {
             let s = doc.snapshot().clone();
             let at = r.below(s.len() + 1);
@@ -212,15 +236,24 @@ fn a_file_rewritten_after_indexing() {
             }
             s.line_start(r.below(700_000), B).inspect(|&x| assert!(x <= s.len()));
             if i % 3 == 0 {
-                doc.edit(at, (at + r.below(3000)).min(s.len()), b"x\ny", at, EditKind::Single);
+                let end = (at + r.below(3000)).min(s.len());
+                doc.edit(at, end, b"x\ny", at, EditKind::Single);
+                bytes.splice(at as usize..end as usize, b"x\ny".iter().copied());
+                assert_eq!(doc.snapshot().read(at, at + 3, B).unwrap(), b"x\ny");
+                assert_eq!(doc.snapshot().len(), bytes.len() as u64);
             }
         }
+        assert_eq!(doc.snapshot().read(0, doc.snapshot().len(), B).unwrap(), bytes);
     }
 }
 
 /// Text without any byte below 0x30 gives the double-byte encodings nothing to hold on to.
 #[test]
 fn searching_double_byte_noise_is_fast_and_can_stop() {
+    deadline::within(Duration::from_secs(20), search_noisy_bytes);
+}
+
+fn search_noisy_bytes() {
     let t = Instant::now();
     for enc in [Enc::Big5, Enc::Gb18030] {
         let s = Snapshot::from_source(Source::from_bytes(vec![b'A'; 12 << 20], enc), enc);

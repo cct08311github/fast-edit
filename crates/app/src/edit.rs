@@ -477,6 +477,9 @@ impl Pane<'_> {
     /// None waits for a page. A rejected edit leaves the reason in the tab.
     fn edit(&mut self, a: u64, b: u64, text: &[u8], kind: EditKind) -> Option<bool> {
         if let Err(e) = self.buf.doc.check_edit(a, b, text) {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                return None;
+            }
             self.buf.message = e.to_string();
             return Some(false);
         }

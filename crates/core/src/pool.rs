@@ -25,6 +25,7 @@ struct Queued {
 #[derive(Default)]
 struct State {
     queue: VecDeque<Queued>,
+    waiting: HashMap<String, usize>,
     running: HashMap<String, usize>,
     threads: usize,
     // Workers that have yet to enter work(). True once the spawner
@@ -66,14 +67,27 @@ impl State {
         let busy: usize = self.running.iter().filter(|(g, _)| watchplan::is_share(g)).map(|(_, n)| n).sum();
         shares.saturating_sub(busy)
     }
+    fn enqueue(&mut self, q: Queued) {
+        if let Some(n) = self.waiting.get_mut(&q.group) {
+            *n += 1;
+        } else {
+            self.waiting.insert(q.group.clone(), 1);
+        }
+        self.queue.push_back(q);
+    }
+    fn remove(&mut self, i: usize) -> Option<Queued> {
+        let q = self.queue.remove(i)?;
+        let n = self.waiting.get_mut(&q.group).expect("queued group");
+        *n -= 1;
+        if *n == 0 {
+            self.waiting.remove(&q.group);
+        }
+        Some(q)
+    }
     /// Jobs that a free thread could take up now.
     fn ready(&self, per_group: usize, shares: usize) -> usize {
-        let mut waiting: HashMap<&str, usize> = HashMap::new();
-        for q in &self.queue {
-            *waiting.entry(&q.group).or_default() += 1;
-        }
         let (mut local, mut remote) = (0, 0);
-        for (g, n) in waiting {
+        for (g, &n) in &self.waiting {
             let n = n.min(per_group.saturating_sub(self.running.get(g).copied().unwrap_or(0)));
             if watchplan::is_share(g) {
                 remote += n;
@@ -91,7 +105,7 @@ impl State {
         let left = self.shares_left(shares);
         let fits = |q: &Queued| self.running.get(&q.group).is_none_or(|&n| n < per_group) && (left > 0 || !watchplan::is_share(&q.group));
         let i = self.queue.iter().position(fits)?;
-        let q = self.queue.remove(i)?;
+        let q = self.remove(i)?;
         *self.running.entry(q.group.clone()).or_default() += 1;
         Some(q)
     }
@@ -120,6 +134,7 @@ impl Pool {
     /// Success means accepted, even if starting an extra worker failed and all
     /// existing workers are busy. The owner should call [`Self::kick`] periodically
     /// to retry starting workers. Only resubmit on error, when the job was not kept.
+    /// WouldBlock is a temporary refusal while all slots are still unconfirmed.
     pub fn submit(&self, group: &str, tag: u64, job: impl FnOnce() + Send + 'static) -> io::Result<()> {
         let inner = &self.0;
         let mut s = inner.state.lock().unwrap();
@@ -131,7 +146,7 @@ impl Pool {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let id = s.ticket();
-        s.queue.push_back(Queued { id, group: group.to_string(), tag, job: Box::new(job) });
+        s.enqueue(Queued { id, group: group.to_string(), tag, job: Box::new(job) });
         inner.wake.notify_one();
         self.grow(s, id, required)
     }
@@ -161,7 +176,7 @@ impl Pool {
             // may also have changed its place in the queue.
             if !s.has_worker() {
                 if let Some(i) = s.queue.iter().position(|q| q.id == id) {
-                    let unused = s.queue.remove(i);
+                    let unused = s.remove(i);
                     drop(s);
                     drop(unused);
                     return result;
@@ -301,6 +316,67 @@ mod tests {
     }
 
     #[test]
+    fn promotion_dispatch_and_rejection_balance_each_groups_backlog() {
+        let mut state = State::default();
+        let share = r"\\server\files";
+        for (id, group) in [share, "c:", share, "c:", "d:"].into_iter().enumerate() {
+            state.enqueue(Queued { id: id as u64, tag: 0, group: group.into(), job: Box::new(|| {}) });
+        }
+        assert_eq!(state.ready(2, 1), 4);
+        assert_eq!(state.waiting[share], 2);
+        assert_eq!(state.take(2, 1).unwrap().id, 0);
+        assert_eq!(state.waiting[share], 1);
+        assert_eq!(state.ready(2, 1), 3);
+        assert_eq!(state.remove(1).unwrap().id, 2);
+        assert!(!state.waiting.contains_key(share));
+        for id in [1, 3, 4] {
+            assert_eq!(state.take(2, 1).unwrap().id, id);
+        }
+        assert!(state.queue.is_empty() && state.waiting.is_empty());
+        assert_eq!(state.ready(2, 1), 0);
+    }
+
+    #[test]
+    fn a_failed_reservation_cannot_erase_work_already_taken_by_another_worker() {
+        use std::sync::mpsc;
+        static HELD: (Mutex<(bool, bool)>, Condvar) = (Mutex::new((false, false)), Condvar::new());
+        fn start(job: Job) -> io::Result<()> {
+            let mut state = HELD.0.lock().unwrap();
+            if state.0 {
+                drop(state);
+                return start_thread(job);
+            }
+            state.0 = true;
+            HELD.1.notify_all();
+            let (state, _) = HELD.1.wait_timeout_while(state, Duration::from_secs(5), |s| !s.1).unwrap();
+            if !state.1 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        let pool = Pool::with_spawner(1, 2, Duration::ZERO, start);
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = sent.clone();
+            let pending = scope.spawn(|| pool.submit("c:", 1, move || first.send(1).unwrap()));
+            let (state, _) = HELD.1.wait_timeout_while(HELD.0.lock().unwrap(), Duration::from_secs(5), |s| !s.0).unwrap();
+            assert!(state.0);
+            drop(state);
+            pool.promote(1);
+            pool.submit("c:", 2, move || sent.send(2).unwrap()).unwrap();
+            for expected in [1, 2] {
+                assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
+            }
+            HELD.0.lock().unwrap().1 = true;
+            HELD.1.notify_all();
+            pending.join().unwrap().unwrap();
+        });
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let s = pool.0.state.lock().unwrap();
+        assert!(s.queue.is_empty() && s.waiting.is_empty() && s.starting.is_empty());
+    }
+
+    #[test]
     fn concurrent_start_failures_remove_their_own_job_even_after_promotion() {
         static TOGETHER: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
         fn refuse(_: Job) -> io::Result<()> {
@@ -329,5 +405,6 @@ mod tests {
         });
         assert_eq!(pool.threads(), 0);
         assert!(pool.0.state.lock().unwrap().queue.is_empty());
+        assert!(pool.0.state.lock().unwrap().waiting.is_empty());
     }
 }

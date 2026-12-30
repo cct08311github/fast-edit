@@ -4,6 +4,8 @@ use fastedit_core::shelf::RECENT;
 use fastedit_core::tabs::{Mark, COLORS};
 use fastedit_core::Enc;
 use std::time::{Duration, Instant};
+#[path = "support/deadline.rs"]
+mod deadline;
 
 fn file(path: &str) -> Entry {
     Entry { path: Some(path.into()), ..Entry::default() }
@@ -45,9 +47,11 @@ fn two_hundred_tabs_keep_order_view_and_file_state() {
         }
     }
     let bytes = session.encode_generation(u64::MAX).unwrap();
-    let start = Instant::now();
-    let (generation, decoded) = Session::decode_generation(&bytes).unwrap();
-    let elapsed = start.elapsed();
+    let (generation, decoded, elapsed, bytes) = deadline::within(Duration::from_millis(500), move || {
+        let start = Instant::now();
+        let (generation, decoded) = Session::decode_generation(&bytes).unwrap();
+        (generation, decoded, start.elapsed(), bytes)
+    });
     eprintln!("200 tab records ({} bytes) decoded in {elapsed:?}", bytes.len());
     assert_eq!(generation, u64::MAX);
     assert_eq!(decoded, session);
@@ -60,6 +64,26 @@ fn two_hundred_tabs_keep_order_view_and_file_state() {
         assert_eq!(round_trip, session);
         assert_eq!(round_trip.encode_generation(got).unwrap(), encoded);
     }
+}
+
+#[test]
+fn a_shortened_or_changed_session_never_becomes_a_different_generation() {
+    let mut session = tabs(vec![file(r"C:\資料\sample.txt"), Entry {
+        backup: Some([2; 16]), previous_backup: Some([1; 16]), untitled: 4,
+        enc: Some(Enc::Utf8), ..Entry::default()
+    }]);
+    session.active = 1;
+    session.recent.push(r"C:\資料\sample.txt".into());
+    let mut bytes = session.encode_generation(19).unwrap();
+    for i in 0..bytes.len() {
+        assert!(Session::decode_generation(&bytes[..i]).is_err(), "prefix {i}");
+        bytes[i] ^= 0x40;
+        assert!(Session::decode_generation(&bytes).is_err(), "changed byte {i}");
+        bytes[i] ^= 0x40;
+    }
+    assert_eq!(Session::decode_generation(&bytes).unwrap(), (19, session));
+    bytes.push(0);
+    assert!(Session::decode_generation(&bytes).is_err());
 }
 
 #[test]
@@ -248,8 +272,9 @@ fn preferences_are_versioned_utf8_with_optional_bom_and_comments() {
 fn stored_preferences_cannot_default_either_retention_choice_after_truncation() {
     let off = Settings { recent: false, backup: false, ..Default::default() };
     let bytes = off.encode();
-    let end = bytes.windows(b"backup=false".len()).position(|w| w == b"backup=false").unwrap()
-        + b"backup=false".len();
+    let end = [b"recent=false", b"backup=false"].into_iter().map(|field| {
+        bytes.windows(field.len()).position(|w| w == field).unwrap() + field.len()
+    }).max().unwrap();
     for n in 0..end {
         assert!(Settings::decode_persisted(&bytes[..n]).is_err(), "{n}");
     }
@@ -265,6 +290,15 @@ fn stored_preferences_cannot_default_either_retention_choice_after_truncation() 
     assert_eq!(Settings::decode_persisted(b"version=1\n backup = false # x\nrecent=false").unwrap(), off);
     for choice in [off, Settings::default(), Settings { backup: true, ..off }, Settings { recent: true, ..off }] {
         assert_eq!(Settings::decode_persisted(&choice.encode()).unwrap(), choice);
+        let recent = format!("recent={}", choice.recent);
+        let backup = format!("backup={}", choice.backup);
+        for (first, last) in [(&backup, &recent), (&recent, &backup)] {
+            let text = format!("version=1\r\n{first}\r\n{last}");
+            for i in 0..text.len() {
+                assert!(Settings::decode_persisted(&text.as_bytes()[..i]).is_err(), "{first} prefix {i}");
+            }
+            assert_eq!(Settings::decode_persisted(text.as_bytes()).unwrap(), choice);
+        }
     }
 }
 

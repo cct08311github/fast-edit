@@ -193,12 +193,15 @@ fn already_open_files_never_need_network_or_large_batch_consent() {
     let known = r"\\known.test\share\file.txt";
     a.tab_mut().buf.path = Some(known.into());
     let mut tabs = vec![Entry { path: Some(known.to_owned()), ..Default::default() }];
-    tabs.extend((0..fastedit_core::tabs::ASK_ABOVE).map(|n| d.entry(n)));
+    // Entry zero would be pinned after the unpinned network entry.
+    tabs.extend((1..=fastedit_core::tabs::ASK_ABOVE).map(|n| d.entry(n)));
+    assert_eq!(tabs.len(), fastedit_core::tabs::ASK_ABOVE + 1);
     fs::write(&list, Session { tabs, ..Session::default() }.encode().unwrap()).unwrap();
     a.load_session_file(list);
     run_posted(&mut a, |a| idle(a) || !a.modals.is_empty());
     assert!(idle(&a) && a.modals.is_empty());
     assert_eq!((a.id(), a.tabs.len()), (first, fastedit_core::tabs::ASK_ABOVE + 1));
+    assert_eq!(a.tabs.iter().filter(|t| t.buf.path.as_deref() == Some(Path::new(known))).count(), 1);
     assert!(a.tabs.iter().all(|t| t.buf.opening == 0));
 }
 

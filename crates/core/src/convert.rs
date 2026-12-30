@@ -322,6 +322,14 @@ pub fn convert(
             }
         }
         check(cancel)?;
+        // On reopen, detection looks at all three Unicode signatures,
+        // even for a legacy destination. Several individually reversible
+        // characters can form one signature across their byte boundaries.
+        if base == 0 && r.errors == 0 && matches!(target, Target::Encoding { bom: false, .. })
+            && [Enc::Utf8, Enc::Utf16Le, Enc::Utf16Be].iter().any(|enc| enc.bom(&output) != 0)
+        {
+            r.record(first_text as u64, ProblemKind::Irreversible);
+        }
         r.bytes = r.bytes.checked_add(output.len() as u64).ok_or(io::ErrorKind::FileTooLarge)?;
         if r.errors == 0 {
             write_block(out, &output, cancel)?;

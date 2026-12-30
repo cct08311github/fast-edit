@@ -96,10 +96,20 @@ try {
             throw 'expected the pinned shared protocol'
         }
         $manifest = $protocol[0].manifest_path
-        Invoke-FullSuite @(
-            'test', '--locked', '--release', '--manifest-path', $manifest, '--target-dir', 'target/protocol-tests',
-            '-p', 'fast-protocol', '--lib', '--'
-        ) @('windows::tests::nobody_from_the_network_or_with_fewer_rights_gets_in')
+        $protocolArgs = @(
+            '--locked', '--release', '--manifest-path', $manifest, '--target-dir', 'target/protocol-tests',
+            '-p', 'fast-protocol'
+        )
+        # The library tests launch this example beside their deps directory.
+        # A targeted cargo test --lib does not build it.
+        cargo build @protocolArgs --example peer
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath 'target/protocol-tests/release/examples/peer.exe' -PathType Leaf)) {
+            throw 'cannot build the shared protocol test peer'
+        }
+        Invoke-FullSuite (@('test') + $protocolArgs + @('--lib', '--')) @(
+            'windows::tests::nobody_from_the_network_or_with_fewer_rights_gets_in',
+            'windows::tests::a_raised_program_does_not_start_another_to_ask_it'
+        )
     }
 }
 finally {

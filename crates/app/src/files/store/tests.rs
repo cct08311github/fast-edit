@@ -311,7 +311,7 @@ fn an_interrupted_crash_report_cannot_occupy_the_first_report_name() {
     assert!(crash_at(&b.0, "next.rs:3").is_err());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert_eq!(fs::read_to_string(root.join("crash.txt")).unwrap(),
-        format!("FastEdit {}\ncomplete.rs:2\n", env!("CARGO_PKG_VERSION")));
+        format!("FastEdit {}\ncomplete.rs:2\n", env!("FAST_VERSION")));
 }
 
 #[test]
@@ -322,7 +322,7 @@ fn crash_report_never_replaces_an_existing_file_or_follows_links() {
     let _store = b.store();
     crash_at(&b.0, "sample.rs:7").unwrap();
     assert!(crash_at(&b.0, "later.rs:8").is_err());
-    assert_eq!(fs::read_to_string(&note).unwrap(), format!("FastEdit {}\nsample.rs:7\n", env!("CARGO_PKG_VERSION")));
+    assert_eq!(fs::read_to_string(&note).unwrap(), format!("FastEdit {}\nsample.rs:7\n", env!("FAST_VERSION")));
     fs::remove_file(&note).unwrap();
     let original = b.0.join("document.txt");
     fs::write(&original, b"unchanged").unwrap();

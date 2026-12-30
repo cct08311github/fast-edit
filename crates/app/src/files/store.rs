@@ -763,7 +763,7 @@ fn crash_at(base: &Path, at: &str) -> io::Result<()> {
     let mut pending = PendingFile::created(file);
     let staged = check_file(&pending.file, &parent.join(&tmp))?;
     delete(&pending.file)?;
-    writeln!(pending.file, "FastEdit {}\n{at}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(pending.file, "FastEdit {}\n{at}", env!("FAST_VERSION"))?;
     pending.sync()?;
     spare(&pending.file)?;
     // A partial report can never occupy the one name we must not replace.

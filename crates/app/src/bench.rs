@@ -2196,7 +2196,7 @@ fn compare(p: &Plan, r: &mut Report, small: &Path, big: &Path) -> Result<(), Str
     editors.extend(p.editors.iter().cloned());
     for (name, exe, args) in editors {
         continuing()?;
-        let v = if name == "FastEdit" { env!("CARGO_PKG_VERSION").into() } else { version(&exe) };
+        let v = if name == "FastEdit" { env!("FAST_VERSION").into() } else { version(&exe) };
         r.line(&format!("{name} {v}"));
         for (what, file) in [("小檔案".to_string(), small), (crate::text::size(size), big)] {
             comparison(&CONTROL, r, &name, &what, || launch(&exe, &args, file))?;
@@ -2243,7 +2243,7 @@ fn comparison(
 fn machine(r: &mut Report) {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     let _ = unsafe { GlobalMemoryStatusEx(&mut m) };
-    r.line(&format!("FastEdit {} 量測結果", env!("CARGO_PKG_VERSION")));
+    r.line(&format!("FastEdit {} 量測結果", env!("FAST_VERSION")));
     r.line(&format!(
         "電腦：{}，{} 執行緒，記憶體 {:.0} GiB",
         std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default(),

@@ -12,7 +12,7 @@ import measurements as check
 
 def sample():
     # Fill every declared target with a successful synthetic observation.
-    rows = ["FastEdit 0.1.0 量測結果", "測試位置：本機磁碟，檔案大小比例 1"]
+    rows = ["FastEdit 0.1.0.0 量測結果", "測試位置：本機磁碟，檔案大小比例 1"]
     group = ""
     for (title, mode), targets in check.catalog().items():
         if title != group:

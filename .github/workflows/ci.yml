@@ -83,10 +83,12 @@ jobs:
       - run: python tools/check_exe.py --bench target/fastedit-bench.exe
       - run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/fastedit.exe, docs/*.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
+          Copy-Item target/release/fastedit.exe, docs/使用說明.txt, docs/診斷日誌.txt, LICENSE, THIRD-PARTY-LICENSES.txt dist
           $programs = @(Get-ChildItem dist -Recurse -Filter *.exe)
           if ($programs.Count -ne 1 -or $programs[0].Name -ne 'fastedit.exe') { throw "download holds: $($programs.Name -join ', ')" }
           Get-FileHash dist/*.exe, target/fastedit-bench.exe | Format-List Path, Hash
+      # The release job publishes exactly these files. Refuses release notes that do not fit the version.
+      - run: python tools/pack.py dist release
       # The widgets, and pictures of them to look at. Kept apart from what people download.
       - run: cargo test --locked --release -p fast-ui
       - run: |
@@ -107,6 +109,12 @@ jobs:
           name: fastedit
           if-no-files-found: error
           path: dist/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: FastEdit-win-x64
+          if-no-files-found: error
+          path: release/
+          retention-days: 30
       # The measuring build is for the measure job only, not for people to download.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -179,3 +187,78 @@ jobs:
           EDIT_SHA256: ${{ needs.package.outputs.editor }}
           BENCH_SHA256: ${{ needs.package.outputs.bench }}
           PACKAGE_RUN: ${{ needs.package.outputs.build_id }}
+
+  # Merging to main releases a version whose notes name it: see docs/release.md. The files are the ones checked above.
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+      # To sign a statement that this workflow made the download.
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Get the files and see whether this version is due
+        id: files
+        shell: bash
+        run: |
+          # A re-run can leave the files of an earlier attempt under the same name: take the newest of all pages.
+          found=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name == "FastEdit-win-x64" and (.expired | not)) | "\(.created_at) \(.id)"')
+          id=$(sort <<< "$found" | tail -n 1 | awk '{ print $2 }')
+          if [ -z "$id" ]; then
+            echo "::error::This run has no files named FastEdit-win-x64."
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > artifact.zip
+          unzip -q artifact.zip -d release
+          cd release
+          version=$(cat version.txt)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){3}$ ]]
+          title=$(head -n 1 release-notes.md | tr -d '\r')
+          if [ "$title" = '## 尚未發佈' ]; then
+            echo "Version $version is not to be released yet."
+            exit 0
+          fi
+          if [[ "$title" != "## $version" && "$title" != "## $version　"* ]]; then
+            echo "::error::The release notes are headed '$title', not version $version."
+            exit 1
+          fi
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | "\(.tag_name) \(.draft)"')
+          if grep -Fxq "v$version false" <<< "$releases"; then
+            echo "Version $version is already released."
+            exit 0
+          fi
+          if grep -Fxq "v$version true" <<< "$releases"; then
+            echo "::error::There is a draft of v$version. Look at it and remove it first."
+            exit 1
+          fi
+          tags=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v$version" --jq '.[].ref')
+          if grep -Fxq "refs/tags/v$version" <<< "$tags"; then
+            echo "::error::The tag v$version exists without a release."
+            exit 1
+          fi
+          zip="FastEdit-$version-win-x64.zip"
+          [ "$(awk '{ print $2 }' "$zip.sha256")" = "$zip" ]
+          sha256sum --check --strict "$zip.sha256"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Certify where the download comes from
+        if: steps.files.outputs.version
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/FastEdit-${{ steps.files.outputs.version }}-win-x64.zip
+      - name: Publish the release
+        if: steps.files.outputs.version
+        shell: bash
+        env:
+          VERSION: ${{ steps.files.outputs.version }}
+        run: |
+          zip="release/FastEdit-$VERSION-win-x64.zip"
+          gh release create "v$VERSION" "$zip" "$zip.sha256" \
+            --target "$GITHUB_SHA" --title "FastEdit $VERSION" --notes-file release/release-notes.md

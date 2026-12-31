@@ -57,7 +57,13 @@ impl<const N: usize> Wakes<N> {
 /// Whole-machine times as (idle, total), in any one unit.
 pub type System = (u64, u64);
 
-pub fn detail(cycles: Option<(u64, u64)>, system: Option<(System, System)>, gap: Option<u64>) -> String {
+/// `own` is this process's processor time at both ends, in the unit of `system`.
+pub fn detail(
+    cycles: Option<(u64, u64)>,
+    system: Option<(System, System)>,
+    own: Option<(u64, u64)>,
+    gap: Option<u64>,
+) -> String {
     let cycles = match cycles.and_then(|(start, end)| end.checked_sub(start)) {
         Some(n) => format!("{:.1} 百萬週期", n as f64 / 1e6),
         None => "未知".to_string(),
@@ -65,7 +71,15 @@ pub fn detail(cycles: Option<(u64, u64)>, system: Option<(System, System)>, gap:
     let busy = system.and_then(|(start, end)| Some((end.0.checked_sub(start.0)?, end.1.checked_sub(start.1)?)));
     let busy = match busy {
         Some((_, 0)) => "區間太短".to_string(),
-        Some((idle, total)) => format!("{:.0}%", total.saturating_sub(idle) as f64 / total as f64 * 100.0),
+        Some((idle, total)) => {
+            let share = |ticks: u64| ticks as f64 / total as f64 * 100.0;
+            let own = match own.and_then(|(start, end)| end.checked_sub(start)) {
+                // The two clocks are read at slightly different moments, so this can pass 100.
+                Some(n) => format!("{:.0}%", share(n).min(100.0)),
+                None => "未知".to_string(),
+            };
+            format!("{:.0}%（FastEdit 自己 {own}）", share(total.saturating_sub(idle)))
+        }
         None => "未知".to_string(),
     };
     let gap = match gap {
@@ -176,13 +190,26 @@ mod tests {
     #[test]
     fn missing_numbers_are_unknown_and_not_zero() {
         let unknown = "，畫面執行緒 未知，全機忙碌 未知，見證執行緒最長未醒 未知";
-        assert_eq!(detail(None, None, None), unknown);
-        assert_eq!(detail(Some((5, 4)), Some(((5, 5), (4, 9))), None), unknown);
-        assert_eq!(detail(None, Some(((1, 9), (2, 8))), None), unknown);
-        assert!(detail(None, Some(((5, 9), (5, 9))), None).contains("全機忙碌 區間太短"));
+        assert_eq!(detail(None, None, None, None), unknown);
+        assert_eq!(detail(Some((5, 4)), Some(((5, 5), (4, 9))), Some((1, 2)), None), unknown);
+        assert_eq!(detail(None, Some(((1, 9), (2, 8))), Some((1, 2)), None), unknown);
         assert_eq!(
-            detail(Some((1_000_000, 13_300_000)), Some(((100, 200), (130, 240))), Some(51_240)),
-            "，畫面執行緒 12.3 百萬週期，全機忙碌 25%，見證執行緒最長未醒 51.2 毫秒"
+            detail(Some((1_000_000, 13_300_000)), Some(((100, 200), (130, 240))), Some((7, 17)), Some(51_240)),
+            "，畫面執行緒 12.3 百萬週期，全機忙碌 25%（FastEdit 自己 25%），見證執行緒最長未醒 51.2 毫秒"
         );
+    }
+
+    #[test]
+    fn own_time_is_a_share_of_the_whole_machine_total() {
+        // 100 ticks in all, none of them idle.
+        let full = Some(((0, 0), (0, 100)));
+        let busy = |system, own| detail(None, system, own, None);
+        assert!(busy(full, Some((10, 48))).contains("全機忙碌 100%（FastEdit 自己 38%），"));
+        assert!(busy(full, Some((0, 101))).contains("（FastEdit 自己 100%）"));
+        assert!(busy(full, None).contains("全機忙碌 100%（FastEdit 自己 未知），"));
+        assert!(busy(full, Some((48, 10))).contains("全機忙碌 100%（FastEdit 自己 未知），"));
+        // Without a whole-machine total there is nothing to take a share of.
+        assert!(busy(Some(((5, 9), (5, 9))), Some((1, 2))).contains("全機忙碌 區間太短，"));
+        assert!(busy(None, Some((1, 2))).contains("全機忙碌 未知，"));
     }
 }

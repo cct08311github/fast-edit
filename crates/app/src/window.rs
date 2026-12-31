@@ -2172,8 +2172,9 @@ pub mod trace {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
-        CreateWaitableTimerExW, GetCurrentThread, GetSystemTimes, GetThreadTimes, SetWaitableTimer,
-        WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+        CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetSystemTimes,
+        GetThreadTimes, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+        TIMER_ALL_ACCESS,
     };
     use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     use crate::process_usage::{own_usage, Submission, Usage};
@@ -2275,11 +2276,18 @@ pub mod trace {
         // Kernel time already includes idle time.
         Some((ticks(idle), ticks(kernel) + ticks(user)))
     }
+    fn process() -> Option<u64> {
+        let [mut a, mut b, mut k, mut u] = [FILETIME::default(); 4];
+        // SAFETY: pseudo handle for this process, distinct writable outputs.
+        unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) }.ok()?;
+        Some(ticks(k) + ticks(u))
+    }
 
     #[derive(Default)]
     pub struct Sample {
         cycles: Option<u64>,
         system: Option<System>,
+        process: Option<u64>,
         cpu: Option<u64>,
         memory: Option<Usage>,
         scanned: u64,
@@ -2301,6 +2309,7 @@ pub mod trace {
         Sample {
             cycles: cycles(),
             system: system(),
+            process: process(),
             cpu: thread.ok().map(|_| ticks(k) + ticks(u)),
             memory: own_usage().ok(),
             scanned: SCANNED.load(Ordering::Relaxed),
@@ -2338,7 +2347,7 @@ pub mod trace {
         detail.push_str(&crate::process_usage::copy_detail(COPY.with(Cell::get), layout, was.syncs, is.syncs));
         Submission::describe(&mut detail);
         let cycles = was.cycles.zip(is.cycles);
-        detail.push_str(&crate::stall::detail(cycles, was.system.zip(is.system), gap));
+        detail.push_str(&crate::stall::detail(cycles, was.system.zip(is.system), was.process.zip(is.process), gap));
         detail
     }
 }

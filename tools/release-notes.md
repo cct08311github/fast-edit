@@ -1,6 +1,9 @@
-## 0.1.0.0　第一個公開版本
+## 0.1.0.1　修正大型剪下後的輸入與捲動
 
-> 這是第一次公開發佈。自動檢查已通過，但全部程式碼的 Code Review、安全檢查與 ai-review 還沒完成，結果會在之後的版本修正。請先不要拿來編輯重要檔案，要用時另外保留一份副本。
+- 剪下大量文字後，切換分頁前已經打好的字會在原分頁依序插入。即使需要再讀取檔尾，也不必切回原分頁才能存檔或關閉。
+- 觸控板捲動量未達一步，或相鄰捲動互相抵銷時，剪下不會因此變成複製。
+
+> 本版未完成全版 AI 審查。編輯重要檔案前，請先另存副本。
 
 FastEdit 是 Windows（x64）用的文字編輯器，適合看大型記錄檔、SQL 與程式碼。不連網、不自動更新，也不收集資料。
 
@@ -13,15 +16,15 @@ FastEdit 是 Windows（x64）用的文字編輯器，適合看大型記錄檔、
 
 ## 怎麼用
 
-下載 `FastEdit-0.1.0.0-win-x64.zip`，解壓縮後執行 `fastedit.exe`，不需要安裝。操作方式見裡面的「使用說明.txt」。
+下載 `FastEdit-0.1.0.1-win-x64.zip`，解壓縮後執行 `fastedit.exe`，不需要安裝。操作方式見裡面的「使用說明.txt」。
 
 更新時先儲存修改並關閉所有 FastEdit 視窗，再把新版解開到新的資料夾。
 
 ## 核對下載
 
 ```powershell
-Get-FileHash FastEdit-0.1.0.0-win-x64.zip -Algorithm SHA256   # 和 .sha256 檔的值相同
-gh attestation verify FastEdit-0.1.0.0-win-x64.zip --repo cct08311github/fast-edit
+Get-FileHash FastEdit-0.1.0.1-win-x64.zip -Algorithm SHA256   # 和 .sha256 檔的值相同
+gh attestation verify FastEdit-0.1.0.1-win-x64.zip --repo cct08311github/fast-edit
 ```
 
 程式沒有數位簽章，Windows 可能會顯示警告。

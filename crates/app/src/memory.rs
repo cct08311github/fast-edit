@@ -255,7 +255,8 @@ impl App {
         const LOST: &str = "剪貼簿文字含有不成對的代理字元，沒有貼上";
         let mut input = String::new();
         let mut lost = false;
-        let Tab { buf, view, .. } = &mut self.tabs[i];
+        let Tab { id, buf, view, .. } = &mut self.tabs[i];
+        self.after_cut.retain(|&(tab, _)| tab != *id);
         for c in view.queue.drain(..) {
             match c {
                 Cmd::Insert(text, _) => input.push_str(&text),

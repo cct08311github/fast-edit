@@ -10,4 +10,4 @@ rustflags = [
 
 # The version of the program; its first three parts are the version in Cargo.toml.
 [env]
-FAST_VERSION = { value = "0.1.0.0", force = true }
+FAST_VERSION = { value = "0.1.0.1", force = true }

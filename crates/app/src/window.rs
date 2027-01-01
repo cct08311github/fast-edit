@@ -2269,6 +2269,15 @@ pub mod trace {
         // SAFETY: pseudo handle for this thread and a writable output.
         unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) }.ok().map(|_| n)
     }
+    pub(crate) fn process_cycles() -> Option<u64> {
+        use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
+        let mut n = 0;
+        // SAFETY: pseudo handle for this process and a writable output.
+        unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut n) }.ok().map(|_| n)
+    }
+    pub(crate) fn key_cpu() -> crate::key_timing::Cpu {
+        crate::key_timing::Cpu { process: process_cycles(), ui: cycles(), system: system() }
+    }
     fn system() -> Option<System> {
         let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
         // SAFETY: three distinct writable outputs.

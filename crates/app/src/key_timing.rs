@@ -58,6 +58,77 @@ pub fn action_ms(sent: Instant, handled: Instant, shown: Instant) -> Option<(f64
     Some((drawing.as_secs_f64() * 1e3, (shown - sent).as_secs_f64() * 1e3))
 }
 
+/// Cycles are counters, not elapsed time. Only the current process, its
+/// window thread and the aggregate system clocks are sampled.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Cpu {
+    pub process: Option<u64>,
+    pub ui: Option<u64>,
+    pub system: Option<(u64, u64)>,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct DrawKey {
+    pub total: f64,
+    pub drawing: f64,
+    pub sent_cycles: Option<u64>,
+    pub start: Cpu,
+    pub end: Cpu,
+    pub end_draw: Option<std::time::Duration>,
+}
+
+fn million(before: Option<u64>, after: Option<u64>) -> String {
+    match before.zip(after).and_then(|(a, b)| b.checked_sub(a)) {
+        Some(n) => format!("{:.3}", n as f64 / 1e6),
+        None => "未知".into(),
+    }
+}
+
+fn busy(before: Cpu, after: Cpu) -> String {
+    let samples = before.system.zip(after.system).and_then(|((i, t), (j, u))| {
+        Some((j.checked_sub(i)?, u.checked_sub(t)?))
+    });
+    match samples {
+        Some((0, 0)) => "區間太短".into(),
+        Some((idle, total)) if idle <= total => format!("{:.1}%", (total - idle) as f64 / total as f64 * 100.),
+        _ => "未知".into(),
+    }
+}
+
+/// Rank each interval independently, preserving the identity of every key.
+/// Only format after all the keys have completed. Ties retain input order.
+pub fn key_details(keys: &[DrawKey]) -> Vec<String> {
+    if keys.is_empty() {
+        return vec![];
+    }
+    let mut ranks = vec![Vec::new(); keys.len()];
+    let mut order: Vec<_> = (0..keys.len()).collect();
+    for (elapsed, p99, longest) in [(true, "送出 99%", "送出最長"), (false, "畫面 99%", "畫面最長")] {
+        let ms = |i: usize| if elapsed { keys[i].total } else { keys[i].drawing };
+        order.sort_by(|&a, &b| ms(a).total_cmp(&ms(b)).then(a.cmp(&b)));
+        ranks[order[keys.len() * 99 / 100]].push(p99);
+        ranks[order[keys.len() - 1]].push(longest);
+    }
+    let mut lines = vec![];
+    for (i, k) in keys.iter().enumerate() {
+        let mut labels = std::mem::take(&mut ranks[i]);
+        if k.total > 16.0 || k.drawing > 16.0 {
+            labels.push("超過 16 毫秒");
+        }
+        if labels.is_empty() {
+            continue;
+        }
+        let draw = k.end_draw.map_or_else(|| "未知".into(), |d| format!("{:.3}", d.as_secs_f64() * 1e3));
+        lines.push(format!(
+            "第 {} 鍵（{}）送出 {:.3}，排隊 {:.3}，畫面 {:.3}，EndDraw {} 毫秒。排隊時 FastEdit {}，處理時 FastEdit {}，畫面執行緒 {} 百萬週期，處理時全機忙碌 {}",
+            i + 1, labels.join("、"), k.total, k.total - k.drawing, k.drawing, draw,
+            million(k.sent_cycles, k.start.process), million(k.start.process, k.end.process),
+            million(k.start.ui, k.end.ui), busy(k.start, k.end)
+        ));
+    }
+    lines
+}
+
 /// One-based line and zero-based byte offset in the repeated UTF-8 test
 /// block. Compute both independently of the application's line index.
 pub fn middle(block: &str, len: u64) -> Option<(u64, u64)> {
@@ -177,6 +248,45 @@ impl KeyFrames {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_two_p99_keys_do_not_trade_cpu_samples_when_sorted() {
+        let mut keys = vec![DrawKey::default(); 200];
+        for (i, total, drawing) in [(11, 17., 4.), (70, 21., 18.), (38, 16.5, 16.25), (17, 16.1, 4.)] {
+            keys[i] = DrawKey {
+                total, drawing, sent_cycles: Some(10),
+                start: Cpu { process: Some(110), ui: Some(4), ..Cpu::default() },
+                end: Cpu { process: Some(110 + i as u64 * 1_000_000), ui: Some(2_000_004), ..Cpu::default() },
+                end_draw: Some(Duration::from_millis(3)),
+            };
+        }
+        let report = key_details(&keys);
+        let sent = report.iter().find(|line| line.contains("送出 99%")).unwrap();
+        assert!(sent.contains("第 12 鍵") && sent.contains("FastEdit 11.000") && sent.contains("排隊 13.000"));
+        let draw = report.iter().find(|line| line.contains("畫面 99%")).unwrap();
+        assert!(draw.contains("第 39 鍵") && draw.contains("FastEdit 38.000") && draw.contains("EndDraw 3.000"));
+        assert!(draw.contains("畫面執行緒 2.000"));
+        assert!(report.iter().any(|line| line.contains("第 71 鍵") && line.contains("畫面最長") && line.contains("送出最長")));
+        assert!(report.iter().any(|line| line.contains("第 18 鍵")));
+        assert_eq!(report.len(), 4);
+        assert_eq!(keys[11].drawing, 4.0);
+    }
+
+    #[test]
+    fn short_or_missing_cpu_samples_are_never_shown_as_idle() {
+        let key = DrawKey {
+            drawing: 0.1, total: 0.2, sent_cycles: None,
+            start: Cpu { process: Some(42), ui: None, system: Some((5, 10)) },
+            end: Cpu { process: Some(41), ui: Some(1), system: Some((5, 10)) },
+            end_draw: None,
+        };
+        let lines = key_details(&[key; 200]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("第 199 鍵") && lines[1].contains("第 200 鍵"));
+        assert!(lines[0].contains("FastEdit 未知") && lines[0].contains("畫面執行緒 未知"));
+        assert!(lines[0].contains("全機忙碌 區間太短") && lines[0].contains("EndDraw 未知"));
+        assert!(key_details(&[]).is_empty());
+    }
 
     #[test]
     fn layouts_keep_the_first_slowest_trim_even_below_clock_resolution() {

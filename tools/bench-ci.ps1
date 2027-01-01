@@ -313,6 +313,12 @@ foreach ($run in 1, 2) {
 }
 $missing = @($expected | Where-Object { ($_ -replace '\.dll$') -in $names -and $_ -notin $seen } | Sort-Object -Unique)
 if ($missing) { throw "planted dialog: loaded from a clean folder but not beside the planted files: $($missing -join ', ')" }
+# Only the CPU model on this isolated runner. Never enumerate other processes.
+$cpu = Get-CimInstance -ClassName Win32_Processor -Property Name | Select-Object -First 1 -ExpandProperty Name
+if ([string]::IsNullOrWhiteSpace($cpu) -or $cpu.Trim() -cnotmatch '^[a-zA-Z0-9 .()_+@/-]{1,160}$') {
+    throw 'Processor model unavailable or unexpected'
+}
+$env:FASTEDIT_BENCH_PROCESSOR = $cpu.Trim()
 # bench.rs creates a new report named after its process. Never accept an old one.
 $previous = @(Get-ChildItem -LiteralPath $dir -File -Force -Filter 'FastEdit-量測結果-*.txt' | ForEach-Object FullName)
 $p = Start-Process $bench "--bench `"$dir`" 1" -PassThru

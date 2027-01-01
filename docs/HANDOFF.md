@@ -1,6 +1,6 @@
 # FastEdit 交接
 
-**接力棒：** 可接手，2026-12-31。接手範圍是下面「下一步」的全部項目，做到 1.0 正式版發佈為止。見 [#37](https://github.com/cct08311github/fast-edit/issues/37)（含 #30、#35、#36）。
+**接力棒：** 進行中，Codex，2027-01-01 10:57 +08:00。[#40 登記](https://github.com/cct08311github/fast-edit/issues/40#issuecomment-8271599319)。從 `main` 的 `00ee576` 開出 `codex/40-cut-queue`。增量複核後已確認只修大型剪下切頁續打與未達一步的捲動兩項，整批驗收後補審一輪。#37（含 #30、#35、#36）的其餘事項保留。
 
 **0.1.0.0（2026-12-31）：** 使用者決定先發佈，全版審查與下面的驗收在發佈後補做，待辦在 [#40](https://github.com/cct08311github/fast-edit/issues)。只限這一次，之後的版本仍要先審完、先問使用者。以下「不可發佈」的舊敘述以這段為準。版本號規則見 [release.md](release.md#版本號)。
 

@@ -2,7 +2,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, codex/43-typing-measures]
+    branches: [main]
 permissions:
   contents: read
 env:

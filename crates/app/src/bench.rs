@@ -3,7 +3,7 @@ use crate::app::App;
 use crate::boot;
 use crate::edit::{Cmd, Move};
 use crate::files::{self, wide};
-use crate::key_timing::{take_layouts, upper_p99, KeyFrames, KEYS};
+use crate::key_timing::{key_details, take_layouts, upper_p99, DrawKey, KeyFrames, KEYS};
 use crate::modules;
 use crate::process_usage::{own_usage, usage};
 use crate::tab::State;
@@ -410,6 +410,7 @@ pub struct Stats {
     /// argument tells whether the caret's text row is visible.
     pub want: Option<fn(&App, bool) -> bool>,
     pub shown: Option<Instant>,
+    draw_key: Option<DrawKey>,
     typing: Option<KeyFrames>,
     // Content is verified separately from the success of a timing sample.
     measured: Option<MeasuredEdit>,
@@ -449,6 +450,10 @@ pub fn frame(a: &mut App, now: Instant, visible: bool) {
     if a.stats.want.is_some_and(|f| f(a, visible)) {
         a.stats.want = None;
         crate::process_usage::Submission::matched(now);
+        if let Some(key) = &mut a.stats.draw_key {
+            key.end = crate::window::trace::key_cpu();
+            key.end_draw = crate::process_usage::Submission::last_draw();
+        }
     }
     if let Some(sample) = &mut a.stats.typing {
         let t = &a.tabs[a.active];
@@ -594,6 +599,7 @@ fn start_action(
     let t = call_before("畫面", sent + limit, move |a| {
         let t = Instant::now();
         a.stats.shown = None;
+        a.stats.draw_key = None;
         a.stats.want = Some(ready);
         act(a).inspect_err(|_| a.stats.want = None).map(|_| t)
     }).inspect_err(|_| post(|a| a.stats.want = None))??;
@@ -601,11 +607,18 @@ fn start_action(
 }
 
 fn await_frame(sent: Instant, t: Instant, limit: Duration) -> Result<(f64, f64), String> {
-    let s = wait_before("畫面", sent + limit, |a| a.stats.shown).inspect_err(|_| {
+    frame_sample(sent, t, limit).map(|key| (key.drawing, key.total))
+}
+
+fn frame_sample(sent: Instant, t: Instant, limit: Duration) -> Result<DrawKey, String> {
+    // Only a matching, successfully submitted frame sets shown. Read both
+    // values in the same message, before the next key can be sent.
+    let (s, sample) = wait_before("畫面", sent + limit, |a| a.stats.shown.map(|s| (s, a.stats.draw_key))).inspect_err(|_| {
         // FIFO puts this before our next action. Do not wait on a stalled dispatcher.
         post(|a| a.stats.want = None);
     })?;
-    crate::key_timing::action_ms(sent, t, s).ok_or("指令與畫面時間不符".into())
+    let (drawing, total) = crate::key_timing::action_ms(sent, t, s).ok_or("指令與畫面時間不符")?;
+    Ok(DrawKey { drawing, total, ..sample.unwrap_or_default() })
 }
 #[derive(Clone, Copy)]
 struct MeasuredEdit {
@@ -1468,8 +1481,8 @@ fn draw_run(r: &mut Report, card: bool, file: PathBuf) -> Result<(), String> {
             }
             Some((DrivenInput::start(a, file)?, a.body_reuses, a.row_repaints, a.stats.complete))
         })?.ok_or("大視窗輸入前檔案或游標位置不符")?;
-        let (typing, mut elapsed) = draw_keys(sample, LIMIT)?;
-        let keys = typing.len() as u64;
+        let samples = draw_keys(sample, LIMIT)?;
+        let keys = samples.len() as u64;
         let (layouts, (pause, detail), kept, partial, frames) = call(move |a| {
             (take_layouts(), take_stall(a), a.body_reuses - before, a.row_repaints - rows, a.stats.complete - paints)
         })?;
@@ -1483,6 +1496,11 @@ fn draw_run(r: &mut Report, card: bool, file: PathBuf) -> Result<(), String> {
         r.line(&format!("參考  打字局部重畫正文次數 {partial}"));
         if frames.saturating_sub(kept) < keys {
             return Err("大視窗打字重繪次數不足".into());
+        }
+        let typing: Vec<_> = samples.iter().map(|key| key.drawing).collect();
+        let mut elapsed: Vec<_> = samples.iter().map(|key| key.total).collect();
+        for detail in key_details(&samples) {
+            r.line(&format!("參考  {detail}"));
         }
         elapsed.sort_by(f64::total_cmp);
         r.check("大視窗送出至繪圖指令完成（200 鍵，99%）", upper_p99(&elapsed), "毫秒", 16.0);
@@ -1510,16 +1528,17 @@ fn draw_run(r: &mut Report, card: bool, file: PathBuf) -> Result<(), String> {
     })
 }
 
-fn draw_keys(mut sample: DrivenInput, limit: Duration) -> Result<(Vec<f64>, Vec<f64>), String> {
-    let mut typing = Vec::with_capacity(200);
-    let mut elapsed = Vec::with_capacity(200);
+fn draw_keys(mut sample: DrivenInput, limit: Duration) -> Result<Vec<DrawKey>, String> {
+    let mut samples = Vec::with_capacity(200);
     let result = (|| {
         for i in 0..200 {
             let c = ['a', '中', ' ', 'z'][i % 4];
             let before = sample.before;
             let file = sample.file.clone();
             let at = sample.start.checked_add(sample.expected.len() as u64).ok_or("量測輸入位置超出範圍")?;
+            let sent_cycles = crate::window::trace::process_cycles();
             let (sent, started) = start_action(move |a| {
+                a.stats.draw_key = Some(DrawKey { sent_cycles, start: crate::window::trace::key_cpu(), ..DrawKey::default() });
                 continuing()?;
                 let t = a.tab();
                 let revision = t.buf.doc.revision();
@@ -1539,11 +1558,9 @@ fn draw_keys(mut sample: DrivenInput, limit: Duration) -> Result<(Vec<f64>, Vec<
                 Ok(())
             }, located, limit)?;
             sample.expected.push(c);
-            let (drawing, total) = await_frame(sent, started, limit)?;
-            typing.push(drawing);
-            elapsed.push(total);
+            samples.push(frame_sample(sent, started, limit)?);
         }
-        Ok((typing, elapsed))
+        Ok(samples)
     })();
     sample.finish(result)
 }
@@ -2250,6 +2267,9 @@ fn machine(r: &mut Report) {
         std::thread::available_parallelism().map_or(0, |n| n.get()),
         m.ullTotalPhys as f64 / 1073741824.0
     ));
+    let model = std::env::var("FASTEDIT_BENCH_PROCESSOR").ok()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 160 && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic()));
+    r.line(&format!("處理器型號：{}", model.as_deref().unwrap_or("未取得")));
     r.line("「畫面」的時間都算到繪圖指令完成為止，不含桌面合成與螢幕更新。");
 }
 
@@ -2407,6 +2427,36 @@ mod tests {
         (t.view.anchor, t.view.caret) = (1, 1);
         let input = DrivenInput::start(&mut a, path).unwrap();
         (a, input)
+    }
+
+    #[test]
+    fn only_the_requested_frame_supplies_the_key_counters() {
+        use crate::process_usage::Submission;
+        let (mut a, _) = driven_sample();
+        a.stats.draw_key = Some(DrawKey::default());
+        a.stats.want = Some(|_, visible| visible);
+        let submit = |ms, error| Submission {
+            target: "軟體", elapsed: Duration::from_millis(ms),
+            released: Duration::ZERO, trimmed: Duration::ZERO, error,
+        }.record();
+        Submission::clear();
+        submit(1, None);
+        frame(&mut a, Instant::now(), false);
+        assert!(a.stats.draw_key.unwrap().end_draw.is_none());
+        assert!(Submission::take_matched().is_none());
+
+        Submission::clear();
+        submit(2, Some(-1));
+        assert_eq!(Submission::last_draw(), None);
+        submit(3, None);
+        let shown = Instant::now();
+        frame(&mut a, shown, true);
+        assert_eq!(Submission::take_matched(), Some(shown));
+        submit(4, None);
+        frame(&mut a, Instant::now(), true);
+        assert_eq!(a.stats.draw_key.unwrap().end_draw, Some(Duration::from_millis(3)));
+        Submission::clear();
+        assert_eq!(Submission::last_draw(), None);
     }
 
     #[test]

@@ -71,6 +71,10 @@ impl Submission {
             MATCHED.set(Some(shown));
         }
     }
+    #[cfg(feature = "bench")]
+    pub fn last_draw() -> Option<Duration> {
+        ATTEMPTS.with(|v| v.borrow().last().filter(|s| s.error.is_none()).map(|s| s.elapsed))
+    }
     pub fn take_matched() -> Option<Instant> {
         MATCHED.take()
     }

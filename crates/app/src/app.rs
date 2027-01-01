@@ -194,6 +194,8 @@ pub struct App {
     pub size: (u32, u32),
     /// Never empty.
     pub tabs: Vec<Tab>,
+    /// Tab and content token for commands still waiting on a page after a successful cut.
+    pub(crate) after_cut: Vec<(u64, u64)>,
     /// The tab on screen, which commands act on.
     pub active: usize,
     pub strip: Strip,
@@ -271,6 +273,7 @@ impl App {
             dpi,
             size: (1, 1),
             tabs: vec![tab],
+            after_cut: Vec::new(),
             active: 0,
             strip: Strip::default(),
             recent,
@@ -397,7 +400,8 @@ impl App {
         let head = self.head();
         let Tab { id, buf, view, .. } = &mut self.tabs[i];
         let (gfx, blink, modals) = (&self.gfx, &mut self.blink, &mut self.modals);
-        Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head, blink, modals, background: self.background, clicks: None }
+        Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head,
+            blink, modals, after_cut: &mut self.after_cut, background: self.background, clicks: None }
     }
     /// The one on screen.
     pub fn here(&mut self) -> Pane<'_> {
@@ -410,6 +414,10 @@ impl App {
     /// commands are processed or the pending text is rescued elsewhere.
     pub(crate) fn push_with_result(&mut self, c: Cmd) -> crate::edit::Insertion {
         use crate::edit::Insertion;
+        // A touchpad may have accumulated less than one step. No command took place.
+        if matches!(c, Cmd::Scroll(0)) {
+            return Insertion::Rejected;
+        }
         // Manual navigation changes the search origin, even without an edit.
         // A search selecting its own match calls Pane::submit directly.
         if matches!(c, Cmd::Move(..) | Cmd::Click { .. } | Cmd::Word(_) | Cmd::GotoLine(_) | Cmd::Select(..) | Cmd::SelectAll) {
@@ -438,6 +446,7 @@ impl App {
         result
     }
     pub fn pump(&mut self) {
+        self.pump_after_cut();
         self.pump_copy();
         if !self.tab().view.queue.is_empty() {
             if matches!(self.here().drain(), Input::Rescue) {

@@ -247,6 +247,108 @@ fn cuts_on_both_sides_of_the_worker_threshold_finish_before_offscreen_typing() {
     }
 }
 
+#[test]
+fn input_after_a_cut_keeps_waiting_for_the_tail_even_after_switching_tabs() {
+    use fastedit_core::source::PAGE;
+    let _one = posted_alone();
+    let area = Area::new();
+    for n in [LARGE - 1, LARGE, LARGE + 1] {
+        let path = area.0.join(format!("tail-{n}"));
+        let bytes = vec![b'a'; n + 2 * PAGE];
+        std::fs::write(&path, &bytes).unwrap();
+        let src = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+        assert!(src.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
+        let mut a = document(src.clone());
+        for offset in (0..=n + 4).step_by(PAGE) {
+            src.chunk(offset as u64, Access::Block).unwrap();
+        }
+        a.push(Cmd::Select(0, n as u64));
+        a.tab_mut().buf.state = crate::tab::State::Loading;
+        a.push(Cmd::Copy { cut: true });
+        a.push(Cmd::Insert("x".into(), EditKind::Typing));
+        a.push(Cmd::Move(super::Move::DocEnd, false));
+        a.push(Cmd::Insert("y".into(), EditKind::Typing));
+        a.new_tab();
+        let other = a.id();
+        // Make only the cut and its first insertion ready. The final insertion needs another page.
+        src.drop_pages();
+        for offset in (0..=n + 4).step_by(PAGE) {
+            src.chunk(offset as u64, Access::Block).unwrap();
+        }
+        a.tabs[0].buf.state = crate::tab::State::Ready;
+        a.pump();
+        if n >= LARGE {
+            finish(&mut a, 1);
+        }
+        assert_eq!(CONTENTS.take(), vec![97; n]);
+        assert!(a.tabs[0].view.pending_edits());
+        assert!(a.ready_for_paste());
+        // A new clipboard owner must neither cancel the pending input nor get overwritten.
+        a.push(Cmd::Insert("B".into(), EditKind::Typing));
+        a.push(Cmd::SelectAll);
+        a.push(Cmd::Copy { cut: false });
+        for offset in (n..bytes.len()).step_by(PAGE) {
+            src.chunk(offset as u64, Access::Block).unwrap();
+        }
+        src.chunk((bytes.len() - 1) as u64, Access::Block).unwrap();
+        a.pump();
+        assert!(a.after_cut.is_empty());
+        assert_eq!(a.id(), other);
+        assert_eq!(a.tabs.len(), 2);
+        assert_eq!(CONTENTS.take(), vec![66]);
+        assert_eq!(SEQUENCE.get(), 3);
+        assert!(a.tabs[0].view.queue.is_empty());
+        assert!(!a.tabs[0].view.pending_edits());
+        let s = a.tabs[0].buf.doc.snapshot();
+        let mut expected = vec![b'x'];
+        expected.extend_from_slice(&bytes[n..]);
+        expected.push(b'y');
+        assert_eq!(s.len(), expected.len() as u64);
+        assert!(s.read(0, s.len(), Access::Block).unwrap() == expected);
+    }
+}
+
+#[test]
+fn a_zero_wheel_step_cannot_turn_a_cut_into_a_copy_or_rescue_the_following_input() {
+    let _one = posted_alone();
+    for steps in [&[0][..], &[1, -1], &[-1, 0, 1]] {
+        let mut a = large();
+        copy(&mut a, true);
+        for step in steps {
+            a.push(Cmd::Scroll(*step));
+        }
+        a.push(Cmd::Insert("typed".into(), EditKind::Typing));
+        finish(&mut a, 1);
+        assert_eq!(a.tabs.len(), 1);
+        assert!(a.tab().view.queue.is_empty());
+        assert_eq!(CONTENTS.take(), vec![97; LARGE]);
+        let s = a.tab().buf.doc.snapshot();
+        assert_eq!(s.read(0, s.len(), Access::Block).unwrap(), b"typednew");
+        a.push(Cmd::Undo);
+        assert_eq!(a.tab().buf.doc.snapshot().len(), 3);
+        a.push(Cmd::Undo);
+        assert!(!a.tab().buf.doc.dirty());
+        assert_eq!(a.tab().buf.doc.snapshot().len(), (LARGE + 3) as u64);
+    }
+}
+
+#[test]
+fn a_real_scroll_still_keeps_the_selection_and_rescues_the_next_input() {
+    let _one = posted_alone();
+    let mut a = large();
+    copy(&mut a, true);
+    a.push(Cmd::Scroll(1));
+    a.push(Cmd::Scroll(0));
+    a.push(Cmd::Insert("續打".into(), EditKind::Typing));
+    a.new_tab();
+    let other = a.id();
+    finish(&mut a, 1);
+    assert_eq!(a.id(), other);
+    assert_eq!(a.tabs.len(), 3);
+    assert_eq!(CONTENTS.take().len(), LARGE);
+    assert_rescued(&a);
+}
+
 fn assert_rescued(a: &App) {
     let source = &a.tabs[0];
     assert!(!source.buf.doc.dirty() && source.view.queue.is_empty());

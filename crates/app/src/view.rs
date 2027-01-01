@@ -403,6 +403,7 @@ pub struct Pane<'a> {
     pub head: f32,
     pub blink: &'a mut bool,
     pub modals: &'a mut VecDeque<Modal>,
+    pub(crate) after_cut: &'a mut Vec<(u64, u64)>,
     pub background: bool,
     /// Mouse commands counted from the back of the current queue drain.
     pub(crate) clicks: Option<Vec<usize>>,

@@ -298,6 +298,24 @@ impl App {
         }
     }
 
+    /// Once the cut is done the clipboard is free, even if dependent input still needs a page.
+    /// Only retry the original queue. A replacement document has a different content token.
+    pub(crate) fn pump_after_cut(&mut self) {
+        if self.after_cut.is_empty() {
+            return;
+        }
+        for (tab, token) in std::mem::take(&mut self.after_cut) {
+            let Some(i) = self.at(tab) else { continue };
+            if !self.tabs[i].is(Version::Content(token)) || self.tabs[i].view.queue.is_empty() {
+                continue;
+            }
+            self.after_cut.push((tab, token));
+            if i != self.active {
+                self.drain_background(i);
+            }
+        }
+    }
+
     /// The page may arrive with the destination tab already on screen.
     pub(crate) fn pump_copy(&mut self) {
         let ticket = LAST_COPY.get();
@@ -308,6 +326,10 @@ impl App {
             ticket.done();
             return;
         };
+        self.drain_background(i);
+    }
+
+    fn drain_background(&mut self, i: usize) {
         self.in_background(|a| {
             if matches!(a.pane(i).drain(), Input::Rescue) {
                 a.rescue_typing(i);
@@ -447,6 +469,9 @@ impl Pane<'_> {
             }
             (Some(Cmd::Scroll(old)), Cmd::Scroll(new)) => {
                 *old = old.saturating_add(*new);
+                if *old == 0 {
+                    self.view.queue.pop_back();
+                }
                 return Input::Normal;
             }
             _ => {}
@@ -508,6 +533,9 @@ impl Pane<'_> {
                 Input::Normal => *self.blink = true,
                 Input::Rescue => return Input::Rescue,
             }
+        }
+        if self.view.queue.is_empty() {
+            self.after_cut.retain(|&(tab, _)| tab != self.tab);
         }
         Input::Normal
     }
@@ -1066,6 +1094,10 @@ impl Pane<'_> {
         } else if self.apply_edit(a, b, b"", EditKind::Single) != Some(true) {
             crate::diagnostics::failure(crate::diagnostics::Stage::Clipboard, None);
             return self.copy_failed(true, "已複製，但無法安全刪除選取範圍，已保留原文，未剪下");
+        }
+        let key = (self.tab, self.buf.token);
+        if self.view.queue.iter().any(Cmd::changes_text) && !self.after_cut.contains(&key) {
+            self.after_cut.push(key);
         }
         Input::Normal
     }

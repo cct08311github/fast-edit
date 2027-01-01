@@ -1,6 +1,6 @@
 # FastEdit 交接
 
-**接力棒：** 進行中（送審凍結），Codex，2027-01-01 12:28 +08:00。[#40 登記](https://github.com/cct08311github/fast-edit/issues/40#issuecomment-8271599319)，工作分支 `codex/40-cut-queue`。複核結果與提交以本票的 PR 為準。未通過由原負責人接續。合併及完工後從最新 `main` 接手，其他提案暫緩。
+**接力棒：** 進行中，Codex，2027-01-01 13:53 +08:00。[#40 登記](https://github.com/cct08311github/fast-edit/issues/40#issuecomment-8271599319)，工作分支 `codex/40-cut-queue`。解除 `cd2be9c` 的凍結，接續 0.1.0.1 的版號、使用說明和同版驗收。尚未合併或發佈。
 
 **0.1.0.0（2026-12-31）：** 使用者決定先發佈，全版審查與下面的驗收在發佈後補做，待辦在 [#40](https://github.com/cct08311github/fast-edit/issues)。只限這一次，之後的版本仍要先審完、先問使用者。以下「不可發佈」的舊敘述以這段為準。版本號規則見 [release.md](release.md#版本號)。
 

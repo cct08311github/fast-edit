@@ -1,6 +1,6 @@
 # FastEdit 交接
 
-**接力棒：** 進行中（送審凍結），Codex，2027-01-01 15:30 +08:00。[#40 登記](https://github.com/cct08311github/fast-edit/issues/40#issuecomment-8271599319)，工作分支 `codex/40-cut-queue`。以本票 PR 的最終驗收和合併紀錄為準。若未通過由原負責人處理，合併及完工後從最新的 `main` 接手。
+**接力棒：** 進行中，Codex，2027-01-01 18:25 +08:00。[#43 登記](https://github.com/cct08311github/fast-edit/issues/43#issuecomment-8278881181)，工作分支 `codex/43-typing-measures`。只補測試版大視窗打字量測，維持原門檻，不發佈。
 
 **0.1.0.0（2026-12-31）：** 使用者決定先發佈，全版審查與下面的驗收在發佈後補做，待辦在 [#40](https://github.com/cct08311github/fast-edit/issues)。只限這一次，之後的版本仍要先審完、先問使用者。以下「不可發佈」的舊敘述以這段為準。版本號規則見 [release.md](release.md#版本號)。
 

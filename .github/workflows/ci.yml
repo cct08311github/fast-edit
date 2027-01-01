@@ -2,7 +2,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, codex/40-cut-queue]
+    branches: [main]
 permissions:
   contents: read
 env:

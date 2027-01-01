@@ -256,7 +256,12 @@ fn input_after_a_cut_keeps_waiting_for_the_tail_even_after_switching_tabs() {
         let path = area.0.join(format!("tail-{n}"));
         let bytes = vec![b'a'; n + 2 * PAGE];
         std::fs::write(&path, &bytes).unwrap();
-        let src = Source::from_pinned(&path, std::fs::File::open(&path).unwrap(), bytes.len() as u64, Arc::new(|| {}));
+        let src = Source::from_pinned(
+            &path,
+            std::fs::File::open(&path).unwrap(),
+            bytes.len() as u64,
+            Arc::new(|| {}),
+        );
         assert!(src.build_index(Enc::Utf8, 1, &Default::default(), &|_| {}));
         let mut a = document(src.clone());
         for offset in (0..=n + 4).step_by(PAGE) {

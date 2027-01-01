@@ -400,8 +400,21 @@ impl App {
         let head = self.head();
         let Tab { id, buf, view, .. } = &mut self.tabs[i];
         let (gfx, blink, modals) = (&self.gfx, &mut self.blink, &mut self.modals);
-        Pane { buf, view, tab: *id, gfx, hwnd: self.hwnd, dpi: self.dpi, size: self.size, head,
-            blink, modals, after_cut: &mut self.after_cut, background: self.background, clicks: None }
+        Pane {
+            buf,
+            view,
+            tab: *id,
+            gfx,
+            hwnd: self.hwnd,
+            dpi: self.dpi,
+            size: self.size,
+            head,
+            blink,
+            modals,
+            after_cut: &mut self.after_cut,
+            background: self.background,
+            clicks: None,
+        }
     }
     /// The one on screen.
     pub fn here(&mut self) -> Pane<'_> {
